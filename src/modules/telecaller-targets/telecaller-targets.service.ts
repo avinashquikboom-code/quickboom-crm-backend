@@ -35,8 +35,14 @@ import {
 } from './dto/telecaller-targets.dto';
 import {
   TELECALLER_METRIC_CATALOG,
+  CallOutcomeCounts,
+  CallOutcomeStage,
   calculateTelecallerPerformance,
+  classifyLegacyStatus,
+  classifyStage,
   round2,
+  summarizeCallOutcomes,
+  summarizeDailyCallTarget,
 } from './telecaller-targets.calculator';
 import { renderDailyPerformancePdf } from './telecaller-performance-pdf';
 import { applyExcelBranding } from '../../common/utils/report-branding.util';
@@ -1224,6 +1230,76 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       countByStageIds(visitIds, ['VISIT_SCHEDULED']),
     ]);
     return { connected, inquiry, visit };
+  }
+
+  /**
+   * Single source for DT/C/NC/L/N used by the app card, admin dashboard,
+   * performance analysis, rewards and the 10 PM reports.
+   * - C/NC/L: stage changes made by this employee on the IST business day,
+   *   one per lead (its latest qualifying stage that day).
+   * - N: leads owned by the employee that sit in a New stage, created on or
+   *   before the business day.
+   * Stages are resolved from the workspace pipeline automatically; ids an admin
+   * set on the policy are honoured as extra matches but are never required.
+   */
+  async getCallOutcomeCounts(
+    customerId: number,
+    employee: { id: number; userId?: number | null },
+    businessDate: string,
+    policy?: { connectedStageId?: number | null } | null,
+  ): Promise<CallOutcomeCounts & { newStage: number }> {
+    const { start, end } = getBusinessDayRange(businessDate);
+    // Deleted/inactive stages are kept so older history still classifies.
+    const stages: Array<{ id: number; key: string; name: string; isActive: boolean; deletedAt: Date | null }> =
+      await this.prisma.leadStage.findMany({
+        where: { OR: [{ customerId }, { customerId: null }] },
+        select: { id: true, key: true, name: true, isActive: true, deletedAt: true },
+      });
+    const outcomeByStageId = new Map<number, CallOutcomeStage>();
+    for (const s of stages) {
+      const outcome = classifyStage(s);
+      if (outcome) outcomeByStageId.set(s.id, outcome);
+    }
+    if (policy?.connectedStageId) outcomeByStageId.set(Number(policy.connectedStageId), 'CONNECTED');
+    const newStageIds = stages
+      .filter((s) => s.isActive && !s.deletedAt && outcomeByStageId.get(s.id) === 'NEW')
+      .map((s) => s.id);
+
+    const userId = employee.userId ? Number(employee.userId) : null;
+    const [history, newStage] = await Promise.all([
+      userId
+        ? this.prisma.leadStatusHistory.findMany({
+            where: { changedById: userId, createdAt: { gte: start, lte: end }, lead: { customerId } },
+            select: { id: true, leadId: true, createdAt: true, toStageId: true, toStatus: true },
+          })
+        : Promise.resolve([]),
+      this.prisma.lead.count({
+        where: {
+          customerId,
+          deletedAt: null,
+          createdAt: { lte: end },
+          AND: [
+            { OR: [{ employeeId: employee.id }, ...(userId ? [{ assignedToId: userId }] : [])] },
+            {
+              OR: [
+                ...(newStageIds.length ? [{ stageId: { in: newStageIds } }] : []),
+                { stageId: null, status: 'NEW' as any },
+              ],
+            },
+          ],
+        },
+      }),
+    ]);
+
+    const counts = summarizeCallOutcomes(
+      history.map((h) => ({
+        id: h.id,
+        leadId: h.leadId,
+        createdAt: h.createdAt,
+        outcome: h.toStageId != null ? outcomeByStageId.get(h.toStageId) ?? null : classifyLegacyStatus(h.toStatus),
+      })),
+    );
+    return { ...counts, newStage };
   }
 
   private async resolveActiveAssignmentsForDate(
