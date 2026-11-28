@@ -514,7 +514,7 @@ export class PayrollService {
                 payrollMonth: month,
                 payrollYear: year,
                 OR: [
-                  { status: 'EARNED' },
+                  { status: { in: ['EARNED', 'CREDITED'] } },
                   { status: 'INCLUDED_IN_PAYROLL', payrollId: payroll.id },
                 ],
               },

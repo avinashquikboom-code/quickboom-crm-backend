@@ -50,6 +50,7 @@ export interface DailyPerformancePdfInput {
     monthlyIncentive: number;
     pointsPerRupee: number;
     conversionInrAmount: number;
+    walletBalance?: number;
   };
 }
 
@@ -276,7 +277,11 @@ export function renderDailyPerformancePdf(input: DailyPerformancePdfInput): Prom
           y + 23,
         );
       doc.text(
-        `Monthly Accumulated: ${input.rewardSummary.monthlyPoints} pts (₹${input.rewardSummary.monthlyIncentive.toFixed(2)})   |   Rate: ${input.rewardSummary.pointsPerRupee} pts = ₹${input.rewardSummary.conversionInrAmount.toFixed(2)}`,
+        `Monthly Accumulated: ${input.rewardSummary.monthlyPoints} pts (₹${input.rewardSummary.monthlyIncentive.toFixed(2)})   |   Rate: ${input.rewardSummary.pointsPerRupee} pts = ₹${input.rewardSummary.conversionInrAmount.toFixed(2)}${
+          input.rewardSummary.walletBalance !== undefined
+            ? `   |   Wallet Balance: ₹${input.rewardSummary.walletBalance.toFixed(2)}`
+            : ''
+        }`,
         48,
         y + 37,
       );
