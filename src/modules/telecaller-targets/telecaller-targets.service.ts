@@ -9,6 +9,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import * as ExcelJS from 'exceljs';
+import { LeadStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { EmailService } from '../email/email.service';
 import { EmailTemplateService, PREDEFINED_SYSTEM_TEMPLATES, resolvePublicLogoUrl } from '../email/email-template.service';
@@ -822,14 +823,18 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const metricLabel = this.metricLabelFor(metricKey, dto.metricLabel);
     const periodType = 'DAILY';
     const effectiveDate = new Date(dto.effectiveDate);
-    const expiryDate = dto.expiryDate
+    if (isNaN(effectiveDate.getTime())) {
+      throw new BadRequestException('Invalid effectiveDate');
+    }
+    let expiryDate = dto.expiryDate
       ? /^\d{4}-\d{2}-\d{2}$/.test(String(dto.expiryDate).trim())
         ? new Date(`${String(dto.expiryDate).trim()}T23:59:59.999+05:30`)
         : new Date(dto.expiryDate)
       : null;
-
-    if (isNaN(effectiveDate.getTime())) {
-      throw new BadRequestException('Invalid effectiveDate');
+    // Older clients may still send recurrence=ONE_TIME. Keep its meaning (that
+    // single day only) instead of silently turning it into a permanent target.
+    if (!expiryDate && String(dto.recurrence || '').toUpperCase() === 'ONE_TIME') {
+      expiryDate = getBusinessDayRange(getBusinessDate(effectiveDate)).end;
     }
     if (expiryDate && expiryDate < effectiveDate) {
       throw new BadRequestException('expiryDate cannot be before effectiveDate');
@@ -944,6 +949,15 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       where: { id, customerId: numCustomerId },
     });
     if (!existing) throw new NotFoundException(`Target assignment #${id} not found`);
+    // Weekly/monthly assignments were retired when targets became daily-only.
+    // Reactivating one would show an "active" target that never applies.
+    if (dto.isActive === true && String(existing.periodType || 'DAILY').toUpperCase() !== 'DAILY') {
+      throw new BadRequestException(
+        'This is a retired weekly/monthly target and cannot be reactivated. Assign a new daily target instead.',
+      );
+    }
+    const nextEffective = dto.effectiveDate !== undefined ? new Date(dto.effectiveDate) : existing.effectiveDate;
+    if (isNaN(new Date(nextEffective).getTime())) throw new BadRequestException('Invalid effectiveDate');
 
     const updated = await this.prisma.$transaction(async (tx) => {
       const row = await tx.telecallerTargetAssignment.update({
@@ -961,7 +975,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
                   : null,
               }
             : {}),
-          recurrence: 'RECURRING',
+          // `recurrence` is deprecated and no longer read; the stored value is left as history.
           ...(dto.isOverride !== undefined ? { isOverride: dto.isOverride } : {}),
           ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
           ...(dto.notes !== undefined ? { notes: dto.notes } : {}),
@@ -1202,14 +1216,16 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const { start, end } = getBusinessDayRange(businessDate);
     const { connectedIds, inquiryIds, visitIds } = await this.resolvePipelineStageIds(customerId, policy);
 
+    const validEnumValues = new Set<string>(Object.values(LeadStatus));
     const countByStageIds = async (stageIds: number[], fallbackStatuses: string[]): Promise<number> => {
       if (!userId) return 0;
+      const validFallbacks = fallbackStatuses.filter((s) => validEnumValues.has(s));
       const orStageCond: any[] = [];
       if (stageIds.length > 0) {
         orStageCond.push({ toStageId: { in: stageIds } });
       }
-      if (fallbackStatuses.length > 0) {
-        orStageCond.push({ toStageId: null, toStatus: { in: fallbackStatuses } });
+      if (validFallbacks.length > 0) {
+        orStageCond.push({ toStageId: null, toStatus: { in: validFallbacks as LeadStatus[] } });
       }
       if (orStageCond.length === 0) return 0;
 
@@ -1232,7 +1248,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     };
 
     const [connected, inquiry, visit] = await Promise.all([
-      countByStageIds(connectedIds, ['CONNECTED']),
+      countByStageIds(connectedIds, ['CONTACTED']),
       countByStageIds(inquiryIds, ['FOLLOW_UP']),
       countByStageIds(visitIds, ['VISIT_SCHEDULED']),
     ]);

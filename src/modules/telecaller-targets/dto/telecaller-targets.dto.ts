@@ -1,3 +1,4 @@
+import { Transform } from 'class-transformer';
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import {
   IsArray,
@@ -37,9 +38,11 @@ export class AssignTelecallerTargetDto {
   @IsString()
   metricLabel?: string;
 
-  @ApiPropertyOptional({ enum: ['DAILY', 'WEEKLY', 'MONTHLY'] })
+  /** Targets are daily only. Still accepted (as DAILY) so older clients keep working. */
+  @ApiPropertyOptional({ enum: ['DAILY'], deprecated: true })
   @IsOptional()
-  @IsIn(['DAILY', 'WEEKLY', 'MONTHLY'])
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
+  @IsIn(['DAILY'], { message: 'Only daily targets are supported. Weekly and monthly views are summaries of daily targets.' })
   periodType?: string;
 
   @ApiProperty()
@@ -62,8 +65,14 @@ export class AssignTelecallerTargetDto {
   @IsDateString()
   expiryDate?: string;
 
-  @ApiPropertyOptional({ enum: ['ONE_TIME', 'RECURRING'] })
+  /**
+   * Deprecated: every target now repeats daily until changed or deactivated.
+   * Accepted only so older clients do not get a 400. A legacy ONE_TIME without
+   * an expiryDate is stored as a single-day target (expiry = effective day).
+   */
+  @ApiPropertyOptional({ enum: ['ONE_TIME', 'RECURRING'], deprecated: true })
   @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsIn(['ONE_TIME', 'RECURRING'])
   recurrence?: string;
 
@@ -101,8 +110,14 @@ export class UpdateTelecallerTargetDto {
   @IsDateString()
   expiryDate?: string;
 
-  @ApiPropertyOptional({ enum: ['ONE_TIME', 'RECURRING'] })
+  /**
+   * Deprecated: every target now repeats daily until changed or deactivated.
+   * Accepted only so older clients do not get a 400. A legacy ONE_TIME without
+   * an expiryDate is stored as a single-day target (expiry = effective day).
+   */
+  @ApiPropertyOptional({ enum: ['ONE_TIME', 'RECURRING'], deprecated: true })
   @IsOptional()
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim().toUpperCase() : value))
   @IsIn(['ONE_TIME', 'RECURRING'])
   recurrence?: string;
 

@@ -1005,22 +1005,22 @@ model QuotationItem {
 }
 
 model Invoice {
-  id                      Int                         @id @default(autoincrement())
+  id                      Int                       @id @default(autoincrement())
   customerId              Int
   contactId               Int
   quotationId             Int?
   subscriptionId          Int?
   invoiceNo               String
-  status                  InvoiceStatus               @default(DRAFT)
+  status                  InvoiceStatus             @default(DRAFT)
   issueDate               DateTime
   dueDate                 DateTime
   subTotal                Float
   taxAmount               Float
-  discount                Float                       @default(0)
+  discount                Float                     @default(0)
   totalAmount             Float
-  paidAmount              Float                       @default(0)
-  balanceAmount           Float                       @default(0)
-  paymentMode             String                      @default("NOT_PAID")
+  paidAmount              Float                     @default(0)
+  balanceAmount           Float                     @default(0)
+  paymentMode             String                    @default("NOT_PAID")
   lastPaymentDate         DateTime?
   nextInstallmentDate     DateTime?
   nextInstallmentAmount   Float?
@@ -1028,20 +1028,20 @@ model Invoice {
   nextBillingAmount       Float?
   billingCycle            String?
   planName                String?
-  isOverdue               Boolean                     @default(false)
+  isOverdue               Boolean                   @default(false)
   cancelledAt             DateTime?
   cancelReason            String?
-  paymentLinkToken        String?                     @unique
+  paymentLinkToken        String?                   @unique
   paymentLinkExpiresAt    DateTime?
-  paymentLinkAllowPartial Boolean                     @default(true)
+  paymentLinkAllowPartial Boolean                   @default(true)
   notes                   String?
-  createdAt               DateTime                    @default(now())
-  updatedAt               DateTime                    @updatedAt
+  createdAt               DateTime                  @default(now())
+  updatedAt               DateTime                  @updatedAt
   deletedAt               DateTime?
-  contact                 Contact                     @relation(fields: [contactId], references: [id])
-  customer                Customer                    @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  quotation               Quotation?                  @relation(fields: [quotationId], references: [id])
-  subscription            CustomerSubscription?       @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  contact                 Contact                   @relation(fields: [contactId], references: [id])
+  customer                Customer                  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  quotation               Quotation?                @relation(fields: [quotationId], references: [id])
+  subscription            CustomerSubscription?     @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
   items                   InvoiceItem[]
   installments            SubscriptionInstallment[]
   payments                InvoicePayment[]
@@ -1055,31 +1055,31 @@ model Invoice {
 }
 
 model InvoicePayment {
-  id               Int             @id @default(autoincrement())
+  id               Int       @id @default(autoincrement())
   invoiceId        Int
   customerId       Int
   paymentHistoryId Int?
   amount           Float
-  paymentMode      String          // ONLINE | OFFLINE
-  paymentMethod    String          // UPI | CARD | NET_BANKING | RAZORPAY | CASH | BANK_TRANSFER | CHEQUE | MANUAL_UPI
+  paymentMode      String // ONLINE | OFFLINE
+  paymentMethod    String // UPI | CARD | NET_BANKING | RAZORPAY | CASH | BANK_TRANSFER | CHEQUE | MANUAL_UPI
   transactionRef   String?
   gatewayPaymentId String?
   gatewayOrderId   String?
   receiptNo        String?
   proofUrl         String?
-  status           String          @default("CONFIRMED") // CONFIRMED | PENDING_VERIFICATION | FAILED | REFUNDED | REVERSED
-  paymentDate      DateTime        @default(now())
+  status           String    @default("CONFIRMED") // CONFIRMED | PENDING_VERIFICATION | FAILED | REFUNDED | REVERSED
+  paymentDate      DateTime  @default(now())
   remarks          String?
   recordedById     Int?
   recordedByName   String?
   verifiedById     Int?
   verifiedByName   String?
   verifiedAt       DateTime?
-  refundedAmount   Float           @default(0)
+  refundedAmount   Float     @default(0)
   refundReason     String?
-  idempotencyKey   String?         @unique
-  createdAt        DateTime        @default(now())
-  updatedAt        DateTime        @updatedAt
+  idempotencyKey   String?   @unique
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
 
   invoice        Invoice         @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
   paymentHistory PaymentHistory? @relation(fields: [paymentHistoryId], references: [id], onDelete: SetNull)
@@ -1094,8 +1094,8 @@ model InvoiceCommunicationLog {
   id                Int      @id @default(autoincrement())
   invoiceId         Int
   customerId        Int
-  channel           String   // WHATSAPP | EMAIL
-  messageType       String   // INVOICE_PDF | PAYMENT_RECEIPT | PARTIAL_PAYMENT_CONFIRMATION | FULL_PAYMENT_CONFIRMATION | INSTALLMENT_REMINDER | OVERDUE_REMINDER | RENEWAL_REMINDER | PAYMENT_LINK
+  channel           String // WHATSAPP | EMAIL
+  messageType       String // INVOICE_PDF | PAYMENT_RECEIPT | PARTIAL_PAYMENT_CONFIRMATION | FULL_PAYMENT_CONFIRMATION | INSTALLMENT_REMINDER | OVERDUE_REMINDER | RENEWAL_REMINDER | PAYMENT_LINK
   recipient         String
   status            String   @default("SENT") // SENT | FAILED | PENDING
   templateName      String?
@@ -1356,22 +1356,22 @@ model LocationTrackingSetting {
 }
 
 model Department {
-  id            Int            @id @default(autoincrement())
-  customerId    Int
-  name          String
-  code          String
-  description   String?
-  headId        Int?
-  isActive      Boolean        @default(true)
-  createdAt     DateTime       @default(now())
-  updatedAt     DateTime       @updatedAt
-  customer      Customer       @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  designations  Designation[]
-  employees     Employee[]
+  id                       Int                      @id @default(autoincrement())
+  customerId               Int
+  name                     String
+  code                     String
+  description              String?
+  headId                   Int?
+  isActive                 Boolean                  @default(true)
+  createdAt                DateTime                 @default(now())
+  updatedAt                DateTime                 @updatedAt
+  customer                 Customer                 @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  designations             Designation[]
+  employees                Employee[]
   telecallerRewardPolicies TelecallerTargetPolicy[]
-  telecallerRewardSlabs TelecallerRewardSlab[]
-  announcements Announcement[]
-  tasks         Task[]
+  telecallerRewardSlabs    TelecallerRewardSlab[]
+  announcements            Announcement[]
+  tasks                    Task[]
 
   @@unique([customerId, code])
   @@index([customerId])
@@ -1609,8 +1609,8 @@ model LeaveRequest {
   approvedById        Int?
   createdAt           DateTime      @default(now())
   updatedAt           DateTime      @updatedAt
-  employee        Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  leaveType       LeaveType     @relation(fields: [leaveTypeId], references: [id])
+  employee            Employee      @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leaveType           LeaveType     @relation(fields: [leaveTypeId], references: [id])
 
   @@index([customerId])
   @@index([employeeId])
@@ -1738,33 +1738,33 @@ model AttendancePolicy {
 }
 
 model LeavePolicy {
-  id                          Int             @id @default(autoincrement())
-  customerId                  Int
-  officeId                    Int?
-  name                        String          @default("Standard Leave Policy")
-  allowHalfDay                Boolean         @default(true)
-  allowBackdatedLeave         Boolean         @default(false)
-  maxBackdatedDays            Int             @default(3)
-  allowFutureLeave            Boolean         @default(true)
-  maxFutureDays               Int             @default(90)
-  allowProbationLeave         Boolean         @default(false)
-  includeHolidaysInLeave      Boolean         @default(false)
-  includeWeekendsInLeave      Boolean         @default(false)
+  id                                          Int             @id @default(autoincrement())
+  customerId                                  Int
+  officeId                                    Int?
+  name                                        String          @default("Standard Leave Policy")
+  allowHalfDay                                Boolean         @default(true)
+  allowBackdatedLeave                         Boolean         @default(false)
+  maxBackdatedDays                            Int             @default(3)
+  allowFutureLeave                            Boolean         @default(true)
+  maxFutureDays                               Int             @default(90)
+  allowProbationLeave                         Boolean         @default(false)
+  includeHolidaysInLeave                      Boolean         @default(false)
+  includeWeekendsInLeave                      Boolean         @default(false)
   minNoticePeriodDays                         Int             @default(2)
   sameDaySecondHalfCutoffHours                Float           @default(2.0)
   requireFirstHalfPunchInForSameDaySecondHalf Boolean         @default(true)
   maxConsecutiveDays                          Int             @default(10)
-  requiresManagerApproval     Boolean         @default(true)
-  requiresHrApproval          Boolean         @default(true)
-  requiresAttachmentAboveDays Int             @default(3)
-  isActive                    Boolean         @default(true)
-  createdById                 Int?
-  updatedById                 Int?
-  updatedByName               String?
-  createdAt                   DateTime        @default(now())
-  updatedAt                   DateTime        @updatedAt
-  customer                    Customer        @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  office                      BranchGeofence? @relation(fields: [officeId], references: [id])
+  requiresManagerApproval                     Boolean         @default(true)
+  requiresHrApproval                          Boolean         @default(true)
+  requiresAttachmentAboveDays                 Int             @default(3)
+  isActive                                    Boolean         @default(true)
+  createdById                                 Int?
+  updatedById                                 Int?
+  updatedByName                               String?
+  createdAt                                   DateTime        @default(now())
+  updatedAt                                   DateTime        @updatedAt
+  customer                                    Customer        @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  office                                      BranchGeofence? @relation(fields: [officeId], references: [id])
 
   @@index([customerId])
   @@index([officeId])
@@ -2198,58 +2198,58 @@ model Payroll {
 }
 
 model PayrollItem {
-  id                 Int                 @id @default(autoincrement())
-  payrollId          Int
-  customerId         Int
-  employeeId         Int
-  basicSalary        Float
-  hra                Float               @default(0.0)
-  allowances         Float               @default(0.0)
-  specialAllowance   Float               @default(0.0)
-  bonus              Float               @default(0.0)
-  commission         Float               @default(0.0)
-  overtime           Float               @default(0.0)
+  id                         Int                 @id @default(autoincrement())
+  payrollId                  Int
+  customerId                 Int
+  employeeId                 Int
+  basicSalary                Float
+  hra                        Float               @default(0.0)
+  allowances                 Float               @default(0.0)
+  specialAllowance           Float               @default(0.0)
+  bonus                      Float               @default(0.0)
+  commission                 Float               @default(0.0)
+  overtime                   Float               @default(0.0)
   otherEarnings              Float               @default(0.0)
   reimbursement              Float               @default(0.0)
   telecallerIncentive        Float               @default(0.0)
   telecallerIncentiveDetails Json?
-  pf                 Float               @default(0.0)
-  esi                Float               @default(0.0)
-  professionalTax    Float               @default(0.0)
-  tds                Float               @default(0.0)
-  otherDeductions    Float               @default(0.0)
-  loanDeduction      Float               @default(0.0)
-  penaltyDeduction   Float               @default(0.0)
-  grossSalary        Float
-  totalDeductions    Float
-  netSalary          Float
-  workingDays        Int                 @default(30)
-  presentDays        Int                 @default(30)
-  absentDays         Int                 @default(0)
-  halfDays           Int                 @default(0)
-  paidLeaveDays      Int                 @default(0)
-  unpaidLeaveDays    Int                 @default(0)
-  wfhDays            Int                 @default(0)
-  lateMarks          Int                 @default(0)
-  lateDeduction      Float               @default(0)
-  totalLateMinutes   Int                 @default(0)
-  lateRatePerMinute  Float               @default(1.0)
-  lateMarkBreakdown  Json?
-  compensationMode   String              @default("FIXED")
-  monthlyTarget      Float               @default(0)
-  achievedAmount     Float               @default(0)
-  eligibleSalary     Float               @default(0)
-  registeredSalary   Float               @default(0)
-  belowTargetSalary  Float               @default(0)
-  targetStatus       String?
-  status             String              @default("GENERATED")
-  createdAt          DateTime            @default(now())
-  updatedAt          DateTime            @updatedAt
-  employee           Employee            @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  payroll            Payroll             @relation(fields: [payrollId], references: [id], onDelete: Cascade)
-  salarySlips        SalarySlip[]
-  overtimeRequests   OvertimeRequest[]
-  employeeDeductions EmployeeDeduction[]
+  pf                         Float               @default(0.0)
+  esi                        Float               @default(0.0)
+  professionalTax            Float               @default(0.0)
+  tds                        Float               @default(0.0)
+  otherDeductions            Float               @default(0.0)
+  loanDeduction              Float               @default(0.0)
+  penaltyDeduction           Float               @default(0.0)
+  grossSalary                Float
+  totalDeductions            Float
+  netSalary                  Float
+  workingDays                Int                 @default(30)
+  presentDays                Int                 @default(30)
+  absentDays                 Int                 @default(0)
+  halfDays                   Int                 @default(0)
+  paidLeaveDays              Int                 @default(0)
+  unpaidLeaveDays            Int                 @default(0)
+  wfhDays                    Int                 @default(0)
+  lateMarks                  Int                 @default(0)
+  lateDeduction              Float               @default(0)
+  totalLateMinutes           Int                 @default(0)
+  lateRatePerMinute          Float               @default(1.0)
+  lateMarkBreakdown          Json?
+  compensationMode           String              @default("FIXED")
+  monthlyTarget              Float               @default(0)
+  achievedAmount             Float               @default(0)
+  eligibleSalary             Float               @default(0)
+  registeredSalary           Float               @default(0)
+  belowTargetSalary          Float               @default(0)
+  targetStatus               String?
+  status                     String              @default("GENERATED")
+  createdAt                  DateTime            @default(now())
+  updatedAt                  DateTime            @updatedAt
+  employee                   Employee            @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  payroll                    Payroll             @relation(fields: [payrollId], references: [id], onDelete: Cascade)
+  salarySlips                SalarySlip[]
+  overtimeRequests           OvertimeRequest[]
+  employeeDeductions         EmployeeDeduction[]
 
   @@index([payrollId])
   @@index([customerId])
@@ -4735,59 +4735,59 @@ model HrmCommissionMonthlySnapshot {
 }
 
 model TelecallerTargetPolicy {
-  id                        Int      @id @default(autoincrement())
-  customerId                Int
-  employeeId                Int?
-  departmentId              Int?
-  adjustForHalfDayLeave     Boolean  @default(true)
-  excludeFullDayLeave       Boolean  @default(true)
-  excludeHolidays           Boolean  @default(true)
-  excludeWeeklyOff          Boolean  @default(true)
-  autoSendOnFinalPunchOut   Boolean  @default(false)
-  reportDeliveryTime        String   @default("22:00")
-  reportTimezone            String   @default("Asia/Kolkata")
-  poorThresholdPct          Float    @default(70)
-  goodThresholdPct          Float    @default(100)
-  emailEnabled              Boolean  @default(true)
-  whatsappEnabled           Boolean  @default(true)
-  pushEnabled               Boolean  @default(true)
-  emailTemplateKey          String?
-  emailSubjectTemplate      String?
-  emailTemplatePoor         String   @default("daily_performance_poor")
-  emailTemplateAverage      String   @default("daily_performance_average")
-  emailTemplateGood         String   @default("daily_performance_good")
-  whatsappTemplateName      String?
-  whatsappTemplatePoor      String   @default("daily_performance_poor")
-  whatsappTemplateAverage   String   @default("daily_performance_average")
-  whatsappTemplateGood      String   @default("daily_performance_good")
-  whatsappLanguageCode      String   @default("en_US")
-  whatsappVariableMapping   Json?
-  pushTitlePoor             String?
-  pushBodyPoor              String?
-  pushTitleAverage          String?
-  pushBodyAverage           String?
-  pushTitleGood             String?
-  pushBodyGood              String?
-  maxRetryAttempts          Int      @default(3)
-  minConnectedCalls         Int       @default(60)
-  maxConnectedCalls         Int       @default(70)
-  rewardsEnabled            Boolean   @default(true)
-  rewardPointsPerDay        Int       @default(100)
-  pointsPerRupee            Float     @default(10)
-  conversionInrAmount       Decimal   @default(1) @db.Decimal(12, 2)
-  rewardEligibilityMode     String    @default("ALL_MANDATORY") // ALL_MANDATORY | CALL_TARGET_ONLY
-  rewardEffectiveDate       DateTime?
-  minWithdrawalAmount       Float     @default(100)
-  maxWithdrawalAmount       Float     @default(50000)
-  withdrawalTerms           String?
-  connectedStageId          Int?
-  inquiryStageId            Int?
-  visitStageId              Int?
-  createdAt                 DateTime  @default(now())
-  updatedAt                 DateTime @updatedAt
-  customer                  Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  employee                  Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  department                Department? @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  id                      Int         @id @default(autoincrement())
+  customerId              Int
+  employeeId              Int?
+  departmentId            Int?
+  adjustForHalfDayLeave   Boolean     @default(true)
+  excludeFullDayLeave     Boolean     @default(true)
+  excludeHolidays         Boolean     @default(true)
+  excludeWeeklyOff        Boolean     @default(true)
+  autoSendOnFinalPunchOut Boolean     @default(false)
+  reportDeliveryTime      String      @default("22:00")
+  reportTimezone          String      @default("Asia/Kolkata")
+  poorThresholdPct        Float       @default(70)
+  goodThresholdPct        Float       @default(100)
+  emailEnabled            Boolean     @default(true)
+  whatsappEnabled         Boolean     @default(true)
+  pushEnabled             Boolean     @default(true)
+  emailTemplateKey        String?
+  emailSubjectTemplate    String?
+  emailTemplatePoor       String      @default("daily_performance_poor")
+  emailTemplateAverage    String      @default("daily_performance_average")
+  emailTemplateGood       String      @default("daily_performance_good")
+  whatsappTemplateName    String?
+  whatsappTemplatePoor    String      @default("daily_performance_poor")
+  whatsappTemplateAverage String      @default("daily_performance_average")
+  whatsappTemplateGood    String      @default("daily_performance_good")
+  whatsappLanguageCode    String      @default("en_US")
+  whatsappVariableMapping Json?
+  pushTitlePoor           String?
+  pushBodyPoor            String?
+  pushTitleAverage        String?
+  pushBodyAverage         String?
+  pushTitleGood           String?
+  pushBodyGood            String?
+  maxRetryAttempts        Int         @default(3)
+  minConnectedCalls       Int         @default(60)
+  maxConnectedCalls       Int         @default(70)
+  rewardsEnabled          Boolean     @default(true)
+  rewardPointsPerDay      Int         @default(100)
+  pointsPerRupee          Float       @default(10)
+  conversionInrAmount     Decimal     @default(1) @db.Decimal(12, 2)
+  rewardEligibilityMode   String      @default("ALL_MANDATORY") // ALL_MANDATORY | CALL_TARGET_ONLY
+  rewardEffectiveDate     DateTime?
+  minWithdrawalAmount     Float       @default(100)
+  maxWithdrawalAmount     Float       @default(50000)
+  withdrawalTerms         String?
+  connectedStageId        Int?
+  inquiryStageId          Int?
+  visitStageId            Int?
+  createdAt               DateTime    @default(now())
+  updatedAt               DateTime    @updatedAt
+  customer                Customer    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  employee                Employee?   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  department              Department? @relation(fields: [departmentId], references: [id], onDelete: Cascade)
 
   @@index([customerId, employeeId])
   @@index([customerId, departmentId])
@@ -4801,12 +4801,16 @@ model TelecallerTargetAssignment {
   departmentId  Int?
   metricKey     String
   metricLabel   String
-  periodType    String                    @default("DAILY") // DAILY | WEEKLY | MONTHLY
+  /// Deprecated: targets are DAILY only. Legacy WEEKLY/MONTHLY rows were retired (isActive=false) by
+  /// migration 20261129100000. Kept for older clients during rollout; drop in a later release.
+  periodType    String                    @default("DAILY")
   targetValue   Float
   weightage     Float?
   effectiveDate DateTime
   expiryDate    DateTime?
-  recurrence    String                    @default("RECURRING") // ONE_TIME | RECURRING
+  /// Deprecated and no longer read: every target repeats daily from effectiveDate until changed,
+  /// deactivated or expiryDate. Kept for older clients during rollout; drop in a later release.
+  recurrence    String                    @default("RECURRING")
   isOverride    Boolean                   @default(false)
   isActive      Boolean                   @default(true)
   assignedById  Int?
@@ -4828,7 +4832,7 @@ model TelecallerTargetHistory {
   assignmentId Int
   customerId   Int
   changedById  Int?
-  action       String                     // CREATED | UPDATED | DEACTIVATED | OVERRIDE_SET
+  action       String // CREATED | UPDATED | DEACTIVATED | OVERRIDE_SET
   previousData Json?
   newData      Json
   reason       String?
@@ -4841,23 +4845,23 @@ model TelecallerTargetHistory {
 }
 
 model TelecallerActivityEvent {
-  id              Int       @id @default(autoincrement())
+  id              Int      @id @default(autoincrement())
   customerId      Int
   employeeId      Int
   metricKey       String
   eventType       String
   entityType      String
   entityId        String
-  idempotencyKey  String    @unique
-  occurredAt      DateTime  @default(now())
+  idempotencyKey  String   @unique
+  occurredAt      DateTime @default(now())
   businessDate    String
-  callStatus      String?   // OUTGOING | CONNECTED | MISSED | NO_ANSWER | BUSY
+  callStatus      String? // OUTGOING | CONNECTED | MISSED | NO_ANSWER | BUSY
   durationSeconds Int?
-  isVerified      Boolean   @default(true)
+  isVerified      Boolean  @default(true)
   metadata        Json?
-  createdAt       DateTime  @default(now())
-  customer        Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  employee        Employee  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  createdAt       DateTime @default(now())
+  customer        Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  employee        Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
   @@index([customerId, employeeId, businessDate, metricKey])
   @@index([customerId, businessDate])
@@ -4934,16 +4938,16 @@ model DailyPerformanceReport {
 }
 
 model DailyPerformanceScheduleRun {
-  id            Int      @id @default(autoincrement())
-  customerId    Int
-  businessDate  String
-  scheduledTime String   @default("22:00")
-  status        String   @default("COMPLETED") // RUNNING | COMPLETED | FAILED
-  processedCount Int     @default(0)
-  skippedCount  Int      @default(0)
-  errorMessage  String?
-  startedAt     DateTime @default(now())
-  completedAt   DateTime?
+  id             Int       @id @default(autoincrement())
+  customerId     Int
+  businessDate   String
+  scheduledTime  String    @default("22:00")
+  status         String    @default("COMPLETED") // RUNNING | COMPLETED | FAILED
+  processedCount Int       @default(0)
+  skippedCount   Int       @default(0)
+  errorMessage   String?
+  startedAt      DateTime  @default(now())
+  completedAt    DateTime?
 
   @@unique([customerId, businessDate])
   @@index([businessDate, status])
@@ -4951,7 +4955,7 @@ model DailyPerformanceScheduleRun {
 }
 
 model TelecallerRewardSlab {
-  id           Int      @id @default(autoincrement())
+  id           Int         @id @default(autoincrement())
   customerId   Int
   employeeId   Int?
   departmentId Int?
@@ -4960,11 +4964,11 @@ model TelecallerRewardSlab {
   maxCalls     Int?
   thresholdPct Float?
   rewardPoints Int
-  sortOrder    Int      @default(0)
-  isActive     Boolean  @default(true)
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
-  employee     Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  sortOrder    Int         @default(0)
+  isActive     Boolean     @default(true)
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime    @updatedAt
+  employee     Employee?   @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   department   Department? @relation(fields: [departmentId], references: [id], onDelete: Cascade)
 
   @@index([customerId, employeeId, departmentId, isActive, sortOrder])
@@ -4972,32 +4976,32 @@ model TelecallerRewardSlab {
 }
 
 model TelecallerRewardLedger {
-  id                Int      @id @default(autoincrement())
-  customerId        Int
-  employeeId        Int
-  businessDate      String
-  title             String
-  totalCalls        Int      @default(0)
-  connectedCalls    Int      @default(0)
-  assignedTarget    Float    @default(0)
-  actualAchievement Float    @default(0)
-  achievementPct    Float    @default(0)
-  points            Int      @default(0)
-  pointsPerRupee    Float    @default(10)
+  id                  Int      @id @default(autoincrement())
+  customerId          Int
+  employeeId          Int
+  businessDate        String
+  title               String
+  totalCalls          Int      @default(0)
+  connectedCalls      Int      @default(0)
+  assignedTarget      Float    @default(0)
+  actualAchievement   Float    @default(0)
+  achievementPct      Float    @default(0)
+  points              Int      @default(0)
+  pointsPerRupee      Float    @default(10)
   conversionInrAmount Decimal  @default(1) @db.Decimal(12, 2)
-  incentiveAmount   Float    @default(0)
-  status            String   @default("EARNED") // PENDING | EARNED | INCLUDED_IN_PAYROLL | PAID | REVERSED | CREDITED
-  slabId            Int?
-  payrollMonth      Int?
-  payrollYear       Int?
-  payrollId         Int?
-  payrollItemId     Int?
-  isAdjustment      Boolean  @default(false)
-  adjustmentReason  String?
-  updatedById       Int?
-  idempotencyKey    String   @unique
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  incentiveAmount     Float    @default(0)
+  status              String   @default("EARNED") // PENDING | EARNED | INCLUDED_IN_PAYROLL | PAID | REVERSED | CREDITED
+  slabId              Int?
+  payrollMonth        Int?
+  payrollYear         Int?
+  payrollId           Int?
+  payrollItemId       Int?
+  isAdjustment        Boolean  @default(false)
+  adjustmentReason    String?
+  updatedById         Int?
+  idempotencyKey      String   @unique
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
 
   @@index([customerId, employeeId, businessDate])
   @@index([customerId, employeeId, payrollYear, payrollMonth, status])
@@ -5041,7 +5045,7 @@ model RewardWalletTransaction {
   id                  Int                      @id @default(autoincrement())
   customerId          Int
   employeeId          Int
-  type                String                   // EARNED | WITHDRAWAL_RESERVE | WITHDRAWAL_RELEASE | WITHDRAWAL_PAID | PAYROLL_INCLUDED | ADJUSTMENT
+  type                String // EARNED | WITHDRAWAL_RESERVE | WITHDRAWAL_RELEASE | WITHDRAWAL_PAID | PAYROLL_INCLUDED | ADJUSTMENT
   amount              Float
   points              Int                      @default(0)
   balanceAfter        Float                    @default(0)
