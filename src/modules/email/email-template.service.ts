@@ -718,7 +718,7 @@ QUIKBOOM Digital Marketing Agency`,
     category: 'HR',
     subject: '🚨 Daily Performance Report ({{reportDate}}) - Needs Attention',
     description: 'Sent at 10:00 PM IST when daily telecaller target achievement is below poor threshold (<70%)',
-    supportedVariables: ['companyName', 'employeeName', 'reportDate', 'assignedTarget', 'completedCalls', 'remainingTarget', 'achievement', 'points', 'incentive', 'logoUrl'],
+    supportedVariables: ['companyName', 'employeeName', 'reportDate', 'assignedTarget', 'completedCalls', 'remainingTarget', 'connectedCalls', 'notConnectedCalls', 'lostCalls', 'newStageLeads', 'achievement', 'points', 'incentive', 'logoUrl'],
     body: `<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #fecaca; border-radius: 12px; background-color: #ffffff;">
   <div style="text-align: center; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid #fee2e2;">
     <img src="{{logoUrl}}" alt="{{companyName}}" style="max-height: 44px; width: auto; display: inline-block; border: 0;" />
@@ -731,6 +731,8 @@ QUIKBOOM Digital Marketing Agency`,
   <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13px;">
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Assigned Target</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{assignedTarget}}</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Completed Calls</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{completedCalls}}</td></tr>
+    <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Connected / Not Connected / Lost</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{connectedCalls}} / {{notConnectedCalls}} / {{lostCalls}}</td></tr>
+    <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">New Stage Leads</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{newStageLeads}}</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Remaining Target</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right; color: #dc2626;">{{remainingTarget}}</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Achievement</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right; color: #dc2626;">{{achievement}}%</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Reward Points</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{points}} pts</td></tr>
@@ -746,7 +748,7 @@ QUIKBOOM Digital Marketing Agency`,
     category: 'HR',
     subject: '⭐ Daily Performance Report ({{reportDate}}) - Average ({{achievement}}%)',
     description: 'Sent at 10:00 PM IST when daily telecaller target achievement is between 70% and <100%',
-    supportedVariables: ['companyName', 'employeeName', 'reportDate', 'assignedTarget', 'completedCalls', 'remainingTarget', 'achievement', 'points', 'incentive', 'logoUrl'],
+    supportedVariables: ['companyName', 'employeeName', 'reportDate', 'assignedTarget', 'completedCalls', 'remainingTarget', 'connectedCalls', 'notConnectedCalls', 'lostCalls', 'newStageLeads', 'achievement', 'points', 'incentive', 'logoUrl'],
     body: `<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #fde68a; border-radius: 12px; background-color: #ffffff;">
   <div style="text-align: center; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid #fef3c7;">
     <img src="{{logoUrl}}" alt="{{companyName}}" style="max-height: 44px; width: auto; display: inline-block; border: 0;" />
@@ -759,6 +761,8 @@ QUIKBOOM Digital Marketing Agency`,
   <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13px;">
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Assigned Target</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{assignedTarget}}</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Completed Calls</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{completedCalls}}</td></tr>
+    <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Connected / Not Connected / Lost</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{connectedCalls}} / {{notConnectedCalls}} / {{lostCalls}}</td></tr>
+    <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">New Stage Leads</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{newStageLeads}}</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Remaining Target</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right; color: #d97706;">{{remainingTarget}}</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Achievement</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right; color: #d97706;">{{achievement}}%</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Reward Points</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{points}} pts</td></tr>
@@ -774,7 +778,7 @@ QUIKBOOM Digital Marketing Agency`,
     category: 'HR',
     subject: '🏆 Target Achieved! Daily Performance Report ({{reportDate}})',
     description: 'Sent at 10:00 PM IST when daily telecaller target achievement is 100% or above',
-    supportedVariables: ['companyName', 'employeeName', 'reportDate', 'assignedTarget', 'completedCalls', 'remainingTarget', 'achievement', 'points', 'incentive', 'logoUrl'],
+    supportedVariables: ['companyName', 'employeeName', 'reportDate', 'assignedTarget', 'completedCalls', 'remainingTarget', 'connectedCalls', 'notConnectedCalls', 'lostCalls', 'newStageLeads', 'achievement', 'points', 'incentive', 'logoUrl'],
     body: `<div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 24px; border: 1px solid #bbf7d0; border-radius: 12px; background-color: #ffffff;">
   <div style="text-align: center; margin-bottom: 16px; padding-bottom: 12px; border-bottom: 1px solid #dcfce7;">
     <img src="{{logoUrl}}" alt="{{companyName}}" style="max-height: 44px; width: auto; display: inline-block; border: 0;" />
@@ -787,6 +791,8 @@ QUIKBOOM Digital Marketing Agency`,
   <table style="width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 13px;">
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Assigned Target</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{assignedTarget}}</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Completed Calls</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{completedCalls}}</td></tr>
+    <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Connected / Not Connected / Lost</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{connectedCalls}} / {{notConnectedCalls}} / {{lostCalls}}</td></tr>
+    <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">New Stage Leads</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right;">{{newStageLeads}}</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Remaining Target</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right; color: #16a34a;">{{remainingTarget}}</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Achievement</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right; color: #16a34a;">{{achievement}}%</td></tr>
     <tr><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Reward Points Earned</td><td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold; text-align: right; color: #16a34a;">+{{points}} pts</td></tr>
