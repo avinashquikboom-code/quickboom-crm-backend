@@ -522,26 +522,30 @@ export class TeamService {
     }
 
     if (permanent) {
-      const membersCount = (team as any)._count?.members ?? 0;
       const worksCount = (team as any)._count?.works ?? 0;
-      const customersCount = (team as any)._count?.assignedCustomers ?? 0;
-      const hasLeader = team.leaderId !== null && team.leaderId !== undefined;
-
-      if (membersCount > 0 || worksCount > 0 || customersCount > 0 || hasLeader) {
+      if (worksCount > 0) {
         throw new BadRequestException(
-          'Cannot delete this team because it has assigned employees or related records. Please reassign/remove them first.',
+          `Cannot delete this team because it has ${worksCount} work record(s). Deactivate the team instead to keep its work history.`,
         );
       }
 
       try {
-        await this.prisma.team.delete({
-          where: { id: numId },
+        // Only assignment links are removed; employees and customers themselves are kept.
+        // The team lead is a column on the team, so it goes with the team row.
+        await this.prisma.$transaction(async (tx) => {
+          await tx.customer.updateMany({
+            where: { assignedTeamId: numId },
+            data: { assignedTeamId: null },
+          });
+          await tx.teamMember.deleteMany({ where: { teamId: numId } });
+          await tx.team.delete({ where: { id: numId } });
         });
         return { success: true, message: `Team "${team.name}" permanently deleted` };
       } catch (err: any) {
+        // A work record added while deleting: the whole transaction is rolled back.
         if (err?.code === 'P2003' || err?.code === 'P2014') {
           throw new BadRequestException(
-            'Cannot delete this team because it has assigned employees or related records. Please reassign/remove them first.',
+            'Cannot delete this team because it has work records or other linked data. Deactivate the team instead.',
           );
         }
         throw err;
