@@ -1439,9 +1439,16 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       this.getActualCountsForRange(customerId, employeeId, businessDate, businessDate),
     ]);
 
-    const stageCounts = await this.getStageLeadCounts(customerId, employee.userId, businessDate, policy);
-    // Connected and Visit numbers come from stage history everywhere: app, admin panel, targets and reports.
-    actuals.counts['CONNECTED_CALLS'] = stageCounts.connected ?? 0;
+    const [stageCounts, callOutcomes] = await Promise.all([
+      this.getStageLeadCounts(customerId, employee.userId, businessDate, policy),
+      this.getCallOutcomeCounts(customerId, employee, businessDate, policy),
+    ]);
+    // The daily call target (OUTGOING_CALLS) is achieved by completed call outcomes
+    // (C + NC + L, one per lead) everywhere: app, admin panel, rewards and reports.
+    // Raw dialer events are kept as `dialedCalls` for reference.
+    const dialedCalls = actuals.counts['OUTGOING_CALLS'] ?? 0;
+    actuals.counts['OUTGOING_CALLS'] = callOutcomes.completed;
+    actuals.counts['CONNECTED_CALLS'] = callOutcomes.connected;
     actuals.counts['VISITS_SCHEDULED'] = stageCounts.visit ?? 0;
 
     const isFullDayLeave =
@@ -1470,10 +1477,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       shiftWorkingDays.length > 0 &&
       !shiftWorkingDays.some((d) => d.toLowerCase() === weekdayName.toLowerCase());
 
-    const connectedCount = stageCounts.connected ?? actuals.counts['CONNECTED_CALLS'] ?? 0;
+    const connectedCount = callOutcomes.connected;
     const visitCount = stageCounts.visit ?? actuals.counts['VISITS_SCHEDULED'] ?? 0;
     const inquiryCount = stageCounts.inquiry ?? 0;
-    actuals.counts['CONNECTED_CALLS'] = Math.max(actuals.counts['CONNECTED_CALLS'] ?? 0, connectedCount);
     actuals.counts['VISITS_SCHEDULED'] = Math.max(actuals.counts['VISITS_SCHEDULED'] ?? 0, visitCount);
 
     const perf = calculateTelecallerPerformance({
@@ -1495,9 +1501,17 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       totalsByMetric: actuals.counts,
     });
 
+    const callMetric = perf.metrics.find((m) => m.metricKey === 'OUTGOING_CALLS' && !m.excluded);
     const stats = {
-      outgoingCalls: actuals.counts['OUTGOING_CALLS'] ?? 0,
+      // DT / C / NC / L / C+NC+L / N — see getCallOutcomeCounts.
+      dailyTarget: callMetric ? Number(callMetric.effectiveTarget || 0) : 0,
+      outgoingCalls: callOutcomes.completed,
+      completedCalls: callOutcomes.completed,
       connectedCalls: connectedCount,
+      notConnectedCalls: callOutcomes.notConnected,
+      lostCalls: callOutcomes.lost,
+      newStageLeads: callOutcomes.newStage,
+      dialedCalls,
       followUpsCompleted: actuals.counts['FOLLOW_UPS_COMPLETED'] ?? 0,
       newLeadsCreated: actuals.counts['NEW_LEADS_CREATED'] ?? 0,
       visitsScheduled: visitCount,
@@ -1512,7 +1526,12 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       const stored = await this.prisma.dailyPerformanceSnapshot.findUnique({
         where: { customerId_employeeId_businessDate: { customerId, employeeId, businessDate } },
       });
-      if (stored) return { employee, attendance, perf, stats, stageCounts, snapshot: stored, breakdown };
+      if (stored) {
+        // "N" is a point-in-time count; for a closed day keep the value recorded on that day.
+        const storedN = Number((stored.totals as any)?.newStageLeads);
+        if (Number.isFinite(storedN)) stats.newStageLeads = storedN;
+        return { employee, attendance, perf, stats, stageCounts, snapshot: stored, breakdown };
+      }
     }
 
     const snapshot = await this.prisma.dailyPerformanceSnapshot.upsert({
