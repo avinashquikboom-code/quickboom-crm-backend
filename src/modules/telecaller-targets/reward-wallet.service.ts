@@ -81,7 +81,7 @@ export class RewardWalletService {
         where: {
           customerId,
           employeeId,
-          status: { in: ['EARNED', 'INCLUDED_IN_PAYROLL', 'PAID', 'CREDITED'] },
+          status: { in: ['PENDING', 'EARNED', 'INCLUDED_IN_PAYROLL', 'PAID', 'CREDITED'] },
         },
         select: { incentiveAmount: true, points: true, status: true },
       }),
@@ -98,7 +98,13 @@ export class RewardWalletService {
     let lifetimePaise = 0;
     let salaryPaise = 0;
     for (const row of ledgers) {
-      const p = toPaise(row.incentiveAmount);
+      const effectiveInr =
+        Number(row.incentiveAmount || 0) > 0
+          ? Number(row.incentiveAmount)
+          : Number(row.points || 0) > 0
+            ? (Number(row.points) * policy.conversionInrAmount) / policy.pointsPerRupee
+            : 0;
+      const p = toPaise(effectiveInr);
       lifetimePaise += p;
       if (row.status === 'INCLUDED_IN_PAYROLL' || row.status === 'PAID') {
         salaryPaise += p;

@@ -384,6 +384,17 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       }
     }
     const rows = await this.prisma.telecallerRewardSlab.findMany({ where: { customerId: numCustomerId, isActive: true, ...scope }, orderBy: [{ sortOrder: 'asc' }, { minCalls: 'asc' }] });
+    if (rows.length === 0 && !departmentId) {
+      return {
+        success: true,
+        data: [
+          { id: 0, label: '100% of Target', thresholdPct: 100, minCalls: 120, maxCalls: 120, rewardPoints: 100, sortOrder: 1, isActive: true },
+          { id: 0, label: '125% of Target', thresholdPct: 125, minCalls: 121, maxCalls: 150, rewardPoints: 150, sortOrder: 2, isActive: true },
+          { id: 0, label: '150% of Target', thresholdPct: 150, minCalls: 151, maxCalls: 200, rewardPoints: 250, sortOrder: 3, isActive: true },
+          { id: 0, label: '175% of Target', thresholdPct: 175, minCalls: 201, maxCalls: null, rewardPoints: 400, sortOrder: 4, isActive: true },
+        ],
+      };
+    }
     return { success: true, data: rows };
   }
 
@@ -781,7 +792,23 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         policyScope: policy.employeeId === employee.id ? 'EMPLOYEE' : policy.departmentId === employee.departmentId ? 'DEPARTMENT' : 'DEFAULT',
         minWithdrawalAmount: Number(policy.minWithdrawalAmount ?? 100),
         rewardsEnabled: policy.rewardsEnabled !== false,
-        slabs: this.slabsForTarget(slabs, targetCalls, totalCalls),
+        slabs: (() => {
+          const pctSlabs = this.slabsForTarget(slabs, targetCalls, totalCalls);
+          if (pctSlabs.length > 0) return pctSlabs;
+          const legacy = slabs.filter((s: any) => Number(s.minCalls) > 0).sort((a: any, b: any) => Number(a.minCalls) - Number(b.minCalls));
+          let cur = -1;
+          legacy.forEach((s: any, i: number) => {
+            if (totalCalls >= Number(s.minCalls) && (s.maxCalls == null || totalCalls <= Number(s.maxCalls))) cur = i;
+          });
+          return legacy.map((s: any, i: number) => ({
+            id: s.id,
+            label: s.label || (s.maxCalls ? `${s.minCalls} – ${s.maxCalls} Calls` : `${s.minCalls}+ Calls`),
+            minCalls: Number(s.minCalls),
+            maxCalls: s.maxCalls != null ? Number(s.maxCalls) : null,
+            rewardPoints: Number(s.rewardPoints || 0),
+            isCurrent: i === cur,
+          }));
+        })(),
         history,
         callVerificationLimitation: CALL_VERIFICATION_LIMITATION,
       },
