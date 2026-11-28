@@ -415,4 +415,110 @@ describe('Telecaller Target and Performance Management System', () => {
       expect(dispatchSpy).not.toHaveBeenCalled();
     });
   });
+
+  describe('Employee-Specific Target Resolution, ONE_TIME vs RECURRING & Identity Isolation', () => {
+    it('prioritizes individual employee assignment over department assignment even if department comes first', async () => {
+      const prismaMock: any = {
+        telecallerTargetAssignment: {
+          findMany: jest.fn().mockResolvedValue([
+            // Postgres NULLS FIRST puts department (employeeId: null) first
+            {
+              id: 1,
+              customerId: 1,
+              employeeId: null,
+              departmentId: 3,
+              metricKey: 'OUTGOING_CALLS',
+              metricLabel: 'Total Outgoing Calls',
+              periodType: 'DAILY',
+              targetValue: 50,
+              recurrence: 'RECURRING',
+              isOverride: true,
+              isActive: true,
+              effectiveDate: new Date('2026-11-01T00:00:00.000Z'),
+              expiryDate: null,
+            },
+            {
+              id: 2,
+              customerId: 1,
+              employeeId: 7,
+              departmentId: null,
+              metricKey: 'OUTGOING_CALLS',
+              metricLabel: 'Total Outgoing Calls',
+              periodType: 'DAILY',
+              targetValue: 10,
+              recurrence: 'RECURRING',
+              isOverride: false,
+              isActive: true,
+              effectiveDate: new Date('2026-11-20T00:00:00.000Z'),
+              expiryDate: null,
+            },
+          ]),
+        },
+      };
+      const service = new TelecallerTargetsService(prismaMock) as any;
+      const resolved = await service.resolveActiveAssignmentsForDate(1, { id: 7, departmentId: 3 }, '2026-11-28', 'DAILY');
+      expect(resolved).toHaveLength(1);
+      expect(resolved[0].id).toBe(2);
+      expect(resolved[0].targetValue).toBe(10);
+    });
+
+    it('applies ONE_TIME target only to its assigned date and falls back to RECURRING the next day', async () => {
+      const assignments = [
+        {
+          id: 10,
+          customerId: 1,
+          employeeId: 4,
+          departmentId: null,
+          metricKey: 'OUTGOING_CALLS',
+          metricLabel: 'Total Outgoing Calls',
+          periodType: 'DAILY',
+          targetValue: 60,
+          recurrence: 'RECURRING',
+          isOverride: false,
+          isActive: true,
+          effectiveDate: new Date('2026-11-01T00:00:00.000Z'),
+          expiryDate: null,
+        },
+        {
+          id: 11,
+          customerId: 1,
+          employeeId: 4,
+          departmentId: null,
+          metricKey: 'OUTGOING_CALLS',
+          metricLabel: 'Total Outgoing Calls',
+          periodType: 'DAILY',
+          targetValue: 120,
+          recurrence: 'ONE_TIME',
+          isOverride: false,
+          isActive: true,
+          effectiveDate: new Date('2026-11-28T00:00:00.000Z'),
+          expiryDate: null,
+        },
+      ];
+      const prismaMock: any = {
+        telecallerTargetAssignment: { findMany: jest.fn().mockResolvedValue(assignments) },
+      };
+      const service = new TelecallerTargetsService(prismaMock) as any;
+
+      const nov28 = await service.resolveActiveAssignmentsForDate(1, { id: 4, departmentId: 2 }, '2026-11-28', 'DAILY');
+      expect(nov28[0].targetValue).toBe(120);
+
+      const nov29 = await service.resolveActiveAssignmentsForDate(1, { id: 4, departmentId: 2 }, '2026-11-29', 'DAILY');
+      expect(nov29[0].targetValue).toBe(60);
+    });
+
+    it('resolves employee strictly by userId so one employee cannot receive another employee target', async () => {
+      const prismaMock: any = {
+        employee: {
+          findFirst: jest.fn().mockResolvedValue({ id: 4, userId: 400, customerId: 1 }),
+        },
+      };
+      const service = new TelecallerTargetsService(prismaMock) as any;
+      const emp = await service.resolveEmployeeForUser({ id: 400, employeeId: 999, customerId: 1 }, 1);
+      expect(prismaMock.employee.findFirst).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { userId: 400, customerId: 1 } }),
+      );
+      expect(emp.id).toBe(4);
+    });
+  });
 });

@@ -8,17 +8,59 @@ import { UpdateSelfProfileDto, ChangeSelfPasswordDto, SelfActivityDto } from './
 export class SelfProfileService {
   constructor(private readonly prisma: PrismaService, private readonly s3: S3Service) {}
 
+  /**
+   * Name/phone live on both User and Employee. Every employee profile read
+   * (GET /employees/profile/me, /employees/me, admin employee list) reads the
+   * Employee row, so writing only User made updates look like they never saved.
+   * Both rows are written atomically; the Employee is resolved strictly by the
+   * authenticated userId (never by email) so a tenant boundary can't be crossed.
+   */
   async update(userId: number, dto: UpdateSelfProfileDto) {
+    const phone = dto.phone !== undefined ? dto.phone.trim() || null : undefined;
+    const optional = (v?: string) => (v === undefined ? undefined : v || null);
+    let dob: Date | null | undefined;
+    if (dto.dob !== undefined) {
+      dob = dto.dob ? new Date(`${dto.dob.slice(0, 10)}T00:00:00.000Z`) : null;
+      if (dob && (isNaN(dob.getTime()) || dob > new Date())) throw new BadRequestException('Enter a valid date of birth.');
+    }
+    const employeeFields = { dob, gender: optional(dto.gender), address: optional(dto.address), city: optional(dto.city), emergencyContact: optional(dto.emergencyContact) };
+    const hasEmployeeOnlyFields = Object.values(employeeFields).some((v) => v !== undefined);
+
     try {
-      await this.prisma.user.update({ where: { id: userId }, data: {
-        firstName: dto.firstName, lastName: dto.lastName,
-        ...(dto.phone !== undefined ? { phone: dto.phone.trim() || null } : {}),
-      } });
+      return await this.prisma.$transaction(async (tx) => {
+        const user = await tx.user.update({
+          where: { id: userId },
+          data: { firstName: dto.firstName, lastName: dto.lastName, ...(phone !== undefined ? { phone } : {}) },
+          select: { id: true, firstName: true, lastName: true, email: true, phone: true, avatar: true },
+        });
+        const employee = await tx.employee.findUnique({ where: { userId }, select: { id: true } });
+        if (!employee && hasEmployeeOnlyFields) throw new BadRequestException('No employee profile is linked to this account.');
+        const updated = employee
+          ? await tx.employee.update({
+              where: { id: employee.id },
+              data: { firstName: dto.firstName, lastName: dto.lastName, ...(phone !== undefined ? { phone } : {}), ...employeeFields },
+              select: { id: true, dob: true, gender: true, address: true, city: true, emergencyContact: true },
+            })
+          : null;
+        return {
+          success: true,
+          ...user,
+          name: `${user.firstName} ${user.lastName}`.trim(),
+          phone: user.phone || '',
+          ...(updated ? {
+            employeeId: updated.id,
+            dob: updated.dob ? updated.dob.toISOString().split('T')[0] : '',
+            gender: updated.gender || '',
+            address: updated.address || '',
+            city: updated.city || '',
+            emergencyContact: updated.emergencyContact || '',
+          } : {}),
+        };
+      });
     } catch (error) {
       if (error.code === 'P2002') throw new ConflictException('This phone number is already in use.');
       throw error;
     }
-    return { success: true };
   }
 
   async password(userId: number, dto: ChangeSelfPasswordDto) {

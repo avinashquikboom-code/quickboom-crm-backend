@@ -13,7 +13,14 @@ describe('Daily Call Rewards', () => {
       telecallerTargetPolicy: { findMany: jest.fn().mockResolvedValue([{ customerId: 1, employeeId: null, departmentId: null, rewardsEnabled: true, pointsPerRupee: 10, conversionInrAmount: 1, rewardEligibilityMode: 'CALL_TARGET_ONLY' }]) },
       telecallerRewardSlab: { findMany: jest.fn().mockResolvedValue(slabs) },
       telecallerRewardLedger: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn(async ({ create }) => create), update: jest.fn() },
-      leadStage: { findFirst: jest.fn(async ({ where }) => ({ id: where.id })) },
+      leadStage: {
+        findFirst: jest.fn(async ({ where }) => ({ id: where.id })),
+        findMany: jest.fn().mockResolvedValue([
+          { id: 31, key: 'CONNECTED', name: 'Connected' },
+          { id: 32, key: 'FOLLOW_UP', name: 'Follow Up' },
+          { id: 33, key: 'VISIT_SCHEDULED', name: 'Visit Scheduled' },
+        ]),
+      },
       leadStatusHistory: { findMany: jest.fn().mockResolvedValue([{ leadId: 1 }, { leadId: 2 }]) },
       employee: { findMany: jest.fn().mockResolvedValue([{ id: 7, customerId: 1 }]), findFirst: jest.fn().mockResolvedValue({ id: 7, departmentId: 3 }) },
       dailyPerformanceSnapshot: { findUnique: jest.fn().mockResolvedValue(null) },
@@ -70,13 +77,13 @@ describe('Daily Call Rewards', () => {
     expect(earned.prisma.telecallerRewardLedger.update).not.toHaveBeenCalled();
   });
 
-  it("counts unique leads this employee moved into the mapped stage during the IST day", async () => {
+  it("automatically resolves Connected, Follow Up, and Visit Scheduled stages and counts unique leads moved by this employee during the IST day", async () => {
     const { prisma, service } = make();
-    const counts = await service.getStageLeadCounts(1, 55, '2026-11-28', { connectedStageId: 31, inquiryStageId: null, visitStageId: null });
-    expect(counts).toEqual({ connected: 2, inquiry: null, visit: null });
+    const counts = await service.getStageLeadCounts(1, 55, '2026-11-28', { connectedStageId: null, inquiryStageId: null, visitStageId: null });
+    expect(counts).toEqual({ connected: 2, inquiry: 2, visit: 2 });
     const query = prisma.leadStatusHistory.findMany.mock.calls[0][0];
     expect(query.distinct).toEqual(['leadId']);
-    expect(query.where).toMatchObject({ toStageId: 31, changedById: 55, lead: { customerId: 1 } });
+    expect(query.where).toMatchObject({ changedById: 55, lead: { customerId: 1 } });
     expect(query.where.createdAt.gte.toISOString()).toBe('2026-11-27T18:30:00.000Z');
     expect(query.where.createdAt.lte.toISOString()).toBe('2026-11-28T18:29:59.999Z');
   });
