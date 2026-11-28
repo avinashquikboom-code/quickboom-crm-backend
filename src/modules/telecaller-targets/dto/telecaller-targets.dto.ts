@@ -128,6 +128,13 @@ export class UpdateTelecallerTargetDto {
 }
 
 export class UpsertTelecallerTargetPolicyDto {
+  @ApiPropertyOptional({ description: 'Employee scope; takes precedence over department and default policies.' })
+  @IsOptional() @IsInt() employeeId?: number;
+
+  @ApiPropertyOptional({ description: 'Department scope; applies when no employee policy exists.' })
+  @IsOptional() @IsInt() departmentId?: number;
+
+  @ApiPropertyOptional() @IsOptional() @IsNumber() @Min(0) conversionInrAmount?: number;
   @ApiPropertyOptional()
   @IsOptional()
   @IsBoolean()
@@ -335,6 +342,21 @@ export class UpsertTelecallerTargetPolicyDto {
   @IsOptional()
   @IsString()
   withdrawalTerms?: string;
+
+  @ApiPropertyOptional({ description: 'Lead stage counted as Connected Calls', nullable: true })
+  @IsOptional()
+  @IsInt()
+  connectedStageId?: number | null;
+
+  @ApiPropertyOptional({ description: "Lead stage counted as Today's Inquiries", nullable: true })
+  @IsOptional()
+  @IsInt()
+  inquiryStageId?: number | null;
+
+  @ApiPropertyOptional({ description: "Lead stage counted as Today's Visits", nullable: true })
+  @IsOptional()
+  @IsInt()
+  visitStageId?: number | null;
 }
 
 export class CreateWithdrawalRequestDto {
@@ -423,16 +445,29 @@ export class ReverseTelecallerRewardDto {
 }
 
 export class UpsertRewardSlabsDto {
+  @ApiPropertyOptional() @IsOptional() @IsInt() employeeId?: number;
+  @ApiPropertyOptional() @IsOptional() @IsInt() departmentId?: number;
   @ApiProperty({ type: 'array' })
   @IsArray()
   slabs: Array<{
-    label: string;
-    minCalls: number;
-    maxCalls?: number | null;
+    label?: string;
+    /** Percent of the employee's own call target, e.g. 100 or 125. */
+    thresholdPct: number;
     rewardPoints: number;
+    minCalls?: number;
+    maxCalls?: number | null;
     sortOrder?: number;
     isActive?: boolean;
   }>;
+}
+
+export class BulkRewardPolicyDto {
+  @ApiProperty({ type: [Number] }) @IsArray() employeeIds: number[];
+  @ApiProperty() @IsNumber() @Min(0) rewardPointsPerDay: number;
+  @ApiProperty() @IsNumber() @Min(0.0001) pointsPerRupee: number;
+  @ApiProperty() @IsNumber() @Min(0.01) conversionInrAmount: number;
+  @ApiProperty() @IsDateString() effectiveDate: string;
+  @ApiProperty() @IsBoolean() rewardsEnabled: boolean;
 }
 
 export class RecordCallEventDto {

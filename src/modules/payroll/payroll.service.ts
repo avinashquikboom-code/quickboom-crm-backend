@@ -578,6 +578,7 @@ export class PayrollService {
           rewardRows.filter((row: any) => !row.isAdjustment).map((row: any) => row.businessDate),
         ).size;
         const pointsPerRupeeUsed = rewardRows.length > 0 ? Number(rewardRows[0].pointsPerRupee || 10) : 10;
+        const conversionInrAmountUsed = rewardRows.length > 0 ? Number(rewardRows[0].conversionInrAmount || 1) : 1;
         const telecallerIncentiveDetails =
           rewardRows.length > 0 || withdrawnAmount > 0 || pendingWithdrawals > 0
             ? {
@@ -585,6 +586,7 @@ export class PayrollService {
                 completedDays: completedTargetDays,
                 totalEarnedPoints: totalRewardPoints,
                 pointsPerRupee: pointsPerRupeeUsed,
+                conversionInrAmount: conversionInrAmountUsed,
                 grossIncentive: Math.round((rawMonthIncentive - adjustmentIncentive) * 100) / 100,
                 adjustments: adjustmentIncentive,
                 totalEarnedIncentives: rawMonthIncentive,

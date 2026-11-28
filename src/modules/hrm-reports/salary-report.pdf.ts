@@ -141,7 +141,7 @@ export function renderSalaryReportPdf(data: SalaryReportData): Promise<Buffer> {
       doc.rect(36, piY, contentWidth, 68).stroke('#BBF7D0');
       doc.fillColor('#166534').fontSize(8.5).font('Helvetica-Bold').text('PERFORMANCE INCENTIVES', 46, piY + 8);
       doc.fillColor('#0F172A').fontSize(7.8).font('Helvetica').text(
-        `Eligible Days: ${pi.eligibleWorkingDays}   |   Target Completed Days: ${pi.completedDays}   |   Earned Points: ${pi.totalEarnedPoints}   |   Rate: ${pi.pointsPerRupee} pts = ₹1`,
+        `Eligible Days: ${pi.eligibleWorkingDays}   |   Target Completed Days: ${pi.completedDays}   |   Earned Points: ${pi.totalEarnedPoints}   |   Rate: ${pi.pointsPerRupee} pts = ₹${pi.conversionInrAmount}`, 
         46,
         piY + 22,
       );

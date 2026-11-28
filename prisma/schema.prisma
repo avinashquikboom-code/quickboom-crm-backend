@@ -148,7 +148,7 @@ model Customer {
   overtimeNotificationEvents  OvertimeNotificationEvent[]
   hrmMonthlyCycles            HrmMonthlyCycle[]
   hrmCommissionSnapshots      HrmCommissionMonthlySnapshot[]
-  telecallerTargetPolicy      TelecallerTargetPolicy?
+  telecallerTargetPolicies    TelecallerTargetPolicy[]
   telecallerTargets           TelecallerTargetAssignment[]
   telecallerActivityEvents    TelecallerActivityEvent[]
   dailyPerformanceSnapshots   DailyPerformanceSnapshot[]
@@ -1368,6 +1368,8 @@ model Department {
   customer      Customer       @relation(fields: [customerId], references: [id], onDelete: Cascade)
   designations  Designation[]
   employees     Employee[]
+  telecallerRewardPolicies TelecallerTargetPolicy[]
+  telecallerRewardSlabs TelecallerRewardSlab[]
   announcements Announcement[]
   tasks         Task[]
 
@@ -1480,6 +1482,8 @@ model Employee {
   overtimeNotificationEvents OvertimeNotificationEvent[]
   hrmCommissionSnapshots     HrmCommissionMonthlySnapshot[]
   telecallerTargets          TelecallerTargetAssignment[]
+  telecallerRewardPolicies   TelecallerTargetPolicy[]
+  telecallerRewardSlabs      TelecallerRewardSlab[]
   telecallerActivityEvents   TelecallerActivityEvent[]
   dailyPerformanceSnapshots  DailyPerformanceSnapshot[]
   dailyPerformanceReports    DailyPerformanceReport[]
@@ -4732,7 +4736,9 @@ model HrmCommissionMonthlySnapshot {
 
 model TelecallerTargetPolicy {
   id                        Int      @id @default(autoincrement())
-  customerId                Int      @unique
+  customerId                Int
+  employeeId                Int?
+  departmentId              Int?
   adjustForHalfDayLeave     Boolean  @default(true)
   excludeFullDayLeave       Boolean  @default(true)
   excludeHolidays           Boolean  @default(true)
@@ -4768,15 +4774,23 @@ model TelecallerTargetPolicy {
   rewardsEnabled            Boolean   @default(true)
   rewardPointsPerDay        Int       @default(100)
   pointsPerRupee            Float     @default(10)
+  conversionInrAmount       Decimal   @default(1) @db.Decimal(12, 2)
   rewardEligibilityMode     String    @default("ALL_MANDATORY") // ALL_MANDATORY | CALL_TARGET_ONLY
   rewardEffectiveDate       DateTime?
   minWithdrawalAmount       Float     @default(100)
   maxWithdrawalAmount       Float     @default(50000)
   withdrawalTerms           String?
+  connectedStageId          Int?
+  inquiryStageId            Int?
+  visitStageId              Int?
   createdAt                 DateTime  @default(now())
   updatedAt                 DateTime @updatedAt
   customer                  Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  employee                  Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  department                Department? @relation(fields: [departmentId], references: [id], onDelete: Cascade)
 
+  @@index([customerId, employeeId])
+  @@index([customerId, departmentId])
   @@map("telecaller_target_policies")
 }
 
@@ -4871,6 +4885,7 @@ model DailyPerformanceSnapshot {
   metricBreakdown    Json
   totals             Json
   snapshotVersion    Int       @default(1)
+  finalizedAt        DateTime?
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
   customer           Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
@@ -4938,16 +4953,21 @@ model DailyPerformanceScheduleRun {
 model TelecallerRewardSlab {
   id           Int      @id @default(autoincrement())
   customerId   Int
+  employeeId   Int?
+  departmentId Int?
   label        String
   minCalls     Int
   maxCalls     Int?
+  thresholdPct Float?
   rewardPoints Int
   sortOrder    Int      @default(0)
   isActive     Boolean  @default(true)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
+  employee     Employee? @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  department   Department? @relation(fields: [departmentId], references: [id], onDelete: Cascade)
 
-  @@index([customerId, isActive, sortOrder])
+  @@index([customerId, employeeId, departmentId, isActive, sortOrder])
   @@map("telecaller_reward_slabs")
 }
 
@@ -4964,6 +4984,7 @@ model TelecallerRewardLedger {
   achievementPct    Float    @default(0)
   points            Int      @default(0)
   pointsPerRupee    Float    @default(10)
+  conversionInrAmount Decimal  @default(1) @db.Decimal(12, 2)
   incentiveAmount   Float    @default(0)
   status            String   @default("EARNED") // PENDING | EARNED | INCLUDED_IN_PAYROLL | PAID | REVERSED | CREDITED
   slabId            Int?
