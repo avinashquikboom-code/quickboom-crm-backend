@@ -18,11 +18,13 @@ describe('RewardWalletService', () => {
         }),
       },
       telecallerTargetPolicy: {
-        findUnique: jest.fn().mockResolvedValue({
+        findMany: jest.fn().mockResolvedValue([{
+          employeeId: null,
+          departmentId: null,
           pointsPerRupee: 10,
           minWithdrawalAmount: 100,
           maxWithdrawalAmount: 5000,
-        }),
+        }]),
       },
       telecallerRewardLedger: {
         findMany: jest.fn().mockResolvedValue([

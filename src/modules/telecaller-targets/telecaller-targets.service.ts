@@ -225,7 +225,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const tenantId = await this.resolveCustomerId(user, customerId);
     if (dto.employeeId != null && !(await this.prisma.employee.findFirst({ where: { id: dto.employeeId, customerId: tenantId } }))) throw new BadRequestException('Employee does not belong to this company.');
     if (dto.departmentId != null && !(await this.prisma.department.findFirst({ where: { id: dto.departmentId, customerId: tenantId } }))) throw new BadRequestException('Department does not belong to this company.');
-    const selector: any = dto.employeeId != null ? { customerId_employeeId: { customerId: tenantId, employeeId: dto.employeeId } } : dto.departmentId != null ? { customerId_departmentId: { customerId: tenantId, departmentId: dto.departmentId } } : { customerId: tenantId, employeeId: null, departmentId: null };
+    const selector = dto.employeeId != null
+      ? { customerId: tenantId, employeeId: dto.employeeId }
+      : { customerId: tenantId, employeeId: null, departmentId: dto.departmentId ?? null };
     const data: any = { customerId: tenantId, employeeId: dto.employeeId ?? null, departmentId: dto.employeeId != null ? null : dto.departmentId ?? null };
     const fields = ['rewardsEnabled','rewardPointsPerDay','pointsPerRupee','conversionInrAmount','rewardEligibilityMode','rewardEffectiveDate','minConnectedCalls','maxConnectedCalls'];
     for (const field of fields) if ((dto as any)[field] !== undefined) data[field] = field === 'rewardEffectiveDate' && (dto as any)[field] ? new Date((dto as any)[field]) : (dto as any)[field];
@@ -376,25 +378,27 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     return { success: true, data: rows };
   }
 
-  /** Match explicit call-count ranges first, with legacy target-percentage slabs supported. */
+  /** Percent-of-target slabs, turned into call counts for one employee. Call-count slabs are not used. */
   private slabsForTarget(slabs: any[], callTarget: number, totalCalls: number) {
     const rows = slabs
-      .filter((s) => Number(s.minCalls) >= 0 && (s.maxCalls == null || Number(s.maxCalls) >= Number(s.minCalls)))
-      .sort((a, b) => Number(a.minCalls) - Number(b.minCalls))
+      .filter((s) => Number(s.thresholdPct) > 0)
+      .sort((a, b) => Number(a.thresholdPct) - Number(b.thresholdPct))
       .map((s) => ({
         id: s.id,
-        thresholdPct: Number(s.thresholdPct ?? 0),
+        thresholdPct: Number(s.thresholdPct),
         rewardPoints: Number(s.rewardPoints || 0),
-        minCalls: Number(s.thresholdPct) > 0 && Number(s.minCalls) === 0 && callTarget > 0 ? Math.max(1, Math.ceil((callTarget * Number(s.thresholdPct)) / 100 - 1e-9)) : Number(s.minCalls),
-        maxCalls: s.maxCalls == null ? null : Number(s.maxCalls),
+        minCalls: callTarget > 0 ? Math.max(1, Math.ceil((callTarget * Number(s.thresholdPct)) / 100 - 1e-9)) : null,
       }));
     let current = -1;
     rows.forEach((row, index) => {
-      if (totalCalls >= row.minCalls && (row.maxCalls == null || totalCalls <= row.maxCalls)) current = index;
+      if (row.minCalls !== null && totalCalls >= row.minCalls) current = index;
     });
     return rows.map((row, index) => ({
       ...row,
-      label: row.thresholdPct > 0 ? `${row.thresholdPct}% of target` : `${row.minCalls}${row.maxCalls == null ? '+' : `–${row.maxCalls}`} calls`,
+      label:
+        row.minCalls === null
+          ? `${row.thresholdPct}% of target`
+          : `${row.minCalls}${index === rows.length - 1 ? '+' : ''} Calls (${row.thresholdPct}%)`,
       isCurrent: index === current,
     }));
   }
@@ -402,10 +406,13 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
   async upsertRewardSlabs(user: any, customerId: number | string | undefined, dto: UpsertRewardSlabsDto) {
     const numCustomerId = await this.resolveCustomerId(user, customerId);
     const slabs = Array.isArray(dto.slabs) ? dto.slabs : [];
-    const ranges = slabs.map((s) => ({ start: Number(s.minCalls ?? Math.ceil(Number(s.thresholdPct) || 1)), end: s.maxCalls == null ? Number.POSITIVE_INFINITY : Number(s.maxCalls) }));
-    if (ranges.some(r => !Number.isInteger(r.start) || r.start < 0 || r.end < r.start)) throw new BadRequestException('Reward slab ranges must be valid non-negative integers.');
-    const orderedRanges = [...ranges].sort((a,b) => a.start-b.start);
-    if (orderedRanges.some((r,i) => i > 0 && r.start <= orderedRanges[i-1].end)) throw new BadRequestException('Reward slab ranges cannot overlap.');
+    const thresholds = slabs.map((s) => Number(s.thresholdPct));
+    if (thresholds.some((t) => !Number.isFinite(t) || t <= 0)) {
+      throw new BadRequestException('Each reward slab needs a target percentage greater than 0.');
+    }
+    if (new Set(thresholds).size !== thresholds.length) {
+      throw new BadRequestException('Two reward slabs cannot use the same target percentage.');
+    }
     const saved = await this.prisma.$transaction(async (tx) => {
       const employeeId = (dto as any).employeeId ?? null;
       const departmentId = employeeId ? null : ((dto as any).departmentId ?? null);
@@ -416,7 +423,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         data: { isActive: false },
       });
       const created = [];
-      const ordered = [...slabs].sort((a, b) => Number(a.minCalls ?? a.thresholdPct) - Number(b.minCalls ?? b.thresholdPct));
+      const ordered = [...slabs].sort((a, b) => Number(a.thresholdPct) - Number(b.thresholdPct));
       for (let i = 0; i < ordered.length; i++) {
         const slab = ordered[i];
         const row = await tx.telecallerRewardSlab.create({
@@ -425,9 +432,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
             employeeId,
             departmentId,
             label: String(slab.label || `${slab.thresholdPct}% of target`).trim(),
-            thresholdPct: Number(slab.thresholdPct ?? 0),
-            minCalls: Number(slab.minCalls ?? Math.ceil(Number(slab.thresholdPct) || 0)),
-            maxCalls: slab.maxCalls == null ? null : Number(slab.maxCalls),
+            thresholdPct: Number(slab.thresholdPct),
+            minCalls: 0, // legacy column; call counts come from each employee's own target
+            maxCalls: null,
             rewardPoints: Math.max(0, Math.round(Number(slab.rewardPoints) || 0)),
             sortOrder: i + 1,
             isActive: slab.isActive !== false,
@@ -491,8 +498,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       return null;
     }
 
-    const pointsPerRupee = Math.max(0.0001, Number(policy.pointsPerRupee ?? 0));
+    const pointsPerRupee = Number(policy.pointsPerRupee ?? 0);
     const conversionInrAmount = Number(policy.conversionInrAmount ?? 1);
+    if (!(pointsPerRupee > 0) || !(conversionInrAmount > 0)) return null;
     const incentiveAmount = round2((points * conversionInrAmount) / pointsPerRupee);
     const payrollYear = Number(businessDate.slice(0, 4));
     const payrollMonth = Number(businessDate.slice(5, 7));
@@ -656,13 +664,12 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
   async getMyDailyRewards(user: any, customerId?: number | string) {
     const numCustomerId = await this.resolveCustomerId(user, customerId);
     const employee = await this.resolveEmployeeForUser(user, numCustomerId);
-    const policy = await this.resolveRewardPolicy(numCustomerId, employee.id);
-    const { data: slabs } = await this.getRewardSlabs({ customerId: numCustomerId }, numCustomerId, employee.id);
-    const pointsPerRupee = Math.max(0.0001, Number(policy.pointsPerRupee ?? 10));
-
     if (!employee) {
       throw new ForbiddenException('No employee profile is linked to this account.');
     }
+    const policy = await this.resolveRewardPolicy(numCustomerId, employee.id);
+    const { data: slabs } = await this.getRewardSlabs({ customerId: numCustomerId }, numCustomerId, employee.id);
+    const pointsPerRupee = Number(policy.pointsPerRupee ?? 10);
 
     const businessDate = this.resolveShiftBusinessDate(new Date(), employee.shift);
     const { perf, stats, attendance, stageCounts } = await this.computeAndSaveDailySnapshot(
@@ -755,8 +762,6 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         conversionInrAmount: Number(policy.conversionInrAmount ?? 1),
         conversionRate: { points: Number(policy.pointsPerRupee ?? 10), inr: Number(policy.conversionInrAmount ?? 1) },
         policyScope: policy.employeeId === employee.id ? 'EMPLOYEE' : policy.departmentId === employee.departmentId ? 'DEPARTMENT' : 'DEFAULT',
-        minConnectedCalls: (policy as any).minConnectedCalls ?? 0,
-        maxConnectedCalls: (policy as any).maxConnectedCalls ?? 0,
         minWithdrawalAmount: Number(policy.minWithdrawalAmount ?? 100),
         rewardsEnabled: policy.rewardsEnabled !== false,
         slabs: this.slabsForTarget(slabs, targetCalls, totalCalls),

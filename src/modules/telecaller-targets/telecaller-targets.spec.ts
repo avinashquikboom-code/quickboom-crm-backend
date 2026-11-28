@@ -290,7 +290,7 @@ describe('Telecaller Target and Performance Management System', () => {
       const pushSend = jest.fn().mockResolvedValue({});
 
       const prismaMock: any = {
-        telecallerTargetPolicy: { findUnique: jest.fn().mockResolvedValue(null) },
+        telecallerTargetPolicy: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
         dailyPerformanceReport: {
           findUnique: jest.fn().mockResolvedValue({
             id: 77,
@@ -378,7 +378,7 @@ describe('Telecaller Target and Performance Management System', () => {
           findFirst: jest.fn().mockResolvedValue({ id: 88, isProvisional: true }),
           update: jest.fn().mockResolvedValue({ id: 88, isProvisional: false }),
         },
-        telecallerTargetPolicy: { findUnique: jest.fn().mockResolvedValue(null) },
+        telecallerTargetPolicy: { findFirst: jest.fn().mockResolvedValue(null), findMany: jest.fn().mockResolvedValue([]) },
       };
       const service = new TelecallerTargetsService(prismaMock);
       jest.spyOn(service, 'computeAndSaveDailySnapshot').mockResolvedValue({

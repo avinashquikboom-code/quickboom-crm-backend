@@ -10,12 +10,12 @@ const slabs = [
 describe('Daily Call Rewards', () => {
   const make = (overrides: any = {}) => {
     const prisma: any = {
-      telecallerTargetPolicy: { findUnique: jest.fn().mockResolvedValue({ customerId: 1, rewardsEnabled: true, pointsPerRupee: 10, rewardEligibilityMode: 'CALL_TARGET_ONLY' }) },
+      telecallerTargetPolicy: { findMany: jest.fn().mockResolvedValue([{ customerId: 1, employeeId: null, departmentId: null, rewardsEnabled: true, pointsPerRupee: 10, conversionInrAmount: 1, rewardEligibilityMode: 'CALL_TARGET_ONLY' }]) },
       telecallerRewardSlab: { findMany: jest.fn().mockResolvedValue(slabs) },
       telecallerRewardLedger: { findUnique: jest.fn().mockResolvedValue(null), upsert: jest.fn(async ({ create }) => create), update: jest.fn() },
       leadStage: { findFirst: jest.fn(async ({ where }) => ({ id: where.id })) },
       leadStatusHistory: { findMany: jest.fn().mockResolvedValue([{ leadId: 1 }, { leadId: 2 }]) },
-      employee: { findMany: jest.fn().mockResolvedValue([{ id: 7, customerId: 1 }]) },
+      employee: { findMany: jest.fn().mockResolvedValue([{ id: 7, customerId: 1 }]), findFirst: jest.fn().mockResolvedValue({ id: 7, departmentId: 3 }) },
       dailyPerformanceSnapshot: { findUnique: jest.fn().mockResolvedValue(null) },
       ...overrides,
     };
@@ -48,6 +48,14 @@ describe('Daily Call Rewards', () => {
     const reward = await service.evaluateAndCreditCallRewards(1, 7, '2026-11-28', 7, 0, 5);
     expect(reward).toMatchObject({ points: 150, incentiveAmount: 15, status: 'PENDING' });
     expect(prisma.telecallerRewardLedger.upsert).toHaveBeenCalledTimes(1);
+  });
+
+  it('uses employee slabs before department and company slabs', async () => {
+    const own = [{ id: 20, thresholdPct: 100, rewardPoints: 500 }];
+    const { prisma, service } = make();
+    prisma.telecallerRewardSlab.findMany = jest.fn(async ({ where }) => (where.employeeId === 7 ? own : slabs));
+    const reward = await service.evaluateAndCreditCallRewards(1, 7, '2026-11-28', 5, 0, 5);
+    expect(reward).toMatchObject({ points: 500, incentiveAmount: 50 });
   });
 
   it('clears only a pending reward when the target is raised', async () => {

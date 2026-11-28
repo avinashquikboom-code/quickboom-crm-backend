@@ -1,4 +1,5 @@
 ALTER TABLE "telecaller_target_policies" DROP CONSTRAINT IF EXISTS "telecaller_target_policies_customerId_key";
+DROP INDEX IF EXISTS "telecaller_target_policies_customerId_key";
 ALTER TABLE "telecaller_target_policies" ADD COLUMN IF NOT EXISTS "employeeId" INTEGER;
 ALTER TABLE "telecaller_target_policies" ADD COLUMN IF NOT EXISTS "departmentId" INTEGER;
 ALTER TABLE "telecaller_target_policies" ADD COLUMN IF NOT EXISTS "conversionInrAmount" DECIMAL(12,2) NOT NULL DEFAULT 1;
@@ -17,3 +18,8 @@ DROP INDEX IF EXISTS "telecaller_target_policies_customerId_departmentId_key";
 CREATE UNIQUE INDEX IF NOT EXISTS "telecaller_target_policies_employee_scope_key" ON "telecaller_target_policies"("customerId", "employeeId") WHERE "employeeId" IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS "telecaller_target_policies_department_scope_key" ON "telecaller_target_policies"("customerId", "departmentId") WHERE "employeeId" IS NULL AND "departmentId" IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS "telecaller_target_policies_default_scope_key" ON "telecaller_target_policies"("customerId") WHERE "employeeId" IS NULL AND "departmentId" IS NULL;
+-- Match the indexes declared in schema.prisma.
+CREATE INDEX IF NOT EXISTS "telecaller_target_policies_customerId_employeeId_idx" ON "telecaller_target_policies"("customerId", "employeeId");
+CREATE INDEX IF NOT EXISTS "telecaller_target_policies_customerId_departmentId_idx" ON "telecaller_target_policies"("customerId", "departmentId");
+DROP INDEX IF EXISTS "telecaller_reward_slabs_customerId_isActive_sortOrder_idx";
+ALTER INDEX IF EXISTS "telecaller_reward_slabs_scope_idx" RENAME TO "telecaller_reward_slabs_customerId_employeeId_departmentId__idx";
