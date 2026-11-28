@@ -218,7 +218,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async resolveRewardPolicy(customerId: number, employeeId: number) {
-    const employee = await this.prisma.employee.findFirst({ where: { id: employeeId, customerId }, select: { departmentId: true } });
+    const employee = await this.prisma.employee?.findFirst?.({ where: { id: employeeId, customerId }, select: { departmentId: true } });
     const rows = await this.prisma.telecallerTargetPolicy.findMany({
       where: { customerId, OR: [{ employeeId }, ...(employee?.departmentId ? [{ departmentId: employee.departmentId }] : []), { employeeId: null, departmentId: null }] },
     });
@@ -472,22 +472,26 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const pointsPerRupee = Math.max(0.0001, Number(policy.pointsPerRupee ?? 10));
     const conversionInrAmount = Number(policy.conversionInrAmount ?? 1);
     const [ledgers, withdrawals] = await Promise.all([
-      db.telecallerRewardLedger.findMany({
-        where: {
-          customerId,
-          employeeId,
-          status: { in: ['PENDING', 'EARNED', 'INCLUDED_IN_PAYROLL', 'PAID', 'CREDITED'] },
-        },
-        select: { incentiveAmount: true, points: true, status: true },
-      }),
-      db.rewardWithdrawalRequest.findMany({
-        where: {
-          customerId,
-          employeeId,
-          status: { in: ['PENDING', 'APPROVED', 'PROCESSING', 'PAID'] },
-        },
-        select: { amount: true },
-      }),
+      db.telecallerRewardLedger?.findMany
+        ? db.telecallerRewardLedger.findMany({
+            where: {
+              customerId,
+              employeeId,
+              status: { in: ['PENDING', 'EARNED', 'INCLUDED_IN_PAYROLL', 'PAID', 'CREDITED'] },
+            },
+            select: { incentiveAmount: true, points: true, status: true },
+          })
+        : Promise.resolve([]),
+      db.rewardWithdrawalRequest?.findMany
+        ? db.rewardWithdrawalRequest.findMany({
+            where: {
+              customerId,
+              employeeId,
+              status: { in: ['PENDING', 'APPROVED', 'PROCESSING', 'PAID'] },
+            },
+            select: { amount: true },
+          })
+        : Promise.resolve([]),
     ]);
 
     let lifetimePaise = 0;
