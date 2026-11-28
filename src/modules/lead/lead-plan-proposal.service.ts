@@ -12,6 +12,16 @@ import {
   SetPlanPreferenceDto,
 } from './dto/lead-plan-proposal.dto';
 import { generatePlanProposalPdfBuffer } from '../../common/utils/plan-proposal-pdf.util';
+import {
+  composeProposalDocument,
+  formatProposalItem,
+  hasLostFeatureData,
+  loadProposalDocument,
+  normalizeProposalItems,
+  ProposalDocument,
+  ProposalDocumentSource,
+  ProposalParties,
+} from '../../common/utils/plan-proposal-document.util';
 import { normalizeStageToken } from './lead-stage-automation.util';
 
 const DEFAULT_PLAN_CODE = 'STANDARD';
@@ -47,7 +57,6 @@ export interface PlanProposalSnapshot {
   requirements?: string | null;
   validUntil?: string;
   terms?: string;
-  customSummary?: string;
   customConfig?: Record<string, unknown>;
 }
 
@@ -64,7 +73,7 @@ export class LeadPlanProposalService {
 
   private parsePlanFeatures(features: unknown): string[] {
     if (Array.isArray(features)) {
-      return features.map((item) => String(item)).filter(Boolean);
+      return normalizeProposalItems(features).map(formatProposalItem);
     }
     if (features && typeof features === 'object') {
       return Object.values(features as Record<string, unknown>)
@@ -72,7 +81,7 @@ export class LeadPlanProposalService {
         .filter(Boolean);
     }
     if (typeof features === 'string' && features.trim()) {
-      return [features.trim()];
+      return normalizeProposalItems(features).map(formatProposalItem);
     }
     return [];
   }
@@ -204,6 +213,7 @@ export class LeadPlanProposalService {
   async createStandardDraft(customerId: number, leadId: number, userId: number, dto: CreateStandardPlanProposalDto) {
     const lead = await this.assertLead(customerId, leadId);
     if (dto.idempotencyKey.length > 128) throw new BadRequestException('Invalid request key.');
+    const relationshipManager = await this.relationshipManager(customerId, leadId);
     return this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "Lead" WHERE id = ${leadId} AND "customerId" = ${customerId} FOR UPDATE`;
       const previous = await tx.leadPlanProposal.findUnique({ where: { idempotencyKey: dto.idempotencyKey } });
@@ -217,12 +227,16 @@ export class LeadPlanProposalService {
       if (!plan) throw new BadRequestException('Selected plan is not active.');
       const latest = await tx.leadPlanProposal.findFirst({ where: { customerId, leadId }, orderBy: { version: 'desc' }, select: { version: true } });
       const company = await tx.customer.findUnique({ where: { id: customerId }, select: { name: true, companyName: true } });
-      const proposal = await tx.leadPlanProposal.create({ data: {
-        customerId, leadId, createdById: userId, version: (latest?.version || 0) + 1,
+      const version = (latest?.version || 0) + 1;
+      const draft = {
+        customerId, leadId, createdById: userId, version,
         proposalType: 'DEFAULT', status: 'DRAFT', planId: plan.id, planName: plan.name,
         planPrice: dto.billingCycle === 'YEARLY' ? plan.yearlyPrice : plan.monthlyPrice,
         customerRequirements: lead.customerRequirements, idempotencyKey: dto.idempotencyKey,
-        customConfig: this.toJson({
+      };
+      const proposal = await tx.leadPlanProposal.create({ data: {
+        ...draft,
+        customConfig: this.withDocument(draft, {
           planCode: plan.code,
           monthlyPrice: plan.monthlyPrice,
           yearlyPrice: plan.yearlyPrice,
@@ -233,8 +247,9 @@ export class LeadPlanProposalService {
           description: plan.description,
           billingCycle: dto.billingCycle,
           recipientName: `${lead.firstName || ''} ${lead.lastName || ''}`.trim() || lead.title,
+          businessName: lead.companyName || lead.title,
           issuerName: company?.companyName || company?.name || '',
-        }),
+        }, { relationshipManager }),
       } });
       if (!lead.planPreferenceReady) {
         await tx.lead.update({
@@ -251,44 +266,9 @@ export class LeadPlanProposalService {
   }
 
   async pdfForProposal(customerId: number, leadId: number, proposalId: number) {
-    const lead = await this.assertLead(customerId, leadId);
+    await this.assertLead(customerId, leadId);
     const record = await this.getProposal(customerId, leadId, proposalId);
-    const snapshot = this.snapshotFromRecord(record);
-    const company = await this.prisma.customer.findUnique({ where: { id: customerId }, select: { name: true, companyName: true } });
-    const saved = (record.customConfig || {}) as Record<string, unknown>;
-    const customerName =
-      typeof saved.recipientName === 'string' && saved.recipientName.trim()
-        ? saved.recipientName
-        : `${lead.firstName || ''} ${lead.lastName || ''}`.trim() || lead.title;
-    const businessName =
-      typeof saved.businessName === 'string' && saved.businessName.trim()
-        ? saved.businessName
-        : lead.companyName || lead.title || customerName;
-    return generatePlanProposalPdfBuffer({
-      proposalNo: `PLAN-${leadId}-${record.version}`,
-      leadId,
-      leadName: customerName,
-      businessName,
-      companyName: typeof saved.issuerName === 'string' ? saved.issuerName : company?.companyName || company?.name || '',
-      planName: snapshot.planName,
-      planCode: typeof saved.planCode === 'string' ? saved.planCode : undefined,
-      description: typeof saved.description === 'string' ? saved.description : undefined,
-      billingCycle: typeof saved.billingCycle === 'string' ? saved.billingCycle : undefined,
-      monthlyPrice: typeof saved.monthlyPrice === 'number' ? saved.monthlyPrice : undefined,
-      yearlyPrice: typeof saved.yearlyPrice === 'number' ? saved.yearlyPrice : undefined,
-      userLimit: typeof saved.userLimit === 'number' ? saved.userLimit : undefined,
-      leadLimit: typeof saved.leadLimit === 'number' ? saved.leadLimit : undefined,
-      storageLimit: typeof saved.storageLimit === 'number' ? saved.storageLimit : undefined,
-      storageUnit: typeof saved.storageUnit === 'string' ? saved.storageUnit : undefined,
-      planPrice: snapshot.planPrice,
-      proposalType: record.proposalType,
-      features: snapshot.features,
-      customerRequirements: record.customerRequirements || undefined,
-      discount: record.discount || undefined,
-      validUntil: snapshot.validUntil,
-      terms: snapshot.terms,
-      customSummary: snapshot.customSummary,
-    });
+    return generatePlanProposalPdfBuffer(await loadProposalDocument(this.prisma, record));
   }
 
   async previewDefault(customerId: number, leadId: number) {
@@ -311,8 +291,34 @@ export class LeadPlanProposalService {
     }
     const plan = await this.resolveDefaultPlan();
     const version = await this.nextVersion(leadId);
-    const proposalNo = `PLAN-${leadId}-${version}`;
     const snapshot = this.buildDefaultSnapshot(plan, lead.customerRequirements);
+    const company = await this.prisma.customer.findUnique({ where: { id: customerId }, select: { name: true, companyName: true } });
+    const frozen = {
+      leadId,
+      version,
+      proposalType: 'DEFAULT',
+      planName: snapshot.planName,
+      planPrice: snapshot.planPrice,
+      customerRequirements: lead.customerRequirements,
+      discount: 0,
+      validUntil: snapshot.validUntil,
+      terms: snapshot.terms,
+    };
+    const customConfig = this.withDocument(
+      frozen,
+      {
+        features: snapshot.features ?? [],
+        description: plan.description,
+        billingCycle: 'MONTHLY',
+        userLimit: plan.userLimit,
+        leadLimit: plan.leadLimit,
+        storageLimitBytes: plan.storageLimit != null ? Number(plan.storageLimit) : null,
+        recipientName: `${lead.firstName || ''} ${lead.lastName || ''}`.trim() || lead.title,
+        businessName: lead.companyName || lead.title,
+        issuerName: company?.companyName || company?.name || '',
+      },
+      { relationshipManager: await this.relationshipManager(customerId, leadId) },
+    );
     const record = await this.prisma.leadPlanProposal.create({
       data: {
         customerId,
@@ -328,22 +334,30 @@ export class LeadPlanProposalService {
         discount: 0,
         validUntil: snapshot.validUntil ? new Date(snapshot.validUntil) : undefined,
         terms: snapshot.terms,
-        customConfig: this.toJson({ features: snapshot.features ?? [] }),
+        customConfig,
         createdById: userId || null,
         idempotencyKey: `plan-proposal:${leadId}:v${version}:default`,
       },
     });
-    return this.deliverProposal(customerId, leadId, userId, record.id, { email: true, whatsapp: true }, snapshot, proposalNo);
+    return this.deliverProposal(customerId, leadId, userId, record.id, { email: true, whatsapp: true });
   }
 
   async createCustomProposal(customerId: number, leadId: number, userId: number, dto: CreateCustomPlanProposalDto) {
     const lead = await this.assertLead(customerId, leadId);
-    const reqText = (dto.customerRequirements ?? dto.config.description ?? lead.customerRequirements ?? '').trim();
+    const items = normalizeProposalItems(dto.config.features);
+    if (dto.config.features?.length && !items.length) {
+      throw new BadRequestException('Each included service needs a name.');
+    }
+    // Older app builds send the plan description as "requirements"; never let that replace the lead's own.
+    const sent = dto.customerRequirements?.trim() || '';
+    const isDescriptionEcho = !!sent && sent === (dto.config.description || '').trim();
+    const reqText = ((isDescriptionEcho ? '' : sent) || lead.customerRequirements || '').trim();
     const company = await this.prisma.customer.findUnique({ where: { id: customerId }, select: { name: true, companyName: true } });
     const recipientName = `${lead.firstName || ''} ${lead.lastName || ''}`.trim() || lead.title;
     const businessName = lead.companyName || lead.title || recipientName;
     const issuerName = company?.companyName || company?.name || '';
-    const snapshot = this.buildCustomSnapshot(dto.config, reqText || null, { recipientName, businessName, issuerName });
+    const relationshipManager = await this.relationshipManager(customerId, leadId);
+    const meta = { recipientName, businessName, issuerName };
 
     const record = await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM "Lead" WHERE id = ${leadId} AND "customerId" = ${customerId} FOR UPDATE`;
@@ -357,24 +371,46 @@ export class LeadPlanProposalService {
         }
       }
 
+      let existing: LeadPlanProposal | null = null;
       if (dto.proposalId) {
-        const existingDraft = await tx.leadPlanProposal.findFirst({
-          where: { id: dto.proposalId, customerId, leadId },
-        });
-        if (!existingDraft) throw new NotFoundException('Plan proposal not found');
-        if (existingDraft.status === 'DRAFT') {
+        existing = await tx.leadPlanProposal.findFirst({ where: { id: dto.proposalId, customerId, leadId } });
+        if (!existing) throw new NotFoundException('Plan proposal not found');
+      }
+
+      const snapshot = this.buildCustomSnapshot(
+        {
+          ...dto.config,
+          features: items,
+          // Re-saving without a date must not look like an edit just because a day has passed.
+          validUntil:
+            dto.config.validUntil ||
+            (existing?.validUntil ? new Date(existing.validUntil).toISOString().slice(0, 10) : undefined),
+        },
+        reqText || null,
+        meta,
+      );
+      const content = {
+        planId: dto.config.planId || null,
+        planName: snapshot.planName,
+        planPrice: snapshot.planPrice,
+        customerRequirements: reqText || null,
+        discount: dto.config.discount || 0,
+        validUntil: snapshot.validUntil ? new Date(snapshot.validUntil) : null,
+        terms: snapshot.terms || null,
+      };
+      const config = snapshot.customConfig ?? {};
+      const build = (version: number) =>
+        this.withDocument({ ...content, leadId, version, proposalType: 'CUSTOM' }, config, { relationshipManager });
+
+      if (existing?.proposalType === 'CUSTOM') {
+        if (this.contentKey(existing) === this.contentKey({ ...existing, ...content, customConfig: build(existing.version) })) {
+          return existing;
+        }
+        // Only a draft that no delivery has ever touched may be rewritten. Anything else gets a new version.
+        if (existing.status === 'DRAFT' && existing.emailStatus === 'PENDING' && existing.whatsappStatus === 'PENDING') {
           return tx.leadPlanProposal.update({
-            where: { id: existingDraft.id },
-            data: {
-              planId: dto.config.planId || null,
-              planName: snapshot.planName,
-              planPrice: snapshot.planPrice,
-              customerRequirements: reqText || existingDraft.customerRequirements,
-              customConfig: this.toJson(snapshot.customConfig ?? {}),
-              discount: dto.config.discount || 0,
-              validUntil: snapshot.validUntil ? new Date(snapshot.validUntil) : undefined,
-              terms: snapshot.terms,
-            },
+            where: { id: existing.id },
+            data: { ...content, customConfig: build(existing.version) },
           });
         }
       }
@@ -385,24 +421,20 @@ export class LeadPlanProposalService {
         select: { version: true },
       });
       const version = (latest?.version || 0) + 1;
+      let idempotencyKey = dto.idempotencyKey || `plan-proposal:${leadId}:v${version}:custom`;
+      if (dto.proposalId && dto.idempotencyKey) idempotencyKey = `${dto.idempotencyKey}:v${version}`;
       const created = await tx.leadPlanProposal.create({
         data: {
+          ...content,
           customerId,
           leadId,
           version,
           proposalType: 'CUSTOM',
           status: 'DRAFT',
-          planId: dto.config.planId || null,
-          planName: snapshot.planName,
-          planPrice: snapshot.planPrice,
           currency: 'INR',
-          customerRequirements: reqText || null,
-          customConfig: this.toJson(snapshot.customConfig ?? {}),
-          discount: dto.config.discount || 0,
-          validUntil: snapshot.validUntil ? new Date(snapshot.validUntil) : undefined,
-          terms: snapshot.terms,
+          customConfig: build(version),
           createdById: userId || null,
-          idempotencyKey: dto.idempotencyKey || `plan-proposal:${leadId}:v${version}:custom`,
+          idempotencyKey,
         },
       });
       await tx.lead.update({
@@ -420,12 +452,11 @@ export class LeadPlanProposalService {
     if (dto.sendImmediately === false) {
       return { proposal: record, delivered: false };
     }
-    const proposalNo = `PLAN-${leadId}-${record.version}`;
     const hasExplicitChannel = dto.email !== undefined || dto.whatsapp !== undefined;
     const channels = hasExplicitChannel
       ? { email: dto.email === true, whatsapp: dto.whatsapp === true }
       : { email: true, whatsapp: true };
-    return this.deliverProposal(customerId, leadId, userId, record.id, channels, snapshot, proposalNo, false, {
+    return this.deliverProposal(customerId, leadId, userId, record.id, channels, false, {
       emailAddress: dto.emailAddress,
       phoneNumber: dto.phoneNumber,
     });
@@ -436,23 +467,17 @@ export class LeadPlanProposalService {
     if (record.status === 'SENT' && record.emailStatus === 'SENT' && record.whatsappStatus === 'SENT') {
       throw new BadRequestException('This proposal version was already sent. Use resend to retry failed channels.');
     }
-    const snapshot = this.snapshotFromRecord(record);
-    const proposalNo = `PLAN-${leadId}-${record.version}`;
-    return this.deliverProposal(customerId, leadId, userId, record.id, { email: true, whatsapp: true }, snapshot, proposalNo);
+    return this.deliverProposal(customerId, leadId, userId, record.id, { email: true, whatsapp: true });
   }
 
   async resend(customerId: number, leadId: number, proposalId: number, userId: number, dto: ResendPlanProposalDto) {
     const record = await this.getProposal(customerId, leadId, proposalId);
-    const snapshot = this.snapshotFromRecord(record);
-    const proposalNo = `PLAN-${leadId}-${record.version}`;
     return this.deliverProposal(
       customerId,
       leadId,
       userId,
       record.id,
       { email: dto.email !== false, whatsapp: dto.whatsapp !== false },
-      snapshot,
-      proposalNo,
       true,
       { emailAddress: dto.emailAddress, phoneNumber: dto.phoneNumber },
     );
@@ -464,13 +489,16 @@ export class LeadPlanProposalService {
     userId: number,
     proposalId: number,
     channels: { email: boolean; whatsapp: boolean },
-    snapshot: PlanProposalSnapshot,
-    proposalNo: string,
     isResend = false,
     contact?: { emailAddress?: string; phoneNumber?: string },
   ) {
     const lead = await this.assertLead(customerId, leadId);
     const record = await this.getProposal(customerId, leadId, proposalId);
+    if (hasLostFeatureData(record.customConfig)) {
+      throw new BadRequestException(
+        'The included services of this proposal were not saved. Create a new custom plan, enter the services again, and send that version.',
+      );
+    }
     // A retry must never send a channel already accepted by its provider.
     channels = {
       email: channels.email && record.emailStatus !== 'SENT',
@@ -498,6 +526,8 @@ export class LeadPlanProposalService {
 
     const leadName = `${lead.firstName || ''} ${lead.lastName || ''}`.trim() || lead.title || 'Valued Customer';
     const pdfBuffer = await this.pdfForProposal(customerId, leadId, proposalId);
+    const document = await loadProposalDocument(this.prisma, record);
+    const proposalNo = document.proposalNo;
 
     let emailStatus = record.emailStatus;
     let emailMessageId = record.emailMessageId;
@@ -508,12 +538,7 @@ export class LeadPlanProposalService {
     let whatsappError = record.whatsappError;
     let whatsappSentAt = record.whatsappSentAt;
 
-    const htmlBody = this.buildEmailHtml({
-      leadName,
-      companyName,
-      snapshot,
-      requirements: record.customerRequirements,
-    });
+    const htmlBody = this.buildEmailHtml({ leadName, companyName, document });
 
     if (channels.email) {
       const claim = await this.prisma.leadPlanProposal.updateMany({ where: { id: proposalId, customerId, leadId, emailStatus: { in: ['PENDING', 'FAILED', 'SKIPPED'] } }, data: { emailStatus: 'PROCESSING' } });
@@ -560,7 +585,7 @@ export class LeadPlanProposalService {
         whatsappError = 'Lead phone number is missing.';
       } else {
         try {
-          const summary = `${snapshot.planName} – INR ${Number(snapshot.planPrice || 0).toLocaleString('en-IN')}`;
+          const summary = `${document.planName} – INR ${document.finalPrice.toLocaleString('en-IN')}`;
           const customMessage = `Hi ${leadName}, your ${record.proposalType === 'CUSTOM' ? 'customized' : 'standard'} plan proposal (${summary}) from ${companyName} is ready. Please see the attached PDF. Reply here if you have questions.`;
           const wa = record.whatsappMessageId && record.whatsappStatus === 'FAILED'
             ? { success: true, messageId: record.whatsappMessageId, message: undefined, details: undefined }
@@ -582,16 +607,16 @@ export class LeadPlanProposalService {
           whatsappError = wa.success ? null : wa.message || wa.details || 'WhatsApp delivery failed';
           whatsappSentAt = wa.success ? new Date() : null;
           if (wa.success && pdfBuffer?.length) {
-            const document = await this.whatsappService.sendDocumentMessage({
+            const attachment = await this.whatsappService.sendDocumentMessage({
               to: phone, pdfBuffer, filename: `${proposalNo}.pdf`,
-              caption: `${snapshot.planName} proposal`, requireDocument: true,
+              caption: `${document.planName} proposal`, requireDocument: true,
             });
-            if (!document.success || !document.messageId) {
+            if (!attachment.success || !attachment.messageId) {
               whatsappStatus = 'FAILED';
-              whatsappError = document.error || document.message || document.reason || 'WhatsApp document delivery failed';
+              whatsappError = attachment.error || attachment.message || attachment.reason || 'WhatsApp document delivery failed';
               whatsappSentAt = null;
             } else {
-              whatsappMessageId = document.messageId;
+              whatsappMessageId = attachment.messageId;
             }
           }
         } catch (err: any) {
@@ -629,73 +654,28 @@ export class LeadPlanProposalService {
     return { proposal: updated, emailStatus, whatsappStatus, overall };
   }
 
-  private buildEmailHtml(params: {
-    leadName: string;
-    companyName: string;
-    snapshot: PlanProposalSnapshot;
-    requirements?: string | null;
-  }) {
-    const { leadName, companyName, snapshot, requirements } = params;
-    const features = (snapshot.features || []) as string[];
-    const featureHtml = features.length
-      ? `<ul style="padding-left:18px;margin:12px 0;">${features.map((f) => `<li style="margin-bottom:6px;">${f}</li>`).join('')}</ul>`
-      : snapshot.customSummary
-        ? `<p style="font-size:14px;color:#334155;">${snapshot.customSummary}</p>`
-        : '';
+  private buildEmailHtml(params: { leadName: string; companyName: string; document: ProposalDocument }) {
+    const { document } = params;
+    const esc = (value: string) =>
+      value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    const leadName = esc(params.leadName);
+    const companyName = esc(params.companyName);
+    const featureHtml = document.items.length
+      ? `<ul style="padding-left:18px;margin:12px 0;">${document.items.map((item) => `<li style="margin-bottom:6px;">${esc(formatProposalItem(item))}</li>`).join('')}</ul>`
+      : '';
+    const cycle = document.billingCycle === 'YEARLY' ? 'year' : 'month';
     return `
       <div style="font-family:Arial,sans-serif;max-width:640px;margin:0 auto;color:#0f172a;padding:24px;">
         <h2 style="color:#163A2E;margin:0 0 12px 0;">Your Plan Proposal</h2>
         <p>Dear <strong>${leadName}</strong>,</p>
-        <p>Thank you for sharing your requirements. Please find below our recommended <strong>${snapshot.planName}</strong> package.</p>
-        ${requirements ? `<p style="background:#f8fafc;border-left:4px solid #23C45E;padding:12px 16px;font-size:14px;color:#334155;"><strong>Your requirements:</strong><br/>${requirements}</p>` : ''}
-        <p style="font-size:16px;font-weight:700;color:#163A2E;">Investment: INR ${Number(snapshot.planPrice || 0).toLocaleString('en-IN')}</p>
+        <p>Thank you for sharing your requirements. Please find below our recommended <strong>${esc(document.planName)}</strong> package.</p>
+        ${document.description ? `<p style="font-size:14px;color:#334155;white-space:pre-line;">${esc(document.description)}</p>` : ''}
+        ${document.requirements ? `<p style="background:#f8fafc;border-left:4px solid #23C45E;padding:12px 16px;font-size:14px;color:#334155;white-space:pre-line;"><strong>Your requirements:</strong><br/>${esc(document.requirements)}</p>` : ''}
+        <p style="font-size:16px;font-weight:700;color:#163A2E;">Investment: INR ${document.finalPrice.toLocaleString('en-IN')} per ${cycle}, plus applicable taxes</p>
         ${featureHtml}
         <p style="font-size:14px;color:#475569;">The detailed proposal PDF is attached. Reply to this email or message us on WhatsApp for clarifications.</p>
         <p style="margin-top:24px;">Regards,<br/><strong>${companyName}</strong></p>
       </div>`;
-  }
-
-  private snapshotFromRecord(record: LeadPlanProposal): PlanProposalSnapshot {
-    const cfg = (record.customConfig || {}) as Record<string, any>;
-    if (record.proposalType === 'CUSTOM') {
-      return this.buildCustomSnapshot(
-        {
-          planId: record.planId ?? cfg.planId,
-          planName: record.planName || '',
-          planCode: cfg.planCode,
-          description: cfg.description,
-          monthlyPrice: cfg.monthlyPrice,
-          yearlyPrice: cfg.yearlyPrice,
-          billingCycle: cfg.billingCycle,
-          customPrice: Number(record.planPrice || 0) + Number(record.discount || 0),
-          discount: record.discount ?? undefined,
-          modules: cfg.modules,
-          userLimit: cfg.userLimit,
-          leadLimit: cfg.leadLimit,
-          storageLimit: cfg.storageLimit,
-          storageUnit: cfg.storageUnit,
-          whatsappLimit: cfg.whatsappLimit,
-          emailLimit: cfg.emailLimit,
-          additionalServices: cfg.additionalServices,
-          features: cfg.features,
-          validUntil: record.validUntil ? new Date(record.validUntil).toISOString().slice(0, 10) : undefined,
-          terms: record.terms ?? undefined,
-        } as CustomPlanProposalConfigDto,
-        record.customerRequirements,
-        {
-          recipientName: cfg.recipientName,
-          businessName: cfg.businessName,
-          issuerName: cfg.issuerName,
-        },
-      );
-    }
-    return {
-      planName: record.planName,
-      planPrice: record.planPrice,
-      features: cfg.features || [],
-      validUntil: record.validUntil ? new Date(record.validUntil).toISOString().slice(0, 10) : undefined,
-      terms: record.terms,
-    };
   }
 
   private buildDefaultSnapshot(plan: { id: number; name: string; monthlyPrice: number; features: unknown }, requirements?: string | null): PlanProposalSnapshot {
@@ -712,22 +692,6 @@ export class LeadPlanProposalService {
     };
   }
 
-  private formatStructuredFeatures(rawFeatures?: Array<{ name: string; quantity?: string; description?: string } | string>): string[] {
-    if (!Array.isArray(rawFeatures)) return [];
-    return rawFeatures
-      .map((item) => {
-        if (typeof item === 'string') return item.trim();
-        if (!item || typeof item !== 'object') return '';
-        const name = String(item.name || '').trim();
-        if (!name) return '';
-        const qty = String(item.quantity || '').trim();
-        const desc = String(item.description || '').trim();
-        const head = qty ? `${qty} × ${name}` : name;
-        return desc ? `${head} — ${desc}` : head;
-      })
-      .filter(Boolean);
-  }
-
   private buildCustomSnapshot(
     config: CustomPlanProposalConfigDto,
     requirements?: string | null,
@@ -742,27 +706,7 @@ export class LeadPlanProposalService {
           ? Number(config.yearlyPrice ?? config.monthlyPrice ?? 0)
           : Number(config.monthlyPrice ?? config.yearlyPrice ?? 0);
     const price = Math.max(0, rawBasePrice - discount);
-    const modules = config.modules || [];
-    const services = config.additionalServices || [];
-    const formattedFeatures = this.formatStructuredFeatures(config.features);
-    const storageText = config.storageLimit
-      ? `${config.storageLimit} ${config.storageUnit || 'GB'}`
-      : null;
-    const customSummary = [
-      config.planCode ? `Code: ${config.planCode}` : null,
-      `Billing Cycle: ${billingCycle}`,
-      config.monthlyPrice != null ? `Monthly: INR ${Number(config.monthlyPrice).toLocaleString('en-IN')}` : null,
-      config.yearlyPrice != null ? `Yearly: INR ${Number(config.yearlyPrice).toLocaleString('en-IN')}` : null,
-      config.userLimit ? `Seats: ${config.userLimit}` : null,
-      config.leadLimit ? `Lead Limit: ${config.leadLimit}` : null,
-      storageText ? `Storage: ${storageText}` : null,
-      modules.length ? `Modules: ${modules.join(', ')}` : null,
-      config.whatsappLimit ? `WhatsApp limit: ${config.whatsappLimit}/month` : null,
-      config.emailLimit ? `Email limit: ${config.emailLimit}/month` : null,
-      services.length ? `Add-ons: ${services.join(', ')}` : null,
-    ]
-      .filter(Boolean)
-      .join(' • ');
+    const formattedFeatures = normalizeProposalItems(config.features).map(formatProposalItem);
     return {
       planId: config.planId,
       planName: config.planName,
@@ -772,7 +716,6 @@ export class LeadPlanProposalService {
       terms:
         config.terms ||
         'Pricing is exclusive of applicable taxes. This customized proposal is valid exclusively for the named customer.',
-      customSummary,
       customConfig: {
         planId: config.planId,
         planCode: config.planCode,
@@ -788,7 +731,8 @@ export class LeadPlanProposalService {
         whatsappLimit: config.whatsappLimit,
         emailLimit: config.emailLimit,
         additionalServices: config.additionalServices,
-        features: config.features || formattedFeatures,
+        // Plain objects only, so every saved field survives JSON storage.
+        features: normalizeProposalItems(config.features),
         ...(meta?.recipientName ? { recipientName: meta.recipientName } : {}),
         ...(meta?.businessName ? { businessName: meta.businessName } : {}),
         ...(meta?.issuerName ? { issuerName: meta.issuerName } : {}),
@@ -816,6 +760,53 @@ export class LeadPlanProposalService {
 
   private toJson(value: Record<string, unknown>): Prisma.InputJsonValue {
     return value as Prisma.InputJsonValue;
+  }
+
+  /** Returns customConfig with the immutable document snapshot embedded. */
+  private withDocument(
+    record: Omit<ProposalDocumentSource, 'customConfig'>,
+    customConfig: Record<string, unknown>,
+    parties: ProposalParties,
+  ): Prisma.InputJsonValue {
+    const base = JSON.parse(JSON.stringify(customConfig));
+    delete base.document;
+    const document = composeProposalDocument({ ...record, customConfig: base }, parties);
+    return this.toJson(JSON.parse(JSON.stringify({ ...base, document })));
+  }
+
+  /** Order-independent fingerprint of what the customer would see and later buy. */
+  private contentKey(record: any): string {
+    const { document, ...config } = (record.customConfig || {}) as Record<string, any>;
+    const { proposalNo, proposalDate, relationshipManager, ...content } = (document || {}) as Record<string, any>;
+    const stable = (value: any): any =>
+      Array.isArray(value)
+        ? value.map(stable)
+        : value && typeof value === 'object'
+          ? Object.keys(value).sort().reduce((out: any, key) => ((out[key] = stable(value[key])), out), {})
+          : value;
+    return JSON.stringify(
+      stable(JSON.parse(JSON.stringify({
+        config,
+        content,
+        planId: record.planId ?? null,
+        planPrice: record.planPrice,
+        validUntil: record.validUntil ? new Date(record.validUntil).toISOString().slice(0, 10) : null,
+      }))),
+    );
+  }
+
+  private async relationshipManager(customerId: number, leadId: number): Promise<ProposalDocument['relationshipManager']> {
+    const lead: any = await this.prisma.lead.findFirst({
+      where: { id: leadId, customerId },
+      select: {
+        assignedTo: { select: { firstName: true, lastName: true, phone: true, email: true } },
+        employee: { select: { firstName: true, lastName: true, phone: true, email: true } },
+      },
+    });
+    const person = lead?.employee || lead?.assignedTo;
+    const name = `${person?.firstName || ''} ${person?.lastName || ''}`.trim();
+    if (!name) return undefined;
+    return { name, phone: person.phone || undefined, email: person.email || undefined };
   }
 
   private assertReadyToSend(lead: Pick<PlanProposalLeadContext, 'planPreferenceReady' | 'customerRequirements' | 'planPreferenceType'>, mode: 'DEFAULT' | 'CUSTOM') {

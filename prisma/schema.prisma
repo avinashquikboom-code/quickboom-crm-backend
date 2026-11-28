@@ -1483,6 +1483,7 @@ model Employee {
   telecallerActivityEvents   TelecallerActivityEvent[]
   dailyPerformanceSnapshots  DailyPerformanceSnapshot[]
   dailyPerformanceReports    DailyPerformanceReport[]
+  rewardWithdrawalRequests   RewardWithdrawalRequest[]
 
   @@unique([customerId, employeeCode])
   @@index([customerId])
@@ -4769,6 +4770,9 @@ model TelecallerTargetPolicy {
   pointsPerRupee            Float     @default(10)
   rewardEligibilityMode     String    @default("ALL_MANDATORY") // ALL_MANDATORY | CALL_TARGET_ONLY
   rewardEffectiveDate       DateTime?
+  minWithdrawalAmount       Float     @default(100)
+  maxWithdrawalAmount       Float     @default(50000)
+  withdrawalTerms           String?
   createdAt                 DateTime  @default(now())
   updatedAt                 DateTime @updatedAt
   customer                  Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
@@ -4977,6 +4981,60 @@ model TelecallerRewardLedger {
   @@index([customerId, employeeId, businessDate])
   @@index([customerId, employeeId, payrollYear, payrollMonth, status])
   @@map("telecaller_reward_ledgers")
+}
+
+model RewardWithdrawalRequest {
+  id                 Int                       @id @default(autoincrement())
+  requestCode        String                    @unique
+  customerId         Int
+  employeeId         Int
+  amount             Float
+  equivalentPoints   Int                       @default(0)
+  pointsPerRupee     Float                     @default(10)
+  paymentMethod      String                    @default("BANK_TRANSFER") // BANK_TRANSFER | UPI
+  bankAccountDetails Json?
+  upiId              String?
+  status             String                    @default("PENDING") // PENDING | APPROVED | PROCESSING | PAID | REJECTED | CANCELLED
+  adminRemarks       String?
+  rejectionReason    String?
+  paymentReference   String?
+  idempotencyKey     String?                   @unique
+  approvedById       Int?
+  approvedAt         DateTime?
+  paidById           Int?
+  paidAt             DateTime?
+  rejectedById       Int?
+  rejectedAt         DateTime?
+  cancelledAt        DateTime?
+  createdAt          DateTime                  @default(now())
+  updatedAt          DateTime                  @updatedAt
+  employee           Employee                  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  transactions       RewardWalletTransaction[]
+
+  @@index([customerId, status, createdAt])
+  @@index([customerId, employeeId, status])
+  @@map("reward_withdrawal_requests")
+}
+
+model RewardWalletTransaction {
+  id                  Int                      @id @default(autoincrement())
+  customerId          Int
+  employeeId          Int
+  type                String                   // EARNED | WITHDRAWAL_RESERVE | WITHDRAWAL_RELEASE | WITHDRAWAL_PAID | PAYROLL_INCLUDED | ADJUSTMENT
+  amount              Float
+  points              Int                      @default(0)
+  balanceAfter        Float                    @default(0)
+  referenceType       String?
+  referenceId         Int?
+  withdrawalRequestId Int?
+  description         String
+  actorId             Int?
+  createdAt           DateTime                 @default(now())
+  withdrawalRequest   RewardWithdrawalRequest? @relation(fields: [withdrawalRequestId], references: [id], onDelete: SetNull)
+
+  @@index([customerId, employeeId, createdAt])
+  @@index([withdrawalRequestId])
+  @@map("reward_wallet_transactions")
 }
 
 model HiringForm {

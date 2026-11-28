@@ -18,10 +18,15 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { TelecallerTargetsService } from './telecaller-targets.service';
+import { RewardWalletService } from './reward-wallet.service';
 import {
   AdjustTelecallerRewardDto,
+  ApproveWithdrawalDto,
   AssignTelecallerTargetDto,
+  CreateWithdrawalRequestDto,
+  MarkWithdrawalPaidDto,
   RecordCallEventDto,
+  RejectWithdrawalDto,
   ReverseTelecallerRewardDto,
   UpdateTelecallerTargetDto,
   UpsertRewardSlabsDto,
@@ -33,7 +38,10 @@ import {
 @Controller('telecaller-targets')
 @UseGuards(JwtAuthGuard, RolesGuard)
 export class TelecallerTargetsController {
-  constructor(private readonly service: TelecallerTargetsService) {}
+  constructor(
+    private readonly service: TelecallerTargetsService,
+    private readonly walletService: RewardWalletService,
+  ) {}
 
   @Get('metrics')
   getMetricCatalog() {
@@ -318,5 +326,137 @@ export class TelecallerTargetsController {
     @Body() body?: { channels?: Array<'EMAIL' | 'WHATSAPP' | 'PUSH'> },
   ) {
     return this.service.dispatchReportDeliveries(id, body?.channels);
+  }
+
+  // ── Employee Reward Wallet & Withdrawal Endpoints ───────────────────────────
+
+  @Get('my/wallet')
+  getMyWallet(@Request() req: any, @Query('customerId') customerId?: string) {
+    return this.walletService.getMyWallet(req.user, customerId);
+  }
+
+  @Get('my/reward-history')
+  getMyRewardHistory(
+    @Request() req: any,
+    @Query('customerId') customerId?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
+    @Query('status') status?: string,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ) {
+    return this.walletService.getMyRewardHistory(req.user, customerId, {
+      fromDate,
+      toDate,
+      status,
+      page: page ? Number(page) : 1,
+      limit: limit ? Number(limit) : 20,
+    });
+  }
+
+  @Post('my/withdrawals')
+  requestWithdrawal(
+    @Request() req: any,
+    @Query('customerId') customerId: string | undefined,
+    @Body() dto: CreateWithdrawalRequestDto,
+  ) {
+    return this.walletService.requestWithdrawal(req.user, customerId, dto);
+  }
+
+  @Get('my/withdrawals')
+  getMyWithdrawals(
+    @Request() req: any,
+    @Query('customerId') customerId?: string,
+    @Query('status') status?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
+  ) {
+    return this.walletService.getMyWithdrawals(req.user, customerId, { status, fromDate, toDate });
+  }
+
+  @Get('my/withdrawals/:id')
+  getMyWithdrawalDetail(
+    @Request() req: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('customerId') customerId?: string,
+  ) {
+    return this.walletService.getMyWithdrawalDetail(req.user, customerId, id);
+  }
+
+  @Post('my/withdrawals/:id/cancel')
+  cancelMyWithdrawal(
+    @Request() req: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('customerId') customerId?: string,
+  ) {
+    return this.walletService.cancelMyWithdrawal(req.user, customerId, id);
+  }
+
+  // ── Admin Withdrawal Management Endpoints ───────────────────────────────────
+
+  @Get('withdrawals')
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  listAdminWithdrawals(
+    @Request() req: any,
+    @Query('customerId') customerId?: string,
+    @Query('status') status?: string,
+    @Query('employeeId') employeeId?: string,
+    @Query('departmentId') departmentId?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
+    @Query('search') search?: string,
+  ) {
+    return this.walletService.listAdminWithdrawals(req.user, customerId, {
+      status,
+      employeeId: employeeId ? Number(employeeId) : undefined,
+      departmentId: departmentId ? Number(departmentId) : undefined,
+      fromDate,
+      toDate,
+      search,
+    });
+  }
+
+  @Post('withdrawals/:id/approve')
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  approveWithdrawal(
+    @Request() req: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('customerId') customerId: string | undefined,
+    @Body() dto: ApproveWithdrawalDto,
+  ) {
+    return this.walletService.approveWithdrawal(req.user, customerId, id, dto);
+  }
+
+  @Post('withdrawals/:id/process')
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  processWithdrawal(
+    @Request() req: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('customerId') customerId: string | undefined,
+    @Body() dto: ApproveWithdrawalDto,
+  ) {
+    return this.walletService.processWithdrawal(req.user, customerId, id, dto);
+  }
+
+  @Post('withdrawals/:id/reject')
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  rejectWithdrawal(
+    @Request() req: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('customerId') customerId: string | undefined,
+    @Body() dto: RejectWithdrawalDto,
+  ) {
+    return this.walletService.rejectWithdrawal(req.user, customerId, id, dto);
+  }
+
+  @Post('withdrawals/:id/mark-paid')
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  markWithdrawalPaid(
+    @Request() req: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('customerId') customerId: string | undefined,
+    @Body() dto: MarkWithdrawalPaidDto,
+  ) {
+    return this.walletService.markWithdrawalPaid(req.user, customerId, id, dto);
   }
 }

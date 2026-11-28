@@ -27,25 +27,32 @@ function extractPdfStreams(buf: Buffer): string {
   return out.join('\n');
 }
 
+const base = {
+  schemaVersion: 1 as const,
+  proposalDate: '2026-11-28T00:00:00.000Z',
+  discount: 0,
+  currency: 'INR',
+  taxRate: 18,
+};
+
 describe('generatePlanProposalPdfBuffer pagination', () => {
   it('generates a single page with no trailing blank page for standard proposals', async () => {
     const buf = await generatePlanProposalPdfBuffer({
       proposalNo: 'PLAN-101-1',
-      leadId: 101,
-      leadName: 'Aarvee Creation',
+      ...base,
+      customerName: 'Aarvee Creation',
       businessName: 'Aarvee Creation – Kurti Wholesaler',
       companyName: 'QuikBoom',
       planName: 'Business Growth Plan',
-      planCode: 'BGP-001',
       billingCycle: 'MONTHLY',
-      planPrice: 9000,
+      finalPrice: 9000,
       proposalType: 'DEFAULT',
-      features: [
-        '5 Reels',
-        '1 Influencer Promotion',
-        'Social Media Account Management',
-        'Content Writing & Captions',
-        'Trending Hashtags',
+      items: [
+        { name: '5 Reels' },
+        { name: '1 Influencer Promotion' },
+        { name: 'Social Media Account Management' },
+        { name: 'Content Writing & Captions' },
+        { name: 'Trending Hashtags' },
       ],
       terms: 'Pricing is exclusive of applicable taxes.',
     });
@@ -61,16 +68,15 @@ describe('generatePlanProposalPdfBuffer pagination', () => {
     const features = Array.from({ length: 35 }, (_, i) => `Deliverable item #${i + 1} with detailed execution scope`);
     const buf = await generatePlanProposalPdfBuffer({
       proposalNo: 'PLAN-102-1',
-      leadId: 102,
-      leadName: 'Large Enterprise Client',
+      ...base,
+      customerName: 'Large Enterprise Client',
       businessName: 'Large Enterprise Pvt Ltd',
       companyName: 'QuikBoom',
       planName: 'Enterprise Custom',
-      planCode: 'ENT-001',
       billingCycle: 'YEARLY',
-      planPrice: 120000,
+      finalPrice: 120000,
       proposalType: 'CUSTOM',
-      features,
+      items: features.map((name) => ({ name })),
       terms: 'Standard enterprise terms apply.',
     });
 
@@ -80,6 +86,8 @@ describe('generatePlanProposalPdfBuffer pagination', () => {
     const text = extractPdfStreams(buf);
     expect(text).toContain('Page 1 of 2');
     expect(text).toContain('Page 2 of 2');
+    // Table header is repeated on the continuation page.
+    expect(text.match(/Service \/ Deliverable/g)?.length).toBe(2);
     expect(text).not.toContain('Page 3 of');
   });
 });

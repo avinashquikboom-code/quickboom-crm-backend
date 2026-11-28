@@ -178,6 +178,10 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         pointsPerRupee: 10,
         rewardEligibilityMode: 'ALL_MANDATORY',
         rewardEffectiveDate: null,
+        minWithdrawalAmount: 100,
+        maxWithdrawalAmount: 50000,
+        withdrawalTerms:
+          'Withdrawals are verified by HR/Accounts and settled via registered Bank Account or UPI. Pending and approved requests are reserved and excluded from monthly payroll.',
       }
     );
   }
@@ -225,6 +229,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         pointsPerRupee: dto.pointsPerRupee ?? 10,
         rewardEligibilityMode: dto.rewardEligibilityMode ?? 'ALL_MANDATORY',
         rewardEffectiveDate: dto.rewardEffectiveDate ? new Date(dto.rewardEffectiveDate) : null,
+        minWithdrawalAmount: dto.minWithdrawalAmount ?? 100,
+        maxWithdrawalAmount: dto.maxWithdrawalAmount ?? 50000,
+        withdrawalTerms: dto.withdrawalTerms ?? null,
       },
       update: {
         ...(dto.adjustForHalfDayLeave !== undefined ? { adjustForHalfDayLeave: dto.adjustForHalfDayLeave } : {}),
@@ -264,6 +271,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         ...(dto.pointsPerRupee !== undefined ? { pointsPerRupee: dto.pointsPerRupee } : {}),
         ...(dto.rewardEligibilityMode !== undefined ? { rewardEligibilityMode: dto.rewardEligibilityMode } : {}),
         ...(dto.rewardEffectiveDate !== undefined ? { rewardEffectiveDate: dto.rewardEffectiveDate ? new Date(dto.rewardEffectiveDate) : null } : {}),
+        ...(dto.minWithdrawalAmount !== undefined ? { minWithdrawalAmount: dto.minWithdrawalAmount } : {}),
+        ...(dto.maxWithdrawalAmount !== undefined ? { maxWithdrawalAmount: dto.maxWithdrawalAmount } : {}),
+        ...(dto.withdrawalTerms !== undefined ? { withdrawalTerms: dto.withdrawalTerms } : {}),
       },
     });
   }

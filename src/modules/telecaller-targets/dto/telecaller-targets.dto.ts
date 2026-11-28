@@ -5,6 +5,7 @@ import {
   IsDateString,
   IsIn,
   IsInt,
+  IsNotEmpty,
   IsNumber,
   IsOptional,
   IsString,
@@ -317,6 +318,79 @@ export class UpsertTelecallerTargetPolicyDto {
   @IsOptional()
   @IsString()
   pushBodyGood?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  minWithdrawalAmount?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsNumber()
+  @Min(1)
+  maxWithdrawalAmount?: number;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  withdrawalTerms?: string;
+}
+
+export class CreateWithdrawalRequestDto {
+  @ApiProperty()
+  @IsNumber()
+  @Min(1)
+  amount: number;
+
+  @ApiProperty({ enum: ['BANK_TRANSFER', 'UPI'] })
+  @IsIn(['BANK_TRANSFER', 'UPI'])
+  paymentMethod: 'BANK_TRANSFER' | 'UPI';
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  upiId?: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  bankAccountDetails?: Record<string, any>;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  idempotencyKey?: string;
+}
+
+export class ApproveWithdrawalDto {
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  adminRemarks?: string;
+}
+
+export class RejectWithdrawalDto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  rejectionReason: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  adminRemarks?: string;
+}
+
+export class MarkWithdrawalPaidDto {
+  @ApiProperty()
+  @IsString()
+  @IsNotEmpty()
+  paymentReference: string;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsString()
+  adminRemarks?: string;
 }
 
 export class AdjustTelecallerRewardDto {

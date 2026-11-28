@@ -520,9 +520,54 @@ export class PayrollService {
               },
             })
           : [];
-        const telecallerIncentive = Math.round(
+        const allEarnedLedgers = (tx as any).telecallerRewardLedger?.findMany
+          ? await (tx as any).telecallerRewardLedger.findMany({
+              where: {
+                customerId: numCustomerId,
+                employeeId: emp.id,
+                status: { in: ['EARNED', 'INCLUDED_IN_PAYROLL', 'PAID', 'CREDITED'] },
+              },
+              select: { incentiveAmount: true, status: true, payrollId: true },
+            })
+          : [];
+        const withdrawalRows = (tx as any).rewardWithdrawalRequest?.findMany
+          ? await (tx as any).rewardWithdrawalRequest.findMany({
+              where: {
+                customerId: numCustomerId,
+                employeeId: emp.id,
+                status: { in: ['PENDING', 'APPROVED', 'PROCESSING', 'PAID'] },
+              },
+              select: { amount: true, status: true },
+            })
+          : [];
+
+        const rawMonthIncentive = Math.round(
           rewardRows.reduce((sum: number, row: any) => sum + (Number(row.incentiveAmount) || 0), 0) * 100,
         ) / 100;
+        const totalEarnedIncentives = Math.round(
+          allEarnedLedgers.reduce((sum: number, row: any) => sum + (Number(row.incentiveAmount) || 0), 0) * 100,
+        ) / 100;
+        const otherPayrollLocked = Math.round(
+          allEarnedLedgers
+            .filter((row: any) => (row.status === 'INCLUDED_IN_PAYROLL' || row.status === 'PAID') && row.payrollId !== payroll.id)
+            .reduce((sum: number, row: any) => sum + (Number(row.incentiveAmount) || 0), 0) * 100,
+        ) / 100;
+        const withdrawnAmount = Math.round(
+          withdrawalRows
+            .filter((w: any) => w.status === 'PAID')
+            .reduce((sum: number, w: any) => sum + (Number(w.amount) || 0), 0) * 100,
+        ) / 100;
+        const pendingWithdrawals = Math.round(
+          withdrawalRows
+            .filter((w: any) => w.status !== 'PAID')
+            .reduce((sum: number, w: any) => sum + (Number(w.amount) || 0), 0) * 100,
+        ) / 100;
+
+        const availableWalletForPayroll = Math.max(
+          0,
+          Math.round((totalEarnedIncentives - otherPayrollLocked - withdrawnAmount - pendingWithdrawals) * 100) / 100,
+        );
+        const telecallerIncentive = Math.min(rawMonthIncentive, availableWalletForPayroll);
         const totalRewardPoints = rewardRows.reduce((sum: number, row: any) => sum + (Number(row.points) || 0), 0);
         const adjustmentIncentive = Math.round(
           rewardRows
@@ -533,18 +578,22 @@ export class PayrollService {
           rewardRows.filter((row: any) => !row.isAdjustment).map((row: any) => row.businessDate),
         ).size;
         const pointsPerRupeeUsed = rewardRows.length > 0 ? Number(rewardRows[0].pointsPerRupee || 10) : 10;
-        const telecallerIncentiveDetails = rewardRows.length > 0
-          ? {
-              eligibleWorkingDays: attendance.workingDays,
-              completedDays: completedTargetDays,
-              totalEarnedPoints: totalRewardPoints,
-              pointsPerRupee: pointsPerRupeeUsed,
-              grossIncentive: Math.round((telecallerIncentive - adjustmentIncentive) * 100) / 100,
-              adjustments: adjustmentIncentive,
-              finalIncentive: telecallerIncentive,
-            }
-          : null;
-        (emp as any)._rewardLedgerIds = rewardRows.map((r: any) => r.id);
+        const telecallerIncentiveDetails =
+          rewardRows.length > 0 || withdrawnAmount > 0 || pendingWithdrawals > 0
+            ? {
+                eligibleWorkingDays: attendance.workingDays,
+                completedDays: completedTargetDays,
+                totalEarnedPoints: totalRewardPoints,
+                pointsPerRupee: pointsPerRupeeUsed,
+                grossIncentive: Math.round((rawMonthIncentive - adjustmentIncentive) * 100) / 100,
+                adjustments: adjustmentIncentive,
+                totalEarnedIncentives: rawMonthIncentive,
+                withdrawnAmount,
+                pendingWithdrawals,
+                finalIncentive: telecallerIncentive,
+              }
+            : null;
+        (emp as any)._rewardLedgerIds = telecallerIncentive > 0 ? rewardRows.map((r: any) => r.id) : [];
 
         const statutory = pf + esi + profTax + tds + otherDeductions + loanDeduction + lateDeduction + penaltyDeduction;
         const extraOvertime = overtimeRequestIds.length ? Math.max(0, overtime - structureOvertime) : 0;
