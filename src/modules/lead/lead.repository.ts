@@ -1082,8 +1082,9 @@ export class LeadRepository {
       }
     }
     const normDateFilter = String(options.dateFilter || '').trim().toLowerCase();
+    const isTodayFilter = normDateFilter === 'today';
     let historicalRange: { start: Date; end: Date } | null = null;
-    if (normDateFilter === 'today') {
+    if (isTodayFilter) {
       const r = getBusinessDayRange(getBusinessDate(new Date()));
       historicalRange = { start: r.start, end: r.end };
     } else if (normDateFilter === 'yesterday') {
@@ -1101,7 +1102,9 @@ export class LeadRepository {
       };
     }
 
-    if (pipelineFilters.length && !historicalRange) andConditions.push(...pipelineFilters);
+    if (pipelineFilters.length && (!historicalRange || isTodayFilter)) {
+      andConditions.push(...pipelineFilters);
+    }
 
     // Employee IDs and user IDs are different namespaces. Resolve the selected
     // employee records within the workspace before matching legacy user assignments.
@@ -1234,12 +1237,15 @@ export class LeadRepository {
     }
 
 
+    const deferHistoricalPagination = Boolean(
+      historicalRange && !isTodayFilter && (options.stageId || options.status || options.stageKey),
+    );
+
     try {
       [data, total] = await Promise.all([
         this.prisma.lead.findMany({
           where,
-          skip,
-          take: limit,
+          ...(deferHistoricalPagination ? {} : { skip, take: limit }),
           orderBy: { createdAt: 'desc' },
           include: {
             stage: true,
@@ -1247,41 +1253,17 @@ export class LeadRepository {
             createdBy: { select: { id: true, firstName: true, lastName: true } },
             employee: { select: { id: true, firstName: true, lastName: true } },
             convertedByEmployee: { select: { id: true, firstName: true, lastName: true } },
-            socialProfiles: true,
             images: { select: { url: true, isPrimary: true }, orderBy: [{ isPrimary: 'desc' }, { createdAt: 'desc' }], take: 4 },
             visitPhotos: { select: { url: true }, orderBy: { createdAt: 'desc' }, take: 1 },
-          visits: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1,
-            include: { employee: { select: { id: true, firstName: true, lastName: true } } } },
+            visits: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1,
+              include: { employee: { select: { id: true, firstName: true, lastName: true } } } },
           },
         }),
-        this.prisma.lead.count({ where }),
+        deferHistoricalPagination ? Promise.resolve(0) : this.prisma.lead.count({ where }),
       ]);
     } catch (queryErr: any) {
-      this.logger.warn(`findAll with full include failed: ${queryErr?.message || queryErr}. Attempting fallback...`);
-      try {
-        [data, total] = await Promise.all([
-          this.prisma.lead.findMany({
-            where,
-            skip,
-            take: limit,
-            orderBy: { createdAt: 'desc' },
-            include: {
-              stage: true,
-              assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } },
-              createdBy: { select: { id: true, firstName: true, lastName: true } },
-              employee: { select: { id: true, firstName: true, lastName: true } },
-              convertedByEmployee: { select: { id: true, firstName: true, lastName: true } },
-              images: { select: { url: true, isPrimary: true }, orderBy: [{ isPrimary: 'desc' }, { createdAt: 'desc' }], take: 4 },
-              visitPhotos: { select: { url: true }, orderBy: { createdAt: 'desc' }, take: 1 },
-              visits: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1, include: {employee: {select: {id:true, firstName:true, lastName:true}}} },
-            },
-          }),
-          this.prisma.lead.count({ where }),
-        ]);
-      } catch (fallbackErr: any) {
-        this.logger.error(`findAll fallback query failed: ${fallbackErr?.message || fallbackErr}`);
-        throw fallbackErr;
-      }
+      this.logger.warn(`findAll query failed: ${queryErr?.message || queryErr}`);
+      throw queryErr;
     }
 
 
@@ -1298,7 +1280,7 @@ export class LeadRepository {
       if (options.followUps) await this.attachFollowUpContext(data);
     }
 
-    if (historicalRange && Array.isArray(data) && data.length > 0 && this.prisma?.leadStatusHistory) {
+    if (historicalRange && !isTodayFilter && Array.isArray(data) && data.length > 0 && this.prisma?.leadStatusHistory) {
       const { end } = historicalRange;
       const leadIds = data.map((l) => l.id);
       const [allHist, allStages] = await Promise.all([
@@ -1352,6 +1334,9 @@ export class LeadRepository {
           return stKey === filterStatus;
         });
         total = data.length;
+        if (deferHistoricalPagination) {
+          data = data.slice(skip, skip + limit);
+        }
       }
     }
 

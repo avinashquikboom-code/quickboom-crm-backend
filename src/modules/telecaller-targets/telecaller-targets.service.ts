@@ -112,19 +112,21 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async resolveEmployeeForUser(user: any, customerId: number) {
-    if (user?.employeeId) {
-      const byId = await this.prisma.employee.findFirst({
-        where: { id: Number(user.employeeId), customerId },
-        include: { shift: true, department: true, designation: true },
-      });
-      if (byId) return byId;
-    }
     if (user?.id) {
       const byUser = await this.prisma.employee.findFirst({
         where: { userId: Number(user.id), customerId },
         include: { shift: true, department: true, designation: true },
       });
       if (byUser) return byUser;
+    }
+    if (user?.employeeId) {
+      const byId = await this.prisma.employee.findFirst({
+        where: { id: Number(user.employeeId), customerId },
+        include: { shift: true, department: true, designation: true },
+      });
+      if (byId && (!user?.id || !byId.userId || byId.userId === Number(user.id))) {
+        return byId;
+      }
     }
     return null;
   }
@@ -736,6 +738,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       data: {
         businessDate,
         timezone: BUSINESS_TIMEZONE,
+        hasTargets: targetCalls > 0,
         targetCalls,
         exclusionReason: perf.exclusionReason,
         totalCalls,
@@ -806,7 +809,11 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const metricLabel = this.metricLabelFor(metricKey, dto.metricLabel);
     const periodType = (dto.periodType || 'DAILY').toUpperCase();
     const effectiveDate = new Date(dto.effectiveDate);
-    const expiryDate = dto.expiryDate ? new Date(dto.expiryDate) : null;
+    const expiryDate = dto.expiryDate
+      ? /^\d{4}-\d{2}-\d{2}$/.test(String(dto.expiryDate).trim())
+        ? new Date(`${String(dto.expiryDate).trim()}T23:59:59.999+05:30`)
+        : new Date(dto.expiryDate)
+      : null;
 
     if (isNaN(effectiveDate.getTime())) {
       throw new BadRequestException('Invalid effectiveDate');
@@ -866,7 +873,29 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       return rows;
     });
 
+    this.refreshSnapshotsForTargetScope(numCustomerId, created.map((c) => ({ employeeId: c.employeeId, departmentId: c.departmentId }))).catch(() => {});
     return { success: true, count: created.length, data: created };
+  }
+
+  private async refreshSnapshotsForTargetScope(
+    customerId: number,
+    scopes: Array<{ employeeId?: number | null; departmentId?: number | null }>,
+  ) {
+    const todayStr = getBusinessDate(new Date());
+    const empIds = new Set<number>();
+    for (const s of scopes) {
+      if (s.employeeId) empIds.add(Number(s.employeeId));
+      else if (s.departmentId) {
+        const deptEmps = await this.prisma.employee.findMany({
+          where: { customerId, departmentId: Number(s.departmentId), status: 'ACTIVE' },
+          select: { id: true },
+        });
+        deptEmps.forEach((e) => empIds.add(e.id));
+      }
+    }
+    for (const empId of empIds) {
+      await this.computeAndSaveDailySnapshot(customerId, empId, todayStr).catch(() => {});
+    }
   }
 
   async listTargets(
@@ -910,7 +939,15 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
           ...(dto.targetValue !== undefined ? { targetValue: Number(dto.targetValue) } : {}),
           ...(dto.weightage !== undefined ? { weightage: dto.weightage != null ? Number(dto.weightage) : null } : {}),
           ...(dto.effectiveDate !== undefined ? { effectiveDate: new Date(dto.effectiveDate) } : {}),
-          ...(dto.expiryDate !== undefined ? { expiryDate: dto.expiryDate ? new Date(dto.expiryDate) : null } : {}),
+          ...(dto.expiryDate !== undefined
+            ? {
+                expiryDate: dto.expiryDate
+                  ? /^\d{4}-\d{2}-\d{2}$/.test(String(dto.expiryDate).trim())
+                    ? new Date(`${String(dto.expiryDate).trim()}T23:59:59.999+05:30`)
+                    : new Date(dto.expiryDate)
+                  : null,
+              }
+            : {}),
           ...(dto.recurrence !== undefined ? { recurrence: dto.recurrence.toUpperCase() } : {}),
           ...(dto.isOverride !== undefined ? { isOverride: dto.isOverride } : {}),
           ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
@@ -931,6 +968,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       return row;
     });
 
+    this.refreshSnapshotsForTargetScope(numCustomerId, [{ employeeId: updated.employeeId, departmentId: updated.departmentId }]).catch(() => {});
     return { success: true, data: updated };
   }
 
@@ -1077,6 +1115,71 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
    * Unique leads this employee moved into each mapped stage on the day, from stage history.
    * `null` means the company has not mapped (or has since deleted) that stage.
    */
+  private async resolvePipelineStageIds(
+    customerId: number,
+    policy?: { connectedStageId?: number | null; inquiryStageId?: number | null; visitStageId?: number | null },
+  ) {
+    const stages = (this.prisma as any).leadStage?.findMany
+      ? await (this.prisma as any).leadStage.findMany({
+          where: {
+            OR: [{ customerId }, { customerId: null }],
+            deletedAt: null,
+            isActive: true,
+          },
+          select: { id: true, key: true, name: true },
+        })
+      : [];
+
+    const connectedIds = new Set<number>();
+    const inquiryIds = new Set<number>();
+    const visitIds = new Set<number>();
+
+    if (policy?.connectedStageId) connectedIds.add(Number(policy.connectedStageId));
+    if (policy?.inquiryStageId) inquiryIds.add(Number(policy.inquiryStageId));
+    if (policy?.visitStageId) visitIds.add(Number(policy.visitStageId));
+
+    for (const s of stages) {
+      const key = String(s.key || '').trim().toUpperCase();
+      const name = String(s.name || '').trim().toLowerCase();
+
+      if (
+        key === 'CONNECTED' ||
+        (name.includes('connected') && !name.includes('not connected') && !name.includes('disconnect'))
+      ) {
+        connectedIds.add(s.id);
+      }
+
+      if (
+        key === 'FOLLOW_UP' ||
+        key === 'FOLLOWUP' ||
+        key === 'INQUIRY' ||
+        /follow[\s_-]?up|inquiry/i.test(name)
+      ) {
+        inquiryIds.add(s.id);
+      }
+
+      if (
+        (key === 'VISIT_SCHEDULED' ||
+          key === 'VISIT_SCHEDULE' ||
+          key === 'SCHEDULE_VISIT' ||
+          key === 'VISIT' ||
+          name.includes('visit schedule') ||
+          name.includes('visit')) &&
+        !name.includes('done') &&
+        !name.includes('cancel') &&
+        !name.includes('lost')
+      ) {
+        visitIds.add(s.id);
+      }
+    }
+
+    return {
+      connectedIds: Array.from(connectedIds),
+      inquiryIds: Array.from(inquiryIds),
+      visitIds: Array.from(visitIds),
+    };
+  }
+
   private async getStageLeadCounts(
     customerId: number,
     userId: number | null | undefined,
@@ -1084,27 +1187,41 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     policy: { connectedStageId?: number | null; inquiryStageId?: number | null; visitStageId?: number | null },
   ) {
     const { start, end } = getBusinessDayRange(businessDate);
-    const count = async (stageId?: number | null) => {
-      if (!stageId || !(await this.findUsableStage(customerId, stageId))) return null;
+    const { connectedIds, inquiryIds, visitIds } = await this.resolvePipelineStageIds(customerId, policy);
+
+    const countByStageIds = async (stageIds: number[], fallbackStatuses: string[]): Promise<number> => {
       if (!userId) return 0;
+      const orStageCond: any[] = [];
+      if (stageIds.length > 0) {
+        orStageCond.push({ toStageId: { in: stageIds } });
+      }
+      if (fallbackStatuses.length > 0) {
+        orStageCond.push({ toStageId: null, toStatus: { in: fallbackStatuses } });
+      }
+      if (orStageCond.length === 0) return 0;
+
       const entries = await this.prisma.leadStatusHistory.findMany({
         where: {
-          toStageId: stageId,
           changedById: userId,
           createdAt: { gte: start, lte: end },
-          // Staying in a stage is not a new entry into it.
-          OR: [{ fromStageId: null }, { fromStageId: { not: stageId } }],
           lead: { customerId },
+          AND: [
+            { OR: orStageCond },
+            ...(stageIds.length > 0
+              ? [{ OR: [{ fromStageId: null }, { fromStageId: { notIn: stageIds } }] }]
+              : []),
+          ],
         },
         select: { leadId: true },
         distinct: ['leadId'],
       });
       return entries.length;
     };
+
     const [connected, inquiry, visit] = await Promise.all([
-      count(policy.connectedStageId),
-      count(policy.inquiryStageId),
-      count(policy.visitStageId),
+      countByStageIds(connectedIds, ['CONNECTED']),
+      countByStageIds(inquiryIds, ['FOLLOW_UP']),
+      countByStageIds(visitIds, ['VISIT_SCHEDULED']),
     ]);
     return { connected, inquiry, visit };
   }
@@ -1115,14 +1232,13 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     businessDate: string,
     periodType = 'DAILY',
   ) {
-    const { start, end } = getBusinessDayRange(businessDate);
+    const { end } = getBusinessDayRange(businessDate);
     const all = await this.prisma.telecallerTargetAssignment.findMany({
       where: {
         customerId,
         periodType,
         isActive: true,
         effectiveDate: { lte: end },
-        OR: [{ expiryDate: null }, { expiryDate: { gte: start } }],
         AND: [
           {
             OR: [
@@ -1132,20 +1248,50 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
           },
         ],
       },
-      orderBy: [{ isOverride: 'desc' }, { employeeId: 'desc' }, { effectiveDate: 'desc' }, { id: 'desc' }],
+      orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }],
     });
 
-    // Employee-specific / override assignments take precedence over department defaults per metricKey
-    const byMetric = new Map<string, typeof all[number]>();
-    for (const row of all) {
-      const existing = byMetric.get(row.metricKey);
-      if (!existing) {
-        byMetric.set(row.metricKey, row);
-        continue;
+    // Enforce exact IST businessDate eligibility for ONE_TIME vs RECURRING
+    const eligible = all.filter((row) => {
+      const effStr = getBusinessDate(new Date(row.effectiveDate));
+      const expStr = row.expiryDate ? getBusinessDate(new Date(row.expiryDate)) : null;
+      if (String(row.recurrence || 'RECURRING').toUpperCase() === 'ONE_TIME') {
+        if (expStr) return businessDate >= effStr && businessDate <= expStr;
+        return businessDate === effStr;
       }
-      const rowIsEmp = row.employeeId === employee.id;
-      const existingIsEmp = existing.employeeId === employee.id;
-      if ((row.isOverride && !existing.isOverride) || (rowIsEmp && !existingIsEmp)) {
+      if (businessDate < effStr) return false;
+      if (expStr && businessDate > expStr) return false;
+      return true;
+    });
+
+    // Deterministic priority:
+    // 1. Individual employee assignment > Department assignment
+    // 2. Explicit override > non-override
+    // 3. ONE_TIME (for today) > RECURRING
+    // 4. Newer effectiveDate / higher id
+    eligible.sort((a, b) => {
+      const aEmp = a.employeeId === employee.id ? 1 : 0;
+      const bEmp = b.employeeId === employee.id ? 1 : 0;
+      if (aEmp !== bEmp) return bEmp - aEmp;
+
+      const aOvr = a.isOverride ? 1 : 0;
+      const bOvr = b.isOverride ? 1 : 0;
+      if (aOvr !== bOvr) return bOvr - aOvr;
+
+      const aOne = String(a.recurrence || '').toUpperCase() === 'ONE_TIME' ? 1 : 0;
+      const bOne = String(b.recurrence || '').toUpperCase() === 'ONE_TIME' ? 1 : 0;
+      if (aOne !== bOne) return bOne - aOne;
+
+      const aEff = new Date(a.effectiveDate).getTime();
+      const bEff = new Date(b.effectiveDate).getTime();
+      if (aEff !== bEff) return bEff - aEff;
+
+      return b.id - a.id;
+    });
+
+    const byMetric = new Map<string, typeof all[number]>();
+    for (const row of eligible) {
+      if (!byMetric.has(row.metricKey)) {
         byMetric.set(row.metricKey, row);
       }
     }
@@ -1248,6 +1394,12 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       shiftWorkingDays.length > 0 &&
       !shiftWorkingDays.some((d) => d.toLowerCase() === weekdayName.toLowerCase());
 
+    const connectedCount = stageCounts.connected ?? actuals.counts['CONNECTED_CALLS'] ?? 0;
+    const visitCount = stageCounts.visit ?? actuals.counts['VISITS_SCHEDULED'] ?? 0;
+    const inquiryCount = stageCounts.inquiry ?? 0;
+    actuals.counts['CONNECTED_CALLS'] = Math.max(actuals.counts['CONNECTED_CALLS'] ?? 0, connectedCount);
+    actuals.counts['VISITS_SCHEDULED'] = Math.max(actuals.counts['VISITS_SCHEDULED'] ?? 0, visitCount);
+
     const perf = calculateTelecallerPerformance({
       targets: assignments.map((a) => ({
         assignmentId: a.id,
@@ -1269,14 +1421,14 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
 
     const stats = {
       outgoingCalls: actuals.counts['OUTGOING_CALLS'] ?? 0,
-      connectedCalls: actuals.counts['CONNECTED_CALLS'] ?? 0,
+      connectedCalls: connectedCount,
       followUpsCompleted: actuals.counts['FOLLOW_UPS_COMPLETED'] ?? 0,
       newLeadsCreated: actuals.counts['NEW_LEADS_CREATED'] ?? 0,
-      visitsScheduled: actuals.counts['VISITS_SCHEDULED'] ?? 0,
+      visitsScheduled: visitCount,
       visitsCompleted: actuals.counts['VISITS_COMPLETED'] ?? 0,
       proposalsSent: actuals.counts['PROPOSALS_SENT'] ?? 0,
       leadsWon: actuals.counts['LEADS_WON'] ?? 0,
-      inquiryLeads: stageCounts.inquiry ?? 0,
+      inquiryLeads: inquiryCount,
     };
 
     // Reading an older day (dashboard, report PDF) must not rewrite its stored record.
