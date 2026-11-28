@@ -9,6 +9,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import * as ExcelJS from 'exceljs';
+import { LeadStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { EmailService } from '../email/email.service';
 import { EmailTemplateService, PREDEFINED_SYSTEM_TEMPLATES, resolvePublicLogoUrl } from '../email/email-template.service';
@@ -35,8 +36,14 @@ import {
 } from './dto/telecaller-targets.dto';
 import {
   TELECALLER_METRIC_CATALOG,
+  CallOutcomeCounts,
+  CallOutcomeStage,
   calculateTelecallerPerformance,
+  classifyLegacyStatus,
+  classifyStage,
   round2,
+  summarizeCallOutcomes,
+  summarizeDailyCallTarget,
 } from './telecaller-targets.calculator';
 import { renderDailyPerformancePdf } from './telecaller-performance-pdf';
 import { applyExcelBranding } from '../../common/utils/report-branding.util';
@@ -674,24 +681,25 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const pointsPerRupee = Number(policy.pointsPerRupee ?? 10);
 
     const businessDate = this.resolveShiftBusinessDate(new Date(), employee.shift);
-    const { perf, stats, attendance, stageCounts } = await this.computeAndSaveDailySnapshot(
+    const { perf, stats, attendance } = await this.computeAndSaveDailySnapshot(
       numCustomerId,
       employee.id,
       businessDate,
     );
 
-    const callMetric = perf.metrics.find((m) => m.metricKey === 'OUTGOING_CALLS' && !m.excluded);
-    const targetCalls = callMetric ? Number(callMetric.effectiveTarget || 0) : 0;
-    const totalCalls = stats.outgoingCalls;
+    const targetCalls = stats.dailyTarget;
+    const totalCalls = stats.completedCalls;
     const connectedCalls = stats.connectedCalls;
-    const todayInquiries = stats.inquiryLeads;
-    const todayVisits = stats.visitsScheduled;
-    const achievementPct = targetCalls > 0 ? round2((totalCalls / targetCalls) * 100) : 0;
+    const progress = summarizeDailyCallTarget(targetCalls, totalCalls);
+    const achievementPct = progress.achievementPct;
     const allMandatoryCompleted =
       perf.assignedTargetsCount > 0 && perf.completedTargetsCount === perf.assignedTargetsCount;
-    const targetCompleted =
-      (policy.rewardEligibilityMode || 'ALL_MANDATORY') === 'CALL_TARGET_ONLY'
-        ? targetCalls > 0 && totalCalls >= targetCalls
+    // The card shows "Target Completed" from the call count alone; whether a reward
+    // is earned still follows the employee's reward policy (all targets vs call target).
+    const targetCompleted = progress.targetCompleted;
+    const rewardEligible =
+      (policy.rewardEligibilityMode || 'ALL_MANDATORY').toUpperCase() === 'CALL_TARGET_ONLY'
+        ? targetCompleted
         : allMandatoryCompleted;
 
     const assignedTargetSum = perf.metrics
@@ -741,17 +749,23 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         hasTargets: targetCalls > 0,
         targetCalls,
         exclusionReason: perf.exclusionReason,
-        totalCalls,
+        // Card metrics: DT, C, NC, L, C/NC/L, N.
+        dailyTarget: targetCalls,
+        connected: stats.connectedCalls,
+        notConnected: stats.notConnectedCalls,
+        lost: stats.lostCalls,
+        completed: totalCalls,
+        newStage: stats.newStageLeads,
+        remaining: progress.remaining,
         achievementPct,
-        connectedCalls,
-        stagesConfigured: {
-          connected: stageCounts.connected !== null,
-          inquiry: stageCounts.inquiry !== null,
-          visit: stageCounts.visit !== null,
-        },
-        todayInquiries,
-        todayVisits,
         targetCompleted,
+        rewardEligible,
+        // Kept for older app builds.
+        totalCalls,
+        connectedCalls,
+        dialedCalls: stats.dialedCalls,
+        todayInquiries: stats.inquiryLeads,
+        todayVisits: stats.visitsScheduled,
         earnedPoints: todayLedger?.points ?? 0,
         earnedIncentive: todayLedger?.incentiveAmount ?? 0,
         rewardStatus: todayLedger?.status || 'NOT_ELIGIBLE',
@@ -807,16 +821,20 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const numCustomerId = await this.resolveCustomerId(user, customerId);
     const metricKey = dto.metricKey.trim().toUpperCase();
     const metricLabel = this.metricLabelFor(metricKey, dto.metricLabel);
-    const periodType = (dto.periodType || 'DAILY').toUpperCase();
+    const periodType = 'DAILY';
     const effectiveDate = new Date(dto.effectiveDate);
-    const expiryDate = dto.expiryDate
+    if (isNaN(effectiveDate.getTime())) {
+      throw new BadRequestException('Invalid effectiveDate');
+    }
+    let expiryDate = dto.expiryDate
       ? /^\d{4}-\d{2}-\d{2}$/.test(String(dto.expiryDate).trim())
         ? new Date(`${String(dto.expiryDate).trim()}T23:59:59.999+05:30`)
         : new Date(dto.expiryDate)
       : null;
-
-    if (isNaN(effectiveDate.getTime())) {
-      throw new BadRequestException('Invalid effectiveDate');
+    // Older clients may still send recurrence=ONE_TIME. Keep its meaning (that
+    // single day only) instead of silently turning it into a permanent target.
+    if (!expiryDate && String(dto.recurrence || '').toUpperCase() === 'ONE_TIME') {
+      expiryDate = getBusinessDayRange(getBusinessDate(effectiveDate)).end;
     }
     if (expiryDate && expiryDate < effectiveDate) {
       throw new BadRequestException('expiryDate cannot be before effectiveDate');
@@ -850,7 +868,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
             weightage: dto.weightage != null ? Number(dto.weightage) : null,
             effectiveDate,
             expiryDate,
-            recurrence: (dto.recurrence || 'RECURRING').toUpperCase(),
+            recurrence: 'RECURRING',
             isOverride: Boolean(dto.isOverride),
             isActive: true,
             assignedById: user?.id ? Number(user.id) : null,
@@ -931,6 +949,15 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       where: { id, customerId: numCustomerId },
     });
     if (!existing) throw new NotFoundException(`Target assignment #${id} not found`);
+    // Weekly/monthly assignments were retired when targets became daily-only.
+    // Reactivating one would show an "active" target that never applies.
+    if (dto.isActive === true && String(existing.periodType || 'DAILY').toUpperCase() !== 'DAILY') {
+      throw new BadRequestException(
+        'This is a retired weekly/monthly target and cannot be reactivated. Assign a new daily target instead.',
+      );
+    }
+    const nextEffective = dto.effectiveDate !== undefined ? new Date(dto.effectiveDate) : existing.effectiveDate;
+    if (isNaN(new Date(nextEffective).getTime())) throw new BadRequestException('Invalid effectiveDate');
 
     const updated = await this.prisma.$transaction(async (tx) => {
       const row = await tx.telecallerTargetAssignment.update({
@@ -948,7 +975,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
                   : null,
               }
             : {}),
-          ...(dto.recurrence !== undefined ? { recurrence: dto.recurrence.toUpperCase() } : {}),
+          // `recurrence` is deprecated and no longer read; the stored value is left as history.
           ...(dto.isOverride !== undefined ? { isOverride: dto.isOverride } : {}),
           ...(dto.isActive !== undefined ? { isActive: dto.isActive } : {}),
           ...(dto.notes !== undefined ? { notes: dto.notes } : {}),
@@ -1189,14 +1216,16 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const { start, end } = getBusinessDayRange(businessDate);
     const { connectedIds, inquiryIds, visitIds } = await this.resolvePipelineStageIds(customerId, policy);
 
+    const validEnumValues = new Set<string>(Object.values(LeadStatus));
     const countByStageIds = async (stageIds: number[], fallbackStatuses: string[]): Promise<number> => {
       if (!userId) return 0;
+      const validFallbacks = fallbackStatuses.filter((s) => validEnumValues.has(s));
       const orStageCond: any[] = [];
       if (stageIds.length > 0) {
         orStageCond.push({ toStageId: { in: stageIds } });
       }
-      if (fallbackStatuses.length > 0) {
-        orStageCond.push({ toStageId: null, toStatus: { in: fallbackStatuses } });
+      if (validFallbacks.length > 0) {
+        orStageCond.push({ toStageId: null, toStatus: { in: validFallbacks as LeadStatus[] } });
       }
       if (orStageCond.length === 0) return 0;
 
@@ -1219,11 +1248,81 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     };
 
     const [connected, inquiry, visit] = await Promise.all([
-      countByStageIds(connectedIds, ['CONNECTED']),
+      countByStageIds(connectedIds, ['CONTACTED']),
       countByStageIds(inquiryIds, ['FOLLOW_UP']),
       countByStageIds(visitIds, ['VISIT_SCHEDULED']),
     ]);
     return { connected, inquiry, visit };
+  }
+
+  /**
+   * Single source for DT/C/NC/L/N used by the app card, admin dashboard,
+   * performance analysis, rewards and the 10 PM reports.
+   * - C/NC/L: stage changes made by this employee on the IST business day,
+   *   one per lead (its latest qualifying stage that day).
+   * - N: leads owned by the employee that sit in a New stage, created on or
+   *   before the business day.
+   * Stages are resolved from the workspace pipeline automatically; ids an admin
+   * set on the policy are honoured as extra matches but are never required.
+   */
+  async getCallOutcomeCounts(
+    customerId: number,
+    employee: { id: number; userId?: number | null },
+    businessDate: string,
+    policy?: { connectedStageId?: number | null } | null,
+  ): Promise<CallOutcomeCounts & { newStage: number }> {
+    const { start, end } = getBusinessDayRange(businessDate);
+    // Deleted/inactive stages are kept so older history still classifies.
+    const stages: Array<{ id: number; key: string; name: string; isActive: boolean; deletedAt: Date | null }> =
+      await this.prisma.leadStage.findMany({
+        where: { OR: [{ customerId }, { customerId: null }] },
+        select: { id: true, key: true, name: true, isActive: true, deletedAt: true },
+      });
+    const outcomeByStageId = new Map<number, CallOutcomeStage>();
+    for (const s of stages) {
+      const outcome = classifyStage(s);
+      if (outcome) outcomeByStageId.set(s.id, outcome);
+    }
+    if (policy?.connectedStageId) outcomeByStageId.set(Number(policy.connectedStageId), 'CONNECTED');
+    const newStageIds = stages
+      .filter((s) => s.isActive && !s.deletedAt && outcomeByStageId.get(s.id) === 'NEW')
+      .map((s) => s.id);
+
+    const userId = employee.userId ? Number(employee.userId) : null;
+    const [history, newStage] = await Promise.all([
+      userId
+        ? this.prisma.leadStatusHistory.findMany({
+            where: { changedById: userId, createdAt: { gte: start, lte: end }, lead: { customerId } },
+            select: { id: true, leadId: true, createdAt: true, toStageId: true, toStatus: true },
+          })
+        : Promise.resolve([]),
+      this.prisma.lead.count({
+        where: {
+          customerId,
+          deletedAt: null,
+          createdAt: { lte: end },
+          AND: [
+            { OR: [{ employeeId: employee.id }, ...(userId ? [{ assignedToId: userId }] : [])] },
+            {
+              OR: [
+                ...(newStageIds.length ? [{ stageId: { in: newStageIds } }] : []),
+                { stageId: null, status: 'NEW' as any },
+              ],
+            },
+          ],
+        },
+      }),
+    ]);
+
+    const counts = summarizeCallOutcomes(
+      history.map((h) => ({
+        id: h.id,
+        leadId: h.leadId,
+        createdAt: h.createdAt,
+        outcome: h.toStageId != null ? outcomeByStageId.get(h.toStageId) ?? null : classifyLegacyStatus(h.toStatus),
+      })),
+    );
+    return { ...counts, newStage };
   }
 
   private async resolveActiveAssignmentsForDate(
@@ -1251,14 +1350,10 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       orderBy: [{ effectiveDate: 'desc' }, { id: 'desc' }],
     });
 
-    // Enforce exact IST businessDate eligibility for ONE_TIME vs RECURRING
+    // Persistent daily target: applies from effectiveDate to every working day until deactivated or expiryDate
     const eligible = all.filter((row) => {
       const effStr = getBusinessDate(new Date(row.effectiveDate));
       const expStr = row.expiryDate ? getBusinessDate(new Date(row.expiryDate)) : null;
-      if (String(row.recurrence || 'RECURRING').toUpperCase() === 'ONE_TIME') {
-        if (expStr) return businessDate >= effStr && businessDate <= expStr;
-        return businessDate === effStr;
-      }
       if (businessDate < effStr) return false;
       if (expStr && businessDate > expStr) return false;
       return true;
@@ -1267,8 +1362,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     // Deterministic priority:
     // 1. Individual employee assignment > Department assignment
     // 2. Explicit override > non-override
-    // 3. ONE_TIME (for today) > RECURRING
-    // 4. Newer effectiveDate / higher id
+    // 3. Newer effectiveDate / higher id
     eligible.sort((a, b) => {
       const aEmp = a.employeeId === employee.id ? 1 : 0;
       const bEmp = b.employeeId === employee.id ? 1 : 0;
@@ -1277,10 +1371,6 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       const aOvr = a.isOverride ? 1 : 0;
       const bOvr = b.isOverride ? 1 : 0;
       if (aOvr !== bOvr) return bOvr - aOvr;
-
-      const aOne = String(a.recurrence || '').toUpperCase() === 'ONE_TIME' ? 1 : 0;
-      const bOne = String(b.recurrence || '').toUpperCase() === 'ONE_TIME' ? 1 : 0;
-      if (aOne !== bOne) return bOne - aOne;
 
       const aEff = new Date(a.effectiveDate).getTime();
       const bEff = new Date(b.effectiveDate).getTime();
@@ -1363,9 +1453,16 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       this.getActualCountsForRange(customerId, employeeId, businessDate, businessDate),
     ]);
 
-    const stageCounts = await this.getStageLeadCounts(customerId, employee.userId, businessDate, policy);
-    // Connected and Visit numbers come from stage history everywhere: app, admin panel, targets and reports.
-    actuals.counts['CONNECTED_CALLS'] = stageCounts.connected ?? 0;
+    const [stageCounts, callOutcomes] = await Promise.all([
+      this.getStageLeadCounts(customerId, employee.userId, businessDate, policy),
+      this.getCallOutcomeCounts(customerId, employee, businessDate, policy),
+    ]);
+    // The daily call target (OUTGOING_CALLS) is achieved by completed call outcomes
+    // (C + NC + L, one per lead) everywhere: app, admin panel, rewards and reports.
+    // Raw dialer events are kept as `dialedCalls` for reference.
+    const dialedCalls = actuals.counts['OUTGOING_CALLS'] ?? 0;
+    actuals.counts['OUTGOING_CALLS'] = callOutcomes.completed;
+    actuals.counts['CONNECTED_CALLS'] = callOutcomes.connected;
     actuals.counts['VISITS_SCHEDULED'] = stageCounts.visit ?? 0;
 
     const isFullDayLeave =
@@ -1394,10 +1491,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       shiftWorkingDays.length > 0 &&
       !shiftWorkingDays.some((d) => d.toLowerCase() === weekdayName.toLowerCase());
 
-    const connectedCount = stageCounts.connected ?? actuals.counts['CONNECTED_CALLS'] ?? 0;
+    const connectedCount = callOutcomes.connected;
     const visitCount = stageCounts.visit ?? actuals.counts['VISITS_SCHEDULED'] ?? 0;
     const inquiryCount = stageCounts.inquiry ?? 0;
-    actuals.counts['CONNECTED_CALLS'] = Math.max(actuals.counts['CONNECTED_CALLS'] ?? 0, connectedCount);
     actuals.counts['VISITS_SCHEDULED'] = Math.max(actuals.counts['VISITS_SCHEDULED'] ?? 0, visitCount);
 
     const perf = calculateTelecallerPerformance({
@@ -1419,9 +1515,17 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       totalsByMetric: actuals.counts,
     });
 
+    const callMetric = perf.metrics.find((m) => m.metricKey === 'OUTGOING_CALLS' && !m.excluded);
     const stats = {
-      outgoingCalls: actuals.counts['OUTGOING_CALLS'] ?? 0,
+      // DT / C / NC / L / C+NC+L / N — see getCallOutcomeCounts.
+      dailyTarget: callMetric ? Number(callMetric.effectiveTarget || 0) : 0,
+      outgoingCalls: callOutcomes.completed,
+      completedCalls: callOutcomes.completed,
       connectedCalls: connectedCount,
+      notConnectedCalls: callOutcomes.notConnected,
+      lostCalls: callOutcomes.lost,
+      newStageLeads: callOutcomes.newStage,
+      dialedCalls,
       followUpsCompleted: actuals.counts['FOLLOW_UPS_COMPLETED'] ?? 0,
       newLeadsCreated: actuals.counts['NEW_LEADS_CREATED'] ?? 0,
       visitsScheduled: visitCount,
@@ -1436,7 +1540,12 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       const stored = await this.prisma.dailyPerformanceSnapshot.findUnique({
         where: { customerId_employeeId_businessDate: { customerId, employeeId, businessDate } },
       });
-      if (stored) return { employee, attendance, perf, stats, stageCounts, snapshot: stored, breakdown };
+      if (stored) {
+        // "N" is a point-in-time count; for a closed day keep the value recorded on that day.
+        const storedN = Number((stored.totals as any)?.newStageLeads);
+        if (Number.isFinite(storedN)) stats.newStageLeads = storedN;
+        return { employee, attendance, perf, stats, stageCounts, snapshot: stored, breakdown };
+      }
     }
 
     const snapshot = await this.prisma.dailyPerformanceSnapshot.upsert({
@@ -1870,6 +1979,14 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
           connectedCalls: total('connectedCalls'),
           inquiries: total('inquiryLeads'),
           visits: total('visitsScheduled'),
+          // DT / C / NC / L / C+NC+L / N over the range (N is the latest day's value).
+          dailyTarget: total('dailyTarget'),
+          connected: total('connectedCalls'),
+          notConnected: total('notConnectedCalls'),
+          lost: total('lostCalls'),
+          completed: total('outgoingCalls'),
+          newStage: Number((latest?.totals as any)?.newStageLeads || 0),
+          dialedCalls: total('dialedCalls'),
           employeeCode: emp.employeeCode,
           employeeName: `${emp.firstName} ${emp.lastName}`.trim(),
           department: emp.department?.name || 'General',
@@ -2469,9 +2586,12 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       (report.classification as any) || this.classifyPerformance(scoreNum, policy);
 
     const metricsList = Array.isArray(snapshotData.metrics) ? snapshotData.metrics.filter((m: any) => !m.excluded) : [];
-    const assignedTarget = metricsList.reduce((s: number, m: any) => s + Number(m.effectiveTarget || 0), 0);
-    const completedCalls = Number(snapshotData.stats?.outgoingCalls ?? metricsList.reduce((s: number, m: any) => s + Number(m.actual || 0), 0));
-    const remainingTarget = Math.max(0, Math.round(assignedTarget - completedCalls));
+    const st = snapshotData.stats || {};
+    const callMetric = metricsList.find((m: any) => m.metricKey === 'OUTGOING_CALLS');
+    // DT is the daily call target only (not the sum of every metric's target).
+    const assignedTarget = Number(st.dailyTarget ?? callMetric?.effectiveTarget ?? 0);
+    const completedCalls = Number(st.completedCalls ?? st.outgoingCalls ?? callMetric?.actual ?? 0);
+    const remainingTarget = summarizeDailyCallTarget(assignedTarget, completedCalls).remaining;
 
     const todayLedger = await this.prisma.telecallerRewardLedger.findFirst({
       where: {
@@ -2494,9 +2614,13 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       assignedTarget,
       completedCalls,
       remainingTarget,
-      connectedCalls: Number(snapshotData.stats?.connectedCalls ?? 0),
-      inquiries: Number(snapshotData.stats?.inquiryLeads ?? 0),
-      visits: Number(snapshotData.stats?.visitsScheduled ?? 0),
+      dailyTarget: assignedTarget,
+      connectedCalls: Number(st.connectedCalls ?? 0),
+      notConnectedCalls: Number(st.notConnectedCalls ?? 0),
+      lostCalls: Number(st.lostCalls ?? 0),
+      newStageLeads: Number(st.newStageLeads ?? 0),
+      inquiries: Number(st.inquiryLeads ?? 0),
+      visits: Number(st.visitsScheduled ?? 0),
       achievement: score,
       overallScore: score,
       points,
@@ -2692,16 +2816,16 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
             classification === 'POOR'
               ? {
                   title: '🚨 Poor Performance',
-                  body: 'You achieved {{achievement}}% of your daily target. Your target is incomplete. Check WhatsApp and Email for your detailed report.',
+                  body: '{{completedCalls}}/{{dailyTarget}} calls (C {{connectedCalls}} · NC {{notConnectedCalls}} · L {{lostCalls}}). You achieved {{achievement}}% of your daily target. Your target is incomplete. Check WhatsApp and Email for your detailed report.',
                 }
               : classification === 'AVERAGE'
                 ? {
                     title: '⭐ Average Performance',
-                    body: 'You achieved {{achievement}}% of your daily target. Keep improving! Check WhatsApp and Email for your detailed report.',
+                    body: '{{completedCalls}}/{{dailyTarget}} calls (C {{connectedCalls}} · NC {{notConnectedCalls}} · L {{lostCalls}}). You achieved {{achievement}}% of your daily target. Keep improving! Check WhatsApp and Email for your detailed report.',
                   }
                 : {
                     title: '🏆 Target Achieved!',
-                    body: 'Congratulations! You completed {{achievement}}% of your target and earned {{points}} points worth ₹{{incentive}}. Check WhatsApp and Email for details.',
+                    body: 'Congratulations! {{completedCalls}}/{{dailyTarget}} calls (C {{connectedCalls}} · NC {{notConnectedCalls}} · L {{lostCalls}}). You completed {{achievement}}% of your target and earned {{points}} points worth ₹{{incentive}}. Check WhatsApp and Email for details.',
                   };
 
           const rawTitle =

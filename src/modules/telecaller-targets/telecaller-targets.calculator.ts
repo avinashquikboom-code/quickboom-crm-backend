@@ -1,5 +1,5 @@
 export const TELECALLER_METRIC_CATALOG = [
-  { key: 'OUTGOING_CALLS', label: 'Total Outgoing Calls' },
+  { key: 'OUTGOING_CALLS', label: 'Daily Call Target (Connected + Not Connected + Lost)' },
   { key: 'CONNECTED_CALLS', label: 'Connected Calls' },
   { key: 'FOLLOW_UPS_COMPLETED', label: 'Follow-ups Completed' },
   { key: 'NEW_LEADS_CREATED', label: 'New Leads Created' },
@@ -228,5 +228,104 @@ export function calculateTelecallerPerformance(input: {
     callConnectionRate,
     leadConversionRate,
     metrics,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Call outcomes (DT / C / NC / L / N)                                         */
+/* -------------------------------------------------------------------------- */
+
+export type CallOutcome = 'CONNECTED' | 'NOT_CONNECTED' | 'LOST';
+export type CallOutcomeStage = CallOutcome | 'NEW';
+
+/**
+ * Stage names/keys are free text per workspace, so stages are resolved by an
+ * exact match of their letters-only token (name first, then key). No admin
+ * mapping is needed. The App-CRM call tracker mirrors these lists to pick the
+ * stage a call outcome moves a lead to — keep them in sync.
+ * Order matters: the first token is the preferred stage when several exist.
+ */
+export const CALL_OUTCOME_STAGE_TOKENS: Record<CallOutcomeStage, string[]> = {
+  CONNECTED: ['CONNECTED', 'CALLCONNECTED', 'CONTACTED'],
+  NOT_CONNECTED: [
+    'NOTCONNECTED', 'CALLNOTCONNECTED', 'NOTREACHABLE', 'UNREACHABLE', 'NOANSWER',
+    'NOTANSWERED', 'NORESPONSE', 'RNR', 'RINGINGNORESPONSE', 'SWITCHEDOFF', 'NOTPICKED', 'NOTPICKEDUP',
+  ],
+  LOST: ['LOST', 'NOTINTERESTED', 'CLOSEDLOST', 'DEALLOST'],
+  NEW: ['NEW', 'NEWLEAD', 'FRESH', 'FRESHLEAD'],
+};
+
+/** Legacy history rows written without a stage id only carry the enum status. */
+const LEGACY_STATUS_OUTCOME: Record<string, CallOutcomeStage> = {
+  CONTACTED: 'CONNECTED',
+  LOST: 'LOST',
+  CANCELLED: 'LOST',
+  NEW: 'NEW',
+};
+
+export function stageToken(value: unknown): string {
+  return String(value ?? '').toUpperCase().replace(/[^A-Z]/g, '');
+}
+
+export function classifyStage(stage: { key?: string | null; name?: string | null }): CallOutcomeStage | null {
+  const tokens = [stageToken(stage.name), stageToken(stage.key)];
+  for (const token of tokens) {
+    if (!token) continue;
+    for (const outcome of Object.keys(CALL_OUTCOME_STAGE_TOKENS) as CallOutcomeStage[]) {
+      if (CALL_OUTCOME_STAGE_TOKENS[outcome].includes(token)) return outcome;
+    }
+  }
+  return null;
+}
+
+export function classifyLegacyStatus(status: unknown): CallOutcomeStage | null {
+  return LEGACY_STATUS_OUTCOME[String(status ?? '').toUpperCase()] ?? null;
+}
+
+export interface CallOutcomeCounts {
+  connected: number;
+  notConnected: number;
+  lost: number;
+  /** Unique leads whose latest qualifying stage today is C, NC or L. Always connected + notConnected + lost. */
+  completed: number;
+}
+
+/**
+ * Each lead counts once: its latest qualifying (C/NC/L) stage change of the day
+ * wins, so Not Connected -> Connected -> Lost counts as one Lost.
+ * Entries may be in any order; ties on time are broken by id.
+ */
+export function summarizeCallOutcomes(
+  entries: Array<{ id: number; leadId: number; createdAt: Date | string; outcome: CallOutcomeStage | null }>,
+): CallOutcomeCounts {
+  const latest = new Map<number, { t: number; id: number; outcome: CallOutcome }>();
+  for (const e of entries) {
+    if (e.outcome !== 'CONNECTED' && e.outcome !== 'NOT_CONNECTED' && e.outcome !== 'LOST') continue;
+    const t = new Date(e.createdAt).getTime();
+    const prev = latest.get(e.leadId);
+    if (!prev || t > prev.t || (t === prev.t && e.id > prev.id)) {
+      latest.set(e.leadId, { t, id: e.id, outcome: e.outcome });
+    }
+  }
+  const counts: CallOutcomeCounts = { connected: 0, notConnected: 0, lost: 0, completed: 0 };
+  for (const { outcome } of latest.values()) {
+    if (outcome === 'CONNECTED') counts.connected++;
+    else if (outcome === 'NOT_CONNECTED') counts.notConnected++;
+    else counts.lost++;
+  }
+  counts.completed = counts.connected + counts.notConnected + counts.lost;
+  return counts;
+}
+
+/** DT vs C/NC/L progress shown on the card, in reports and used for rewards. */
+export function summarizeDailyCallTarget(dailyTarget: number, completed: number) {
+  const target = Math.max(0, Number(dailyTarget) || 0);
+  const done = Math.max(0, Number(completed) || 0);
+  return {
+    dailyTarget: target,
+    completed: done,
+    remaining: Math.max(0, target - done),
+    achievementPct: target > 0 ? round2((done / target) * 100) : 0,
+    targetCompleted: target > 0 && done >= target,
   };
 }

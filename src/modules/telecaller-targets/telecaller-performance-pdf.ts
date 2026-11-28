@@ -33,6 +33,11 @@ export interface DailyPerformancePdfInput {
     proposalsSent: number;
     leadsWon: number;
     inquiryLeads?: number;
+    dailyTarget?: number;
+    completedCalls?: number;
+    notConnectedCalls?: number;
+    lostCalls?: number;
+    newStageLeads?: number;
   };
   callVerificationLimitation?: string | null;
   summaryNotes?: string[];
@@ -210,7 +215,9 @@ export function renderDailyPerformancePdf(input: DailyPerformancePdfInput): Prom
     y += 14;
 
     const statRows = [
-      `Calls: ${input.stats.outgoingCalls} outgoing  |  ${input.stats.connectedCalls} connected (${input.callConnectionRate.toFixed(1)}% connection rate)`,
+      input.stats.completedCalls !== undefined
+        ? `Calls: DT ${input.stats.dailyTarget ?? 0}  |  C ${input.stats.connectedCalls}  |  NC ${input.stats.notConnectedCalls ?? 0}  |  L ${input.stats.lostCalls ?? 0}  |  C/NC/L ${input.stats.completedCalls}  |  N ${input.stats.newStageLeads ?? 0}`
+        : `Calls: ${input.stats.outgoingCalls} outgoing  |  ${input.stats.connectedCalls} connected (${input.callConnectionRate.toFixed(1)}% connection rate)`,
       `Follow-ups & Visits: ${input.stats.followUpsCompleted} follow-ups completed  |  ${input.stats.visitsScheduled} visits scheduled  |  ${input.stats.visitsCompleted} visits completed`,
       `Pipeline & Conversions: ${input.stats.inquiryLeads ?? 0} inquiries  |  ${input.stats.newLeadsCreated} new leads  |  ${input.stats.proposalsSent} proposals sent  |  ${input.stats.leadsWon} leads won (${input.leadConversionRate.toFixed(1)}% conversion)`,
     ];

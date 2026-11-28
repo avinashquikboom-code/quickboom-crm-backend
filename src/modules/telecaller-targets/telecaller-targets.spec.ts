@@ -462,7 +462,7 @@ describe('Telecaller Target and Performance Management System', () => {
       expect(resolved[0].targetValue).toBe(10);
     });
 
-    it('applies ONE_TIME target only to its assigned date and falls back to RECURRING the next day', async () => {
+    it('applies persistent daily target across consecutive days from effectiveDate until changed', async () => {
       const assignments = [
         {
           id: 10,
@@ -472,23 +472,8 @@ describe('Telecaller Target and Performance Management System', () => {
           metricKey: 'OUTGOING_CALLS',
           metricLabel: 'Total Outgoing Calls',
           periodType: 'DAILY',
-          targetValue: 60,
-          recurrence: 'RECURRING',
-          isOverride: false,
-          isActive: true,
-          effectiveDate: new Date('2026-11-01T00:00:00.000Z'),
-          expiryDate: null,
-        },
-        {
-          id: 11,
-          customerId: 1,
-          employeeId: 4,
-          departmentId: null,
-          metricKey: 'OUTGOING_CALLS',
-          metricLabel: 'Total Outgoing Calls',
-          periodType: 'DAILY',
           targetValue: 120,
-          recurrence: 'ONE_TIME',
+          recurrence: 'RECURRING',
           isOverride: false,
           isActive: true,
           effectiveDate: new Date('2026-11-28T00:00:00.000Z'),
@@ -500,11 +485,14 @@ describe('Telecaller Target and Performance Management System', () => {
       };
       const service = new TelecallerTargetsService(prismaMock) as any;
 
-      const nov28 = await service.resolveActiveAssignmentsForDate(1, { id: 4, departmentId: 2 }, '2026-11-28', 'DAILY');
-      expect(nov28[0].targetValue).toBe(120);
+      const mon = await service.resolveActiveAssignmentsForDate(1, { id: 4, departmentId: 2 }, '2026-11-28', 'DAILY');
+      expect(mon[0].targetValue).toBe(120);
 
-      const nov29 = await service.resolveActiveAssignmentsForDate(1, { id: 4, departmentId: 2 }, '2026-11-29', 'DAILY');
-      expect(nov29[0].targetValue).toBe(60);
+      const tue = await service.resolveActiveAssignmentsForDate(1, { id: 4, departmentId: 2 }, '2026-11-29', 'DAILY');
+      expect(tue[0].targetValue).toBe(120);
+
+      const wed = await service.resolveActiveAssignmentsForDate(1, { id: 4, departmentId: 2 }, '2026-11-30', 'DAILY');
+      expect(wed[0].targetValue).toBe(120);
     });
 
     it('resolves employee strictly by userId so one employee cannot receive another employee target', async () => {
