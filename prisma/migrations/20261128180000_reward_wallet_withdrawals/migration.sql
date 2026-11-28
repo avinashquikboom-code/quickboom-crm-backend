@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS "reward_withdrawal_requests" (
   "updatedAt" TIMESTAMP(3) NOT NULL,
 
   CONSTRAINT "reward_withdrawal_requests_pkey" PRIMARY KEY ("id"),
-  CONSTRAINT "reward_withdrawal_requests_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "employees"("id") ON DELETE CASCADE ON UPDATE CASCADE
+  CONSTRAINT "reward_withdrawal_requests_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "Employee"("id") ON DELETE CASCADE ON UPDATE CASCADE
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS "reward_withdrawal_requests_requestCode_key"
