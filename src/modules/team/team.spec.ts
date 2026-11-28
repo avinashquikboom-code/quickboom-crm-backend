@@ -28,6 +28,9 @@ describe('TeamService - Functional End-to-End Team Management', () => {
       findFirst: jest.fn(),
       findMany: jest.fn(),
     },
+    customer: {
+      updateMany: jest.fn(),
+    },
     $transaction: jest.fn((callback) => callback(mockPrismaService)),
   };
 
@@ -232,18 +235,39 @@ describe('TeamService - Functional End-to-End Team Management', () => {
       expect(mockPrismaService.team.delete).toHaveBeenCalledWith({ where: { id: 1 } });
     });
 
-    it('should throw BadRequestException when deleting a team with assigned members or records', async () => {
+    it('should unassign lead, members and customers, then delete a team without work records', async () => {
       mockPrismaService.team.findFirst.mockResolvedValue({
         id: 1,
         name: 'Alpha Team',
         customerId: 101,
         leaderId: 10,
-        _count: { members: 2, works: 0, assignedCustomers: 0 },
+        _count: { members: 2, works: 0, assignedCustomers: 3 },
+      });
+      mockPrismaService.team.delete.mockResolvedValue({ id: 1 });
+
+      const res = await service.remove(101, 1, true);
+      expect(res.success).toBe(true);
+      expect(mockPrismaService.customer.updateMany).toHaveBeenCalledWith({
+        where: { assignedTeamId: 1 },
+        data: { assignedTeamId: null },
+      });
+      expect(mockPrismaService.teamMember.deleteMany).toHaveBeenCalledWith({ where: { teamId: 1 } });
+      expect(mockPrismaService.team.delete).toHaveBeenCalledWith({ where: { id: 1 } });
+    });
+
+    it('should block deletion and change nothing when the team has work records', async () => {
+      jest.clearAllMocks();
+      mockPrismaService.team.findFirst.mockResolvedValue({
+        id: 1,
+        name: 'Alpha Team',
+        customerId: 101,
+        leaderId: 10,
+        _count: { members: 2, works: 4, assignedCustomers: 0 },
       });
 
-      await expect(service.remove(101, 1, true)).rejects.toThrow(
-        'Cannot delete this team because it has assigned employees or related records. Please reassign/remove them first.',
-      );
+      await expect(service.remove(101, 1, true)).rejects.toThrow('4 work record(s)');
+      expect(mockPrismaService.teamMember.deleteMany).not.toHaveBeenCalled();
+      expect(mockPrismaService.team.delete).not.toHaveBeenCalled();
     });
   });
 
