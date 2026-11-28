@@ -218,7 +218,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
   }
 
   async resolveRewardPolicy(customerId: number, employeeId: number) {
-    const employee = await this.prisma.employee.findFirst({ where: { id: employeeId, customerId }, select: { departmentId: true } });
+    const employee = await this.prisma.employee?.findFirst?.({ where: { id: employeeId, customerId }, select: { departmentId: true } });
     const rows = await this.prisma.telecallerTargetPolicy.findMany({
       where: { customerId, OR: [{ employeeId }, ...(employee?.departmentId ? [{ departmentId: employee.departmentId }] : []), { employeeId: null, departmentId: null }] },
     });
@@ -467,6 +467,55 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     return { success: true, data: saved };
   }
 
+  private async computeAvailableWalletBalance(db: any, customerId: number, employeeId: number): Promise<number> {
+    const policy = await this.resolveRewardPolicy(customerId, employeeId);
+    const pointsPerRupee = Math.max(0.0001, Number(policy.pointsPerRupee ?? 10));
+    const conversionInrAmount = Number(policy.conversionInrAmount ?? 1);
+    const [ledgers, withdrawals] = await Promise.all([
+      db.telecallerRewardLedger?.findMany
+        ? db.telecallerRewardLedger.findMany({
+            where: {
+              customerId,
+              employeeId,
+              status: { in: ['PENDING', 'EARNED', 'INCLUDED_IN_PAYROLL', 'PAID', 'CREDITED'] },
+            },
+            select: { incentiveAmount: true, points: true, status: true },
+          })
+        : Promise.resolve([]),
+      db.rewardWithdrawalRequest?.findMany
+        ? db.rewardWithdrawalRequest.findMany({
+            where: {
+              customerId,
+              employeeId,
+              status: { in: ['PENDING', 'APPROVED', 'PROCESSING', 'PAID'] },
+            },
+            select: { amount: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    let lifetimePaise = 0;
+    let salaryPaise = 0;
+    for (const row of ledgers) {
+      const effectiveInr =
+        Number(row.incentiveAmount || 0) > 0
+          ? Number(row.incentiveAmount)
+          : Number(row.points || 0) > 0
+            ? (Number(row.points) * conversionInrAmount) / pointsPerRupee
+            : 0;
+      const p = Math.round(effectiveInr * 100);
+      lifetimePaise += p;
+      if (row.status === 'INCLUDED_IN_PAYROLL' || row.status === 'PAID') {
+        salaryPaise += p;
+      }
+    }
+    const withdrawalPaise = withdrawals.reduce(
+      (sum: number, w: any) => sum + Math.round((Number(w.amount) || 0) * 100),
+      0,
+    );
+    return Math.max(0, Math.round(lifetimePaise - salaryPaise - withdrawalPaise)) / 100;
+  }
+
   private async evaluateAndCreditCallRewards(
     customerId: number,
     employeeId: number,
@@ -480,6 +529,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       actualAchievementSum?: number;
       achievementPct?: number;
       isFinalized?: boolean;
+      creditToWallet?: boolean;
     },
   ) {
     const policy = await this.resolveRewardPolicy(customerId, employeeId);
@@ -526,44 +576,158 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const payrollMonth = Number(businessDate.slice(5, 7));
     const title = matched!.thresholdPct > 100 ? 'Extra Calls Bonus' : 'Daily Call Target Completed';
 
-    const nextStatus = opts?.isFinalized || existing?.status === 'EARNED' ? 'EARNED' : 'PENDING';
-    return this.prisma.telecallerRewardLedger.upsert({
-      where: { idempotencyKey },
-      create: {
-        customerId,
-        employeeId,
-        businessDate,
-        title,
-        totalCalls,
-        connectedCalls,
-        assignedTarget: opts?.assignedTargetSum ?? callTarget,
-        actualAchievement: opts?.actualAchievementSum ?? totalCalls,
-        achievementPct: opts?.achievementPct ?? (callTarget > 0 ? round2((totalCalls / callTarget) * 100) : 100),
-        points,
-        pointsPerRupee,
-        conversionInrAmount,
-        incentiveAmount,
-        status: nextStatus,
-        slabId: matched!.id,
-        payrollMonth,
-        payrollYear,
-        idempotencyKey,
-      },
-      update: {
-        title,
-        totalCalls,
-        connectedCalls,
-        assignedTarget: opts?.assignedTargetSum ?? callTarget,
-        actualAchievement: opts?.actualAchievementSum ?? totalCalls,
-        achievementPct: opts?.achievementPct ?? (callTarget > 0 ? round2((totalCalls / callTarget) * 100) : 100),
-        points,
-        pointsPerRupee,
-        conversionInrAmount,
-        incentiveAmount,
-        status: nextStatus,
-        slabId: matched!.id,
-      },
+    const nextStatus =
+      opts?.creditToWallet || opts?.isFinalized || existing?.status === 'EARNED' ? 'EARNED' : 'PENDING';
+
+    if (!opts?.creditToWallet) {
+      return this.prisma.telecallerRewardLedger.upsert({
+        where: { idempotencyKey },
+        create: {
+          customerId,
+          employeeId,
+          businessDate,
+          title,
+          totalCalls,
+          connectedCalls,
+          assignedTarget: opts?.assignedTargetSum ?? callTarget,
+          actualAchievement: opts?.actualAchievementSum ?? totalCalls,
+          achievementPct: opts?.achievementPct ?? (callTarget > 0 ? round2((totalCalls / callTarget) * 100) : 100),
+          points,
+          pointsPerRupee,
+          conversionInrAmount,
+          incentiveAmount,
+          status: nextStatus,
+          slabId: matched!.id,
+          payrollMonth,
+          payrollYear,
+          idempotencyKey,
+        },
+        update: {
+          title,
+          totalCalls,
+          connectedCalls,
+          assignedTarget: opts?.assignedTargetSum ?? callTarget,
+          actualAchievement: opts?.actualAchievementSum ?? totalCalls,
+          achievementPct: opts?.achievementPct ?? (callTarget > 0 ? round2((totalCalls / callTarget) * 100) : 100),
+          points,
+          pointsPerRupee,
+          conversionInrAmount,
+          incentiveAmount,
+          status: nextStatus,
+          slabId: matched!.id,
+        },
+      });
+    }
+
+    const { ledger, creditedDelta } = await this.prisma.$transaction(async (tx) => {
+      const upserted = await tx.telecallerRewardLedger.upsert({
+        where: { idempotencyKey },
+        create: {
+          customerId,
+          employeeId,
+          businessDate,
+          title,
+          totalCalls,
+          connectedCalls,
+          assignedTarget: opts?.assignedTargetSum ?? callTarget,
+          actualAchievement: opts?.actualAchievementSum ?? totalCalls,
+          achievementPct: opts?.achievementPct ?? (callTarget > 0 ? round2((totalCalls / callTarget) * 100) : 100),
+          points,
+          pointsPerRupee,
+          conversionInrAmount,
+          incentiveAmount,
+          status: nextStatus,
+          slabId: matched!.id,
+          payrollMonth,
+          payrollYear,
+          idempotencyKey,
+        },
+        update: {
+          title,
+          totalCalls,
+          connectedCalls,
+          assignedTarget: opts?.assignedTargetSum ?? callTarget,
+          actualAchievement: opts?.actualAchievementSum ?? totalCalls,
+          achievementPct: opts?.achievementPct ?? (callTarget > 0 ? round2((totalCalls / callTarget) * 100) : 100),
+          points,
+          pointsPerRupee,
+          conversionInrAmount,
+          incentiveAmount,
+          status: nextStatus,
+          slabId: matched!.id,
+        },
+      });
+
+      const existingTxns = await tx.rewardWalletTransaction.findMany({
+        where: {
+          customerId,
+          employeeId,
+          type: 'EARNED',
+          referenceType: 'TELECALLER_REWARD_LEDGER',
+          referenceId: upserted.id,
+        },
+        select: { amount: true, points: true },
+      });
+
+      const alreadyAmount = round2(existingTxns.reduce((s, r) => s + Number(r.amount || 0), 0));
+      const alreadyPoints = existingTxns.reduce((s, r) => s + Number(r.points || 0), 0);
+      const deltaAmount = round2(incentiveAmount - alreadyAmount);
+      const deltaPoints = Math.max(0, points - alreadyPoints);
+
+      if (deltaAmount > 0 || deltaPoints > 0) {
+        const balanceAfter = await this.computeAvailableWalletBalance(tx, customerId, employeeId);
+        await tx.rewardWalletTransaction.create({
+          data: {
+            customerId,
+            employeeId,
+            type: 'EARNED',
+            amount: deltaAmount,
+            points: deltaPoints,
+            balanceAfter,
+            referenceType: 'TELECALLER_REWARD_LEDGER',
+            referenceId: upserted.id,
+            description:
+              alreadyAmount > 0
+                ? `End-of-day reward reconciliation (${businessDate}): +${deltaPoints} pts (₹${deltaAmount.toFixed(2)})`
+                : `Daily reward credited (${businessDate}): ${deltaPoints} pts (₹${deltaAmount.toFixed(2)})`,
+          },
+        });
+        return {
+          ledger: upserted,
+          creditedDelta: { points: deltaPoints, amount: deltaAmount, balanceAfter },
+        };
+      }
+
+      return { ledger: upserted, creditedDelta: null };
     });
+
+    if (creditedDelta && this.notificationService) {
+      const emp = await this.prisma.employee.findUnique({
+        where: { id: employeeId },
+        select: { userId: true },
+      });
+      if (emp?.userId) {
+        await this.notificationService
+          .sendPushNotification({
+            userId: emp.userId,
+            customerId,
+            title: '🎉 Reward Credited!',
+            body: `Congratulations! You earned ${creditedDelta.points} reward points worth ₹${creditedDelta.amount.toFixed(2)}. Your reward has been credited to your wallet.`,
+            type: 'REWARD_WALLET_CREDIT',
+            data: {
+              type: 'REWARD_WALLET_CREDIT',
+              route: '/rewards-wallet',
+              businessDate,
+              points: String(creditedDelta.points),
+              amount: creditedDelta.amount.toFixed(2),
+              balanceAfter: creditedDelta.balanceAfter.toFixed(2),
+            },
+          })
+          .catch((err) => this.logger.warn(`Wallet credit push failed for emp=${employeeId}: ${err?.message}`));
+      }
+    }
+
+    return ledger;
   }
 
   private async getMonthlyRewardSummary(customerId: number, employeeId: number, businessDate: string) {
@@ -1665,6 +1829,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         actualAchievementSum: active.reduce((sum, m) => sum + Number(m.actual || 0), 0),
         achievementPct: computed.perf.overallScore,
         isFinalized: true,
+        creditToWallet: true,
       },
     );
     await this.prisma.dailyPerformanceSnapshot.update({
@@ -2370,6 +2535,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
             actualAchievementSum,
             achievementPct: computed.perf.overallScore,
             isFinalized: !isProvisional,
+            creditToWallet: true,
           },
         );
 
@@ -2546,6 +2712,11 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       report.employeeId,
       report.businessDate,
     );
+    const walletBalance = await this.computeAvailableWalletBalance(
+      this.prisma,
+      report.customerId,
+      report.employeeId,
+    );
 
     const classification = this.classifyPerformance(computed.perf.overallScore, policy);
     const buffer = await renderDailyPerformancePdf({
@@ -2580,6 +2751,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         monthlyIncentive: monthly.monthlyIncentive,
         pointsPerRupee: Math.max(0.1, Number(policy.pointsPerRupee ?? 10)),
         conversionInrAmount: Number(policy.conversionInrAmount ?? 1),
+        walletBalance,
       },
     });
 
@@ -2651,6 +2823,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     });
     const points = todayLedger?.points ?? 0;
     const incentive = Number(todayLedger?.incentiveAmount ?? 0).toFixed(2);
+    const walletBalance = (
+      await this.computeAvailableWalletBalance(this.prisma, report.customerId, report.employeeId)
+    ).toFixed(2);
     const employeeName = `${emp.firstName} ${emp.lastName}`.trim();
     const companyName = report.customer?.companyName || report.customer?.name || 'QB Suite';
     const logoUrl = resolvePublicLogoUrl(report.customer?.logo);
@@ -2673,6 +2848,8 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       overallScore: score,
       points,
       incentive,
+      creditedAmount: incentive,
+      walletBalance,
       classification,
       logoUrl,
     };

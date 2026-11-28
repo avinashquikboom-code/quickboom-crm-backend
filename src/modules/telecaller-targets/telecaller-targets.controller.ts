@@ -495,4 +495,23 @@ export class TelecallerTargetsController {
   ) {
     return this.walletService.markWithdrawalPaid(req.user, customerId, id, dto);
   }
+
+  @Get('wallets/summary')
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  listEmployeeWalletsSummary(
+    @Request() req: any,
+    @Query('customerId') customerId?: string,
+    @Query('businessDate') businessDate?: string,
+  ) {
+    return this.walletService.listEmployeeWalletsSummary(req.user, customerId, businessDate);
+  }
+
+  @Get('notifications/history')
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  getRewardNotificationHistory(
+    @Request() req: any,
+    @Query('customerId') customerId?: string,
+  ) {
+    return this.walletService.getRewardNotificationHistory(req.user, customerId);
+  }
 }

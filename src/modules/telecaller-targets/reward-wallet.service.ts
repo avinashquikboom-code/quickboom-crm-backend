@@ -612,22 +612,22 @@ export class RewardWalletService {
     const meta =
       event === 'SUBMITTED'
         ? {
-            title: 'Withdrawal Request Submitted',
-            body: `Your reward withdrawal request (${reqRow.requestCode}) for ₹${amt} has been submitted and is pending approval.`,
+            title: '💸 Withdrawal Requested',
+            body: `Your withdrawal request of ₹${amt} has been submitted successfully and is awaiting admin approval.`,
           }
         : event === 'APPROVED'
           ? {
-              title: 'Withdrawal Request Approved',
-              body: `Your reward withdrawal request (${reqRow.requestCode}) for ₹${amt} has been approved. Payment is being processed.`,
+              title: '✅ Withdrawal Approved',
+              body: `Your withdrawal request of ₹${amt} has been approved by Admin. Payment will be processed shortly.`,
             }
           : event === 'REJECTED'
             ? {
-                title: 'Withdrawal Request Rejected',
-                body: `Your withdrawal request (${reqRow.requestCode}) for ₹${amt} was rejected: ${reqRow.rejectionReason || 'See remarks'}. Balance restored to wallet.`,
+                title: '❌ Withdrawal Rejected',
+                body: `Your withdrawal request of ₹${amt} has been rejected. The reserved amount has been restored to your wallet. Check withdrawal history for details.`,
               }
             : {
-                title: 'Withdrawal Payment Completed',
-                body: `₹${amt} for withdrawal ${reqRow.requestCode} has been paid (Ref: ${reqRow.paymentReference}).`,
+                title: '💰 Withdrawal Successful',
+                body: `Your withdrawal payment of ₹${amt} has been completed successfully. Check your withdrawal history for details.`,
               };
 
     if (emp.userId && this.notificationService) {
@@ -664,5 +664,116 @@ export class RewardWalletService {
         .sendTextMessage?.(emp.phone, `${meta.title}\n${meta.body}`, reqRow.customerId)
         ?.catch?.(() => {});
     }
+  }
+
+  async listEmployeeWalletsSummary(
+    user: any,
+    customerId?: number | string,
+    businessDate?: string,
+  ) {
+    const numCustomerId = await this.resolveCustomerId(user, customerId);
+    const targetDate =
+      businessDate ||
+      new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+
+    const [employees, todayLedgers, recentTxns] = await Promise.all([
+      this.prisma.employee.findMany({
+        where: { customerId: numCustomerId, status: 'ACTIVE' },
+        select: {
+          id: true,
+          employeeCode: true,
+          firstName: true,
+          lastName: true,
+          department: { select: { name: true } },
+        },
+        orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
+      }),
+      this.prisma.telecallerRewardLedger.findMany({
+        where: {
+          customerId: numCustomerId,
+          businessDate: targetDate,
+          status: { not: 'REVERSED' },
+        },
+        select: {
+          employeeId: true,
+          points: true,
+          incentiveAmount: true,
+          status: true,
+        },
+      }),
+      this.prisma.rewardWalletTransaction.findMany({
+        where: { customerId: numCustomerId },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      }),
+    ]);
+
+    const todayByEmp = new Map<number, { points: number; amount: number }>();
+    for (const l of todayLedgers) {
+      const prev = todayByEmp.get(l.employeeId) || { points: 0, amount: 0 };
+      prev.points += Number(l.points || 0);
+      prev.amount = fromPaise(toPaise(prev.amount) + toPaise(l.incentiveAmount || 0));
+      todayByEmp.set(l.employeeId, prev);
+    }
+
+    const wallets = await Promise.all(
+      employees.map(async (emp) => {
+        const summary = await this.computeWalletSummary(this.prisma, numCustomerId, emp.id);
+        const today = todayByEmp.get(emp.id) || { points: 0, amount: 0 };
+        return {
+          employeeId: emp.id,
+          employeeCode: emp.employeeCode,
+          employeeName: `${emp.firstName} ${emp.lastName}`.trim(),
+          department: emp.department?.name || '-',
+          todayPoints: today.points,
+          todayCreditedAmount: today.amount,
+          availableBalance: summary.availableBalance,
+          availablePoints: summary.availablePoints,
+          reservedAmount: summary.pendingWithdrawal,
+          withdrawnAmount: summary.totalWithdrawn,
+          payrollSettledAmount: summary.includedInSalary,
+          totalLifetimeEarned: summary.totalLifetimeEarned,
+        };
+      }),
+    );
+
+    const empMap = new Map(
+      employees.map((e) => [e.id, `${e.firstName} ${e.lastName}`.trim()]),
+    );
+
+    return {
+      success: true,
+      data: {
+        businessDate: targetDate,
+        wallets,
+        recentTransactions: recentTxns.map((t) => ({
+          ...t,
+          employeeName: empMap.get(t.employeeId) || `Emp #${t.employeeId}`,
+        })),
+      },
+    };
+  }
+
+  async getRewardNotificationHistory(user: any, customerId?: number | string) {
+    const numCustomerId = await this.resolveCustomerId(user, customerId);
+    const rows = await this.prisma.notification.findMany({
+      where: {
+        customerId: numCustomerId,
+        type: { in: ['REWARD_WALLET_CREDIT', 'REWARD_WITHDRAWAL', 'DAILY_PERFORMANCE_REPORT'] },
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+      select: {
+        id: true,
+        userId: true,
+        title: true,
+        message: true,
+        type: true,
+        isRead: true,
+        data: true,
+        createdAt: true,
+      },
+    });
+    return { success: true, data: rows };
   }
 }
