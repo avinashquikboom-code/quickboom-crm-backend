@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseIntPipe,
@@ -130,6 +131,16 @@ export class TelecallerTargetsController {
     @Body() dto: UpdateTelecallerTargetDto,
   ) {
     return this.service.updateTarget(req.user, customerId, id, dto);
+  }
+
+  @Delete('assignments/:id')
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  deleteTarget(
+    @Request() req: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('customerId') customerId?: string,
+  ) {
+    return this.service.deleteTarget(req.user, customerId, id);
   }
 
   @Get('history')

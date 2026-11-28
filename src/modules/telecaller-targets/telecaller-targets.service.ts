@@ -1026,6 +1026,27 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     return { success: true, data: updated };
   }
 
+  async deleteTarget(
+    user: any,
+    customerId: number | string | undefined,
+    id: number,
+  ) {
+    const numCustomerId = await this.resolveCustomerId(user, customerId);
+    const existing = await this.prisma.telecallerTargetAssignment.findFirst({
+      where: { id, customerId: numCustomerId },
+    });
+    if (!existing) throw new NotFoundException(`Target assignment #${id} not found`);
+
+    await this.prisma.telecallerTargetAssignment.delete({
+      where: { id },
+    });
+
+    this.refreshSnapshotsForTargetScope(numCustomerId, [
+      { employeeId: existing.employeeId, departmentId: existing.departmentId },
+    ]).catch(() => {});
+    return { success: true, message: 'Target assignment deleted' };
+  }
+
   async getTargetHistory(user: any, customerId: number | string | undefined, assignmentId?: number) {
     const numCustomerId = await this.resolveCustomerId(user, customerId);
     const rows = await this.prisma.telecallerTargetHistory.findMany({
