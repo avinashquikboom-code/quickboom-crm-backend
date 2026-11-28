@@ -1,338 +1,341 @@
 import PDFDocument = require('pdfkit');
 import { drawPdfHeaderLogo } from './report-branding.util';
-
-export interface PlanProposalPdfData {
-  proposalNo: string;
-  leadId?: number;
-  leadName: string;
-  businessName?: string;
-  companyName: string;
-  planName: string;
-  planCode?: string;
-  description?: string;
-  billingCycle?: string;
-  monthlyPrice?: number;
-  yearlyPrice?: number;
-  userLimit?: number;
-  leadLimit?: number;
-  storageLimit?: number;
-  storageUnit?: string;
-  planPrice: number;
-  currency?: string;
-  proposalType: string;
-  features?: string[];
-  customerRequirements?: string;
-  discount?: number;
-  validUntil?: string;
-  terms?: string;
-  customSummary?: string;
-}
+import type { ProposalDocument } from './plan-proposal-document.util';
 
 const BRAND_DARK = '#163A2E';
 const BRAND_ACCENT = '#20C466';
-const BRAND_SOFT_BG = '#F0F7F4';
+const SOFT_BG = '#F0F7F4';
 const CARD_BG = '#F8FAFC';
-const BORDER_COLOR = '#E2E8E5';
-const TEXT_PRIMARY = '#0F172A';
+const BORDER = '#DCE5E1';
+const TEXT = '#0F172A';
 const TEXT_SECONDARY = '#475569';
 const TEXT_MUTED = '#64748B';
 
-function formatMoney(currency: string, amount: number): string {
-  return `${currency} ${Number(amount || 0).toLocaleString('en-IN')}`;
+const MARGIN = 40;
+const FOOTER_SPACE = 56;
+const HEADER_HEIGHT = 108;
+
+/** Built-in PDF fonts have no rupee glyph. */
+const safe = (value: string) => value.replace(/₹\s*/g, 'INR ');
+
+function formatDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return value;
+  return date.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata',
+  });
 }
 
-export async function generatePlanProposalPdfBuffer(data: PlanProposalPdfData): Promise<Buffer> {
+export async function generatePlanProposalPdfBuffer(data: ProposalDocument): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ margin: 40, size: 'A4', bufferPages: true });
+    const doc = new PDFDocument({
+      size: 'A4',
+      bufferPages: true,
+      margins: { top: MARGIN, left: MARGIN, right: MARGIN, bottom: FOOTER_SPACE },
+      // Fixed metadata: the same saved proposal always renders the same file.
+      info: {
+        Title: `${data.proposalNo} - ${data.planName}`,
+        Author: data.companyName,
+        CreationDate: new Date(data.proposalDate),
+      },
+    });
     const chunks: Buffer[] = [];
     doc.on('data', (chunk) => chunks.push(chunk));
     doc.on('end', () => resolve(Buffer.concat(chunks)));
     doc.on('error', reject);
 
     const pageWidth = doc.page.width;
-    const margin = 40;
-    const contentWidth = pageWidth - margin * 2;
-    const currency = data.currency || 'INR';
-    const basePrice = Number(data.planPrice || 0);
-    const discount = Number(data.discount || 0);
-    const netPrice = Math.max(0, basePrice - discount);
-    const generatedAt = new Date().toLocaleDateString('en-IN', {
-      day: '2-digit',
-      month: 'short',
-      year: 'numeric',
-    });
+    const width = pageWidth - MARGIN * 2;
+    const bottom = () => doc.page.height - FOOTER_SPACE;
+    const money = (amount: number) =>
+      `${data.currency} ${Number(amount || 0).toLocaleString('en-IN', { maximumFractionDigits: 2 })}`;
+    const per = data.billingCycle === 'YEARLY' ? 'year' : 'month';
+    const cycleLabel = data.billingCycle === 'YEARLY' ? 'Yearly' : 'Monthly';
 
-    const ensureSpace = (neededHeight: number) => {
-      if (doc.y > margin + 4 && doc.y + neededHeight > doc.page.height - 64) {
+    const font = (bold: boolean, size: number, color: string) =>
+      doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(size).fillColor(color);
+
+    const textHeight = (text: string, w: number, size: number, bold = false) => {
+      doc.font(bold ? 'Helvetica-Bold' : 'Helvetica').fontSize(size);
+      return doc.heightOfString(text, { width: w });
+    };
+
+    const ensureSpace = (height: number) => {
+      if (doc.y + height > bottom()) {
         doc.addPage();
-        doc.y = margin;
+        doc.y = MARGIN;
       }
     };
 
-    // 1. Branded Header Banner
-    doc.rect(0, 0, pageWidth, 96).fill(BRAND_DARK);
-    doc.rect(0, 96, pageWidth, 4).fill(BRAND_ACCENT);
-
-    const { textStartX } = drawPdfHeaderLogo(doc, { x: margin, y: 24, maxWidth: 48, maxHeight: 48 });
-
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(20)
-      .fillColor('#FFFFFF')
-      .text('PLAN PROPOSAL', textStartX, 26);
-
-    doc
-      .font('Helvetica')
-      .fontSize(10)
-      .fillColor('#CBD5E1')
-      .text(data.companyName || 'QB Suite CRM', textStartX, 54);
-
-    // Reference & Date Pill on Right
-    const refBoxWidth = 175;
-    const refBoxX = pageWidth - margin - refBoxWidth;
-    doc
-      .roundedRect(refBoxX, 24, refBoxWidth, 50, 8)
-      .fillColor('#1E4D3D')
-      .fill();
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(8)
-      .fillColor('#94A3B8')
-      .text('REFERENCE NO.', refBoxX + 12, 32, { width: refBoxWidth - 24 });
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(11)
-      .fillColor('#FFFFFF')
-      .text(data.proposalNo || 'N/A', refBoxX + 12, 44, { width: refBoxWidth - 24 });
-    doc
-      .font('Helvetica')
-      .fontSize(8)
-      .fillColor('#CBD5E1')
-      .text(`Date: ${generatedAt}`, refBoxX + 12, 60, { width: refBoxWidth - 24 });
-
-    // 2. Client & Proposal Info Two-Column Card
-    let y = 118;
-    const colGap = 14;
-    const colWidth = (contentWidth - colGap) / 2;
-    const infoCardHeight = 76;
-
-    doc
-      .roundedRect(margin, y, colWidth, infoCardHeight, 8)
-      .fillAndStroke(CARD_BG, BORDER_COLOR);
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(8)
-      .fillColor(TEXT_MUTED)
-      .text('PREPARED FOR', margin + 14, y + 12);
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(12)
-      .fillColor(TEXT_PRIMARY)
-      .text(data.leadName || 'Valued Client', margin + 14, y + 26, { width: colWidth - 28 });
-    doc
-      .font('Helvetica')
-      .fontSize(9)
-      .fillColor(TEXT_SECONDARY)
-      .text(
-        `${data.businessName || data.companyName || '—'}${data.leadId ? `  •  Lead #${data.leadId}` : ''}`,
-        margin + 14,
-        y + 46,
-        { width: colWidth - 28 },
-      );
-
-    const rightCardX = margin + colWidth + colGap;
-    doc
-      .roundedRect(rightCardX, y, colWidth, infoCardHeight, 8)
-      .fillAndStroke(CARD_BG, BORDER_COLOR);
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(8)
-      .fillColor(TEXT_MUTED)
-      .text('PROPOSAL SUMMARY', rightCardX + 14, y + 12);
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(11)
-      .fillColor(BRAND_DARK)
-      .text(
-        `${data.planName || 'Custom Plan'}${data.planCode ? ` (${data.planCode})` : ''}`,
-        rightCardX + 14,
-        y + 26,
-        { width: colWidth - 28 },
-      );
-    doc
-      .font('Helvetica')
-      .fontSize(9)
-      .fillColor(TEXT_SECONDARY)
-      .text(
-        `Cycle: ${data.billingCycle || data.proposalType || 'STANDARD'}${data.validUntil ? `  •  Valid: ${data.validUntil}` : ''}`,
-        rightCardX + 14,
-        y + 46,
-        { width: colWidth - 28 },
-      );
-
-    y += infoCardHeight + 16;
-
-    // 3. Pricing Summary Strip
-    const pricingHeight = discount > 0 ? 74 : 58;
-    doc
-      .roundedRect(margin, y, contentWidth, pricingHeight, 8)
-      .fillAndStroke(BRAND_SOFT_BG, '#CBE5D6');
-
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(9)
-      .fillColor(BRAND_DARK)
-      .text('INVESTMENT OVERVIEW', margin + 16, y + 12);
-
-    doc
-      .font('Helvetica-Bold')
-      .fontSize(16)
-      .fillColor(BRAND_DARK)
-      .text(formatMoney(currency, netPrice), margin + 16, y + 28);
-
-    if (discount > 0) {
-      doc
-        .font('Helvetica')
-        .fontSize(9)
-        .fillColor(TEXT_SECONDARY)
-        .text(
-          `Base Price: ${formatMoney(currency, basePrice)}   |   Discount Applied: -${formatMoney(currency, discount)}`,
-          margin + 16,
-          y + 52,
-        );
-    }
-
-    doc.y = y + pricingHeight + 18;
-
-    // Helper for clean section blocks
-    const drawSectionTitle = (title: string) => {
-      ensureSpace(44);
-      const startY = doc.y;
-      doc.rect(margin, startY + 2, 3, 13).fill(BRAND_ACCENT);
-      doc
-        .font('Helvetica-Bold')
-        .fontSize(11)
-        .fillColor(BRAND_DARK)
-        .text(title.toUpperCase(), margin + 10, startY + 2);
-      doc.y = startY + 22;
+    const sectionTitle = (title: string, keepWithNext = 36) => {
+      ensureSpace(24 + keepWithNext);
+      const y = doc.y;
+      doc.rect(MARGIN, y, 3, 13).fill(BRAND_ACCENT);
+      font(true, 11, BRAND_DARK).text(title.toUpperCase(), MARGIN + 10, y + 2, { width: width - 10 });
+      doc.y = y + 22;
     };
 
-    // 4. Customer Requirements
-    if (data.customerRequirements && data.customerRequirements.trim()) {
-      drawSectionTitle('Customer Requirements');
-      const reqText = data.customerRequirements.trim();
-      doc.font('Helvetica').fontSize(10);
-      const textHeight = doc.heightOfString(reqText, { width: contentWidth - 28 });
-      const boxHeight = Math.max(36, textHeight + 20);
-      ensureSpace(boxHeight + 12);
-      const boxY = doc.y;
-      doc
-        .roundedRect(margin, boxY, contentWidth, boxHeight, 6)
-        .fillAndStroke('#FFFFFF', BORDER_COLOR);
-      doc
-        .font('Helvetica')
-        .fontSize(10)
-        .fillColor(TEXT_SECONDARY)
-        .text(reqText, margin + 14, boxY + 10, { width: contentWidth - 28 });
-      doc.y = boxY + boxHeight + 14;
+    /** Flowing text: PDFKit wraps it and continues onto the next page when needed. */
+    const paragraph = (text: string, size = 10, color = TEXT_SECONDARY) => {
+      ensureSpace(size * 2.5);
+      font(false, size, color).text(safe(text), MARGIN, doc.y, { width, lineGap: 2 });
+      doc.y += 14;
+    };
+
+    // ── Header ────────────────────────────────────────────────────────────────
+    doc.rect(0, 0, pageWidth, HEADER_HEIGHT).fill(BRAND_DARK);
+    doc.rect(0, HEADER_HEIGHT, pageWidth, 4).fill(BRAND_ACCENT);
+
+    doc.roundedRect(MARGIN, 26, 56, 56, 10).fill('#FFFFFF');
+    drawPdfHeaderLogo(doc, { x: MARGIN + 6, y: 32, maxWidth: 44, maxHeight: 44 });
+
+    const rightWidth = 160;
+    const rightX = pageWidth - MARGIN - rightWidth;
+    const titleX = MARGIN + 70;
+    const titleWidth = rightX - titleX - 14;
+    font(true, 16, '#FFFFFF').text(safe(data.companyName), titleX, 32, {
+      width: titleWidth,
+      height: 40,
+      ellipsis: true,
+    });
+    font(false, 10, '#CBD5E1').text(
+      data.proposalType === 'CUSTOM' ? 'Customized Plan Proposal' : 'Plan Proposal',
+      titleX,
+      Math.min(doc.y + 3, 76),
+      { width: titleWidth },
+    );
+
+    const right = { width: rightWidth, align: 'right' as const, lineBreak: false };
+    font(false, 8, '#A7C4B8').text('PROPOSAL REFERENCE', rightX, 29, right);
+    font(true, 12, '#FFFFFF').text(data.proposalNo, rightX, 41, right);
+    font(false, 9, '#E2E8F0').text(`Date: ${formatDate(data.proposalDate)}`, rightX, 61, right);
+    if (data.validUntil) {
+      font(false, 9, '#E2E8F0').text(`Valid until: ${formatDate(data.validUntil)}`, rightX, 74, right);
     }
 
-    // 5. Included Features
-    const features = (data.features || []).map((f) => String(f).trim()).filter(Boolean);
-    if (features.length) {
-      drawSectionTitle('Included Deliverables & Features');
-      features.forEach((item, index) => {
-        doc.font('Helvetica').fontSize(10);
-        const itemHeight = Math.max(24, doc.heightOfString(item, { width: contentWidth - 42 }) + 12);
-        ensureSpace(itemHeight + 6);
-        const rowY = doc.y;
-        const rowBg = index % 2 === 0 ? '#FFFFFF' : CARD_BG;
-        doc
-          .roundedRect(margin, rowY, contentWidth, itemHeight, 5)
-          .fillAndStroke(rowBg, BORDER_COLOR);
-        doc.circle(margin + 16, rowY + itemHeight / 2, 3.5).fill(BRAND_ACCENT);
-        doc
-          .font('Helvetica')
-          .fontSize(10)
-          .fillColor(TEXT_PRIMARY)
-          .text(item, margin + 28, rowY + 6, { width: contentWidth - 42 });
-        doc.y = rowY + itemHeight + 5;
+    // ── Customer & relationship manager ───────────────────────────────────────
+    doc.y = HEADER_HEIGHT + 22;
+    const manager = data.relationshipManager;
+    const gap = 12;
+    const cardWidth = manager ? (width - gap) / 2 : width;
+    const cards = [
+      { label: 'PREPARED FOR', title: data.customerName, lines: [data.businessName] },
+      ...(manager
+        ? [
+            {
+              label: 'YOUR RELATIONSHIP MANAGER',
+              title: manager.name,
+              lines: [manager.phone, manager.email].filter(Boolean) as string[],
+            },
+          ]
+        : []),
+    ];
+    const inner = cardWidth - 28;
+    const cardHeight = Math.max(
+      ...cards.map(
+        (card) =>
+          34 +
+          textHeight(safe(card.title), inner, 12, true) +
+          card.lines.reduce((sum, line) => sum + textHeight(safe(line), inner, 9) + 2, 0),
+      ),
+    );
+    const cardY = doc.y;
+    cards.forEach((card, index) => {
+      const x = MARGIN + index * (cardWidth + gap);
+      doc.roundedRect(x, cardY, cardWidth, cardHeight, 7).fillAndStroke(CARD_BG, BORDER);
+      font(true, 8, TEXT_MUTED).text(card.label, x + 14, cardY + 11, { width: inner });
+      font(true, 12, TEXT).text(safe(card.title), x + 14, cardY + 24, { width: inner });
+      card.lines.forEach((line) => {
+        font(false, 9, TEXT_SECONDARY).text(safe(line), x + 14, doc.y + 2, { width: inner });
       });
-      doc.y += 10;
+    });
+    doc.y = cardY + cardHeight + 18;
+
+    // ── Package overview ──────────────────────────────────────────────────────
+    sectionTitle('Package Overview', 70);
+    const priceWidth = 170;
+    const nameWidth = width - priceWidth - 40;
+    const overviewHeight = Math.max(56, textHeight(safe(data.planName), nameWidth, 14, true) + 38);
+    ensureSpace(overviewHeight);
+    const overviewY = doc.y;
+    doc.roundedRect(MARGIN, overviewY, width, overviewHeight, 7).fillAndStroke(SOFT_BG, '#CBE5D6');
+    font(true, 14, BRAND_DARK).text(safe(data.planName), MARGIN + 14, overviewY + 12, { width: nameWidth });
+    font(false, 9, TEXT_SECONDARY).text(`Billing cycle: ${cycleLabel}`, MARGIN + 14, doc.y + 4, {
+      width: nameWidth,
+    });
+    const priceX = pageWidth - MARGIN - priceWidth - 14;
+    const priceOpts = { width: priceWidth, align: 'right' as const, lineBreak: false };
+    font(true, 17, BRAND_DARK).text(money(data.finalPrice), priceX, overviewY + 13, priceOpts);
+    font(false, 8.5, TEXT_SECONDARY).text(`per ${per}, plus applicable taxes`, priceX, overviewY + 35, priceOpts);
+    doc.y = overviewY + overviewHeight + 12;
+
+    if (data.description) paragraph(data.description);
+    else doc.y += 6;
+
+    if (data.requirements) {
+      sectionTitle('Your Requirements');
+      paragraph(data.requirements);
     }
 
-    // 6. Custom Package Summary
-    if (data.customSummary && data.customSummary.trim()) {
-      drawSectionTitle('Custom Package Details');
-      const sumText = data.customSummary.trim();
-      doc.font('Helvetica').fontSize(10);
-      const textHeight = doc.heightOfString(sumText, { width: contentWidth - 28 });
-      const boxHeight = Math.max(36, textHeight + 20);
-      ensureSpace(boxHeight + 12);
-      const boxY = doc.y;
-      doc
-        .roundedRect(margin, boxY, contentWidth, boxHeight, 6)
-        .fillAndStroke(CARD_BG, BORDER_COLOR);
-      doc
-        .font('Helvetica')
-        .fontSize(10)
-        .fillColor(TEXT_SECONDARY)
-        .text(sumText, margin + 14, boxY + 10, { width: contentWidth - 28 });
-      doc.y = boxY + boxHeight + 14;
+    // ── Services & deliverables table ─────────────────────────────────────────
+    if (data.items.length) {
+      const showFrequency = data.items.some((i) => i.frequency);
+      const showPrice = data.items.some((i) => i.price !== undefined);
+      const fixed = [
+        { key: 'quantity', label: 'Quantity', width: 68 },
+        ...(showFrequency ? [{ key: 'frequency', label: 'Frequency', width: 86 }] : []),
+        ...(showPrice ? [{ key: 'price', label: `Price (${data.currency})`, width: 76 }] : []),
+      ];
+      const columns = [
+        { key: 'index', label: '#', width: 28 },
+        {
+          key: 'name',
+          label: 'Service / Deliverable',
+          width: width - 28 - fixed.reduce((sum, c) => sum + c.width, 0),
+        },
+        ...fixed,
+      ];
+      const pad = 7;
+
+      const headerRow = () => {
+        const y = doc.y;
+        doc.rect(MARGIN, y, width, 22).fill(BRAND_DARK);
+        let x = MARGIN;
+        for (const column of columns) {
+          font(true, 8.5, '#FFFFFF').text(column.label, x + pad, y + 7, {
+            width: column.width - pad,
+            lineBreak: false,
+          });
+          x += column.width;
+        }
+        doc.y = y + 22;
+      };
+
+      sectionTitle('Included Services & Deliverables', 60);
+      headerRow();
+
+      data.items.forEach((item, index) => {
+        const cells: Record<string, string> = {
+          index: String(index + 1),
+          quantity: item.quantity || '—',
+          frequency: item.frequency || '—',
+          price:
+            item.price === undefined ? '—' : Number(item.price).toLocaleString('en-IN', { maximumFractionDigits: 2 }),
+        };
+        const nameColumn = columns[1].width - pad * 2;
+        const nameHeight = textHeight(safe(item.name), nameColumn, 9.5, true);
+        const detail = item.description ? safe(item.description) : '';
+        const detailHeight = detail ? textHeight(detail, nameColumn, 8.5) + 2 : 0;
+        const cellHeight = Math.max(
+          ...columns.slice(2).map((c) => textHeight(safe(cells[c.key]), c.width - pad * 2, 9)),
+        );
+        const rowHeight = Math.max(nameHeight + detailHeight, cellHeight) + pad * 2;
+
+        if (doc.y + rowHeight > bottom()) {
+          doc.addPage();
+          doc.y = MARGIN;
+          headerRow();
+        }
+
+        const y = doc.y;
+        doc.lineWidth(0.6).rect(MARGIN, y, width, rowHeight).fillAndStroke(index % 2 ? CARD_BG : '#FFFFFF', BORDER);
+        let x = MARGIN;
+        for (const column of columns) {
+          const w = column.width - pad * 2;
+          if (column.key === 'name') {
+            font(true, 9.5, TEXT).text(safe(item.name), x + pad, y + pad, { width: w });
+            if (detail) font(false, 8.5, TEXT_MUTED).text(detail, x + pad, y + pad + nameHeight + 2, { width: w });
+          } else {
+            font(false, 9, TEXT_SECONDARY).text(safe(cells[column.key]), x + pad, y + pad, { width: w });
+          }
+          x += column.width;
+        }
+        doc.y = y + rowHeight;
+      });
+      doc.y += 18;
     }
 
-    // 7. Terms & Conditions
-    if (data.terms && data.terms.trim()) {
-      drawSectionTitle('Terms & Conditions');
-      const termsText = data.terms.trim();
-      doc.font('Helvetica').fontSize(9.5);
-      const textHeight = doc.heightOfString(termsText, { width: contentWidth - 28 });
-      const boxHeight = Math.max(36, textHeight + 20);
-      ensureSpace(boxHeight + 12);
-      const boxY = doc.y;
-      doc
-        .roundedRect(margin, boxY, contentWidth, boxHeight, 6)
-        .fillAndStroke('#FFFFFF', BORDER_COLOR);
-      doc
-        .font('Helvetica')
-        .fontSize(9.5)
-        .fillColor(TEXT_MUTED)
-        .text(termsText, margin + 14, boxY + 10, { width: contentWidth - 28 });
-      doc.y = boxY + boxHeight + 14;
+    // Software limits appear only when software is part of the package.
+    const limits = data.limits;
+    const limitText = limits
+      ? [
+          limits.userLimit ? `User seats: ${limits.userLimit}` : null,
+          limits.leadLimit ? `Lead limit: ${limits.leadLimit}` : null,
+          limits.storage ? `Storage: ${limits.storage}` : null,
+        ]
+          .filter(Boolean)
+          .join('   •   ')
+      : '';
+    if (limitText) {
+      sectionTitle('Software Limits');
+      paragraph(limitText);
     }
 
-    // 8. Branded Footer on all pages (lineBreak: false + bottom margin 0 prevents PDFKit auto-addPage)
+    // ── Investment summary ────────────────────────────────────────────────────
+    const tax = Math.round(data.finalPrice * (data.taxRate / 100));
+    const rows: Array<[string, string]> = [
+      ...(data.discount > 0
+        ? ([
+            ['Package price', money(data.finalPrice + data.discount)],
+            ['Discount', `- ${money(data.discount)}`],
+          ] as Array<[string, string]>)
+        : []),
+      [`Agreed package price (per ${per})`, money(data.finalPrice)],
+      [`GST @ ${data.taxRate}%`, money(tax)],
+    ];
+    const summaryHeight = rows.length * 20 + 30;
+    sectionTitle('Investment Summary', summaryHeight);
+    rows.forEach(([label, value]) => {
+      const y = doc.y;
+      font(false, 10, TEXT_SECONDARY).text(label, MARGIN + 12, y + 5, { width: width / 2, lineBreak: false });
+      font(true, 10, TEXT).text(value, MARGIN + width / 2, y + 5, {
+        width: width / 2 - 12,
+        align: 'right',
+        lineBreak: false,
+      });
+      doc.lineWidth(0.6).moveTo(MARGIN, y + 20).lineTo(MARGIN + width, y + 20).stroke(BORDER);
+      doc.y = y + 20;
+    });
+    const totalY = doc.y;
+    doc.rect(MARGIN, totalY, width, 28).fill(BRAND_DARK);
+    font(true, 11, '#FFFFFF').text(`Total payable per ${per} (incl. GST)`, MARGIN + 12, totalY + 9, {
+      width: width / 2,
+      lineBreak: false,
+    });
+    font(true, 12, '#FFFFFF').text(money(data.finalPrice + tax), MARGIN + width / 2, totalY + 8, {
+      width: width / 2 - 12,
+      align: 'right',
+      lineBreak: false,
+    });
+    doc.y = totalY + 46;
+
+    if (data.terms) {
+      sectionTitle('Terms & Conditions');
+      paragraph(data.terms, 9.5);
+    }
+
+    // ── Footer on every page ──────────────────────────────────────────────────
     const range = doc.bufferedPageRange();
     for (let i = 0; i < range.count; i += 1) {
       doc.switchToPage(i);
-      const prevBottom = doc.page.margins.bottom;
-      doc.page.margins.bottom = 0;
+      const previousBottom = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0; // stops PDFKit adding a blank page for footer text
       const footerY = doc.page.height - 34;
-      doc
-        .moveTo(margin, footerY - 8)
-        .lineTo(pageWidth - margin, footerY - 8)
-        .strokeColor(BORDER_COLOR)
-        .lineWidth(0.75)
-        .stroke();
-      doc
-        .font('Helvetica')
-        .fontSize(8.5)
-        .fillColor(TEXT_MUTED)
-        .text('Generated by QB Suite CRM', margin, footerY, {
-          width: contentWidth / 2,
-          align: 'left',
-          lineBreak: false,
-        });
-      doc
-        .font('Helvetica')
-        .fontSize(8.5)
-        .fillColor(TEXT_MUTED)
-        .text(`Page ${i + 1} of ${range.count}`, margin + contentWidth / 2, footerY, {
-          width: contentWidth / 2,
-          align: 'right',
-          lineBreak: false,
-        });
-      doc.page.margins.bottom = prevBottom;
+      doc.lineWidth(0.75).moveTo(MARGIN, footerY - 8).lineTo(pageWidth - MARGIN, footerY - 8).stroke(BORDER);
+      font(false, 8.5, TEXT_MUTED).text(`${safe(data.companyName)}  •  ${data.proposalNo}`, MARGIN, footerY, {
+        width: width - 100,
+        height: 11,
+        ellipsis: true,
+      });
+      font(false, 8.5, TEXT_MUTED).text(`Page ${i + 1} of ${range.count}`, pageWidth - MARGIN - 90, footerY, {
+        width: 90,
+        align: 'right',
+        lineBreak: false,
+      });
+      doc.page.margins.bottom = previousBottom;
     }
 
     doc.end();

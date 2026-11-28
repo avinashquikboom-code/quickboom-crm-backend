@@ -385,9 +385,33 @@ export async function calculateEmployeeSalaryReport(
         },
       })
     : [];
-  const telecallerIncentive = Math.round(
+  const withdrawalRows = (prisma as any).rewardWithdrawalRequest?.findMany
+    ? await (prisma as any).rewardWithdrawalRequest.findMany({
+        where: {
+          customerId,
+          employeeId: numEmpId,
+          status: { in: ['PENDING', 'APPROVED', 'PROCESSING', 'PAID'] },
+        },
+        select: { amount: true, status: true },
+      })
+    : [];
+  const rawMonthIncentive = Math.round(
     rewardRows.reduce((s: number, r: any) => s + (Number(r.incentiveAmount) || 0), 0) * 100,
   ) / 100;
+  const withdrawnAmount = Math.round(
+    withdrawalRows
+      .filter((w: any) => w.status === 'PAID')
+      .reduce((s: number, w: any) => s + (Number(w.amount) || 0), 0) * 100,
+  ) / 100;
+  const pendingWithdrawals = Math.round(
+    withdrawalRows
+      .filter((w: any) => w.status !== 'PAID')
+      .reduce((s: number, w: any) => s + (Number(w.amount) || 0), 0) * 100,
+  ) / 100;
+  const telecallerIncentive = Math.max(
+    0,
+    Math.round((rawMonthIncentive - withdrawnAmount - pendingWithdrawals) * 100) / 100,
+  );
   const totalEarnedPoints = rewardRows.reduce((s: number, r: any) => s + (Number(r.points) || 0), 0);
   const adjustmentIncentive = Math.round(
     rewardRows
@@ -398,17 +422,21 @@ export async function calculateEmployeeSalaryReport(
     rewardRows.filter((r: any) => !r.isAdjustment).map((r: any) => r.businessDate),
   ).size;
   const pointsPerRupee = rewardRows.length > 0 ? Number(rewardRows[0].pointsPerRupee || 10) : 10;
-  const performanceIncentives = rewardRows.length > 0
-    ? {
-        eligibleWorkingDays: attendanceMetrics.workingDays,
-        completedDays,
-        totalEarnedPoints,
-        pointsPerRupee,
-        grossIncentive: Math.round((telecallerIncentive - adjustmentIncentive) * 100) / 100,
-        adjustments: adjustmentIncentive,
-        finalIncentive: telecallerIncentive,
-      }
-    : null;
+  const performanceIncentives =
+    rewardRows.length > 0 || withdrawnAmount > 0 || pendingWithdrawals > 0
+      ? {
+          eligibleWorkingDays: attendanceMetrics.workingDays,
+          completedDays,
+          totalEarnedPoints,
+          pointsPerRupee,
+          grossIncentive: Math.round((rawMonthIncentive - adjustmentIncentive) * 100) / 100,
+          adjustments: adjustmentIncentive,
+          totalEarnedIncentives: rawMonthIncentive,
+          withdrawnAmount,
+          pendingWithdrawals,
+          finalIncentive: telecallerIncentive,
+        }
+      : null;
 
   const statutory = pf + esi + professionalTax + tds + otherDeductions + loanDeduction + lateDeduction;
   const extraEarnings = approvedReimbursements + (overtimeEarnings - structureOvertime) + telecallerIncentive;

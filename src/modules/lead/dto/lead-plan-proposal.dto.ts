@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   IsArray,
   IsBoolean,
@@ -38,6 +38,17 @@ export class CustomPlanFeatureDto {
   @IsOptional()
   @IsString()
   quantity?: string;
+
+  @ApiPropertyOptional({ example: 'Per month' })
+  @IsOptional()
+  @IsString()
+  frequency?: string;
+
+  @ApiPropertyOptional({ example: 1500 })
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber()
+  price?: number;
 
   @ApiPropertyOptional({ example: 'Monthly promotional reels' })
   @IsOptional()
@@ -136,6 +147,9 @@ export class CustomPlanProposalConfigDto {
   @ApiPropertyOptional({ type: [CustomPlanFeatureDto] })
   @IsOptional()
   @IsArray()
+  // Mixed strings/objects have no element type, and the global implicit conversion would
+  // turn every object into an empty array. Keep the submitted value; the service sanitizes it.
+  @Transform(({ obj }) => obj?.features)
   features?: Array<CustomPlanFeatureDto | string>;
 
   @ApiPropertyOptional({ example: 19999 })

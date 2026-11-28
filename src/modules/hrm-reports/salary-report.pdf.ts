@@ -134,21 +134,26 @@ export function renderSalaryReportPdf(data: SalaryReportData): Promise<Buffer> {
     doc.fillColor('#065F46').fontSize(9).font('Helvetica-Bold').text('GROSS EARNINGS', 46, y + 208);
     doc.fillColor('#065F46').fontSize(10).text(formatCurrency(data.earnings.grossSalary), 36 + halfWidth - 95, y + 208, { align: 'right', width: 85 });
 
-    if (data.performanceIncentives && data.performanceIncentives.finalIncentive > 0) {
-      const pi = data.performanceIncentives;
+    if (data.performanceIncentives) {
+      const pi: any = data.performanceIncentives;
       const piY = y + 240;
-      doc.rect(36, piY, contentWidth, 56).fill('#F0FDF4');
-      doc.rect(36, piY, contentWidth, 56).stroke('#BBF7D0');
+      doc.rect(36, piY, contentWidth, 68).fill('#F0FDF4');
+      doc.rect(36, piY, contentWidth, 68).stroke('#BBF7D0');
       doc.fillColor('#166534').fontSize(8.5).font('Helvetica-Bold').text('PERFORMANCE INCENTIVES', 46, piY + 8);
       doc.fillColor('#0F172A').fontSize(7.8).font('Helvetica').text(
         `Eligible Days: ${pi.eligibleWorkingDays}   |   Target Completed Days: ${pi.completedDays}   |   Earned Points: ${pi.totalEarnedPoints}   |   Rate: ${pi.pointsPerRupee} pts = ₹1`,
         46,
-        piY + 23,
+        piY + 22,
       );
       doc.text(
-        `Gross Incentive: ${formatCurrency(pi.grossIncentive)}   |   Adjustments: ${formatCurrency(pi.adjustments)}   |   Final Incentive Included: ${formatCurrency(pi.finalIncentive)}`,
+        `Total Earned: ${formatCurrency(pi.totalEarnedIncentives ?? pi.grossIncentive)}   |   Withdrawn: ${formatCurrency(pi.withdrawnAmount ?? 0)}   |   Pending Withdrawals: ${formatCurrency(pi.pendingWithdrawals ?? 0)}`,
         46,
-        piY + 37,
+        piY + 36,
+      );
+      doc.font('Helvetica-Bold').text(
+        `Final Incentive Included in Salary: ${formatCurrency(pi.finalIncentive)}`,
+        46,
+        piY + 50,
       );
     }
 

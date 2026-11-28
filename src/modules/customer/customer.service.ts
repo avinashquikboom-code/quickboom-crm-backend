@@ -19,6 +19,7 @@ import { ScheduleService } from '../schedule/schedule.service';
 import { WorkService } from '../work/work.service';
 import { QBIdGenerator } from '../auth/qb-id.generator';
 import { generatePlanProposalPdfBuffer } from '../../common/utils/plan-proposal-pdf.util';
+import { loadProposalDocument, proposalDocumentFromRecord } from '../../common/utils/plan-proposal-document.util';
 import { calculatePlanExpiry, calculateSubscriptionStartDate } from '../../common/utils/subscription-date.util';
 import { isUserSuperAdmin, isUserAdmin, isUserAdminOrStaff } from '../../common/utils/role.util';
 import { ResetCustomerDataDto } from './dto/reset-customer.dto';
@@ -4710,22 +4711,16 @@ export class CustomerService {
 
     return proposals.map((p) => {
       const cfg = (p.customConfig || {}) as Record<string, any>;
-      const rawFeatures = Array.isArray(cfg.features)
-        ? cfg.features
-        : Array.isArray(p.plan?.features)
-          ? (p.plan!.features as any[])
-          : [];
-      const features = rawFeatures.map((item) => {
-        if (typeof item === 'string') return { name: item, quantity: '', description: '' };
-        if (item && typeof item === 'object') {
-          return {
-            name: String(item.name || ''),
-            quantity: String(item.quantity || ''),
-            description: String(item.description || ''),
-          };
-        }
-        return { name: String(item || ''), quantity: '', description: '' };
-      }).filter((f) => f.name);
+      // Saved proposal content only: later catalog edits must not change a sent proposal.
+      const document = proposalDocumentFromRecord(p, {
+        customerName: customer.name,
+        businessName: customer.companyName,
+      });
+      const features = document.items.map((item) => ({
+        ...item,
+        quantity: item.quantity || '',
+        description: item.description || '',
+      }));
 
       const billingCycle = String(cfg.billingCycle || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
       const agreedPrice = Number(p.planPrice ?? 0);
@@ -4749,7 +4744,7 @@ export class CustomerService {
         planId: p.planId,
         planName: p.planName || p.plan?.name || 'Custom Plan',
         planCode: cfg.planCode || p.plan?.code || null,
-        description: cfg.description || p.customerRequirements || p.plan?.description || '',
+        description: document.description || '',
         agreedPrice,
         billingCycle,
         monthlyPrice: cfg.monthlyPrice ?? p.plan?.monthlyPrice ?? agreedPrice,
@@ -4784,43 +4779,6 @@ export class CustomerService {
     });
     if (!record) throw new NotFoundException('Proposal not found for this customer');
 
-    const cfg = (record.customConfig || {}) as Record<string, any>;
-    const rawFeatures = Array.isArray(cfg.features) ? cfg.features : [];
-    const features = rawFeatures
-      .map((item: any) => {
-        if (typeof item === 'string') return item;
-        if (!item || typeof item !== 'object') return '';
-        const name = String(item.name || '').trim();
-        const qty = String(item.quantity || '').trim();
-        const desc = String(item.description || '').trim();
-        const head = qty ? `${qty} × ${name}` : name;
-        return desc ? `${head} — ${desc}` : head;
-      })
-      .filter(Boolean);
-
-    return generatePlanProposalPdfBuffer({
-      proposalNo: `PLAN-${leadId}-${record.version}`,
-      leadId,
-      leadName: typeof cfg.recipientName === 'string' && cfg.recipientName ? cfg.recipientName : customer.name,
-      businessName: typeof cfg.businessName === 'string' && cfg.businessName ? cfg.businessName : customer.companyName || customer.name,
-      companyName: typeof cfg.issuerName === 'string' && cfg.issuerName ? cfg.issuerName : 'QuikBoom CRM',
-      planName: record.planName || 'Custom Plan',
-      planCode: typeof cfg.planCode === 'string' ? cfg.planCode : undefined,
-      description: typeof cfg.description === 'string' ? cfg.description : undefined,
-      billingCycle: typeof cfg.billingCycle === 'string' ? cfg.billingCycle : undefined,
-      monthlyPrice: typeof cfg.monthlyPrice === 'number' ? cfg.monthlyPrice : undefined,
-      yearlyPrice: typeof cfg.yearlyPrice === 'number' ? cfg.yearlyPrice : undefined,
-      userLimit: typeof cfg.userLimit === 'number' ? cfg.userLimit : undefined,
-      leadLimit: typeof cfg.leadLimit === 'number' ? cfg.leadLimit : undefined,
-      storageLimit: typeof cfg.storageLimit === 'number' ? cfg.storageLimit : undefined,
-      storageUnit: typeof cfg.storageUnit === 'string' ? cfg.storageUnit : undefined,
-      planPrice: Number(record.planPrice || 0),
-      proposalType: record.proposalType,
-      features,
-      customerRequirements: record.customerRequirements || undefined,
-      discount: record.discount || undefined,
-      validUntil: record.validUntil ? new Date(record.validUntil).toISOString().slice(0, 10) : undefined,
-      terms: record.terms || undefined,
-    });
+    return generatePlanProposalPdfBuffer(await loadProposalDocument(this.prisma, record));
   }
 }

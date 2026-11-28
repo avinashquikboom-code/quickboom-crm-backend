@@ -9,6 +9,7 @@ import {
 } from './telecaller-targets.calculator';
 import { renderDailyPerformancePdf } from './telecaller-performance-pdf';
 import { TelecallerTargetsService } from './telecaller-targets.service';
+import { RewardWalletService } from './reward-wallet.service';
 
 describe('Telecaller Target and Performance Management System', () => {
   describe('Performance Calculation & Weightage Rules', () => {
@@ -208,7 +209,10 @@ describe('Telecaller Target and Performance Management System', () => {
 
       const moduleRef = await Test.createTestingModule({
         controllers: [TelecallerTargetsController],
-        providers: [{ provide: TelecallerTargetsService, useValue: mockService }],
+        providers: [
+          { provide: TelecallerTargetsService, useValue: mockService },
+          { provide: RewardWalletService, useValue: {} },
+        ],
       })
         .overrideGuard(JwtAuthGuard)
         .useValue({
