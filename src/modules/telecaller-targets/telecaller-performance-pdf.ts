@@ -32,6 +32,7 @@ export interface DailyPerformancePdfInput {
     visitsCompleted: number;
     proposalsSent: number;
     leadsWon: number;
+    inquiryLeads?: number;
   };
   callVerificationLimitation?: string | null;
   summaryNotes?: string[];
@@ -43,6 +44,7 @@ export interface DailyPerformancePdfInput {
     monthlyPoints: number;
     monthlyIncentive: number;
     pointsPerRupee: number;
+    conversionInrAmount: number;
   };
 }
 
@@ -210,7 +212,7 @@ export function renderDailyPerformancePdf(input: DailyPerformancePdfInput): Prom
     const statRows = [
       `Calls: ${input.stats.outgoingCalls} outgoing  |  ${input.stats.connectedCalls} connected (${input.callConnectionRate.toFixed(1)}% connection rate)`,
       `Follow-ups & Visits: ${input.stats.followUpsCompleted} follow-ups completed  |  ${input.stats.visitsScheduled} visits scheduled  |  ${input.stats.visitsCompleted} visits completed`,
-      `Pipeline & Conversions: ${input.stats.newLeadsCreated} new leads  |  ${input.stats.proposalsSent} proposals sent  |  ${input.stats.leadsWon} leads won (${input.leadConversionRate.toFixed(1)}% conversion)`,
+      `Pipeline & Conversions: ${input.stats.inquiryLeads ?? 0} inquiries  |  ${input.stats.newLeadsCreated} new leads  |  ${input.stats.proposalsSent} proposals sent  |  ${input.stats.leadsWon} leads won (${input.leadConversionRate.toFixed(1)}% conversion)`,
     ];
     statRows.forEach((line) => {
       ensureSpace(16);
@@ -267,7 +269,7 @@ export function renderDailyPerformancePdf(input: DailyPerformancePdfInput): Prom
           y + 23,
         );
       doc.text(
-        `Monthly Accumulated: ${input.rewardSummary.monthlyPoints} pts (₹${input.rewardSummary.monthlyIncentive.toFixed(2)})   |   Rate: ${input.rewardSummary.pointsPerRupee} pts = ₹1`,
+        `Monthly Accumulated: ${input.rewardSummary.monthlyPoints} pts (₹${input.rewardSummary.monthlyIncentive.toFixed(2)})   |   Rate: ${input.rewardSummary.pointsPerRupee} pts = ₹${input.rewardSummary.conversionInrAmount.toFixed(2)}`,
         48,
         y + 37,
       );

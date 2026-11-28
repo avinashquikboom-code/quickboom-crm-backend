@@ -16,11 +16,12 @@ import { renderEmailTemplate } from '../email/email-template.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { S3Service } from '../s3/s3.service';
 import { NotificationService } from '../notification/notification.service';
-import { isUserAdmin } from '../../common/utils/role.util';
+import { isUserAdmin, isUserSuperAdmin } from '../../common/utils/role.util';
 import {
   formatTimeInTimezone,
   getBusinessDate,
   getBusinessDayRange,
+  BUSINESS_TIMEZONE,
 } from '../../common/utils/timezone.util';
 import { computeShiftHalfDayBreakdown } from '../leave/half-day-leave.util';
 import {
@@ -51,6 +52,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
   private startupRecoveryTimer: NodeJS.Timeout | null = null;
   private retryBusy = false;
   private scheduleBusy = false;
+  private rolloverBusy = false;
+  private dayCloseStartedFor: string | null = null;
+  private rolledOverDate: string | null = null;
 
   constructor(
     private readonly prisma: PrismaService,
@@ -72,12 +76,18 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       this.checkAndRunScheduledDailyReports().catch((err) =>
         this.logger.warn(`Telecaller 10PM scheduler tick failed: ${err?.message}`),
       );
+      this.checkAndRunDayRollover().catch((err) =>
+        this.logger.warn(`Telecaller day rollover tick failed: ${err?.message}`),
+      );
     }, 60_000);
 
     // Recover missed scheduled runs after server restart
     this.startupRecoveryTimer = setTimeout(() => {
       this.checkAndRunScheduledDailyReports().catch((err) =>
         this.logger.warn(`Telecaller startup schedule recovery failed: ${err?.message}`),
+      );
+      this.checkAndRunDayRollover().catch((err) =>
+        this.logger.warn(`Telecaller startup rollover recovery failed: ${err?.message}`),
       );
     }, 10_000);
   }
@@ -89,6 +99,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
   }
 
   private async resolveCustomerId(user: any, customerId?: number | string): Promise<number> {
+    // Only a super admin may choose another company; everyone else is pinned to their own.
+    const own = Number(user?.customerId);
+    if (!isUserSuperAdmin(user) && Number.isInteger(own) && own > 0) return own;
     const parsed = Number(customerId ?? user?.customerId);
     if (Number.isInteger(parsed) && parsed > 0) return parsed;
     const customer = await this.prisma.customer.findFirst({
@@ -128,9 +141,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
 
   async getPolicy(user: any, customerId?: number | string) {
     const numCustomerId = await this.resolveCustomerId(user, customerId);
-    const existing = await this.prisma.telecallerTargetPolicy.findUnique({
-      where: { customerId: numCustomerId },
-    });
+    const existing = await this.prisma.telecallerTargetPolicy.findFirst({ where: { customerId: numCustomerId, employeeId: null, departmentId: null } });
     return (
       existing || {
         customerId: numCustomerId,
@@ -171,11 +182,15 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         pushBodyGood:
           'Congratulations! You completed {{achievement}}% of your target and earned {{points}} points worth ₹{{incentive}}. Check WhatsApp and Email for details.',
         maxRetryAttempts: 3,
-        minConnectedCalls: 60,
-        maxConnectedCalls: 70,
+        connectedStageId: null,
+        inquiryStageId: null,
+        visitStageId: null,
         rewardsEnabled: true,
-        rewardPointsPerDay: 100,
+        rewardPointsPerDay: 0,
         pointsPerRupee: 10,
+        conversionInrAmount: 1,
+        employeeId: null,
+        departmentId: null,
         rewardEligibilityMode: 'ALL_MANDATORY',
         rewardEffectiveDate: null,
         minWithdrawalAmount: 100,
@@ -186,10 +201,65 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     );
   }
 
+  async listRewardPolicies(user: any, customerId?: number | string) {
+    const tenantId = await this.resolveCustomerId(user, customerId);
+    return this.prisma.telecallerTargetPolicy.findMany({
+      where: { customerId: tenantId }, orderBy: [{ departmentId: 'asc' }, { employeeId: 'asc' }],
+    });
+  }
+
+  async resolveRewardPolicy(customerId: number, employeeId: number) {
+    const employee = await this.prisma.employee.findFirst({ where: { id: employeeId, customerId }, select: { departmentId: true } });
+    const rows = await this.prisma.telecallerTargetPolicy.findMany({
+      where: { customerId, OR: [{ employeeId }, ...(employee?.departmentId ? [{ departmentId: employee.departmentId }] : []), { employeeId: null, departmentId: null }] },
+    });
+    const active = (p: any) => p && p.rewardsEnabled !== false && (!p.rewardEffectiveDate || getBusinessDate(new Date(p.rewardEffectiveDate)) <= getBusinessDate(new Date()));
+    return (rows.find((p: any) => p.employeeId === employeeId && active(p))
+      || rows.find((p: any) => p.departmentId === employee?.departmentId && active(p))
+      || rows.find((p: any) => p.employeeId == null && p.departmentId == null && active(p))
+      || rows.find((p: any) => p.employeeId == null && p.departmentId == null)
+      || await this.getPolicy({ customerId }, customerId));
+  }
+
+  async upsertScopedPolicy(user: any, customerId: number | string | undefined, dto: UpsertTelecallerTargetPolicyDto) {
+    const tenantId = await this.resolveCustomerId(user, customerId);
+    if (dto.employeeId != null && !(await this.prisma.employee.findFirst({ where: { id: dto.employeeId, customerId: tenantId } }))) throw new BadRequestException('Employee does not belong to this company.');
+    if (dto.departmentId != null && !(await this.prisma.department.findFirst({ where: { id: dto.departmentId, customerId: tenantId } }))) throw new BadRequestException('Department does not belong to this company.');
+    const selector: any = dto.employeeId != null ? { customerId_employeeId: { customerId: tenantId, employeeId: dto.employeeId } } : dto.departmentId != null ? { customerId_departmentId: { customerId: tenantId, departmentId: dto.departmentId } } : { customerId: tenantId, employeeId: null, departmentId: null };
+    const data: any = { customerId: tenantId, employeeId: dto.employeeId ?? null, departmentId: dto.employeeId != null ? null : dto.departmentId ?? null };
+    const fields = ['rewardsEnabled','rewardPointsPerDay','pointsPerRupee','conversionInrAmount','rewardEligibilityMode','rewardEffectiveDate','minConnectedCalls','maxConnectedCalls'];
+    for (const field of fields) if ((dto as any)[field] !== undefined) data[field] = field === 'rewardEffectiveDate' && (dto as any)[field] ? new Date((dto as any)[field]) : (dto as any)[field];
+    if (data.pointsPerRupee !== undefined && (!Number.isFinite(Number(data.pointsPerRupee)) || Number(data.pointsPerRupee) <= 0)) throw new BadRequestException('Conversion points must be greater than zero.');
+    if (data.conversionInrAmount !== undefined && (!Number.isFinite(Number(data.conversionInrAmount)) || Number(data.conversionInrAmount) <= 0)) throw new BadRequestException('Conversion INR amount must be greater than zero.');
+    const existing = await this.prisma.telecallerTargetPolicy.findFirst({ where: selector });
+    return existing
+      ? this.prisma.telecallerTargetPolicy.update({ where: { id: existing.id }, data })
+      : this.prisma.telecallerTargetPolicy.create({ data: { ...data, adjustForHalfDayLeave: true, excludeFullDayLeave: true, excludeHolidays: true, excludeWeeklyOff: true } });
+  }
+
+  async upsertBulkRewardPolicy(user: any, customerId: number | string | undefined, dto: any) {
+    const tenantId = await this.resolveCustomerId(user, customerId);
+    const ids: number[] = Array.from(new Set<number>((dto.employeeIds || []).map((id: any) => Number(id))));
+    if (!ids.length) throw new BadRequestException('Select at least one employee.');
+    const employees = await this.prisma.employee.findMany({ where: { customerId: tenantId, id: { in: ids } }, select: { id: true } });
+    if (employees.length !== ids.length) throw new BadRequestException('All employees must belong to this company.');
+    return this.prisma.$transaction(async tx => Promise.all(ids.map(async employeeId => {
+      const where = { customerId: tenantId, employeeId };
+      const update: any = { rewardPointsPerDay: dto.rewardPointsPerDay, pointsPerRupee: dto.pointsPerRupee, conversionInrAmount: dto.conversionInrAmount, rewardEffectiveDate: new Date(dto.effectiveDate), rewardsEnabled: dto.rewardsEnabled };
+      const existing = await tx.telecallerTargetPolicy.findFirst({ where });
+      return existing ? tx.telecallerTargetPolicy.update({ where: { id: existing.id }, data: update }) : tx.telecallerTargetPolicy.create({ data: { ...where, departmentId: null, ...update, adjustForHalfDayLeave: true, excludeFullDayLeave: true, excludeHolidays: true, excludeWeeklyOff: true } });
+    })));
+  }
+
   async upsertPolicy(user: any, customerId: number | string | undefined, dto: UpsertTelecallerTargetPolicyDto) {
     const numCustomerId = await this.resolveCustomerId(user, customerId);
-    return this.prisma.telecallerTargetPolicy.upsert({
-      where: { customerId: numCustomerId },
+    for (const stageId of [dto.connectedStageId, dto.inquiryStageId, dto.visitStageId]) {
+      if (stageId != null && !(await this.findUsableStage(numCustomerId, stageId))) {
+        throw new BadRequestException('Selected lead stage does not exist for this company.');
+      }
+    }
+    const existingDefault = await this.prisma.telecallerTargetPolicy.findFirst({ where: { customerId: numCustomerId, employeeId: null, departmentId: null } });
+    const defaultData: any = {
       create: {
         customerId: numCustomerId,
         adjustForHalfDayLeave: dto.adjustForHalfDayLeave ?? true,
@@ -222,11 +292,13 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         pushTitleGood: dto.pushTitleGood ?? null,
         pushBodyGood: dto.pushBodyGood ?? null,
         maxRetryAttempts: dto.maxRetryAttempts ?? 3,
-        minConnectedCalls: dto.minConnectedCalls ?? 60,
-        maxConnectedCalls: dto.maxConnectedCalls ?? 70,
+        connectedStageId: dto.connectedStageId ?? null,
+        inquiryStageId: dto.inquiryStageId ?? null,
+        visitStageId: dto.visitStageId ?? null,
         rewardsEnabled: dto.rewardsEnabled ?? true,
-        rewardPointsPerDay: dto.rewardPointsPerDay ?? 100,
+        rewardPointsPerDay: dto.rewardPointsPerDay ?? 0,
         pointsPerRupee: dto.pointsPerRupee ?? 10,
+        conversionInrAmount: dto.conversionInrAmount ?? 1,
         rewardEligibilityMode: dto.rewardEligibilityMode ?? 'ALL_MANDATORY',
         rewardEffectiveDate: dto.rewardEffectiveDate ? new Date(dto.rewardEffectiveDate) : null,
         minWithdrawalAmount: dto.minWithdrawalAmount ?? 100,
@@ -264,61 +336,101 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         ...(dto.pushTitleGood !== undefined ? { pushTitleGood: dto.pushTitleGood } : {}),
         ...(dto.pushBodyGood !== undefined ? { pushBodyGood: dto.pushBodyGood } : {}),
         ...(dto.maxRetryAttempts !== undefined ? { maxRetryAttempts: dto.maxRetryAttempts } : {}),
-        ...(dto.minConnectedCalls !== undefined ? { minConnectedCalls: dto.minConnectedCalls } : {}),
-        ...(dto.maxConnectedCalls !== undefined ? { maxConnectedCalls: dto.maxConnectedCalls } : {}),
+        ...(dto.connectedStageId !== undefined ? { connectedStageId: dto.connectedStageId } : {}),
+        ...(dto.inquiryStageId !== undefined ? { inquiryStageId: dto.inquiryStageId } : {}),
+        ...(dto.visitStageId !== undefined ? { visitStageId: dto.visitStageId } : {}),
         ...(dto.rewardsEnabled !== undefined ? { rewardsEnabled: dto.rewardsEnabled } : {}),
         ...(dto.rewardPointsPerDay !== undefined ? { rewardPointsPerDay: dto.rewardPointsPerDay } : {}),
         ...(dto.pointsPerRupee !== undefined ? { pointsPerRupee: dto.pointsPerRupee } : {}),
+        ...(dto.conversionInrAmount !== undefined ? { conversionInrAmount: dto.conversionInrAmount } : {}),
         ...(dto.rewardEligibilityMode !== undefined ? { rewardEligibilityMode: dto.rewardEligibilityMode } : {}),
         ...(dto.rewardEffectiveDate !== undefined ? { rewardEffectiveDate: dto.rewardEffectiveDate ? new Date(dto.rewardEffectiveDate) : null } : {}),
         ...(dto.minWithdrawalAmount !== undefined ? { minWithdrawalAmount: dto.minWithdrawalAmount } : {}),
         ...(dto.maxWithdrawalAmount !== undefined ? { maxWithdrawalAmount: dto.maxWithdrawalAmount } : {}),
         ...(dto.withdrawalTerms !== undefined ? { withdrawalTerms: dto.withdrawalTerms } : {}),
       },
-    });
-  }
-
-  private defaultRewardSlabs() {
-    return [
-      { id: 0, label: '120 Calls (Target)', minCalls: 120, maxCalls: 120, rewardPoints: 100, sortOrder: 1 },
-      { id: 0, label: '121 – 150 Calls', minCalls: 121, maxCalls: 150, rewardPoints: 150, sortOrder: 2 },
-      { id: 0, label: '151 – 200 Calls', minCalls: 151, maxCalls: 200, rewardPoints: 250, sortOrder: 3 },
-      { id: 0, label: '200+ Calls', minCalls: 201, maxCalls: null, rewardPoints: 400, sortOrder: 4 },
-    ];
-  }
-
-  async getRewardSlabs(user: any, customerId?: number | string) {
-    const numCustomerId = await this.resolveCustomerId(user, customerId);
-    const rows = await this.prisma.telecallerRewardSlab.findMany({
-      where: { customerId: numCustomerId, isActive: true },
-      orderBy: [{ sortOrder: 'asc' }, { minCalls: 'asc' }],
-    });
-    return {
-      success: true,
-      data: rows.length > 0 ? rows : this.defaultRewardSlabs(),
     };
+    return existingDefault
+      ? this.prisma.telecallerTargetPolicy.update({ where: { id: existingDefault.id }, data: defaultData.update })
+      : this.prisma.telecallerTargetPolicy.create({ data: defaultData.create });
+  }
+
+  async getRewardSlabs(user: any, customerId?: number | string, employeeId?: number, departmentId?: number) {
+    const numCustomerId = await this.resolveCustomerId(user, customerId);
+    let scope: any = { employeeId: null, departmentId: null };
+    if (departmentId) {
+      if (!(await this.prisma.department.findFirst({ where: { id: departmentId, customerId: numCustomerId } }))) throw new BadRequestException('Department does not belong to this company.');
+      scope = { employeeId: null, departmentId };
+      return { success: true, data: await this.prisma.telecallerRewardSlab.findMany({ where: { customerId: numCustomerId, isActive: true, ...scope }, orderBy: [{ sortOrder: 'asc' }, { minCalls: 'asc' }] }) };
+    }
+    if (employeeId) {
+      const employee = await this.prisma.employee.findFirst({ where: { id: employeeId, customerId: numCustomerId }, select: { departmentId: true } });
+      const scoped = await this.prisma.telecallerRewardSlab.findMany({ where: { customerId: numCustomerId, isActive: true, employeeId } });
+      if (scoped.length) return { success: true, data: scoped };
+      if (employee?.departmentId) {
+        const dept = await this.prisma.telecallerRewardSlab.findMany({ where: { customerId: numCustomerId, isActive: true, departmentId: employee.departmentId, employeeId: null } });
+        if (dept.length) return { success: true, data: dept };
+      }
+    }
+    const rows = await this.prisma.telecallerRewardSlab.findMany({ where: { customerId: numCustomerId, isActive: true, ...scope }, orderBy: [{ sortOrder: 'asc' }, { minCalls: 'asc' }] });
+    return { success: true, data: rows };
+  }
+
+  /** Match explicit call-count ranges first, with legacy target-percentage slabs supported. */
+  private slabsForTarget(slabs: any[], callTarget: number, totalCalls: number) {
+    const rows = slabs
+      .filter((s) => Number(s.minCalls) >= 0 && (s.maxCalls == null || Number(s.maxCalls) >= Number(s.minCalls)))
+      .sort((a, b) => Number(a.minCalls) - Number(b.minCalls))
+      .map((s) => ({
+        id: s.id,
+        thresholdPct: Number(s.thresholdPct ?? 0),
+        rewardPoints: Number(s.rewardPoints || 0),
+        minCalls: Number(s.thresholdPct) > 0 && Number(s.minCalls) === 0 && callTarget > 0 ? Math.max(1, Math.ceil((callTarget * Number(s.thresholdPct)) / 100 - 1e-9)) : Number(s.minCalls),
+        maxCalls: s.maxCalls == null ? null : Number(s.maxCalls),
+      }));
+    let current = -1;
+    rows.forEach((row, index) => {
+      if (totalCalls >= row.minCalls && (row.maxCalls == null || totalCalls <= row.maxCalls)) current = index;
+    });
+    return rows.map((row, index) => ({
+      ...row,
+      label: row.thresholdPct > 0 ? `${row.thresholdPct}% of target` : `${row.minCalls}${row.maxCalls == null ? '+' : `–${row.maxCalls}`} calls`,
+      isCurrent: index === current,
+    }));
   }
 
   async upsertRewardSlabs(user: any, customerId: number | string | undefined, dto: UpsertRewardSlabsDto) {
     const numCustomerId = await this.resolveCustomerId(user, customerId);
     const slabs = Array.isArray(dto.slabs) ? dto.slabs : [];
+    const ranges = slabs.map((s) => ({ start: Number(s.minCalls ?? Math.ceil(Number(s.thresholdPct) || 1)), end: s.maxCalls == null ? Number.POSITIVE_INFINITY : Number(s.maxCalls) }));
+    if (ranges.some(r => !Number.isInteger(r.start) || r.start < 0 || r.end < r.start)) throw new BadRequestException('Reward slab ranges must be valid non-negative integers.');
+    const orderedRanges = [...ranges].sort((a,b) => a.start-b.start);
+    if (orderedRanges.some((r,i) => i > 0 && r.start <= orderedRanges[i-1].end)) throw new BadRequestException('Reward slab ranges cannot overlap.');
     const saved = await this.prisma.$transaction(async (tx) => {
+      const employeeId = (dto as any).employeeId ?? null;
+      const departmentId = employeeId ? null : ((dto as any).departmentId ?? null);
+      if (employeeId && !(await tx.employee.findFirst({ where: { id: employeeId, customerId: numCustomerId } }))) throw new BadRequestException('Employee does not belong to this company.');
+      if (departmentId && !(await tx.department.findFirst({ where: { id: departmentId, customerId: numCustomerId } }))) throw new BadRequestException('Department does not belong to this company.');
       await tx.telecallerRewardSlab.updateMany({
-        where: { customerId: numCustomerId, isActive: true },
+        where: { customerId: numCustomerId, employeeId, departmentId, isActive: true },
         data: { isActive: false },
       });
       const created = [];
-      for (let i = 0; i < slabs.length; i++) {
-        const s = slabs[i];
+      const ordered = [...slabs].sort((a, b) => Number(a.minCalls ?? a.thresholdPct) - Number(b.minCalls ?? b.thresholdPct));
+      for (let i = 0; i < ordered.length; i++) {
+        const slab = ordered[i];
         const row = await tx.telecallerRewardSlab.create({
           data: {
             customerId: numCustomerId,
-            label: String(s.label || `${s.minCalls}+ Calls`).trim(),
-            minCalls: Math.max(1, Number(s.minCalls) || 1),
-            maxCalls: s.maxCalls != null && s.maxCalls !== ('' as any) ? Number(s.maxCalls) : null,
-            rewardPoints: Math.max(0, Number(s.rewardPoints) || 0),
-            sortOrder: s.sortOrder ?? i + 1,
-            isActive: s.isActive !== false,
+            employeeId,
+            departmentId,
+            label: String(slab.label || `${slab.thresholdPct}% of target`).trim(),
+            thresholdPct: Number(slab.thresholdPct ?? 0),
+            minCalls: Number(slab.minCalls ?? Math.ceil(Number(slab.thresholdPct) || 0)),
+            maxCalls: slab.maxCalls == null ? null : Number(slab.maxCalls),
+            rewardPoints: Math.max(0, Math.round(Number(slab.rewardPoints) || 0)),
+            sortOrder: i + 1,
+            isActive: slab.isActive !== false,
           },
         });
         created.push(row);
@@ -343,44 +455,24 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       isFinalized?: boolean;
     },
   ) {
-    const policy = await this.getPolicy({ customerId }, customerId);
+    const policy = await this.resolveRewardPolicy(customerId, employeeId);
     if (policy.rewardsEnabled === false) return null;
     if (policy.rewardEffectiveDate) {
       const effStr = getBusinessDate(new Date(policy.rewardEffectiveDate));
       if (businessDate < effStr) return null;
     }
 
+    const { data: configured } = await this.getRewardSlabs({ customerId }, customerId, employeeId);
+    const slabs = this.slabsForTarget(configured, callTarget, totalCalls);
+    // Without a configured slab nothing is awarded, and nothing already recorded is touched.
+    if (slabs.length === 0) return null;
+
+    const matched = slabs.find((slab) => slab.isCurrent) ?? null;
     const mode = (policy.rewardEligibilityMode || 'ALL_MANDATORY').toUpperCase();
-    const isEligible =
-      mode === 'CALL_TARGET_ONLY'
-        ? callTarget > 0 && totalCalls >= callTarget
-        : opts?.allMandatoryCompleted !== undefined
-          ? opts.allMandatoryCompleted
-          : callTarget > 0 && totalCalls >= callTarget;
+    const mandatoryMet = mode === 'CALL_TARGET_ONLY' || opts?.allMandatoryCompleted !== false;
+    const points = matched && mandatoryMet ? matched.rewardPoints : 0;
 
-    if (!isEligible) return null;
-
-    const { data: slabs } = await this.getRewardSlabs({ customerId }, customerId);
-    const sorted = [...slabs].sort((a, b) => a.minCalls - b.minCalls);
-    let matched: any = null;
-    for (const slab of sorted) {
-      if (totalCalls >= slab.minCalls) {
-        matched = slab;
-      }
-    }
-
-    const points = matched ? Number(matched.rewardPoints || 0) : Number(policy.rewardPointsPerDay ?? 100);
-    if (points <= 0) return null;
-
-    const pointsPerRupee = Math.max(0.1, Number(policy.pointsPerRupee ?? 10));
-    const incentiveAmount = round2(points / pointsPerRupee);
-    const payrollYear = Number(businessDate.slice(0, 4));
-    const payrollMonth = Number(businessDate.slice(5, 7));
-
-    const isExtraBonus = matched && matched.minCalls > (sorted[0]?.minCalls ?? callTarget);
-    const title = isExtraBonus ? 'Extra Calls Bonus' : 'Daily Call Target Completed';
     const idempotencyKey = `call_reward:${customerId}:${employeeId}:${businessDate}`;
-
     const existing = await this.prisma.telecallerRewardLedger.findUnique({
       where: { idempotencyKey },
     });
@@ -388,7 +480,25 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       return existing;
     }
 
-    const nextStatus = opts?.isFinalized ? 'EARNED' : 'PENDING';
+    if (points <= 0) {
+      // A not-yet-earned reward must follow a raised target; earned rewards are never taken back here.
+      if (existing && existing.status === 'PENDING' && existing.points > 0) {
+        await this.prisma.telecallerRewardLedger.update({
+          where: { idempotencyKey },
+          data: { points: 0, incentiveAmount: 0, slabId: null, totalCalls, connectedCalls, assignedTarget: callTarget },
+        });
+      }
+      return null;
+    }
+
+    const pointsPerRupee = Math.max(0.0001, Number(policy.pointsPerRupee ?? 0));
+    const conversionInrAmount = Number(policy.conversionInrAmount ?? 1);
+    const incentiveAmount = round2((points * conversionInrAmount) / pointsPerRupee);
+    const payrollYear = Number(businessDate.slice(0, 4));
+    const payrollMonth = Number(businessDate.slice(5, 7));
+    const title = matched!.thresholdPct > 100 ? 'Extra Calls Bonus' : 'Daily Call Target Completed';
+
+    const nextStatus = opts?.isFinalized || existing?.status === 'EARNED' ? 'EARNED' : 'PENDING';
     return this.prisma.telecallerRewardLedger.upsert({
       where: { idempotencyKey },
       create: {
@@ -403,9 +513,10 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         achievementPct: opts?.achievementPct ?? (callTarget > 0 ? round2((totalCalls / callTarget) * 100) : 100),
         points,
         pointsPerRupee,
+        conversionInrAmount,
         incentiveAmount,
         status: nextStatus,
-        slabId: matched?.id > 0 ? matched.id : null,
+        slabId: matched!.id,
         payrollMonth,
         payrollYear,
         idempotencyKey,
@@ -419,9 +530,10 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         achievementPct: opts?.achievementPct ?? (callTarget > 0 ? round2((totalCalls / callTarget) * 100) : 100),
         points,
         pointsPerRupee,
+        conversionInrAmount,
         incentiveAmount,
         status: nextStatus,
-        slabId: matched?.id > 0 ? matched.id : null,
+        slabId: matched!.id,
       },
     });
   }
@@ -448,17 +560,20 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         .filter((r) => ['PENDING', 'EARNED', 'INCLUDED_IN_PAYROLL', 'CREDITED'].includes(r.status))
         .reduce((s, r) => s + Number(r.incentiveAmount || 0), 0),
     );
-    const completedTargetDays = new Set(rows.filter((r) => !r.isAdjustment).map((r) => r.businessDate)).size;
+    const completedTargetDays = new Set(
+      rows.filter((r) => !r.isAdjustment && Number(r.points) > 0).map((r) => r.businessDate),
+    ).size;
     return { monthlyPoints, monthlyIncentive, paidIncentive, pendingIncentive, completedTargetDays };
   }
 
   async adjustReward(user: any, customerId: number | string | undefined, dto: AdjustTelecallerRewardDto) {
     const numCustomerId = await this.resolveCustomerId(user, customerId);
     if (!dto.reason?.trim()) throw new BadRequestException('Adjustment reason is required');
-    const policy = await this.getPolicy({ customerId: numCustomerId }, numCustomerId);
-    const pointsPerRupee = Math.max(0.1, Number(policy.pointsPerRupee ?? 10));
+    const policy = await this.resolveRewardPolicy(numCustomerId, Number(dto.employeeId));
+    const pointsPerRupee = Math.max(0.0001, Number(policy.pointsPerRupee ?? 10));
+    const conversionInrAmount = Number(policy.conversionInrAmount ?? 1);
     const incentiveAmount =
-      dto.incentiveAmount !== undefined ? round2(dto.incentiveAmount) : round2(dto.points / pointsPerRupee);
+      dto.incentiveAmount !== undefined ? round2(dto.incentiveAmount) : round2((dto.points * conversionInrAmount) / pointsPerRupee);
     const payrollYear = Number(dto.businessDate.slice(0, 4));
     const payrollMonth = Number(dto.businessDate.slice(5, 7));
 
@@ -470,6 +585,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         title: 'Admin Reward Adjustment',
         points: Number(dto.points),
         pointsPerRupee,
+        conversionInrAmount,
         incentiveAmount,
         status: 'EARNED',
         payrollMonth,
@@ -540,42 +656,16 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
   async getMyDailyRewards(user: any, customerId?: number | string) {
     const numCustomerId = await this.resolveCustomerId(user, customerId);
     const employee = await this.resolveEmployeeForUser(user, numCustomerId);
-    const policy = await this.getPolicy({ customerId: numCustomerId }, numCustomerId);
-    const { data: slabs } = await this.getRewardSlabs({ customerId: numCustomerId }, numCustomerId);
-    const pointsPerRupee = Math.max(0.1, Number(policy.pointsPerRupee ?? 10));
+    const policy = await this.resolveRewardPolicy(numCustomerId, employee.id);
+    const { data: slabs } = await this.getRewardSlabs({ customerId: numCustomerId }, numCustomerId, employee.id);
+    const pointsPerRupee = Math.max(0.0001, Number(policy.pointsPerRupee ?? 10));
 
     if (!employee) {
-      return {
-        success: true,
-        data: {
-          businessDate: getBusinessDate(new Date()),
-          targetCalls: 0,
-          totalCalls: 0,
-          connectedCalls: 0,
-          minConnectedCalls: policy.minConnectedCalls ?? 60,
-          maxConnectedCalls: policy.maxConnectedCalls ?? 70,
-          todayInquiries: 0,
-          todayVisits: 0,
-          targetCompleted: false,
-          earnedPoints: 0,
-          earnedIncentive: 0,
-          rewardStatus: 'NOT_ELIGIBLE',
-          monthlyPoints: 0,
-          monthlyIncentive: 0,
-          completedTargetDays: 0,
-          paidIncentive: 0,
-          pendingIncentive: 0,
-          pointsPerRupee,
-          rewardsEnabled: policy.rewardsEnabled !== false,
-          slabs: slabs.map((s) => ({ ...s, isCurrent: false })),
-          history: [],
-          callVerificationLimitation: CALL_VERIFICATION_LIMITATION,
-        },
-      };
+      throw new ForbiddenException('No employee profile is linked to this account.');
     }
 
     const businessDate = this.resolveShiftBusinessDate(new Date(), employee.shift);
-    const { perf, stats, attendance } = await this.computeAndSaveDailySnapshot(
+    const { perf, stats, attendance, stageCounts } = await this.computeAndSaveDailySnapshot(
       numCustomerId,
       employee.id,
       businessDate,
@@ -585,8 +675,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const targetCalls = callMetric ? Number(callMetric.effectiveTarget || 0) : 0;
     const totalCalls = stats.outgoingCalls;
     const connectedCalls = stats.connectedCalls;
-    const todayInquiries = stats.newLeadsCreated;
-    const todayVisits = stats.visitsScheduled + stats.visitsCompleted;
+    const todayInquiries = stats.inquiryLeads;
+    const todayVisits = stats.visitsScheduled;
+    const achievementPct = targetCalls > 0 ? round2((totalCalls / targetCalls) * 100) : 0;
     const allMandatoryCompleted =
       perf.assignedTargetsCount > 0 && perf.completedTargetsCount === perf.assignedTargetsCount;
     const targetCompleted =
@@ -624,26 +715,30 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const monthly = await this.getMonthlyRewardSummary(numCustomerId, employee.id, businessDate);
 
     const history = await this.prisma.telecallerRewardLedger.findMany({
-      where: { customerId: numCustomerId, employeeId: employee.id },
+      where: {
+        customerId: numCustomerId,
+        employeeId: employee.id,
+        OR: [{ points: { not: 0 } }, { isAdjustment: true }],
+      },
       orderBy: [{ businessDate: 'desc' }, { createdAt: 'desc' }],
       take: 30,
     });
-
-    const sortedSlabs = [...slabs].sort((a, b) => a.minCalls - b.minCalls);
-    let currentSlabIdx = -1;
-    for (let i = 0; i < sortedSlabs.length; i++) {
-      if (totalCalls >= sortedSlabs[i].minCalls) currentSlabIdx = i;
-    }
 
     return {
       success: true,
       data: {
         businessDate,
+        timezone: BUSINESS_TIMEZONE,
         targetCalls,
+        exclusionReason: perf.exclusionReason,
         totalCalls,
+        achievementPct,
         connectedCalls,
-        minConnectedCalls: policy.minConnectedCalls ?? 60,
-        maxConnectedCalls: policy.maxConnectedCalls ?? 70,
+        stagesConfigured: {
+          connected: stageCounts.connected !== null,
+          inquiry: stageCounts.inquiry !== null,
+          visit: stageCounts.visit !== null,
+        },
         todayInquiries,
         todayVisits,
         targetCompleted,
@@ -655,12 +750,16 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         completedTargetDays: monthly.completedTargetDays,
         paidIncentive: monthly.paidIncentive,
         pendingIncentive: monthly.pendingIncentive,
+        withdrawalEligibility: { minimumAmount: Number(policy.minWithdrawalAmount ?? 100) },
         pointsPerRupee,
+        conversionInrAmount: Number(policy.conversionInrAmount ?? 1),
+        conversionRate: { points: Number(policy.pointsPerRupee ?? 10), inr: Number(policy.conversionInrAmount ?? 1) },
+        policyScope: policy.employeeId === employee.id ? 'EMPLOYEE' : policy.departmentId === employee.departmentId ? 'DEPARTMENT' : 'DEFAULT',
+        minConnectedCalls: (policy as any).minConnectedCalls ?? 0,
+        maxConnectedCalls: (policy as any).maxConnectedCalls ?? 0,
+        minWithdrawalAmount: Number(policy.minWithdrawalAmount ?? 100),
         rewardsEnabled: policy.rewardsEnabled !== false,
-        slabs: sortedSlabs.map((s, idx) => ({
-          ...s,
-          isCurrent: idx === currentSlabIdx,
-        })),
+        slabs: this.slabsForTarget(slabs, targetCalls, totalCalls),
         history,
         callVerificationLimitation: CALL_VERIFICATION_LIMITATION,
       },
@@ -889,9 +988,11 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         },
       });
 
-      this.computeAndSaveDailySnapshot(Number(params.customerId), emp.id, businessDate).catch((err) =>
-        this.logger.warn(`Snapshot refresh failed for emp=${emp.id}: ${err?.message}`),
-      );
+      const refresh =
+        businessDate < getBusinessDate(new Date())
+          ? this.closeDayForEmployee(Number(params.customerId), emp.id, businessDate)
+          : this.computeAndSaveDailySnapshot(Number(params.customerId), emp.id, businessDate);
+      refresh.catch((err) => this.logger.warn(`Snapshot refresh failed for emp=${emp.id}: ${err?.message}`));
       return event;
     } catch (error: any) {
       // Unique constraint on idempotencyKey -> safely ignore duplicate retry/webhook
@@ -954,37 +1055,53 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
   }
 
   /**
-   * Resolves the working business date for an activity timestamp, handling overnight shifts.
+   * Daily counters follow the Asia/Kolkata calendar day: they restart at 12:00 AM for every shift.
    */
-  resolveShiftBusinessDate(occurredAt: Date, shift?: { startTime?: string | null; endTime?: string | null; isNightShift?: boolean | null } | null): string {
-    const baseDate = getBusinessDate(occurredAt);
-    if (!shift?.startTime || !shift?.endTime) return baseDate;
+  resolveShiftBusinessDate(occurredAt: Date, _shift?: unknown): string {
+    return getBusinessDate(occurredAt);
+  }
 
-    const toMins = (s: string) => {
-      const m = s.trim().toUpperCase().match(/(\d+):(\d+)\s*(AM|PM)?/);
-      if (!m) return null;
-      let h = parseInt(m[1], 10);
-      const min = parseInt(m[2], 10);
-      if (m[3] === 'PM' && h < 12) h += 12;
-      if (m[3] === 'AM' && h === 12) h = 0;
-      return h * 60 + min;
+  private findUsableStage(customerId: number, stageId: number) {
+    return this.prisma.leadStage.findFirst({
+      where: { id: stageId, deletedAt: null, OR: [{ customerId }, { customerId: null }] },
+      select: { id: true },
+    });
+  }
+
+  /**
+   * Unique leads this employee moved into each mapped stage on the day, from stage history.
+   * `null` means the company has not mapped (or has since deleted) that stage.
+   */
+  private async getStageLeadCounts(
+    customerId: number,
+    userId: number | null | undefined,
+    businessDate: string,
+    policy: { connectedStageId?: number | null; inquiryStageId?: number | null; visitStageId?: number | null },
+  ) {
+    const { start, end } = getBusinessDayRange(businessDate);
+    const count = async (stageId?: number | null) => {
+      if (!stageId || !(await this.findUsableStage(customerId, stageId))) return null;
+      if (!userId) return 0;
+      const entries = await this.prisma.leadStatusHistory.findMany({
+        where: {
+          toStageId: stageId,
+          changedById: userId,
+          createdAt: { gte: start, lte: end },
+          // Staying in a stage is not a new entry into it.
+          OR: [{ fromStageId: null }, { fromStageId: { not: stageId } }],
+          lead: { customerId },
+        },
+        select: { leadId: true },
+        distinct: ['leadId'],
+      });
+      return entries.length;
     };
-
-    const startM = toMins(shift.startTime);
-    const endM = toMins(shift.endTime);
-    if (startM == null || endM == null) return baseDate;
-    const isOvernight = Boolean(shift.isNightShift) || endM <= startM;
-    if (!isOvernight) return baseDate;
-
-    const istTime = formatTimeInTimezone(occurredAt);
-    const parts = istTime.match(/(\d+):(\d+)/);
-    if (!parts) return baseDate;
-    const nowM = parseInt(parts[1], 10) * 60 + parseInt(parts[2], 10);
-    if (nowM <= endM && nowM < startM) {
-      const prev = new Date(occurredAt.getTime() - 86_400_000);
-      return getBusinessDate(prev);
-    }
-    return baseDate;
+    const [connected, inquiry, visit] = await Promise.all([
+      count(policy.connectedStageId),
+      count(policy.inquiryStageId),
+      count(policy.visitStageId),
+    ]);
+    return { connected, inquiry, visit };
   }
 
   private async resolveActiveAssignmentsForDate(
@@ -1057,7 +1174,12 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     return { counts: map, hasConnectedCalls: webhookEvents > 0 };
   }
 
-  async computeAndSaveDailySnapshot(customerId: number, employeeId: number, businessDate: string) {
+  async computeAndSaveDailySnapshot(
+    customerId: number,
+    employeeId: number,
+    businessDate: string,
+    options: { rewritePastDay?: boolean } = {},
+  ) {
     const employee = await this.prisma.employee.findFirst({
       where: { id: employeeId, customerId },
       include: { shift: true, department: true, designation: true },
@@ -1089,6 +1211,11 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       this.resolveActiveAssignmentsForDate(customerId, employee, businessDate, 'DAILY'),
       this.getActualCountsForRange(customerId, employeeId, businessDate, businessDate),
     ]);
+
+    const stageCounts = await this.getStageLeadCounts(customerId, employee.userId, businessDate, policy);
+    // Connected and Visit numbers come from stage history everywhere: app, admin panel, targets and reports.
+    actuals.counts['CONNECTED_CALLS'] = stageCounts.connected ?? 0;
+    actuals.counts['VISITS_SCHEDULED'] = stageCounts.visit ?? 0;
 
     const isFullDayLeave =
       leaves.some((l) => l.durationType !== 'HALF_DAY' && Number(l.days) !== 0.5) ||
@@ -1144,7 +1271,16 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       visitsCompleted: actuals.counts['VISITS_COMPLETED'] ?? 0,
       proposalsSent: actuals.counts['PROPOSALS_SENT'] ?? 0,
       leadsWon: actuals.counts['LEADS_WON'] ?? 0,
+      inquiryLeads: stageCounts.inquiry ?? 0,
     };
+
+    // Reading an older day (dashboard, report PDF) must not rewrite its stored record.
+    if (!options.rewritePastDay && businessDate < getBusinessDate(new Date())) {
+      const stored = await this.prisma.dailyPerformanceSnapshot.findUnique({
+        where: { customerId_employeeId_businessDate: { customerId, employeeId, businessDate } },
+      });
+      if (stored) return { employee, attendance, perf, stats, stageCounts, snapshot: stored, breakdown };
+    }
 
     const snapshot = await this.prisma.dailyPerformanceSnapshot.upsert({
       where: {
@@ -1190,7 +1326,93 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       },
     });
 
-    return { employee, attendance, perf, stats, snapshot, breakdown };
+    return { employee, attendance, perf, stats, stageCounts, snapshot, breakdown };
+  }
+
+  /** Writes the complete record of a finished day and settles that day's reward. */
+  async closeDayForEmployee(customerId: number, employeeId: number, businessDate: string) {
+    const computed = await this.computeAndSaveDailySnapshot(customerId, employeeId, businessDate, {
+      rewritePastDay: true,
+    });
+    const active = computed.perf.metrics.filter((m) => !m.excluded);
+    const callMetric = active.find((m) => m.metricKey === 'OUTGOING_CALLS');
+    await this.evaluateAndCreditCallRewards(
+      customerId,
+      employeeId,
+      businessDate,
+      computed.stats.outgoingCalls,
+      computed.stats.connectedCalls,
+      callMetric ? Number(callMetric.effectiveTarget || 0) : 0,
+      {
+        allMandatoryCompleted:
+          computed.perf.assignedTargetsCount > 0 &&
+          computed.perf.completedTargetsCount === computed.perf.assignedTargetsCount,
+        assignedTargetSum: active.reduce((sum, m) => sum + Number(m.effectiveTarget || 0), 0),
+        actualAchievementSum: active.reduce((sum, m) => sum + Number(m.actual || 0), 0),
+        achievementPct: computed.perf.overallScore,
+        isFinalized: true,
+      },
+    );
+    await this.prisma.dailyPerformanceSnapshot.update({
+      where: { customerId_employeeId_businessDate: { customerId, employeeId, businessDate } },
+      data: { finalizedAt: new Date() },
+    });
+  }
+
+  /**
+   * Server-side day rollover (the app does not need to be open). From 11:59 PM IST today's records
+   * are refreshed; after midnight the finished day is finalised. A restart catches up on yesterday.
+   */
+  async checkAndRunDayRollover(now = new Date()) {
+    if (this.rolloverBusy) return;
+    this.rolloverBusy = true;
+    try {
+      const { businessDate: today, timeHHmm } = this.getIstDateAndTime(now);
+      const yesterday = getBusinessDate(new Date(now.getTime() - 86_400_000));
+      const closing = this.rolledOverDate !== yesterday;
+      const starting = timeHHmm >= '23:59' && this.dayCloseStartedFor !== today;
+      if (!closing && !starting) return;
+
+      const employees = await this.prisma.employee.findMany({
+        where: { status: 'ACTIVE' },
+        select: { id: true, customerId: true },
+      });
+
+      if (starting) {
+        for (const emp of employees) {
+          await this.computeAndSaveDailySnapshot(emp.customerId, emp.id, today).catch((err) =>
+            this.logger.warn(`End-of-day refresh failed for emp=${emp.id}: ${err?.message}`),
+          );
+        }
+        this.dayCloseStartedFor = today;
+      }
+
+      if (closing) {
+        let failures = 0;
+        for (const emp of employees) {
+          try {
+            const stored = await this.prisma.dailyPerformanceSnapshot.findUnique({
+              where: {
+                customerId_employeeId_businessDate: {
+                  customerId: emp.customerId,
+                  employeeId: emp.id,
+                  businessDate: yesterday,
+                },
+              },
+              select: { finalizedAt: true },
+            });
+            if (!stored?.finalizedAt) await this.closeDayForEmployee(emp.customerId, emp.id, yesterday);
+          } catch (err: any) {
+            failures += 1;
+            this.logger.warn(`Day finalisation failed for emp=${emp.id} date=${yesterday}: ${err?.message}`);
+          }
+        }
+        // Retried on the next tick until every employee is finalised.
+        if (failures === 0) this.rolledOverDate = yesterday;
+      }
+    } finally {
+      this.rolloverBusy = false;
+    }
   }
 
   async getMyTodayTargets(user: any, customerId?: number | string) {
@@ -1216,7 +1438,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     );
 
     const activeTargets = perf.metrics.filter((m) => !m.excluded);
-    const policy = await this.getPolicy({ customerId: numCustomerId }, numCustomerId);
+    const policy = await this.resolveRewardPolicy(numCustomerId, employee.id);
     const todayLedger = await this.prisma.telecallerRewardLedger.findFirst({
       where: { customerId: numCustomerId, employeeId: employee.id, businessDate, status: { not: 'REVERSED' } },
     });
@@ -1243,7 +1465,8 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         completedTargetDays: monthly.completedTargetDays,
         paidIncentive: monthly.paidIncentive,
         pendingIncentive: monthly.pendingIncentive,
-        pointsPerRupee: Math.max(0.1, Number(policy.pointsPerRupee ?? 10)),
+        pointsPerRupee: Math.max(0.0001, Number(policy.pointsPerRupee ?? 0)),
+        conversionInrAmount: Number(policy.conversionInrAmount ?? 1),
         rewardsEnabled: policy.rewardsEnabled !== false,
         targets: activeTargets,
         stats,
@@ -1482,8 +1705,14 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         const rewardPoints = rewardLedgers
           .filter((rl) => rl.employeeId === emp.id)
           .reduce((sum, rl) => sum + Number(rl.points || 0), 0);
+        const total = (key: string) =>
+          empSnaps.reduce((sum, snap) => sum + Number((snap.totals as any)?.[key] || 0), 0);
         return {
           employeeId: emp.id,
+          totalCalls: total('outgoingCalls'),
+          connectedCalls: total('connectedCalls'),
+          inquiries: total('inquiryLeads'),
+          visits: total('visitsScheduled'),
           employeeCode: emp.employeeCode,
           employeeName: `${emp.firstName} ${emp.lastName}`.trim(),
           department: emp.department?.name || 'General',
@@ -2028,6 +2257,7 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         monthlyPoints: monthly.monthlyPoints,
         monthlyIncentive: monthly.monthlyIncentive,
         pointsPerRupee: Math.max(0.1, Number(policy.pointsPerRupee ?? 10)),
+        conversionInrAmount: Number(policy.conversionInrAmount ?? 1),
       },
     });
 
@@ -2036,6 +2266,20 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       filename: `daily-performance-${emp.employeeCode || emp.id}-${report.businessDate}-v${report.reportVersion}.pdf`,
       report,
     };
+  }
+
+  /** Staff see only their own reports; admins only their company's. */
+  async assertReportAccess(user: any, reportId: number) {
+    const customerId = await this.resolveCustomerId(user);
+    const report = await this.prisma.dailyPerformanceReport.findFirst({
+      where: { id: reportId, ...(isUserSuperAdmin(user) ? {} : { customerId }) },
+      select: { employeeId: true },
+    });
+    if (!report) throw new NotFoundException(`Report #${reportId} not found`);
+    if (!isUserAdmin(user)) {
+      const self = await this.resolveEmployeeForUser(user, customerId);
+      if (self?.id !== report.employeeId) throw new NotFoundException(`Report #${reportId} not found`);
+    }
   }
 
   async dispatchReportDeliveries(reportId: number, channels?: Array<'EMAIL' | 'WHATSAPP' | 'PUSH'>) {
@@ -2093,6 +2337,9 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       assignedTarget,
       completedCalls,
       remainingTarget,
+      connectedCalls: Number(snapshotData.stats?.connectedCalls ?? 0),
+      inquiries: Number(snapshotData.stats?.inquiryLeads ?? 0),
+      visits: Number(snapshotData.stats?.visitsScheduled ?? 0),
       achievement: score,
       overallScore: score,
       points,

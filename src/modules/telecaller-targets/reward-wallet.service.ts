@@ -58,10 +58,14 @@ export class RewardWalletService {
     throw new NotFoundException('Employee profile not found for this account.');
   }
 
-  async getPolicyForWallet(db: any, customerId: number) {
-    const policy = await db.telecallerTargetPolicy.findUnique({ where: { customerId } });
+  async getPolicyForWallet(db: any, customerId: number, employeeId?: number) {
+    const employee = employeeId ? await db.employee.findFirst({ where: { id: employeeId, customerId }, select: { departmentId: true } }) : null;
+    const rows = await db.telecallerTargetPolicy.findMany({ where: { customerId, OR: [{ employeeId: employeeId ?? -1 }, ...(employee?.departmentId ? [{ departmentId: employee.departmentId }] : []), { employeeId: null, departmentId: null }] } });
+    const effective = (p: any) => p && (p.rewardsEnabled === false || !p.rewardEffectiveDate || new Date(p.rewardEffectiveDate) <= new Date());
+    const policy = rows.find((p: any) => employeeId && p.employeeId === employeeId && effective(p)) || rows.find((p: any) => employee?.departmentId && p.departmentId === employee.departmentId && effective(p)) || rows.find((p: any) => p.employeeId == null && p.departmentId == null && effective(p)) || rows.find((p: any) => p.employeeId == null && p.departmentId == null);
     return {
-      pointsPerRupee: Math.max(0.1, Number(policy?.pointsPerRupee ?? 10)),
+      pointsPerRupee: Math.max(0.0001, Number(policy?.pointsPerRupee ?? 10)),
+      conversionInrAmount: Number(policy?.conversionInrAmount ?? 1),
       minWithdrawalAmount: Math.max(1, Number(policy?.minWithdrawalAmount ?? 100)),
       maxWithdrawalAmount: Math.max(1, Number(policy?.maxWithdrawalAmount ?? 50000)),
       withdrawalTerms:
@@ -71,7 +75,7 @@ export class RewardWalletService {
   }
 
   async computeWalletSummary(db: any, customerId: number, employeeId: number) {
-    const policy = await this.getPolicyForWallet(db, customerId);
+    const policy = await this.getPolicyForWallet(db, customerId, employeeId);
     const [ledgers, withdrawals] = await Promise.all([
       db.telecallerRewardLedger.findMany({
         where: {
@@ -114,7 +118,7 @@ export class RewardWalletService {
 
     const availablePaise = Math.max(0, lifetimePaise - salaryPaise - withdrawnPaise - pendingWithdrawalPaise);
     const availableBalance = fromPaise(availablePaise);
-    const availablePoints = Math.floor(availableBalance * policy.pointsPerRupee);
+    const availablePoints = Math.floor((availableBalance * policy.pointsPerRupee) / policy.conversionInrAmount);
 
     return {
       availableBalance,
@@ -124,6 +128,8 @@ export class RewardWalletService {
       pendingWithdrawal: fromPaise(pendingWithdrawalPaise),
       includedInSalary: fromPaise(salaryPaise),
       pointsPerRupee: policy.pointsPerRupee,
+      conversionInrAmount: policy.conversionInrAmount,
+      conversionRate: { points: policy.pointsPerRupee, inr: policy.conversionInrAmount },
       minWithdrawalAmount: policy.minWithdrawalAmount,
       maxWithdrawalAmount: policy.maxWithdrawalAmount,
       withdrawalTerms: policy.withdrawalTerms,
@@ -192,6 +198,7 @@ export class RewardWalletService {
       targetCompleted: r.achievementPct >= 100,
       points: r.points,
       pointsPerRupee: r.pointsPerRupee,
+      conversionInrAmount: Number(r.conversionInrAmount ?? 1),
       incentiveAmount: r.incentiveAmount,
       status: r.status,
       settlementStatus:
@@ -258,7 +265,7 @@ export class RewardWalletService {
         );
       }
 
-      const equivalentPoints = Math.round(cleanAmount * wallet.pointsPerRupee);
+      const equivalentPoints = Math.round((cleanAmount * wallet.pointsPerRupee) / wallet.conversionInrAmount);
       const requestCode = `WD-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto
         .randomBytes(3)
         .toString('hex')

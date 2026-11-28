@@ -118,7 +118,7 @@ describe('Telecaller Target and Performance Management System', () => {
       expect(holidayRes.exclusionReason).toBe('PUBLIC_HOLIDAY');
     });
 
-    it('attributes overnight shift activities after midnight to the shift start business date', () => {
+    it('uses the Asia/Kolkata calendar day, so counters restart at midnight for every shift', () => {
       const service = new TelecallerTargetsService({} as any);
       // 2026-12-02 01:30 AM IST (2026-12-01T20:00:00Z) on a 10:00 PM - 06:00 AM night shift
       const bizDate = service.resolveShiftBusinessDate(new Date('2026-12-01T20:00:00.000Z'), {
@@ -126,7 +126,7 @@ describe('Telecaller Target and Performance Management System', () => {
         endTime: '06:00 AM',
         isNightShift: true,
       });
-      expect(bizDate).toBe('2026-12-01');
+      expect(bizDate).toBe('2026-12-02');
     });
   });
 

@@ -69,6 +69,7 @@ export interface SalaryReportData {
     completedDays: number;
     totalEarnedPoints: number;
     pointsPerRupee: number;
+    conversionInrAmount: number;
     grossIncentive: number;
     adjustments: number;
     finalIncentive: number;
@@ -422,6 +423,7 @@ export async function calculateEmployeeSalaryReport(
     rewardRows.filter((r: any) => !r.isAdjustment).map((r: any) => r.businessDate),
   ).size;
   const pointsPerRupee = rewardRows.length > 0 ? Number(rewardRows[0].pointsPerRupee || 10) : 10;
+  const conversionInrAmount = rewardRows.length > 0 ? Number(rewardRows[0].conversionInrAmount || 1) : 1;
   const performanceIncentives =
     rewardRows.length > 0 || withdrawnAmount > 0 || pendingWithdrawals > 0
       ? {
@@ -429,6 +431,7 @@ export async function calculateEmployeeSalaryReport(
           completedDays,
           totalEarnedPoints,
           pointsPerRupee,
+          conversionInrAmount,
           grossIncentive: Math.round((rawMonthIncentive - adjustmentIncentive) * 100) / 100,
           adjustments: adjustmentIncentive,
           totalEarnedIncentives: rawMonthIncentive,

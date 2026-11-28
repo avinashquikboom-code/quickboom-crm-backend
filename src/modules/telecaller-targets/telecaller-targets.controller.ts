@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   Get,
@@ -31,6 +32,7 @@ import {
   UpdateTelecallerTargetDto,
   UpsertRewardSlabsDto,
   UpsertTelecallerTargetPolicyDto,
+  BulkRewardPolicyDto,
 } from './dto/telecaller-targets.dto';
 
 @ApiTags('Telecaller Targets & Performance')
@@ -51,6 +53,24 @@ export class TelecallerTargetsController {
   @Get('policy')
   getPolicy(@Request() req: any, @Query('customerId') customerId?: string) {
     return this.service.getPolicy(req.user, customerId);
+  }
+
+  @Get('reward-policies')
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  listRewardPolicies(@Request() req: any, @Query('customerId') customerId?: string) {
+    return this.service.listRewardPolicies(req.user, customerId);
+  }
+
+  @Put('reward-policies')
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  saveRewardPolicy(@Request() req: any, @Query('customerId') customerId: string | undefined, @Body() dto: UpsertTelecallerTargetPolicyDto) {
+    return this.service.upsertScopedPolicy(req.user, customerId, dto);
+  }
+
+  @Post('reward-policies/bulk')
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  saveBulkRewardPolicy(@Request() req: any, @Query('customerId') customerId: string | undefined, @Body() dto: BulkRewardPolicyDto) {
+    return this.service.upsertBulkRewardPolicy(req.user, customerId, dto);
   }
 
   @Put('policy')
@@ -137,8 +157,9 @@ export class TelecallerTargetsController {
   }
 
   @Get('rewards/slabs')
-  getRewardSlabs(@Request() req: any, @Query('customerId') customerId?: string) {
-    return this.service.getRewardSlabs(req.user, customerId);
+  getRewardSlabs(@Request() req: any, @Query('customerId') customerId?: string, @Query('employeeId') employeeId?: string, @Query('departmentId') departmentId?: string) {
+    const employee = employeeId ? Number(employeeId) : undefined;
+    return this.service.getRewardSlabs(req.user, customerId, employee, departmentId ? Number(departmentId) : undefined);
   }
 
   @Put('rewards/slabs')
@@ -148,6 +169,7 @@ export class TelecallerTargetsController {
     @Query('customerId') customerId: string | undefined,
     @Body() dto: UpsertRewardSlabsDto,
   ) {
+    if (dto.employeeId && dto.departmentId) throw new BadRequestException('A slab policy can target an employee or department, not both.');
     return this.service.upsertRewardSlabs(req.user, customerId, dto);
   }
 
@@ -312,7 +334,8 @@ export class TelecallerTargetsController {
   }
 
   @Get('reports/:id/pdf')
-  async downloadReportPdf(@Param('id', ParseIntPipe) id: number, @Res() res: Response) {
+  async downloadReportPdf(@Param('id', ParseIntPipe) id: number, @Request() req: any, @Res() res: Response) {
+    await this.service.assertReportAccess(req.user, id);
     const { buffer, filename } = await this.service.generateReportPdfBuffer(id);
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
@@ -321,10 +344,12 @@ export class TelecallerTargetsController {
 
   @Post('reports/:id/retry')
   @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
-  retryReportDelivery(
+  async retryReportDelivery(
     @Param('id', ParseIntPipe) id: number,
+    @Request() req: any,
     @Body() body?: { channels?: Array<'EMAIL' | 'WHATSAPP' | 'PUSH'> },
   ) {
+    await this.service.assertReportAccess(req.user, id);
     return this.service.dispatchReportDeliveries(id, body?.channels);
   }
 

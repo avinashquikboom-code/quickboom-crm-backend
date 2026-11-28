@@ -457,6 +457,7 @@ export class LeadRepository {
         leadId: lead.id,
         fromStatus: null,
         toStatus: status,
+        toStageId: lead.stageId ?? null,
         changedById: numCreatedById,
         notes: `Lead created via ${dto.source || 'WEBSITE'}`,
       },
@@ -2999,12 +3000,15 @@ export class LeadRepository {
         },
       });
 
-      if (lead.status !== LeadStatus.FOLLOW_UP) {
+      const movedStage = Boolean(followUpStage && followUpStage.id !== lead.stageId);
+      if (lead.status !== LeadStatus.FOLLOW_UP || movedStage) {
         await this.prisma.leadStatusHistory.create({
           data: {
             leadId: numLeadId,
             fromStatus: lead.status,
             toStatus: LeadStatus.FOLLOW_UP,
+            fromStageId: lead.stageId ?? null,
+            toStageId: followUpStage?.id ?? lead.stageId ?? null,
             changedById: numUserId,
             notes: `Follow-up call logged: ${dto.outcome}`,
           },
@@ -3523,6 +3527,9 @@ export class LeadRepository {
         leadId: numLeadId,
         fromStatus: lead.status,
         toStatus: targetStatus,
+        fromStageId: lead.stageId ?? null,
+        toStageId:
+          targetStatus === LeadStatus.FINAL_CALL && finalCallStage ? finalCallStage.id : lead.stageId ?? null,
         changedById: numUserId,
         notes: `Final negotiation call: ${dto.customerResponse}`,
       },
