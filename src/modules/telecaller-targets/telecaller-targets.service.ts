@@ -1472,8 +1472,10 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
    * performance analysis, rewards and the 10 PM reports.
    * - C/NC/L: stage changes made by this employee on the IST business day,
    *   one per lead (its latest qualifying stage that day).
-   * - N: leads owned by the employee that sit in a New stage, created on or
-   *   before the business day.
+   * - N: leads owned by the employee, created during the IST business day and
+   *   still in a New stage. Earlier-day New leads are pipeline, not today's N.
+   *   A lead already counted in today's C/NC/L is not counted again in N, so
+   *   Total Calls (C + NC + L + N) never counts a lead twice.
    * Stages are resolved from the workspace pipeline automatically; ids an admin
    * set on the policy are honoured as extra matches but are never required.
    */
@@ -1501,18 +1503,20 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       .map((s) => s.id);
 
     const userId = employee.userId ? Number(employee.userId) : null;
-    const [history, newStage] = await Promise.all([
+    const [history, newLeads] = await Promise.all([
       userId
         ? this.prisma.leadStatusHistory.findMany({
             where: { changedById: userId, createdAt: { gte: start, lte: end }, lead: { customerId } },
             select: { id: true, leadId: true, createdAt: true, toStageId: true, toStatus: true },
           })
         : Promise.resolve([]),
-      this.prisma.lead.count({
+      // N = this employee's leads created during this IST business day that
+      // are still in New. Leads carried forward from earlier days are not N.
+      this.prisma.lead.findMany({
         where: {
           customerId,
           deletedAt: null,
-          createdAt: { lte: end },
+          createdAt: { gte: start, lte: end },
           AND: [
             { OR: [{ employeeId: employee.id }, ...(userId ? [{ assignedToId: userId }] : [])] },
             {
@@ -1523,18 +1527,30 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
             },
           ],
         },
+        select: { id: true },
       }),
     ]);
 
-    const counts = summarizeCallOutcomes(
-      history.map((h) => ({
-        id: h.id,
-        leadId: h.leadId,
-        createdAt: h.createdAt,
-        outcome: h.toStageId != null ? outcomeByStageId.get(h.toStageId) ?? null : classifyLegacyStatus(h.toStatus),
-      })),
+    const entries = history.map((h) => ({
+      id: h.id,
+      leadId: h.leadId,
+      createdAt: h.createdAt,
+      outcome: h.toStageId != null ? outcomeByStageId.get(h.toStageId) ?? null : classifyLegacyStatus(h.toStatus),
+    }));
+    const counts = summarizeCallOutcomes(entries);
+    const calledToday = new Set(
+      entries
+        .filter((e) => e.outcome === 'CONNECTED' || e.outcome === 'NOT_CONNECTED' || e.outcome === 'LOST')
+        .map((e) => e.leadId),
     );
-    return { ...counts, newStage };
+    const newStageLeadIds = (newLeads as Array<{ id: number }>)
+      .map((lead) => lead.id)
+      .filter((id) => !calledToday.has(id));
+    this.logger.log(
+      `[DAILY_CALL_COUNTS] customer=${customerId} employee=${employee.id} date=${businessDate} ` +
+        `C=${counts.connected} NC=${counts.notConnected} L=${counts.lost} N=${newStageLeadIds.length} newLeadIds=[${newStageLeadIds.slice(0, 50).join(',')}]`,
+    );
+    return { ...counts, newStage: newStageLeadIds.length };
   }
 
   private async resolveActiveAssignmentsForDate(

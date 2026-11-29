@@ -94,15 +94,17 @@ describe('TelecallerTargetsService.getCallOutcomeCounts', () => {
           { id: 5, leadId: 103, createdAt: new Date('2026-11-28T05:00:00Z'), toStageId: 5, toStatus: 'FOLLOW_UP' },
         ]),
       },
-      lead: { count: jest.fn().mockResolvedValue(30) },
+      // Today's New-stage leads; lead 100 was also called (Connected) today.
+      lead: { findMany: jest.fn().mockResolvedValue([{ id: 100 }, { id: 200 }, { id: 201 }]) },
     };
     return { prisma, service: new TelecallerTargetsService(prisma) as any };
   };
 
-  it('counts C/NC/L from this employee\'s stage history on the IST day and N from owned New-stage leads', async () => {
+  it('counts C/NC/L from this employee\'s stage history on the IST day and N from owned New-stage leads created that day', async () => {
     const { prisma, service } = make();
     const res = await service.getCallOutcomeCounts(9, { id: 7, userId: 42 }, '2026-11-28');
-    expect(res).toEqual({ connected: 1, notConnected: 1, lost: 1, completed: 3, newStage: 30 });
+    // N excludes lead 100, already counted in C, so Total Calls has no duplicates.
+    expect(res).toEqual({ connected: 1, notConnected: 1, lost: 1, completed: 3, newStage: 2 });
 
     const historyWhere = prisma.leadStatusHistory.findMany.mock.calls[0][0].where;
     expect(historyWhere).toMatchObject({ changedById: 42, lead: { customerId: 9 } });
@@ -110,18 +112,31 @@ describe('TelecallerTargetsService.getCallOutcomeCounts', () => {
     expect(historyWhere.createdAt.gte.toISOString()).toBe('2026-11-27T18:30:00.000Z');
     expect(historyWhere.createdAt.lte.toISOString()).toBe('2026-11-28T18:29:59.999Z');
 
-    const leadWhere = prisma.lead.count.mock.calls[0][0].where;
+    const leadWhere = prisma.lead.findMany.mock.calls[0][0].where;
     expect(leadWhere).toMatchObject({ customerId: 9, deletedAt: null });
+    // Only leads created during this IST day, never carry-forward pipeline leads.
+    expect(leadWhere.createdAt.gte.toISOString()).toBe('2026-11-27T18:30:00.000Z');
+    expect(leadWhere.createdAt.lte.toISOString()).toBe('2026-11-28T18:29:59.999Z');
     expect(leadWhere.AND[0].OR).toEqual([{ employeeId: 7 }, { assignedToId: 42 }]);
     expect(leadWhere.AND[1].OR).toEqual([{ stageId: { in: [1] } }, { stageId: null, status: 'NEW' }]);
   });
 
   it('returns zero outcomes (no error) for an employee without a login user', async () => {
     const { prisma, service } = make();
-    prisma.lead.count.mockResolvedValue(4);
+    prisma.lead.findMany.mockResolvedValue([{ id: 1 }, { id: 2 }, { id: 3 }, { id: 4 }]);
     const res = await service.getCallOutcomeCounts(9, { id: 7, userId: null }, '2026-11-28');
     expect(res).toEqual({ connected: 0, notConnected: 0, lost: 0, completed: 0, newStage: 4 });
     expect(prisma.leadStatusHistory.findMany).not.toHaveBeenCalled();
+  });
+
+  it('just after midnight IST, earlier-day New leads do not count: everything is 0', async () => {
+    const { prisma, service } = make();
+    prisma.leadStatusHistory.findMany.mockResolvedValue([]);
+    // The DB only returns leads matching the createdAt window; none were created yet today.
+    prisma.lead.findMany.mockImplementation(({ where }: any) =>
+      Promise.resolve(where.createdAt.gte.toISOString() === '2026-11-28T18:30:00.000Z' ? [] : [{ id: 1 }]));
+    const res = await service.getCallOutcomeCounts(9, { id: 7, userId: 42 }, '2026-11-29');
+    expect(res).toEqual({ connected: 0, notConnected: 0, lost: 0, completed: 0, newStage: 0 });
   });
 });
 
