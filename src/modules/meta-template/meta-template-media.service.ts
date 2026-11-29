@@ -22,6 +22,33 @@ export class MetaTemplateMediaService {
     return { reference, previewUrl, url: previewUrl, fileName: file.originalname, size: data.length, mimeType: actual };
   }
 
+  static readonly DOCUMENT_MAX_BYTES = 25 * 1024 * 1024;
+
+  private isPdf(data: Buffer) {
+    return data.length >= 5 && data.subarray(0, 5).toString('ascii') === '%PDF-';
+  }
+
+  async uploadDocument(file: Express.Multer.File, customerId?: number | string) {
+    const data = file?.buffer;
+    if (!data?.length) throw new BadRequestException('Choose a PDF file.');
+    if (data.length > MetaTemplateMediaService.DOCUMENT_MAX_BYTES) throw new BadRequestException('PDF must be 25 MB or smaller.');
+    if (String(file.mimetype || '').toLowerCase() !== 'application/pdf' || !this.isPdf(data)) throw new BadRequestException('Upload a valid PDF document.');
+    const tenant = Number(customerId);
+    if (!Number.isSafeInteger(tenant) || tenant <= 0) throw new BadRequestException('A workspace is required to upload a document.');
+    const result = await this.s3.uploadPrivatePdfFile(file, `meta-templates/${tenant}`);
+    const reference = result.fileUrl;
+    const previewUrl = await this.previewImage(reference, tenant);
+    return { reference, previewUrl, url: previewUrl, fileName: result.fileName, size: data.length, mimeType: 'application/pdf' };
+  }
+
+  async readDocument(reference: string, customerId?: number | string) {
+    const key = this.keyForWorkspace(reference, customerId);
+    const data = await this.s3.readPrivateObject(key);
+    if (!data.length || data.length > MetaTemplateMediaService.DOCUMENT_MAX_BYTES) throw new BadRequestException('Stored document is empty or exceeds 25 MB. Upload it again.');
+    if (!this.isPdf(data)) throw new BadRequestException('Stored document is not a valid PDF. Upload it again.');
+    return { data, mimeType: 'application/pdf', fileName: 'document.pdf' };
+  }
+
   private keyForWorkspace(reference: string, customerId?: number | string) {
     const tenant = Number(customerId);
     if (!Number.isSafeInteger(tenant) || tenant <= 0) throw new BadRequestException('A workspace is required.');
@@ -36,7 +63,7 @@ export class MetaTemplateMediaService {
       } catch { throw new BadRequestException('Invalid media reference.'); }
     }
     const prefix = `meta-templates/${tenant}/`;
-    if (!key.startsWith(prefix) || !/^[a-zA-Z0-9._-]+$/.test(key.slice(prefix.length))) throw new BadRequestException('Image is not available in this workspace.');
+    if (!key.startsWith(prefix) || !/^[a-zA-Z0-9._-]+$/.test(key.slice(prefix.length))) throw new BadRequestException('Media is not available in this workspace.');
     return key;
   }
 
