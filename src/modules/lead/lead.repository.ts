@@ -1219,48 +1219,104 @@ export class LeadRepository {
     let total = 0;
     const startedAt = Date.now();
     let stageCounts: Array<{ status: string | null; stageId: number | null; count: number }> | undefined;
+    // Per-stage chip counts computed with the SAME predicate the list uses
+    // (keyed by stage ID, plus ALL), so a chip count always equals the rows
+    // that stage filter returns.
+    let stageCountMap: Record<string, number> | undefined;
 
-    if (options.includeCounts && typeof this.prisma.lead.groupBy === 'function') {
-      try {
-        const countWhere = { ...where, AND: andConditions.filter((condition) => !pipelineFilters.includes(condition)) };
-        if (!countWhere.AND.length) delete countWhere.AND;
-        const grouped = await this.prisma.lead.groupBy({
-          by: ['status', 'stageId'],
-          where: countWhere,
-          _count: { _all: true },
-        });
-        stageCounts = grouped.map((row) => ({ status: row.status, stageId: row.stageId, count: row._count._all }));
-      } catch (countErr: any) {
-        this.logger.error(`Lead stage counts failed: ${countErr?.message || countErr}`);
-        throw countErr;
-      }
-    }
+    const countWhere: any = { ...where, AND: andConditions.filter((condition) => !pipelineFilters.includes(condition)) };
+    if (!countWhere.AND.length) delete countWhere.AND;
 
-
-    const deferHistoricalPagination = Boolean(
-      historicalRange && !isTodayFilter && (options.stageId || options.status || options.stageKey),
-    );
+    const leadInclude = {
+      stage: true,
+      assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } },
+      createdBy: { select: { id: true, firstName: true, lastName: true } },
+      employee: { select: { id: true, firstName: true, lastName: true } },
+      convertedByEmployee: { select: { id: true, firstName: true, lastName: true } },
+      images: { select: { url: true, isPrimary: true }, orderBy: [{ isPrimary: 'desc' as const }, { createdAt: 'desc' as const }], take: 4 },
+      visitPhotos: { select: { url: true }, orderBy: { createdAt: 'desc' as const }, take: 1 },
+      visits: { orderBy: [{ createdAt: 'desc' as const }, { id: 'desc' as const }], take: 1,
+        include: { employee: { select: { id: true, firstName: true, lastName: true } } } },
+    };
+    // id is a tie-breaker so offset pagination never repeats or skips leads
+    // that share the same createdAt.
+    const leadOrderBy = [{ createdAt: 'desc' as const }, { id: 'desc' as const }];
+    const tenantStageWhere = { deletedAt: null, OR: [{ customerId: numCustomerId }, { customerId: null }] };
+    const isHistoricalRange = Boolean(historicalRange && !isTodayFilter);
+    const filterStageId = options.stageId && options.stageId !== 'ALL' ? Number(options.stageId) : null;
+    const filterStatus = options.status && options.status.toUpperCase() !== 'ALL' ? normalizeLeadStatus(options.status) : null;
+    const hasPipelineFilter = Boolean(filterStageId || filterStatus || hasStageKeyFilter);
 
     try {
-      [data, total] = await Promise.all([
-        this.prisma.lead.findMany({
-          where,
-          ...(deferHistoricalPagination ? {} : { skip, take: limit }),
-          orderBy: { createdAt: 'desc' },
-          include: {
-            stage: true,
-            assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } },
-            createdBy: { select: { id: true, firstName: true, lastName: true } },
-            employee: { select: { id: true, firstName: true, lastName: true } },
-            convertedByEmployee: { select: { id: true, firstName: true, lastName: true } },
-            images: { select: { url: true, isPrimary: true }, orderBy: [{ isPrimary: 'desc' }, { createdAt: 'desc' }], take: 4 },
-            visitPhotos: { select: { url: true }, orderBy: { createdAt: 'desc' }, take: 1 },
-            visits: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 1,
-              include: { employee: { select: { id: true, firstName: true, lastName: true } } } },
-          },
-        }),
-        deferHistoricalPagination ? Promise.resolve(0) : this.prisma.lead.count({ where }),
-      ]);
+      if (isHistoricalRange && (hasPipelineFilter || options.includeCounts)) {
+        // Historical stage is resolved per lead, so filter and count on a
+        // lightweight projection, then load full records for one page only.
+        const [rows, allStages] = await Promise.all([
+          this.prisma.lead.findMany({ where, select: { id: true, stageId: true, status: true }, orderBy: leadOrderBy }),
+          this.prisma.leadStage.findMany({ where: tenantStageWhere }),
+        ]);
+        const resolved = await this.resolveHistoricalStages(rows, historicalRange!.end, allStages);
+        const matches = hasPipelineFilter
+          ? resolved.filter((row) => {
+              if (hasStageKeyFilter) return requestedStageKeys.includes(String(row.stage?.key || '').toUpperCase());
+              if (filterStageId) return Number(row.stageId) === filterStageId;
+              return String(row.stage?.key || row.status || '').toUpperCase() === filterStatus;
+            })
+          : resolved;
+        total = matches.length;
+        if (options.includeCounts) {
+          stageCounts = this.groupStageRows(rows);
+          stageCountMap = { ALL: resolved.length };
+          for (const stage of allStages) stageCountMap[String(stage.id)] = 0;
+          for (const row of resolved) {
+            if (row.stageId != null) stageCountMap[String(row.stageId)] = (stageCountMap[String(row.stageId)] || 0) + 1;
+          }
+        }
+        const pageRows = matches.slice(skip, skip + limit);
+        if (pageRows.length) {
+          const full = await this.prisma.lead.findMany({
+            where: { id: { in: pageRows.map((row) => row.id) }, deletedAt: null, ...(where.customerId !== undefined ? { customerId: where.customerId } : {}) },
+            include: leadInclude,
+          });
+          const byId = new Map<number, any>(full.map((lead: any) => [Number(lead.id), lead]));
+          data = pageRows
+            .map((row) => {
+              const lead = byId.get(Number(row.id));
+              return lead ? { ...lead, stageId: row.stageId, status: row.status, stage: row.stage } : null;
+            })
+            .filter(Boolean);
+        }
+      } else {
+        const wantsCounts = Boolean(options.includeCounts && typeof this.prisma.lead.groupBy === 'function');
+        // List, total and per-stage counts run concurrently instead of serially.
+        const [rows, count, grouped] = await Promise.all([
+          this.prisma.lead.findMany({ where, skip, take: limit, orderBy: leadOrderBy, include: leadInclude }),
+          this.prisma.lead.count({ where }),
+          wantsCounts
+            ? this.prisma.lead.groupBy({ by: ['status', 'stageId'], where: countWhere, _count: { _all: true } })
+            : Promise.resolve(null),
+        ]);
+        data = rows;
+        total = count;
+        if (grouped) {
+          stageCounts = (grouped as any[]).map((row) => ({ status: row.status, stageId: row.stageId, count: row._count._all }));
+          // Stage keys are only needed to place legacy leads that have no stageId.
+          const countStages = stageCounts.some((row) => row.stageId == null)
+            ? await this.prisma.leadStage.findMany({ where: tenantStageWhere, select: { id: true, key: true } })
+            : [];
+          stageCountMap = this.buildStageCountMap(stageCounts, countStages, ALL_LEAD_STATUSES);
+        }
+        if (isHistoricalRange && data.length > 0) {
+          // "All" in a past range: show each lead's stage as it was at range end.
+          const allStages = await this.prisma.leadStage.findMany({ where: tenantStageWhere });
+          const resolved = await this.resolveHistoricalStages(data, historicalRange!.end, allStages);
+          const byId = new Map<number, any>(resolved.map((row) => [Number(row.id), row]));
+          data = data.map((lead) => {
+            const row = byId.get(Number(lead.id));
+            return row ? { ...lead, stageId: row.stageId, status: row.status, stage: row.stage } : lead;
+          });
+        }
+      }
     } catch (queryErr: any) {
       this.logger.warn(`findAll query failed: ${queryErr?.message || queryErr}`);
       throw queryErr;
@@ -1269,7 +1325,7 @@ export class LeadRepository {
 
     // Safe diagnostic log (Section 9)
     this.logger.log(
-      `[LEADS_FIND_ALL_DIAGNOSTIC] requestedEmployee=${user?.employee?.id ?? user?.employee?.employeeCode ?? user?.id ?? 'N/A'} companyId=${numCustomerId} role=${user?.role ?? 'N/A'} isAdmin=${isAdmin} totalResults=${total} page=${page} limit=${limit} ms=${Date.now() - startedAt}`,
+      `[LEADS_FIND_ALL_DIAGNOSTIC] requestedEmployee=${user?.employee?.id ?? user?.employee?.employeeCode ?? user?.id ?? 'N/A'} companyId=${numCustomerId} role=${user?.role ?? 'N/A'} isAdmin=${isAdmin} totalResults=${total} page=${page} limit=${limit} historical=${isHistoricalRange} ms=${Date.now() - startedAt}`,
     );
 
     if (Array.isArray(data) && data.length > 0) {
@@ -1280,66 +1336,6 @@ export class LeadRepository {
       if (options.followUps) await this.attachFollowUpContext(data);
     }
 
-    if (historicalRange && !isTodayFilter && Array.isArray(data) && data.length > 0 && this.prisma?.leadStatusHistory) {
-      const { end } = historicalRange;
-      const leadIds = data.map((l) => l.id);
-      const [allHist, allStages] = await Promise.all([
-        this.prisma.leadStatusHistory.findMany({
-          where: { leadId: { in: leadIds } },
-          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
-        }),
-        this.prisma.leadStage.findMany({
-          where: { deletedAt: null, OR: [{ customerId: numCustomerId }, { customerId: null }] },
-        }),
-      ]);
-      const stageById = new Map<number, any>(allStages.map((s) => [s.id, s]));
-      const stageByKey = new Map<string, any>(allStages.map((s) => [String(s.key || '').toUpperCase(), s]));
-      const histByLead = new Map<number, any[]>();
-      for (const h of allHist) {
-        if (!histByLead.has(h.leadId)) histByLead.set(h.leadId, []);
-        histByLead.get(h.leadId)!.push(h);
-      }
-
-      data = data.map((lead) => {
-        const list = histByLead.get(lead.id) || [];
-        const beforeOrAtEnd = list.filter((h) => h.createdAt <= end);
-        let histStageId = lead.stageId;
-        let histStatus = lead.status;
-        if (beforeOrAtEnd.length > 0) {
-          const last = beforeOrAtEnd[beforeOrAtEnd.length - 1];
-          histStageId = last.toStageId ?? lead.stageId;
-          histStatus = last.toStatus ?? lead.status;
-        } else if (list.length > 0) {
-          // Lead had transitions only AFTER end; its stage at end was the earliest transition's fromStage/fromStatus
-          const firstAfter = list[0];
-          histStageId = firstAfter.fromStageId ?? (firstAfter.fromStatus ? stageByKey.get(String(firstAfter.fromStatus).toUpperCase())?.id : undefined) ?? lead.stageId;
-          histStatus = firstAfter.fromStatus ?? lead.status;
-        }
-        const resolvedStage = (histStageId ? stageById.get(histStageId) : null) || stageByKey.get(String(histStatus || '').toUpperCase()) || lead.stage;
-        return {
-          ...lead,
-          stageId: resolvedStage?.id ?? histStageId,
-          status: histStatus,
-          stage: resolvedStage,
-        };
-      });
-
-      // Apply stage/status filter against the resolved historical stage when dateFilter is active
-      const filterStageId = options.stageId && options.stageId !== 'ALL' ? Number(options.stageId) : null;
-      const filterStatus = options.status && options.status.toUpperCase() !== 'ALL' ? normalizeLeadStatus(options.status) : null;
-      if (filterStageId || filterStatus) {
-        data = data.filter((lead) => {
-          if (filterStageId) return Number(lead.stageId) === filterStageId;
-          const stKey = String(lead.stage?.key || lead.status || '').toUpperCase();
-          return stKey === filterStatus;
-        });
-        total = data.length;
-        if (deferHistoricalPagination) {
-          data = data.slice(skip, skip + limit);
-        }
-      }
-    }
-
     return {
       data: Array.isArray(data) ? data.map((l) => this.enrichLeadRecord(l)) : [],
       meta: {
@@ -1347,9 +1343,88 @@ export class LeadRepository {
         page,
         limit,
         totalPages: Math.max(Math.ceil((Number(total) || 0) / limit), 1),
-        ...(stageCounts ? { counts: stageCounts, durationMs: Date.now() - startedAt } : { durationMs: Date.now() - startedAt }),
+        ...(stageCounts ? { counts: stageCounts, stageCounts: stageCountMap, durationMs: Date.now() - startedAt } : { durationMs: Date.now() - startedAt }),
       },
     };
+  }
+
+  private groupStageRows(rows: Array<{ status: string | null; stageId: number | null }>) {
+    const grouped = new Map<string, { status: string | null; stageId: number | null; count: number }>();
+    for (const row of rows) {
+      const key = `${row.status ?? ''}|${row.stageId ?? ''}`;
+      const current = grouped.get(key);
+      if (current) current.count += 1;
+      else grouped.set(key, { status: row.status ?? null, stageId: row.stageId ?? null, count: 1 });
+    }
+    return [...grouped.values()];
+  }
+
+  /**
+   * Chip counts keyed by stage ID. Mirrors the list predicate exactly:
+   * a lead belongs to stage S when stageId = S.id, or when stageId is null
+   * and its legacy status equals S's canonical key.
+   */
+  buildStageCountMap(
+    rows: Array<{ status: string | null; stageId: number | null; count: number }>,
+    stages: Array<{ id: number; key: string }>,
+    allStatuses: string[],
+  ): Record<string, number> {
+    const map: Record<string, number> = { ALL: 0 };
+    for (const stage of stages) map[String(stage.id)] = 0;
+    const unstagedByStatus = new Map<string, number>();
+    for (const row of rows) {
+      map.ALL += row.count;
+      if (row.stageId != null) map[String(row.stageId)] = (map[String(row.stageId)] || 0) + row.count;
+      else if (row.status) unstagedByStatus.set(String(row.status), (unstagedByStatus.get(String(row.status)) || 0) + row.count);
+    }
+    for (const stage of stages) {
+      const canonical = normalizeLeadStatus(stage.key);
+      if (allStatuses.includes(canonical)) map[String(stage.id)] += unstagedByStatus.get(canonical) || 0;
+    }
+    return map;
+  }
+
+  /** Each lead's stage as of `end`, from its status history (batched, no N+1). */
+  private async resolveHistoricalStages(
+    rows: Array<{ id: number; stageId: number | null; status: string | null; stage?: any }>,
+    end: Date,
+    allStages: any[],
+  ): Promise<Array<{ id: number; stageId: number | null; status: string | null; stage: any }>> {
+    const stageById = new Map<number, any>(allStages.map((s) => [s.id, s]));
+    const stageByKey = new Map<string, any>(allStages.map((s) => [String(s.key || '').toUpperCase(), s]));
+    const histByLead = new Map<number, any[]>();
+    if (rows.length && this.prisma?.leadStatusHistory) {
+      const ids = rows.map((row) => row.id);
+      for (let i = 0; i < ids.length; i += 5000) {
+        const chunk = await this.prisma.leadStatusHistory.findMany({
+          where: { leadId: { in: ids.slice(i, i + 5000) } },
+          select: { leadId: true, createdAt: true, fromStageId: true, toStageId: true, fromStatus: true, toStatus: true },
+          orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+        });
+        for (const h of chunk) {
+          if (!histByLead.has(h.leadId)) histByLead.set(h.leadId, []);
+          histByLead.get(h.leadId)!.push(h);
+        }
+      }
+    }
+    return rows.map((lead) => {
+      const list = histByLead.get(lead.id) || [];
+      let histStageId: number | null | undefined = lead.stageId;
+      let histStatus: string | null = lead.status;
+      const beforeOrAtEnd = list.filter((h) => h.createdAt <= end);
+      if (beforeOrAtEnd.length > 0) {
+        const last = beforeOrAtEnd[beforeOrAtEnd.length - 1];
+        histStageId = last.toStageId ?? lead.stageId;
+        histStatus = last.toStatus ?? lead.status;
+      } else if (list.length > 0) {
+        // Only transitions AFTER end: its stage at end was the first transition's origin.
+        const firstAfter = list[0];
+        histStageId = firstAfter.fromStageId ?? (firstAfter.fromStatus ? stageByKey.get(String(firstAfter.fromStatus).toUpperCase())?.id : undefined) ?? lead.stageId;
+        histStatus = firstAfter.fromStatus ?? lead.status;
+      }
+      const resolvedStage = (histStageId ? stageById.get(histStageId) : null) || stageByKey.get(String(histStatus || '').toUpperCase()) || lead.stage || null;
+      return { id: lead.id, stageId: resolvedStage?.id ?? histStageId ?? null, status: histStatus, stage: resolvedStage };
+    });
   }
 
   private photoProxyPath(resource: string): string {
