@@ -1,3 +1,4 @@
+import { NotificationModule } from '../notification/notification.module';
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { EmailModule } from '../email/email.module';
@@ -8,7 +9,7 @@ import { HrmReportsController, MyHrmReportsController } from './hrm-reports.cont
 import { HrmReportsService } from './hrm-reports.service';
 
 @Module({
-  imports: [PrismaModule, PayrollModule, EmailModule, WhatsappModule, S3Module],
+  imports: [PrismaModule, PayrollModule, EmailModule, WhatsappModule, S3Module, NotificationModule],
   controllers: [HrmReportsController, MyHrmReportsController],
   providers: [HrmReportsService],
   exports: [HrmReportsService],

@@ -1,10 +1,12 @@
 import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
+import { createHash } from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 import { isUserAdmin } from '../../common/utils/role.util';
 import { PrismaService } from '../../prisma/prisma.service';
 import { EmailService } from '../email/email.service';
+import { NotificationService } from '../notification/notification.service';
 import { PayrollService } from '../payroll/payroll.service';
 import { S3Service } from '../s3/s3.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
@@ -15,6 +17,11 @@ import { isUnpaidLeave, leaveBalanceLine, overlapLeaveDays } from './leave-repor
 import { renderReportPdf } from './report-pdf';
 import { calculateEmployeeSalaryReport } from './salary-report.calculator';
 import { renderSalaryReportPdf } from './salary-report.pdf';
+
+type ReportType = 'ATTENDANCE' | 'LEAVE_BALANCE' | 'SALARY_SUMMARY' | 'COMMISSION';
+/** Missed automatic runs are recovered only within this window after the due time, so a late deploy never mass-sends old months. */
+const AUTO_RUN_CATCH_UP_DAYS = 7;
+const FINAL_PAYROLL_STATUSES = ['APPROVED', 'GENERATED', 'PAID'] as const;
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
@@ -30,6 +37,7 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly whatsappService?: WhatsappService,
     @Optional() private readonly s3Service?: S3Service,
     @Optional() private readonly payrollService?: PayrollService,
+    @Optional() private readonly notificationService?: NotificationService,
   ) {}
 
   onModuleInit() {
@@ -63,16 +71,19 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
     return { year: read('year'), month: read('month'), day: read('day'), hour: read('hour'), minute: read('minute') };
   }
 
-  private periodClosed(year: number, month: number, graceHours: number, deliveryTime: string) {
+  /** True once the IST calendar has moved past the given month. */
+  private monthEnded(year: number, month: number) {
     const now = this.istParts();
-    const lastDay = new Date(year, month, 0).getDate();
-    const [hour, minute] = deliveryTime.split(':').map((part) => Number(part) || 0);
-    const readyMinutes = (hour * 60 + minute) + graceHours * 60;
-    if (now.year > year || (now.year === year && now.month > month)) return true;
-    if (now.year === year && now.month === month && now.day === lastDay) {
-      return now.hour * 60 + now.minute >= readyMinutes;
-    }
-    return false;
+    return now.year > year || (now.year === year && now.month > month);
+  }
+
+  /** UTC instant of `deliveryTime` (IST) on the 1st of the month after year/month. */
+  private autoRunDueAt(year: number, month: number, deliveryTime: string) {
+    const [hour, minute] = String(deliveryTime || '00:00').split(':').map((part) => Number(part) || 0);
+    const nextYear = month === 12 ? year + 1 : year;
+    const nextMonth = month === 12 ? 1 : month + 1;
+    // IST is UTC+05:30 with no DST.
+    return new Date(Date.UTC(nextYear, nextMonth - 1, 1, hour, minute) - 330 * 60_000);
   }
 
   async getSettings(customerValue?: number | string) {
@@ -161,9 +172,10 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
       const salary = reports.find((row) => row.employeeId === employee.id && row.reportType === 'SALARY_SUMMARY');
       const commission = reports.find((row) => row.employeeId === employee.id && row.reportType === 'COMMISSION');
       const mine = deliveries.filter((row) => row.employeeId === employee.id);
-      const latest = (channel: 'EMAIL' | 'WHATSAPP') => mine.filter((row) => row.channel === channel).sort((a, b) => b.id - a.id)[0];
+      const latest = (channel: 'EMAIL' | 'WHATSAPP' | 'PUSH') => mine.filter((row) => row.channel === channel).sort((a, b) => b.id - a.id)[0];
       const email = latest('EMAIL');
       const whatsapp = latest('WHATSAPP');
+      const push = latest('PUSH');
       return {
         employeeId: employee.id,
         employeeCode: employee.employeeCode,
@@ -182,6 +194,8 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
         whatsappStatus: whatsapp?.status || 'PENDING',
         emailDeliveryId: email?.id || null,
         whatsappDeliveryId: whatsapp?.id || null,
+        pushStatus: push?.status || null,
+        pushDeliveryId: push?.id || null,
         generatedAt: attendance?.generatedAt || leave?.generatedAt || salary?.generatedAt || null,
         lastAttemptAt: email?.lastAttemptAt || whatsapp?.lastAttemptAt || null,
         attendanceReportId: attendance?.id || null,
@@ -198,12 +212,13 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
 
   async generate(customerValue: number | string | undefined, body: Record<string, unknown>) {
     const customerId = await this.customerId(customerValue);
-    const settings = await this.getSettings(customerId);
+    await this.getSettings(customerId);
     const now = this.istParts();
-    const year = Number(body.year || now.year);
-    const month = Number(body.month || now.month);
-    if (!this.periodClosed(year, month, settings.graceHours, settings.deliveryTime)) {
-      throw new BadRequestException('Reports can be generated only after the month ends and the attendance finalization grace period has passed.');
+    const year = Number(body.year || (now.month === 1 ? now.year - 1 : now.year));
+    const month = Number(body.month || (now.month === 1 ? 12 : now.month - 1));
+    if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) throw new BadRequestException('Select a valid month and year.');
+    if (!this.monthEnded(year, month)) {
+      throw new BadRequestException('Reports can be generated only after the month ends (from 12:00 AM IST on the 1st).');
     }
     const key = `monthly:${customerId}:${year}:${month}`;
     const existing = await this.prisma.hrmMonthlyReportRun.findUnique({ where: { idempotencyKey: key } });
@@ -213,7 +228,7 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
     const run = existing || await this.prisma.hrmMonthlyReportRun.create({
       data: { customerId, year, month, idempotencyKey: key, status: 'PENDING', updatedAt: new Date() },
     });
-    const outboxKey = `generate:${run.id}:${body.employeeIds || 'all'}:${body.send === false ? 'store' : 'send'}`;
+    const outboxKey = `generate:${run.id}:${body.employeeIds || 'all'}:${body.send === false ? 'store' : 'send'}${body.force === true ? `:force:${Date.now()}` : ''}`;
     await this.prisma.hrmNotificationOutbox.upsert({
       where: { idempotencyKey: outboxKey },
       update: {},
@@ -221,7 +236,7 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
         customerId,
         eventType: 'MONTHLY_GENERATE',
         idempotencyKey: outboxKey,
-        payload: { runId: run.id, year, month, employeeIds: body.employeeIds || null, departmentId: body.departmentId || null, types: body.types || ['ATTENDANCE', 'LEAVE_BALANCE', 'SALARY_SUMMARY', 'COMMISSION'], channels: body.channels || ['EMAIL', 'WHATSAPP'], send: body.send !== false } as Prisma.InputJsonValue,
+        payload: { runId: run.id, year, month, employeeIds: body.employeeIds || null, departmentId: body.departmentId || null, types: body.types || ['ATTENDANCE', 'LEAVE_BALANCE', 'SALARY_SUMMARY', 'COMMISSION'], channels: body.channels || ['EMAIL', 'WHATSAPP'], send: body.send !== false, force: body.force === true } as Prisma.InputJsonValue,
         updatedAt: new Date(),
       },
     });
@@ -270,6 +285,7 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
         if (!claimed.count) continue;
         try {
           if (job.eventType === 'MONTHLY_GENERATE') await this.runMonthly(job.customerId, job.payload as Record<string, unknown>);
+          else if (job.eventType === 'SALARY_FINAL') await this.runSalaryFinal(job.customerId, job.payload as Record<string, unknown>);
           else if (job.eventType === 'RETRY_DELIVERY') await this.retryDelivery(job.customerId, Number((job.payload as { deliveryId?: number }).deliveryId));
           else await this.sendLeaveNotice(job.customerId, job.payload as Record<string, unknown>, job.eventType);
           await this.prisma.hrmNotificationOutbox.update({ where: { id: job.id }, data: { status: 'SENT' } });
@@ -321,14 +337,15 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
     const company = employees[0]?.customer?.name || 'QB Suite';
     let commissionProvisional = false;
     for (const employee of employees) {
-      const built: Array<{ type: 'ATTENDANCE' | 'LEAVE_BALANCE' | 'SALARY_SUMMARY' | 'COMMISSION'; buffer: Buffer; fileName: string; id: number; note: string }> = [];
-      if (types.includes('ATTENDANCE')) built.push({ ...(await this.attendancePdf(customerId, employee, company, year, month)), note: 'Attendance totals are for this month only.' });
-      if (types.includes('LEAVE_BALANCE')) built.push({ ...(await this.leavePdf(customerId, employee, company, year, month)), note: 'Leave balances use the stored ledger.' });
-      if (types.includes('SALARY_SUMMARY')) built.push(await this.salaryPdf(customerId, employee, year, month));
+      const built: Array<{ type: ReportType; buffer: Buffer; fileName: string; id: number; note: string; isProvisional?: boolean; version?: number; hasLines?: boolean }> = [];
+      const store = { force: payload.force === true };
+      if (types.includes('ATTENDANCE')) built.push({ ...(await this.attendancePdf(customerId, employee, company, year, month, store)), note: 'Attendance totals are for this month only.' });
+      if (types.includes('LEAVE_BALANCE')) built.push({ ...(await this.leavePdf(customerId, employee, company, year, month, store)), note: 'Leave balances use the stored ledger.' });
+      if (types.includes('SALARY_SUMMARY')) built.push(await this.salaryPdf(customerId, employee, year, month, store));
       if (types.includes('COMMISSION')) {
-        const commission = await this.commissionPdf(customerId, employee, company, year, month);
+        const commission = await this.commissionPdf(customerId, employee, company, year, month, store);
         commissionProvisional = commissionProvisional || commission.provisional;
-        built.push(commission.file);
+        built.push({ ...commission.file, hasLines: commission.hasLines });
       }
       if (payload.send !== false) await this.deliverReports(customerId, employee, built, year, month);
     }
@@ -341,7 +358,7 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async attendancePdf(customerId: number, employee: any, company: string, year: number, month: number) {
+  private async attendancePdf(customerId: number, employee: any, company: string, year: number, month: number, store: { force?: boolean } = {}) {
     const { start, end } = this.bounds(year, month);
     const [policy, holidays, attendance, leaves] = await Promise.all([
       this.prisma.attendancePolicy.findFirst({ where: { customerId, isActive: true } }),
@@ -375,11 +392,11 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
       tableHead: ['Date', 'Day', 'In', 'Out', 'Hours', 'Status'],
       tableRows: report.days.map((day) => [day.date, day.day, day.checkIn, day.checkOut, String(day.workingHours), day.status]),
     });
-    const saved = await this.storeReport(customerId, employee, year, month, 'ATTENDANCE', fileName, buffer, report.summary);
-    return { ...saved, buffer, fileName, type: 'ATTENDANCE' as const };
+    const saved = await this.storeReport(customerId, employee, year, month, 'ATTENDANCE', fileName, buffer, report.summary, { force: store.force });
+    return { ...saved, fileName: saved.fileName, type: 'ATTENDANCE' as const };
   }
 
-  private async leavePdf(customerId: number, employee: any, company: string, year: number, month: number) {
+  private async leavePdf(customerId: number, employee: any, company: string, year: number, month: number, store: { force?: boolean } = {}) {
     const { start, end } = this.bounds(year, month);
     const [balances, requests, adjustments] = await Promise.all([
       this.prisma.employeeLeaveBalance.findMany({ where: { customerId, employeeId: employee.id, year }, include: { leaveType: true } }),
@@ -433,8 +450,8 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
       tableHead: ['Type', 'Opening', 'Taken', 'Closing'],
       tableRows: lines.map((line) => [line.leaveType, String(line.opening), String(line.taken), String(line.closing)]),
     });
-    const saved = await this.storeReport(customerId, employee, year, month, 'LEAVE_BALANCE', fileName, buffer, { lines });
-    return { ...saved, buffer, fileName, type: 'LEAVE_BALANCE' as const };
+    const saved = await this.storeReport(customerId, employee, year, month, 'LEAVE_BALANCE', fileName, buffer, { lines }, { force: store.force });
+    return { ...saved, fileName: saved.fileName, type: 'LEAVE_BALANCE' as const };
   }
 
   private decimalLine(line: { opening: number; credited: number; carryForward: number; taken: number; adjustments: number; expired: number; unpaid: number; closing: number }) {
@@ -442,61 +459,108 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
     return { opening: value(line.opening), credited: value(line.credited), carryForward: value(line.carryForward), taken: value(line.taken), adjustments: value(line.adjustments), expired: value(line.expired), unpaid: value(line.unpaid), closing: value(line.closing) };
   }
 
+  /** Stable hash of report content, ignoring generation timestamps, used to skip identical regenerations. */
+  private contentHash(summary: unknown, isProvisional: boolean) {
+    const stable = (value: unknown): unknown => {
+      if (value instanceof Date) return value.toISOString();
+      if (Array.isArray(value)) return value.map(stable);
+      if (value && typeof value === 'object') {
+        return Object.keys(value as Record<string, unknown>).filter((key) => key !== 'generatedAt').sort()
+          .reduce((acc, key) => ({ ...acc, [key]: stable((value as Record<string, unknown>)[key]) }), {} as Record<string, unknown>);
+      }
+      return value;
+    };
+    return createHash('sha256').update(JSON.stringify({ isProvisional, summary: stable(summary) })).digest('hex');
+  }
+
+  private async readStoredPdf(storageKey: string) {
+    if (storageKey.startsWith('uploads/')) return fs.readFileSync(path.join(process.cwd(), storageKey));
+    if (!this.s3Service) throw new Error('S3 is not configured');
+    return this.s3Service.readPrivateObject(storageKey);
+  }
+
+  /**
+   * Stores a monthly report PDF as a new immutable version.
+   * - Identical content (same hash) reuses the stored PDF, so every channel gets the same file.
+   * - A finalized (non-provisional) version is never replaced automatically; only a forced
+   *   regeneration or payroll finalization may supersede it, and the old version is archived.
+   */
   private async storeReport(
     customerId: number,
     employee: { id: number },
     year: number,
     month: number,
-    reportType: 'ATTENDANCE' | 'LEAVE_BALANCE' | 'SALARY_SUMMARY' | 'COMMISSION',
+    reportType: ReportType,
     fileName: string,
     buffer: Buffer,
     summary: unknown,
-    extra?: { payrollId?: number | null; isProvisional?: boolean },
+    extra?: { payrollId?: number | null; isProvisional?: boolean; force?: boolean; reason?: string },
   ) {
+    const isProvisional = extra?.isProvisional ?? false;
+    const hash = this.contentHash(summary, isProvisional);
+    const where = { customerId_employeeId_year_month_reportType: { customerId, employeeId: employee.id, year, month, reportType } };
+    const existing = await this.prisma.hrmEmployeeMonthlyReport.findUnique({ where });
+    if (existing?.storageKey && existing.status === 'GENERATED') {
+      const reuse = existing.contentHash === hash
+        || (!existing.isProvisional && existing.contentHash && !extra?.force && extra?.reason !== 'PAYROLL_FINALIZED');
+      if (reuse) {
+        if (existing.contentHash !== hash) this.logger.warn(`Finalized ${reportType} report #${existing.id} v${existing.version} kept unchanged although source data changed. Regenerate with force to issue a corrected version.`);
+        try {
+          return { ...existing, buffer: await this.readStoredPdf(existing.storageKey), changed: false };
+        } catch (error) {
+          this.logger.warn(`Stored ${reportType} PDF #${existing.id} unreadable, issuing a new version: ${error instanceof Error ? error.message : error}`);
+        }
+      }
+    }
+    const version = existing ? existing.version + 1 : 1;
     const localName = reportType === 'ATTENDANCE' ? 'attendance-report.pdf' : reportType === 'LEAVE_BALANCE' ? 'leave-balance-report.pdf' : reportType === 'SALARY_SUMMARY' ? 'salary-summary.pdf' : 'commission-report.pdf';
-    const key = `hrm-reports/${customerId}/${employee.id}/${year}/${month}/${localName}`;
+    const relative = `${customerId}/${employee.id}/${year}/${month}/v${version}`;
+    const key = `hrm-reports/${relative}/${localName}`;
     let storageKey = key;
     try {
       if (this.s3Service) await this.s3Service.uploadPrivatePdf(buffer, key);
       else throw new Error('S3 is not configured');
     } catch (error) {
-      const directory = path.join(process.cwd(), 'uploads', 'hrm-reports', String(customerId), String(employee.id), String(year), String(month));
+      const directory = path.join(process.cwd(), 'uploads', 'hrm-reports', ...relative.split('/'));
       fs.mkdirSync(directory, { recursive: true });
       fs.writeFileSync(path.join(directory, localName), buffer);
-      storageKey = `uploads/hrm-reports/${customerId}/${employee.id}/${year}/${month}/${localName}`;
+      storageKey = `uploads/hrm-reports/${relative}/${localName}`;
       this.logger.warn(`Stored HRM PDF locally because S3 was unavailable: ${error instanceof Error ? error.message : error}`);
     }
-    return this.prisma.hrmEmployeeMonthlyReport.upsert({
-      where: { customerId_employeeId_year_month_reportType: { customerId, employeeId: employee.id, year, month, reportType } },
-      update: {
-        status: 'GENERATED',
-        fileName,
-        storageKey,
-        summary: summary as Prisma.InputJsonValue,
-        payrollId: extra?.payrollId ?? null,
-        isProvisional: extra?.isProvisional ?? false,
-        generatedAt: new Date(),
-        error: null,
-      },
-      create: {
-        customerId,
-        employeeId: employee.id,
-        year,
-        month,
-        reportType,
-        status: 'GENERATED',
-        fileName,
-        storageKey,
-        summary: summary as Prisma.InputJsonValue,
-        payrollId: extra?.payrollId ?? null,
-        isProvisional: extra?.isProvisional ?? false,
-        generatedAt: new Date(),
-        updatedAt: new Date(),
-      },
+    const data = {
+      status: 'GENERATED' as const,
+      fileName,
+      storageKey,
+      contentHash: hash,
+      version,
+      summary: summary as Prisma.InputJsonValue,
+      payrollId: extra?.payrollId ?? null,
+      isProvisional,
+      generatedAt: new Date(),
+      error: null,
+    };
+    const record = await this.prisma.$transaction(async (tx) => {
+      if (existing) {
+        await tx.hrmEmployeeMonthlyReportVersion.upsert({
+          where: { reportId_version: { reportId: existing.id, version: existing.version } },
+          update: {},
+          create: {
+            reportId: existing.id, customerId, employeeId: employee.id, year, month, reportType,
+            version: existing.version, isProvisional: existing.isProvisional, fileName: existing.fileName,
+            storageKey: existing.storageKey, contentHash: existing.contentHash,
+            summary: (existing.summary ?? undefined) as Prisma.InputJsonValue | undefined,
+            generatedAt: existing.generatedAt,
+            reason: extra?.reason || (extra?.force ? 'REGENERATED' : existing.isProvisional ? 'PROVISIONAL_UPDATED' : 'CORRECTION'),
+          },
+        });
+        return tx.hrmEmployeeMonthlyReport.update({ where: { id: existing.id }, data });
+      }
+      return tx.hrmEmployeeMonthlyReport.create({ data: { ...data, customerId, employeeId: employee.id, year, month, reportType, updatedAt: new Date() } });
     });
+    return { ...record, buffer, changed: true };
   }
 
-  private async deliverReports(customerId: number, employee: any, reports: Array<{ type: 'ATTENDANCE' | 'LEAVE_BALANCE' | 'SALARY_SUMMARY' | 'COMMISSION'; buffer: Buffer; fileName: string; id: number; note: string }>, year: number, month: number) {
+  private async deliverReports(customerId: number, employee: any, reports: Array<{ type: ReportType; buffer: Buffer; fileName: string; id: number; note: string; isProvisional?: boolean; version?: number; hasLines?: boolean }>, year: number, month: number) {
     const settings = await this.getSettings(customerId);
     const period = `${MONTHS[month - 1]} ${year}`;
     const notes = reports.map((report) => `<li>${report.fileName}: ${report.note}</li>`).join('');
@@ -534,9 +598,56 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
         });
       }
     }
+    if (settings.pushEnabled !== false) {
+      const report = (type: ReportType) => reports.find((item) => item.type === type);
+      const attendance = report('ATTENDANCE');
+      if (attendance) {
+        await this.sendPush(customerId, employee, attendance.id, 'MONTHLY_ATTENDANCE', `monthly-push:${customerId}:${employee.id}:${year}:${month}:ATTENDANCE`,
+          'Monthly Attendance Report Ready', `Your attendance summary for ${period} is available. Check your Email, WhatsApp or App-CRM.`, { reportType: 'ATTENDANCE', year, month });
+      }
+      const salary = report('SALARY_SUMMARY');
+      if (salary && salary.isProvisional === false) await this.pushFinalSalary(customerId, employee, salary, year, month);
+      const commission = report('COMMISSION');
+      if (commission?.hasLines) {
+        await this.sendPush(customerId, employee, commission.id, 'MONTHLY_COMMISSION', `monthly-push:${customerId}:${employee.id}:${year}:${month}:COMMISSION`,
+          'Monthly Sales Commission Report', `Your sales commission report for ${period} is ready. View your earnings and commission details.`, { reportType: 'COMMISSION', year, month });
+      }
+    }
   }
 
-  private async sendChannel(customerId: number, employee: { id: number }, reportId: number | null, channel: 'EMAIL' | 'WHATSAPP', kind: 'MONTHLY_REPORTS' | 'MONTHLY_ATTENDANCE' | 'MONTHLY_LEAVE_BALANCE' | 'MONTHLY_SALARY' | 'MONTHLY_COMMISSION' | 'LEAVE_APPROVED' | 'LEAVE_REJECTED', idempotencyKey: string, send: () => Promise<{ status: 'SENT' | 'FAILED' | 'SKIPPED'; error?: string; messageId?: string }>) {
+  private async pushFinalSalary(customerId: number, employee: any, salary: { id: number; version?: number }, year: number, month: number) {
+    await this.sendPush(customerId, employee, salary.id, 'MONTHLY_SALARY', `salary-push:${customerId}:${employee.id}:${year}:${month}:v${salary.version || 1}`,
+      'Salary Slip Generated', `Your salary slip for ${MONTHS[month - 1]} ${year} is ready to view and download.`, { reportType: 'SALARY_SUMMARY', year, month });
+  }
+
+  /** Push to the employee's own app login. The in-app notification is always saved; SENT means at least one device received it. */
+  private async sendPush(
+    customerId: number,
+    employee: any,
+    reportId: number,
+    kind: 'MONTHLY_ATTENDANCE' | 'MONTHLY_SALARY' | 'MONTHLY_COMMISSION',
+    idempotencyKey: string,
+    title: string,
+    body: string,
+    meta: { reportType: ReportType; year: number; month: number },
+  ) {
+    await this.sendChannel(customerId, employee, reportId, 'PUSH', kind, idempotencyKey, async () => {
+      if (!employee.userId) return { status: 'SKIPPED' as const, error: 'Employee has no App-CRM login' };
+      if (!this.notificationService) return { status: 'SKIPPED' as const, error: 'Push notifications are not configured' };
+      const result: any = await this.notificationService.sendPushNotification({
+        userId: employee.userId,
+        customerId,
+        title,
+        body,
+        type: 'HRM_MONTHLY_REPORT',
+        data: { screen: 'monthly_reports', reportId: String(reportId), reportType: meta.reportType, year: String(meta.year), month: String(meta.month) },
+      });
+      if (result?.delivered) return { status: 'SENT' as const };
+      return { status: 'SKIPPED' as const, error: 'No active device token; saved as an in-app notification' };
+    });
+  }
+
+  private async sendChannel(customerId: number, employee: { id: number }, reportId: number | null, channel: 'EMAIL' | 'WHATSAPP' | 'PUSH', kind: 'MONTHLY_REPORTS' | 'MONTHLY_ATTENDANCE' | 'MONTHLY_LEAVE_BALANCE' | 'MONTHLY_SALARY' | 'MONTHLY_COMMISSION' | 'LEAVE_APPROVED' | 'LEAVE_REJECTED', idempotencyKey: string, send: () => Promise<{ status: 'SENT' | 'FAILED' | 'SKIPPED'; error?: string; messageId?: string }>) {
     const existing = await this.prisma.hrmNotificationDelivery.findUnique({ where: { idempotencyKey } });
     if (existing && ['SENT', 'DELIVERED', 'READ', 'SKIPPED'].includes(existing.status)) return existing;
     const delivery = existing || await this.prisma.hrmNotificationDelivery.create({
@@ -589,6 +700,18 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
       files.push({ id: report.id, fileName: report.fileName, buffer, type: report.reportType });
     }
     await this.prisma.hrmNotificationDelivery.update({ where: { id: delivery.id }, data: { status: 'PENDING' } });
+    if (delivery.channel === 'PUSH') {
+      const report = delivery.report;
+      if (!report || !['MONTHLY_ATTENDANCE', 'MONTHLY_SALARY', 'MONTHLY_COMMISSION'].includes(delivery.kind)) throw new NotFoundException('Report for this push notification is not available to retry');
+      const period = `${MONTHS[report.month - 1]} ${report.year}`;
+      const copy = delivery.kind === 'MONTHLY_ATTENDANCE'
+        ? ['Monthly Attendance Report Ready', `Your attendance summary for ${period} is available. Check your Email, WhatsApp or App-CRM.`]
+        : delivery.kind === 'MONTHLY_SALARY'
+          ? ['Salary Slip Generated', `Your salary slip for ${period} is ready to view and download.`]
+          : ['Monthly Sales Commission Report', `Your sales commission report for ${period} is ready. View your earnings and commission details.`];
+      await this.sendPush(customerId, employee, report.id, delivery.kind as 'MONTHLY_ATTENDANCE' | 'MONTHLY_SALARY' | 'MONTHLY_COMMISSION', delivery.idempotencyKey, copy[0], copy[1], { reportType: report.reportType, year: report.year, month: report.month });
+      return;
+    }
     if (delivery.channel === 'EMAIL') {
       await this.sendChannel(customerId, employee, delivery.reportId, 'EMAIL', delivery.kind, delivery.idempotencyKey, async () => {
         if (!employee.email) return { status: 'SKIPPED' as const, error: 'Employee email is missing' };
@@ -864,7 +987,7 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
     return { ...summarizeCommissions(filtered), lines: filtered };
   }
 
-  private async salaryPdf(customerId: number, employee: any, year: number, month: number) {
+  private async salaryPdf(customerId: number, employee: any, year: number, month: number, store: { force?: boolean; reason?: string } = {}) {
     const data = await calculateEmployeeSalaryReport(this.prisma, customerId, employee, year, month);
     const buffer = await renderSalaryReportPdf(data);
     const saved = await this.storeReport(
@@ -876,12 +999,12 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
       data.fileName,
       buffer,
       data,
-      { payrollId: data.payrollId, isProvisional: data.isProvisional },
+      { payrollId: data.payrollId, isProvisional: data.isProvisional, force: store.force, reason: store.reason },
     );
-    return { ...saved, buffer, fileName: data.fileName, type: 'SALARY_SUMMARY' as const, note: `Net salary ₹${Number(data.netPayable || 0).toLocaleString('en-IN')}. ${data.isProvisional ? 'Provisional until payroll is finalized.' : `Payroll ${data.payrollStatus}.`}`, data };
+    return { ...saved, fileName: saved.fileName, type: 'SALARY_SUMMARY' as const, note: `Net salary ₹${Number(data.netPayable || 0).toLocaleString('en-IN')}. ${data.isProvisional ? 'Provisional until payroll is finalized.' : `Payroll ${data.payrollStatus}.`}`, data };
   }
 
-  private async commissionPdf(customerId: number, employee: any, company: string, year: number, month: number) {
+  private async commissionPdf(customerId: number, employee: any, company: string, year: number, month: number, store: { force?: boolean } = {}) {
     const lines = await this.commissionRows(customerId, year, month, employee.id);
     const summary = summarizeCommissions(lines);
     const { customers, ...stored } = summary;
@@ -897,14 +1020,14 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
       lines,
       summary,
     });
-    const saved = await this.storeReport(customerId, employee, year, month, 'COMMISSION', fileName, buffer, { ...summary, customers });
+    const saved = await this.storeReport(customerId, employee, year, month, 'COMMISSION', fileName, buffer, { ...summary, customers }, { isProvisional: provisional, force: store.force });
     const snapshotLines = lines.map((line) => ({ ...line, createdAt: line.createdAt.toISOString() })) as unknown as Prisma.InputJsonValue;
     await this.prisma.hrmCommissionMonthlySnapshot.upsert({
       where: { customerId_employeeId_year_month: { customerId, employeeId: employee.id, year, month } },
       update: { ...stored, provisional, lines: snapshotLines },
       create: { customerId, employeeId: employee.id, year, month, ...stored, provisional, lines: snapshotLines, updatedAt: new Date() },
     });
-    return { provisional, file: { ...saved, buffer, fileName, type: 'COMMISSION' as const, note: `Commission earned ${summary.netEarned}, paid ${summary.paid}, outstanding ${summary.outstanding}.` } };
+    return { provisional, hasLines: lines.length > 0, file: { ...saved, fileName: saved.fileName, type: 'COMMISSION' as const, note: `Commission earned ${summary.netEarned}, paid ${summary.paid}, outstanding ${summary.outstanding}.` } };
   }
 
   async myCommission(user: any, year?: number, month?: number) {
@@ -933,15 +1056,96 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
       for (const tenant of tenants) await this.openCycle(tenant.customerId, now.year, now.month);
     }
     const settings = await this.prisma.hrmReportSetting.findMany();
+    const nowMs = Date.now();
     for (const setting of settings) {
-      const now = this.istParts();
-      const lastDay = new Date(now.year, now.month, 0).getDate();
-      if (now.day !== lastDay || !this.periodClosed(now.year, now.month, setting.graceHours, setting.deliveryTime)) continue;
-      const key = `monthly:${setting.customerId}:${now.year}:${now.month}`;
-      const run = await this.prisma.hrmMonthlyReportRun.findUnique({ where: { idempotencyKey: key } });
-      if (run) continue;
-      await this.generate(setting.customerId, { year: now.year, month: now.month, send: true });
+      // The completed month (and the one before, for recovery after downtime across a month boundary).
+      for (const back of [1, 2]) {
+        const index = now.year * 12 + (now.month - 1) - back;
+        const year = Math.floor(index / 12);
+        const month = (index % 12) + 1;
+        const due = this.autoRunDueAt(year, month, setting.deliveryTime).getTime();
+        if (nowMs < due || nowMs - due > AUTO_RUN_CATCH_UP_DAYS * 86_400_000) continue;
+        const run = await this.prisma.hrmMonthlyReportRun.findUnique({ where: { idempotencyKey: `monthly:${setting.customerId}:${year}:${month}` } });
+        if (run) continue;
+        if (nowMs - due > 5 * 60_000) this.logger.warn(`Recovering missed monthly HRM report run for tenant ${setting.customerId} ${year}-${month}.`);
+        await this.generate(setting.customerId, { year, month, send: true })
+          .catch((error) => this.logger.warn(`Monthly HRM report run failed for tenant ${setting.customerId} ${year}-${month}: ${error?.message}`));
+      }
     }
+    await this.enqueueFinalSalarySlips();
     await this.processOutbox(5);
+  }
+
+  /**
+   * When payroll for a reported month reaches a final status (APPROVED / GENERATED / PAID),
+   * queue one SALARY_FINAL job per status change. The job regenerates the salary slip from
+   * the payroll engine and sends it if the employee previously only had a provisional slip.
+   */
+  private async enqueueFinalSalarySlips() {
+    const since = new Date(Date.now() - 120 * 86_400_000);
+    const months = await this.prisma.hrmEmployeeMonthlyReport.findMany({
+      where: { reportType: 'SALARY_SUMMARY', status: 'GENERATED', generatedAt: { gte: since } },
+      distinct: ['customerId', 'year', 'month'],
+      select: { customerId: true, year: true, month: true },
+    });
+    for (const period of months) {
+      const payrolls = await this.prisma.payroll.findMany({
+        where: { customerId: period.customerId, year: period.year, month: period.month, status: { in: [...FINAL_PAYROLL_STATUSES] } },
+        select: { id: true, status: true },
+        orderBy: { id: 'asc' },
+      });
+      if (!payrolls.length) continue;
+      const key = `salary-final:${period.customerId}:${period.year}:${period.month}:${payrolls.map((payroll) => `${payroll.id}-${payroll.status}`).join(',')}`;
+      await this.prisma.hrmNotificationOutbox.upsert({
+        where: { idempotencyKey: key },
+        update: {},
+        create: { customerId: period.customerId, eventType: 'SALARY_FINAL', idempotencyKey: key, payload: { year: period.year, month: period.month }, updatedAt: new Date() },
+      });
+    }
+  }
+
+  private async runSalaryFinal(customerId: number, payload: Record<string, unknown>) {
+    const year = Number(payload.year);
+    const month = Number(payload.month);
+    const settings = await this.getSettings(customerId);
+    const existing = await this.prisma.hrmEmployeeMonthlyReport.findMany({
+      where: { customerId, year, month, reportType: 'SALARY_SUMMARY', status: 'GENERATED' },
+      select: { employeeId: true, isProvisional: true },
+    });
+    if (!existing.length) return;
+    const wasProvisional = new Map(existing.map((row) => [row.employeeId, row.isProvisional]));
+    const employees = await this.prisma.employee.findMany({
+      where: { customerId, id: { in: existing.map((row) => row.employeeId) } },
+      include: { department: true, designation: true, shift: true, customer: true, salaryStructures: { where: { status: 'ACTIVE' }, take: 1 } },
+    });
+    const period = `${MONTHS[month - 1]} ${year}`;
+    for (const employee of employees) {
+      const salary = await this.salaryPdf(customerId, employee, year, month, { reason: 'PAYROLL_FINALIZED' });
+      if (salary.isProvisional || !salary.changed || !wasProvisional.get(employee.id)) continue;
+      const version = salary.version;
+      if (settings.emailEnabled) {
+        await this.sendChannel(customerId, employee, salary.id, 'EMAIL', 'MONTHLY_SALARY', `salary-final-email:${customerId}:${employee.id}:${year}:${month}:v${version}`, async () => {
+          if (!employee.email) return { status: 'SKIPPED' as const, error: 'Employee email is missing' };
+          await this.emailService?.sendEmail({
+            to: employee.email,
+            subject: `Your Final Salary Slip - ${period}`,
+            html: `<p>Hello ${employee.firstName},</p><p>Payroll for ${period} has been finalized. Your final salary slip is attached and replaces the provisional statement sent earlier.</p><p>${salary.note}</p><p>Regards,<br/>${employee.customer?.name || 'QB Suite'} HR Department</p>`,
+            attachments: [{ filename: salary.fileName, content: salary.buffer, contentType: 'application/pdf' }],
+          });
+          return { status: 'SENT' as const };
+        });
+      }
+      if (settings.whatsappEnabled) {
+        await this.sendChannel(customerId, employee, salary.id, 'WHATSAPP', 'MONTHLY_SALARY', `salary-final-wa:${customerId}:${employee.id}:${year}:${month}:v${version}`, async () => {
+          if (!employee.whatsappReportsOptIn) return { status: 'SKIPPED' as const, error: 'Employee has not opted in to WhatsApp HR reports' };
+          if (!employee.phone) return { status: 'SKIPPED' as const, error: 'Employee phone is missing' };
+          const result = await this.whatsappService?.sendDocumentMessage({ to: employee.phone, pdfBuffer: salary.buffer, filename: salary.fileName, caption: `Final salary slip for ${period}. ${salary.note}` });
+          if (!result || result.skipped) return { status: 'SKIPPED' as const, error: result?.reason || 'WhatsApp is not configured' };
+          if (!result.success) return { status: 'FAILED' as const, error: result.error || result.reason || 'WhatsApp delivery failed' };
+          return { status: 'SENT' as const, messageId: result.messageId };
+        });
+      }
+      if (settings.pushEnabled !== false) await this.pushFinalSalary(customerId, employee, salary, year, month);
+    }
   }
 }

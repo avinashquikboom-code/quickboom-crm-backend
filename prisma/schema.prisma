@@ -4511,6 +4511,7 @@ enum HrmReportStatus {
 enum HrmNotificationChannel {
   EMAIL
   WHATSAPP
+  PUSH
 }
 
 enum HrmNotificationKind {
@@ -4542,7 +4543,8 @@ model HrmReportSetting {
   commissionEnabled Boolean  @default(true)
   emailEnabled      Boolean  @default(true)
   whatsappEnabled   Boolean  @default(true)
-  deliveryTime      String   @default("18:30")
+  pushEnabled       Boolean  @default(true)
+  deliveryTime      String   @default("00:00") // IST time on the 1st of the following month
   timezone          String   @default("Asia/Kolkata")
   graceHours        Int      @default(2)
   maxAttempts       Int      @default(5)
@@ -4583,6 +4585,8 @@ model HrmEmployeeMonthlyReport {
   reportType    HrmReportType
   status        HrmReportStatus           @default(PENDING)
   isProvisional Boolean                   @default(false)
+  version       Int                       @default(1)
+  contentHash   String?
   fileName      String
   storageKey    String?
   fileUrl       String?
@@ -4596,6 +4600,7 @@ model HrmEmployeeMonthlyReport {
   employee      Employee                  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   payroll       Payroll?                  @relation(fields: [payrollId], references: [id], onDelete: SetNull)
   deliveries    HrmNotificationDelivery[]
+  versions      HrmEmployeeMonthlyReportVersion[]
 
   @@unique([customerId, employeeId, year, month, reportType])
   @@index([customerId, year, month])
@@ -4603,6 +4608,31 @@ model HrmEmployeeMonthlyReport {
   @@index([status])
   @@index([payrollId])
   @@map("hrm_employee_monthly_reports")
+}
+
+/// Immutable archive of superseded monthly report PDFs. The current version stays on HrmEmployeeMonthlyReport.
+model HrmEmployeeMonthlyReportVersion {
+  id            Int                      @id @default(autoincrement())
+  reportId      Int
+  customerId    Int
+  employeeId    Int
+  year          Int
+  month         Int
+  reportType    HrmReportType
+  version       Int
+  isProvisional Boolean                  @default(false)
+  fileName      String
+  storageKey    String?
+  contentHash   String?
+  summary       Json?
+  generatedAt   DateTime?
+  supersededAt  DateTime                 @default(now())
+  reason        String?
+  report        HrmEmployeeMonthlyReport @relation(fields: [reportId], references: [id], onDelete: Cascade)
+
+  @@unique([reportId, version])
+  @@index([customerId, employeeId, year, month])
+  @@map("hrm_employee_monthly_report_versions")
 }
 
 model HrmLeaveMonthlySnapshot {
