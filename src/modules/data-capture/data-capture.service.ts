@@ -24,9 +24,12 @@ import {
   BulkActionDto,
   CreateLeadFromPlaceDto,
   CaptureSessionQueryDto,
+  ManageEmployeeQuotaDto,
+  BulkManageQuotaDto,
 } from './dto/data-capture.dto';
 import { IntegrationSettingsService } from '../integration-settings/integration-settings.service';
 import { GoogleMapsUsageService } from '../google-maps-usage/google-maps-usage.service';
+import { NotificationService } from '../notification/notification.service';
 import { ContactExtractor } from '../../common/utils/contact-extractor.util';
 import { CSV_IMPORT_MAX_BYTES, CSV_LEAD_FIELDS, CsvLeadField, mapCsvRow, parseCsvBuffer, validateCsvLeadRow } from './csv-import.util';
 import {
@@ -773,6 +776,7 @@ export class DataCaptureService implements OnModuleInit {
     private readonly leadService?: LeadService,
     @Optional() private readonly s3Service?: S3Service,
     @Optional() private readonly mapsUsage?: GoogleMapsUsageService,
+    @Optional() private readonly notificationService?: NotificationService,
   ) {}
 
   private googleMapsCall<T>(customerId: number | string | undefined, apiName: string, run: () => Promise<T>) {
@@ -986,6 +990,52 @@ export class DataCaptureService implements OnModuleInit {
 
     if (user?.customerId && Number(user.customerId) !== effectiveCustomerId && !isUserSuperAdmin(user)) throw new ForbiddenException('Tenant mismatch.');
 
+    // 1.1 Idempotent retry guard: if requestId was already processed, return existing job without deducting quota again
+    const reqId = dto.requestId ? String(dto.requestId).trim() : '';
+    if (reqId && this.prisma.dataCaptureJob?.findFirst) {
+      const existingJob = await this.prisma.dataCaptureJob.findFirst({
+        where: { customerId: effectiveCustomerId, requestId: reqId },
+        include: { places: true },
+      });
+      if (existingJob) {
+        return {
+          jobId: existingJob.jobId,
+          keyword: existingJob.keyword,
+          location: existingJob.location,
+          requested: existingJob.requestedResults,
+          captured: existingJob.capturedResults,
+          googleApiRequests: existingJob.googleApiRequests,
+          places: (existingJob.places || []).map((p: any) => ({
+            id: p.id,
+            googlePlaceId: p.googlePlaceId || undefined,
+            businessName: p.businessName,
+            category: p.category || undefined,
+            address: p.address || undefined,
+            phone: p.phone || undefined,
+            website: p.website || undefined,
+            rating: p.rating ?? undefined,
+            reviewCount: p.reviewCount ?? undefined,
+            latitude: p.latitude ?? undefined,
+            longitude: p.longitude ?? undefined,
+            googleMapsUrl: p.googleMapsUrl || undefined,
+            businessStatus: p.businessStatus || 'OPERATIONAL',
+            provider: p.source || 'GOOGLE_PLACES',
+            source: p.source || 'GOOGLE_PLACES',
+            status: p.status || 'CAPTURED',
+            isImported: p.isImported,
+            importedLeadId: p.importedLeadId ?? undefined,
+            capturedAt: p.createdAt,
+            updatedAt: p.updatedAt,
+            customerId: String(p.customerId),
+            capturedBy: String(existingJob.userId),
+            extractionJobId: existingJob.jobId,
+          })),
+          records: existingJob.places || [],
+          message: `Retrieved existing extraction (${existingJob.capturedResults} places).`,
+        };
+      }
+    }
+
     // 2. Resolve and Normalize Extraction Input (keyword, location, query, category, city)
     const categoryList = Array.isArray(dto.categories)
       ? dto.categories.map((item) => String(item).trim()).filter(Boolean)
@@ -1040,12 +1090,15 @@ export class DataCaptureService implements OnModuleInit {
       location = 'Vadodara';
     }
 
-    // 3. Verify Available Quota
+    // 3. Verify Available Quota (employee-specific when employee is linked, else tenant-wide)
     const requestedResults = Math.min(Math.max(dto.maxResults || dto.limit || 20, 1), 60);
-    const usage = await this.getUsageSummary(effectiveCustomerId);
+    const usage = await this.getUsageSummary(
+      effectiveCustomerId,
+      user || { id: effectiveUserId },
+    );
     if (usage.quotaRemaining <= 0) {
       throw new BadRequestException(
-        `API Quota Exceeded: Your monthly extraction allowance (${usage.quotaLimit} places) has been fully consumed. Available quota: 0.`,
+        `Data Capture Quota Exhausted: Your assigned quota (${usage.quotaLimit}) has been fully used. Available quota: 0. Please contact your administrator to increase or reset your quota.`,
       );
     }
     const maxAllowed = Math.min(requestedResults, usage.quotaRemaining);
@@ -1286,26 +1339,76 @@ export class DataCaptureService implements OnModuleInit {
       };
     });
 
-    // 6. Persist Job and Places to PostgreSQL
-    const createdJob = await this.prisma.dataCaptureJob.create({
-      data: {
-        jobId,
-        customerId: effectiveCustomerId,
-        userId: effectiveUserId,
-        createdFrom: resolvedCreatedFrom,
-        keyword,
-        location: dto.searchLocation || '',
-        requestedResults: maxAllowed,
-        capturedResults: placesToCreate.length,
-        googleApiRequests,
-        places: {
-          create: placesToCreate,
+    // 6. Persist Job, Places, and Atomic Employee Quota Deduction in PostgreSQL
+    let resolvedEmployeeId: number | undefined = user?.employee?.id ? Number(user.employee.id) : undefined;
+    if (!resolvedEmployeeId && effectiveUserId && this.prisma.employee?.findFirst) {
+      const emp = await this.prisma.employee.findFirst({
+        where: {
+          userId: effectiveUserId,
+          customerId: effectiveCustomerId,
+          status: 'ACTIVE',
         },
-      },
-      include: {
-        places: true,
-      },
-    });
+        select: { id: true },
+      });
+      if (emp) resolvedEmployeeId = emp.id;
+    }
+
+    const persistJob = async (rawTx: any) => {
+      const tx = rawTx?.dataCaptureJob ? rawTx : this.prisma;
+      const job = await tx.dataCaptureJob.create({
+        data: {
+          jobId,
+          ...(reqId ? { requestId: reqId } : {}),
+          customerId: effectiveCustomerId,
+          userId: effectiveUserId,
+          createdFrom: resolvedCreatedFrom,
+          keyword,
+          location: dto.searchLocation || '',
+          requestedResults: maxAllowed,
+          capturedResults: placesToCreate.length,
+          googleApiRequests,
+          places: {
+            create: placesToCreate,
+          },
+        },
+        include: {
+          places: true,
+        },
+      });
+
+      if (resolvedEmployeeId && placesToCreate.length > 0 && tx.dataCaptureEmployeeQuota) {
+        const quotaRow = await this.ensureEmployeeQuotaRow(tx, effectiveCustomerId, resolvedEmployeeId);
+        const updatedQuota = await tx.dataCaptureEmployeeQuota.update({
+          where: { id: quotaRow.id },
+          data: { usedQuota: { increment: placesToCreate.length } },
+        });
+        if (tx.dataCaptureQuotaHistory) {
+          await tx.dataCaptureQuotaHistory.create({
+            data: {
+              customerId: effectiveCustomerId,
+              employeeId: resolvedEmployeeId,
+              quotaId: quotaRow.id,
+              action: 'CAPTURE_DEDUCTION',
+              previousQuota: quotaRow.assignedQuota,
+              newQuota: updatedQuota.assignedQuota,
+              previousUsed: quotaRow.usedQuota,
+              newUsed: updatedQuota.usedQuota,
+              delta: placesToCreate.length,
+              reason: `Captured ${placesToCreate.length} places (${keyword} in ${dto.searchLocation || location})`,
+              idempotencyKey: `capture:${effectiveCustomerId}:${jobId}`,
+              actorId: effectiveUserId,
+            },
+          });
+        }
+      }
+
+      return job;
+    };
+
+    const createdJob =
+      typeof this.prisma.$transaction === 'function'
+        ? await this.prisma.$transaction(persistJob)
+        : await persistJob(this.prisma);
 
     // 6.1 Record Employee Search Event (authoritative employee-specific count)
     try {
@@ -3840,7 +3943,7 @@ export class DataCaptureService implements OnModuleInit {
     // Resolve employee for employee-specific search count
     let employeeId: number | undefined = user?.employee?.id ? Number(user.employee.id) : undefined;
     const directUserId = user?.id || user?.userId;
-    if (!employeeId && directUserId) {
+    if (!employeeId && directUserId && this.prisma.employee?.findFirst) {
       const emp = await this.prisma.employee.findFirst({
         where: {
           userId: Number(directUserId),
@@ -3867,14 +3970,14 @@ export class DataCaptureService implements OnModuleInit {
       this.prisma.dataCapturePlace.count({
         where: { ...customerWhere, isImported: true, deletedAt: null },
       }),
-      employeeId
+      employeeId && this.prisma.dataCaptureSearch?.count
         ? this.prisma.dataCaptureSearch.count({
             where: {
               ...(customerWhere.customerId ? { customerId: customerWhere.customerId } : {}),
               employeeId,
             },
           })
-        : (directUserId
+        : (directUserId && this.prisma.dataCaptureSearch?.count
             ? this.prisma.dataCaptureSearch.count({
                 where: {
                   ...(customerWhere.customerId ? { customerId: customerWhere.customerId } : {}),
@@ -3885,20 +3988,407 @@ export class DataCaptureService implements OnModuleInit {
     ]);
 
     const totalGoogleApiCalls = aggregateRequests._sum?.googleApiRequests || 0;
-    const totalLeadsCaptured = aggregatePlaces || 0;
-    const quotaLimit = 1000;
+    let totalLeadsCaptured = aggregatePlaces || 0;
+    let quotaLimit = 1000;
+    let lastResetAt: Date | null = null;
+
+    if (customerWhere.customerId && this.prisma.googleMapsQuota?.findUnique) {
+      const gmQuota = await this.prisma.googleMapsQuota
+        .findUnique({ where: { customerId: customerWhere.customerId }, select: { monthlyLimit: true } })
+        .catch(() => null);
+      if (gmQuota?.monthlyLimit) quotaLimit = gmQuota.monthlyLimit;
+    }
+
+    if (employeeId && customerWhere.customerId && this.prisma.dataCaptureEmployeeQuota) {
+      const empQuota = await this.ensureEmployeeQuotaRow(
+        this.prisma,
+        customerWhere.customerId,
+        employeeId,
+        quotaLimit,
+      );
+      quotaLimit = empQuota.assignedQuota;
+      totalLeadsCaptured = empQuota.usedQuota;
+      lastResetAt = empQuota.lastResetAt ?? null;
+    }
+
+    const quotaRemaining = Math.max(quotaLimit - totalLeadsCaptured, 0);
 
     return {
       customerId: customerId ? String(customerId) : 'ALL',
+      employeeId: employeeId ?? null,
       totalExtractions,
       totalLeadsCaptured,
+      usedQuota: totalLeadsCaptured,
+      assignedQuota: quotaLimit,
       totalGoogleApiCalls,
       quotaLimit,
-      quotaRemaining: Math.max(quotaLimit - totalLeadsCaptured, 0),
+      quotaRemaining,
+      utilizationPct: quotaLimit > 0 ? Math.round((totalLeadsCaptured / quotaLimit) * 1000) / 10 : 0,
+      lastResetAt,
       validatedCount,
       convertedCount,
       searches: searchesCount || 0,
       totalSearches: searchesCount || 0,
+    } as any;
+  }
+
+  private async resolveTenantDefaultQuota(db: any, customerId: number): Promise<number> {
+    if (db.googleMapsQuota?.findUnique) {
+      const gmq = await db.googleMapsQuota
+        .findUnique({ where: { customerId }, select: { monthlyLimit: true } })
+        .catch(() => null);
+      if (gmq?.monthlyLimit && gmq.monthlyLimit > 0) return gmq.monthlyLimit;
+    }
+    if (db.customer?.findUnique) {
+      const cust = await db.customer
+        .findUnique({ where: { id: customerId }, select: { leadLimit: true } })
+        .catch(() => null);
+      if (cust?.leadLimit && cust.leadLimit > 0) return cust.leadLimit;
+    }
+    return 1000;
+  }
+
+  private async ensureEmployeeQuotaRow(
+    db: any,
+    customerId: number,
+    employeeId: number,
+    defaultQuota?: number,
+  ) {
+    const existing = await db.dataCaptureEmployeeQuota.findUnique({
+      where: { employeeId },
+    });
+    if (existing) return existing;
+    const initialQuota = defaultQuota ?? (await this.resolveTenantDefaultQuota(db, customerId));
+    return db.dataCaptureEmployeeQuota.create({
+      data: {
+        customerId,
+        employeeId,
+        assignedQuota: initialQuota,
+        usedQuota: 0,
+      },
+    });
+  }
+
+  async listEmployeeQuotas(
+    customerId: string | number | undefined,
+    user: any,
+    filters?: { departmentId?: number; search?: string },
+  ) {
+    const effectiveCustomerId = this.requireTenant(customerId || user?.customerId);
+    const defaultQuota = await this.resolveTenantDefaultQuota(this.prisma, effectiveCustomerId);
+
+    const employees = await this.prisma.employee.findMany({
+      where: {
+        customerId: effectiveCustomerId,
+        status: 'ACTIVE',
+        ...(filters?.departmentId ? { departmentId: filters.departmentId } : {}),
+      },
+      select: {
+        id: true,
+        employeeCode: true,
+        firstName: true,
+        lastName: true,
+        departmentId: true,
+        department: { select: { id: true, name: true } },
+        dataCaptureEmployeeQuota: true,
+      },
+      orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
+    });
+
+    const rows = [];
+    for (const emp of employees) {
+      const quota =
+        emp.dataCaptureEmployeeQuota ||
+        (await this.ensureEmployeeQuotaRow(this.prisma, effectiveCustomerId, emp.id, defaultQuota));
+      const fullName = `${emp.firstName || ''} ${emp.lastName || ''}`.trim();
+      if (filters?.search) {
+        const q = filters.search.trim().toLowerCase();
+        if (
+          !fullName.toLowerCase().includes(q) &&
+          !String(emp.employeeCode || '').toLowerCase().includes(q) &&
+          !String(emp.department?.name || '').toLowerCase().includes(q)
+        ) {
+          continue;
+        }
+      }
+      const assignedQuota = Number(quota.assignedQuota ?? defaultQuota);
+      const usedQuota = Number(quota.usedQuota ?? 0);
+      const remainingQuota = Math.max(assignedQuota - usedQuota, 0);
+      const utilizationPct =
+        assignedQuota > 0 ? Math.round((usedQuota / assignedQuota) * 1000) / 10 : 0;
+
+      rows.push({
+        id: quota.id,
+        employeeId: emp.id,
+        employeeCode: emp.employeeCode,
+        employeeName: fullName,
+        departmentId: emp.departmentId,
+        departmentName: emp.department?.name || '-',
+        assignedQuota,
+        usedQuota,
+        remainingQuota,
+        utilizationPct,
+        lastResetAt: quota.lastResetAt,
+        updatedAt: quota.updatedAt,
+      });
+    }
+
+    return { success: true, data: rows };
+  }
+
+  private async notifyEmployeeQuotaChange(
+    customerId: number,
+    employeeId: number,
+    action: string,
+    additionalQuota: number,
+    totalQuota: number,
+    remainingQuota: number,
+  ) {
+    if (!this.notificationService) return;
+    const emp = await this.prisma.employee.findUnique({
+      where: { id: employeeId },
+      select: { userId: true },
+    });
+    if (!emp?.userId) return;
+
+    let title = '✅ Data Capture Quota Updated';
+    let body = `Your Data Capture quota has been updated to ${totalQuota}.`;
+    if (action === 'INCREASE' || action === 'BULK_INCREASE') {
+      title = '📈 Data Capture Quota Increased';
+      body = `Your Data Capture quota has been increased by ${additionalQuota}. Your updated limit is ${totalQuota}.`;
+    } else if (
+      action === 'RESET' ||
+      action === 'RESET_AND_ASSIGN' ||
+      action === 'BULK_RESET'
+    ) {
+      title = '🔄 Data Capture Quota Reset';
+      body = `Your Data Capture quota has been reset by Admin. You now have ${remainingQuota} available captures.`;
+    }
+
+    await this.notificationService
+      .sendPushNotification({
+        userId: emp.userId,
+        customerId,
+        title,
+        body,
+        type: 'DATA_CAPTURE_QUOTA',
+        data: {
+          type: 'DATA_CAPTURE_QUOTA',
+          route: '/data-capture',
+          action,
+          totalQuota: String(totalQuota),
+          remainingQuota: String(remainingQuota),
+        },
+      })
+      .catch((err) => this.logger.warn(`Data capture quota push failed for emp=${employeeId}: ${err?.message}`));
+  }
+
+  async manageEmployeeQuota(
+    customerId: string | number | undefined,
+    user: any,
+    employeeId: number,
+    dto: ManageEmployeeQuotaDto,
+    actionOverride?: string,
+  ) {
+    const effectiveCustomerId = this.requireTenant(customerId || user?.customerId);
+    const emp = await this.prisma.employee.findFirst({
+      where: { id: employeeId, customerId: effectiveCustomerId },
+      select: { id: true, firstName: true, lastName: true },
+    });
+    if (!emp) throw new NotFoundException(`Employee #${employeeId} not found`);
+
+    const actorId = user?.id ? Number(user.id) : null;
+    const actorName =
+      `${user?.firstName || ''} ${user?.lastName || ''}`.trim() || user?.email || 'Admin';
+
+    const result = await this.prisma.$transaction(async (tx: any) => {
+      const current = await this.ensureEmployeeQuotaRow(tx, effectiveCustomerId, employeeId);
+      const previousQuota = current.assignedQuota;
+      const previousUsed = current.usedQuota;
+
+      let newQuota = previousQuota;
+      let newUsed = previousUsed;
+      let delta = 0;
+      let lastResetAt = current.lastResetAt;
+
+      if (dto.action === 'INCREASE') {
+        const inc = Number(dto.amount || 0);
+        if (!(inc > 0)) throw new BadRequestException('Increase amount must be greater than 0.');
+        newQuota = previousQuota + inc;
+        delta = inc;
+      } else if (dto.action === 'EDIT') {
+        const nextLimit = Number(dto.assignedQuota);
+        if (!Number.isFinite(nextLimit) || nextLimit < 0) {
+          throw new BadRequestException('assignedQuota must be 0 or greater.');
+        }
+        newQuota = nextLimit;
+        delta = newQuota - previousQuota;
+      } else if (dto.action === 'RESET') {
+        newUsed = 0;
+        lastResetAt = new Date();
+        delta = -previousUsed;
+      } else if (dto.action === 'RESET_AND_ASSIGN') {
+        const nextLimit = Number(dto.assignedQuota);
+        if (!Number.isFinite(nextLimit) || nextLimit < 0) {
+          throw new BadRequestException('assignedQuota must be 0 or greater.');
+        }
+        newQuota = nextLimit;
+        newUsed = 0;
+        lastResetAt = new Date();
+        delta = newQuota - previousQuota;
+      }
+
+      const updated = await tx.dataCaptureEmployeeQuota.update({
+        where: { id: current.id },
+        data: {
+          assignedQuota: newQuota,
+          usedQuota: newUsed,
+          lastResetAt,
+          updatedById: actorId,
+        },
+      });
+
+      const historyAction = actionOverride || dto.action;
+      await tx.dataCaptureQuotaHistory.create({
+        data: {
+          customerId: effectiveCustomerId,
+          employeeId,
+          quotaId: updated.id,
+          action: historyAction,
+          previousQuota,
+          newQuota,
+          previousUsed,
+          newUsed,
+          delta,
+          reason: dto.reason?.trim() || `${historyAction} by ${actorName}`,
+          actorId,
+          actorName,
+        },
+      });
+
+      return { updated, historyAction, additionalQuota: dto.action === 'INCREASE' ? Number(dto.amount || 0) : 0 };
+    });
+
+    const remainingQuota = Math.max(result.updated.assignedQuota - result.updated.usedQuota, 0);
+    this.notifyEmployeeQuotaChange(
+      effectiveCustomerId,
+      employeeId,
+      result.historyAction,
+      result.additionalQuota,
+      result.updated.assignedQuota,
+      remainingQuota,
+    ).catch(() => {});
+
+    return {
+      success: true,
+      data: {
+        ...result.updated,
+        remainingQuota,
+      },
+    };
+  }
+
+  async bulkManageEmployeeQuotas(
+    customerId: string | number | undefined,
+    user: any,
+    dto: BulkManageQuotaDto,
+  ) {
+    const effectiveCustomerId = this.requireTenant(customerId || user?.customerId);
+    const where: any = { customerId: effectiveCustomerId, status: 'ACTIVE' };
+    if (dto.scope === 'SELECTED') {
+      if (!dto.employeeIds?.length) {
+        throw new BadRequestException('Select at least one employee.');
+      }
+      where.id = { in: dto.employeeIds.map(Number) };
+    } else if (dto.scope === 'DEPARTMENT') {
+      if (!dto.departmentId) {
+        throw new BadRequestException('departmentId is required for department-wise action.');
+      }
+      where.departmentId = Number(dto.departmentId);
+    }
+
+    const targets = await this.prisma.employee.findMany({
+      where,
+      select: { id: true },
+    });
+    if (!targets.length) {
+      throw new BadRequestException('No eligible active employees matched the selected scope.');
+    }
+
+    const actionOverride =
+      dto.action === 'INCREASE'
+        ? 'BULK_INCREASE'
+        : dto.action === 'EDIT'
+          ? 'BULK_EDIT'
+          : dto.action === 'RESET'
+            ? 'BULK_RESET'
+            : 'RESET_AND_ASSIGN';
+
+    let processed = 0;
+    for (const emp of targets) {
+      await this.manageEmployeeQuota(
+        effectiveCustomerId,
+        user,
+        emp.id,
+        {
+          action: dto.action,
+          amount: dto.amount,
+          assignedQuota: dto.assignedQuota,
+          reason: dto.reason,
+        },
+        actionOverride,
+      );
+      processed++;
+    }
+
+    return {
+      success: true,
+      data: {
+        processedCount: processed,
+        action: actionOverride,
+      },
+    };
+  }
+
+  async getQuotaHistory(
+    customerId: string | number | undefined,
+    user: any,
+    employeeId?: number,
+  ) {
+    const effectiveCustomerId = this.requireTenant(customerId || user?.customerId);
+    const rows = await this.prisma.dataCaptureQuotaHistory.findMany({
+      where: {
+        customerId: effectiveCustomerId,
+        ...(employeeId ? { employeeId } : {}),
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+
+    const empIds = Array.from(new Set(rows.map((r) => r.employeeId)));
+    const employees = empIds.length
+      ? await this.prisma.employee.findMany({
+          where: { id: { in: empIds } },
+          select: { id: true, firstName: true, lastName: true, employeeCode: true },
+        })
+      : [];
+    const empMap = new Map(
+      employees.map((e) => [
+        e.id,
+        {
+          employeeName: `${e.firstName} ${e.lastName}`.trim(),
+          employeeCode: e.employeeCode,
+        },
+      ]),
+    );
+
+    return {
+      success: true,
+      data: rows.map((r) => ({
+        ...r,
+        employeeName: empMap.get(r.employeeId)?.employeeName || `Emp #${r.employeeId}`,
+        employeeCode: empMap.get(r.employeeId)?.employeeCode || '',
+      })),
     };
   }
 

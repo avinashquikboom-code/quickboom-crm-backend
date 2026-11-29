@@ -30,6 +30,8 @@ import { CrmCategory } from '../../common/decorators/crm-category.decorator';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { Roles } from '../../common/decorators/roles.decorator';
+import { RolesGuard } from '../../common/guards/roles.guard';
 import { DataCaptureService } from './data-capture.service';
 import {
   ExtractPlacesDto,
@@ -41,6 +43,8 @@ import {
   BulkActionDto,
   CreateLeadFromPlaceDto,
   CaptureSessionQueryDto,
+  ManageEmployeeQuotaDto,
+  BulkManageQuotaDto,
 } from './dto/data-capture.dto';
 import { CSV_IMPORT_MAX_BYTES } from './csv-import.util';
 
@@ -90,6 +94,68 @@ export class DataCaptureController {
     @CurrentUser() user: any,
   ) {
     return this.dataCaptureService.getUsageSummary(customerId, user);
+  }
+
+  @Get('quotas')
+  @UseGuards(RolesGuard)
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  @ApiOperation({ summary: 'List employee-wise Data Capture quotas' })
+  async listEmployeeQuotas(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Query('departmentId') departmentId?: string,
+    @Query('search') search?: string,
+  ) {
+    return this.dataCaptureService.listEmployeeQuotas(customerId, user, {
+      departmentId: departmentId ? Number(departmentId) : undefined,
+      search,
+    });
+  }
+
+  @Get('quotas/history')
+  @UseGuards(RolesGuard)
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  @ApiOperation({ summary: 'Get Data Capture quota change & reset history' })
+  async getQuotaHistory(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Query('employeeId') employeeId?: string,
+  ) {
+    return this.dataCaptureService.getQuotaHistory(
+      customerId,
+      user,
+      employeeId ? Number(employeeId) : undefined,
+    );
+  }
+
+  @Post('quotas/bulk')
+  @UseGuards(RolesGuard)
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  @ApiOperation({ summary: 'Bulk manage employee Data Capture quotas' })
+  async bulkManageQuotas(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Body() dto: BulkManageQuotaDto,
+  ) {
+    return this.dataCaptureService.bulkManageEmployeeQuotas(customerId, user, dto);
+  }
+
+  @Post('quotas/:employeeId/manage')
+  @UseGuards(RolesGuard)
+  @Roles('SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'SALES_MANAGER')
+  @ApiOperation({ summary: 'Increase, edit, or reset an employee Data Capture quota' })
+  async manageEmployeeQuota(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Param('employeeId') employeeId: string,
+    @Body() dto: ManageEmployeeQuotaDto,
+  ) {
+    return this.dataCaptureService.manageEmployeeQuota(
+      customerId,
+      user,
+      Number(employeeId),
+      dto,
+    );
   }
 
   @Post('location-suggestions')

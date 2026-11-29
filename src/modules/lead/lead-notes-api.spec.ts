@@ -203,7 +203,7 @@ describe('Lead Notes API Suite (GET /leads/:id/notes & POST /leads/:id/notes)', 
 
       const result = await leadController.addNote('1', '987', '5', {
         content: 'New client inquiry about website package',
-      });
+      }, undefined);
 
       expect(mockPrisma.leadNote.create).toHaveBeenCalledWith(
         expect.objectContaining({

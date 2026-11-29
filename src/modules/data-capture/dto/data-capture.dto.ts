@@ -649,3 +649,63 @@ export class CaptureSessionQueryDto {
 
 
 
+
+
+export class ManageEmployeeQuotaDto {
+  @IsString()
+  @IsIn(['INCREASE', 'EDIT', 'RESET', 'RESET_AND_ASSIGN'])
+  action: 'INCREASE' | 'EDIT' | 'RESET' | 'RESET_AND_ASSIGN';
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  amount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  assignedQuota?: number;
+
+  @IsOptional()
+  @IsString()
+  reason?: string;
+}
+
+export class BulkManageQuotaDto {
+  @IsString()
+  @IsIn(['SELECTED', 'DEPARTMENT', 'ALL'])
+  scope: 'SELECTED' | 'DEPARTMENT' | 'ALL';
+
+  @IsOptional()
+  @IsArray()
+  @Type(() => Number)
+  @IsInt({ each: true })
+  employeeIds?: number[];
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  departmentId?: number;
+
+  @IsString()
+  @IsIn(['INCREASE', 'EDIT', 'RESET', 'RESET_AND_ASSIGN'])
+  action: 'INCREASE' | 'EDIT' | 'RESET' | 'RESET_AND_ASSIGN';
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  amount?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(0)
+  assignedQuota?: number;
+
+  @IsOptional()
+  @IsString()
+  reason?: string;
+}
