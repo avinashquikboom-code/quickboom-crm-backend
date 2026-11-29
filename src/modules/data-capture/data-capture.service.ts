@@ -4069,6 +4069,20 @@ export class DataCaptureService implements OnModuleInit {
     });
   }
 
+  /** Usage & Quota is scoped to Sales department employees (department name or code contains "sales"). */
+  private salesDepartmentWhere() {
+    return {
+      department: {
+        is: {
+          OR: [
+            { name: { contains: 'sales', mode: 'insensitive' as const } },
+            { code: { contains: 'sales', mode: 'insensitive' as const } },
+          ],
+        },
+      },
+    };
+  }
+
   async listEmployeeQuotas(
     customerId: string | number | undefined,
     user: any,
@@ -4081,6 +4095,7 @@ export class DataCaptureService implements OnModuleInit {
       where: {
         customerId: effectiveCustomerId,
         status: 'ACTIVE',
+        ...this.salesDepartmentWhere(),
         ...(filters?.departmentId ? { departmentId: filters.departmentId } : {}),
       },
       select: {
@@ -4294,7 +4309,7 @@ export class DataCaptureService implements OnModuleInit {
     dto: BulkManageQuotaDto,
   ) {
     const effectiveCustomerId = this.requireTenant(customerId || user?.customerId);
-    const where: any = { customerId: effectiveCustomerId, status: 'ACTIVE' };
+    const where: any = { customerId: effectiveCustomerId, status: 'ACTIVE', ...this.salesDepartmentWhere() };
     if (dto.scope === 'SELECTED') {
       if (!dto.employeeIds?.length) {
         throw new BadRequestException('Select at least one employee.');
