@@ -504,9 +504,18 @@ describe('Telecaller Target and Performance Management System', () => {
       const service = new TelecallerTargetsService(prismaMock) as any;
       const emp = await service.resolveEmployeeForUser({ id: 400, employeeId: 999, customerId: 1 }, 1);
       expect(prismaMock.employee.findFirst).toHaveBeenCalledWith(
-        expect.objectContaining({ where: { userId: 400, customerId: 1 } }),
+        expect.objectContaining({ where: { userId: 400, customerId: 1, status: 'ACTIVE' }, orderBy: { id: 'desc' } }),
       );
+      expect(prismaMock.employee.findFirst).toHaveBeenCalledTimes(1);
       expect(emp.id).toBe(4);
+    });
+
+    it('prefers the active, newest employee row when a login is linked to more than one', async () => {
+      const prismaMock: any = { employee: { findFirst: jest.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({ id: 9, userId: 400, status: 'INACTIVE' }) } };
+      const service = new TelecallerTargetsService(prismaMock) as any;
+      const emp = await service.resolveEmployeeForUser({ id: 400 }, 1);
+      expect(prismaMock.employee.findFirst.mock.calls[1][0].where).toEqual({ userId: 400, customerId: 1 });
+      expect(emp.id).toBe(9);
     });
   });
 });

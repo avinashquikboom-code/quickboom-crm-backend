@@ -120,10 +120,12 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
 
   private async resolveEmployeeForUser(user: any, customerId: number) {
     if (user?.id) {
-      const byUser = await this.prisma.employee.findFirst({
-        where: { userId: Number(user.id), customerId },
-        include: { shift: true, department: true, designation: true },
-      });
+      // A login can be linked to more than one employee row (e.g. a re-hire). Use the active,
+      // most recent one so the app always reads the same employee the admin assigns targets to.
+      const include = { shift: true, department: true, designation: true } as const;
+      const byUser =
+        (await this.prisma.employee.findFirst({ where: { userId: Number(user.id), customerId, status: 'ACTIVE' }, include, orderBy: { id: 'desc' } })) ??
+        (await this.prisma.employee.findFirst({ where: { userId: Number(user.id), customerId }, include, orderBy: { id: 'desc' } }));
       if (byUser) return byUser;
     }
     if (user?.employeeId) {
@@ -924,6 +926,14 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
         hasTargets: targetCalls > 0,
         targetCalls,
         exclusionReason: perf.exclusionReason,
+        // ASSIGNED | NOT_ASSIGNED | WEEKLY_OFF | PUBLIC_HOLIDAY | APPROVED_FULL_DAY_LEAVE
+        targetStatus: targetCalls > 0
+          ? 'ASSIGNED'
+          : ['WEEKLY_OFF', 'PUBLIC_HOLIDAY', 'APPROVED_FULL_DAY_LEAVE'].includes(String(perf.exclusionReason))
+            ? perf.exclusionReason
+            : 'NOT_ASSIGNED',
+        assignedTarget: perf.metrics.find((metric) => metric.metricKey === 'OUTGOING_CALLS')?.baseTarget ?? null,
+        targetAssignmentId: perf.metrics.find((metric) => metric.metricKey === 'OUTGOING_CALLS')?.assignmentId ?? null,
         // Card metrics: DT, C, NC, L, C/NC/L, N.
         dailyTarget: targetCalls,
         connected: stats.connectedCalls,
@@ -1047,6 +1057,39 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
     const created = await this.prisma.$transaction(async (tx) => {
       const rows = [];
       for (const scope of targetsToCreate) {
+        // A new standing (open-ended) target replaces the scope's previous standing target for
+        // this metric, so only one is ever active. Past days keep the old value via expiryDate.
+        if (!expiryDate) {
+          const newStart = getBusinessDate(effectiveDate);
+          const previous = await tx.telecallerTargetAssignment.findMany({
+            where: {
+              customerId: numCustomerId,
+              metricKey,
+              isActive: true,
+              expiryDate: null,
+              ...(scope.employeeId ? { employeeId: scope.employeeId } : { employeeId: null, departmentId: scope.departmentId }),
+            },
+          });
+          for (const old of previous) {
+            const startsLater = getBusinessDate(new Date(old.effectiveDate)) >= newStart;
+            const dayBefore = new Date(getBusinessDayRange(newStart).start.getTime() - 1);
+            const updated = await tx.telecallerTargetAssignment.update({
+              where: { id: old.id },
+              data: startsLater ? { isActive: false } : { expiryDate: dayBefore },
+            });
+            await tx.telecallerTargetHistory.create({
+              data: {
+                assignmentId: old.id,
+                customerId: numCustomerId,
+                changedById: user?.id ? Number(user.id) : null,
+                action: startsLater ? 'DEACTIVATED' : 'UPDATED',
+                previousData: old as any,
+                newData: updated as any,
+                reason: `Superseded by new ${metricKey} target ${Number(dto.targetValue)} effective ${newStart}`,
+              },
+            });
+          }
+        }
         const assignment = await tx.telecallerTargetAssignment.create({
           data: {
             customerId: numCustomerId,
@@ -1587,22 +1630,27 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       return true;
     });
 
-    // Deterministic priority:
-    // 1. Individual employee assignment > Department assignment
-    // 2. Explicit override > non-override
-    // 3. Newer effectiveDate / higher id
+    // Deterministic priority (single source of truth = the admin's latest assignment):
+    // 1. Individual employee assignment > department assignment.
+    // 2. A date-limited assignment (has expiryDate) temporarily beats the standing open-ended one.
+    // 3. Newer effectiveDate, then newer id (the admin's latest change).
+    // isOverride is only a tie-breaker; an old open-ended "override" must never hide a newer target.
     eligible.sort((a, b) => {
       const aEmp = a.employeeId === employee.id ? 1 : 0;
       const bEmp = b.employeeId === employee.id ? 1 : 0;
       if (aEmp !== bEmp) return bEmp - aEmp;
 
-      const aOvr = a.isOverride ? 1 : 0;
-      const bOvr = b.isOverride ? 1 : 0;
-      if (aOvr !== bOvr) return bOvr - aOvr;
+      const aBoxed = a.expiryDate ? 1 : 0;
+      const bBoxed = b.expiryDate ? 1 : 0;
+      if (aBoxed !== bBoxed) return bBoxed - aBoxed;
 
       const aEff = new Date(a.effectiveDate).getTime();
       const bEff = new Date(b.effectiveDate).getTime();
       if (aEff !== bEff) return bEff - aEff;
+
+      const aOvr = a.isOverride ? 1 : 0;
+      const bOvr = b.isOverride ? 1 : 0;
+      if (aOvr !== bOvr) return bOvr - aOvr;
 
       return b.id - a.id;
     });
