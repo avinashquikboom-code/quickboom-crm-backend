@@ -4069,15 +4069,18 @@ export class DataCaptureService implements OnModuleInit {
     });
   }
 
-  /** Usage & Quota is scoped to Sales department employees (department name or code contains "sales"). */
-  private salesDepartmentWhere() {
+  /**
+   * Usage & Quota is scoped to Sales telecallers: department name/code contains "sales"
+   * and designation name/code contains telecall/telesales/telesell (same signals as
+   * isAuthorizedSalesTelecaller in common/crm/crm-employee-category.ts).
+   */
+  private salesTelecallerWhere() {
+    const contains = (value: string) => ({ contains: value, mode: 'insensitive' as const });
     return {
-      department: {
+      department: { is: { OR: [{ name: contains('sales') }, { code: contains('sales') }] } },
+      designation: {
         is: {
-          OR: [
-            { name: { contains: 'sales', mode: 'insensitive' as const } },
-            { code: { contains: 'sales', mode: 'insensitive' as const } },
-          ],
+          OR: ['telecall', 'telesales', 'telesell'].flatMap((value) => [{ name: contains(value) }, { code: contains(value) }]),
         },
       },
     };
@@ -4095,7 +4098,7 @@ export class DataCaptureService implements OnModuleInit {
       where: {
         customerId: effectiveCustomerId,
         status: 'ACTIVE',
-        ...this.salesDepartmentWhere(),
+        ...this.salesTelecallerWhere(),
         ...(filters?.departmentId ? { departmentId: filters.departmentId } : {}),
       },
       select: {
@@ -4309,7 +4312,7 @@ export class DataCaptureService implements OnModuleInit {
     dto: BulkManageQuotaDto,
   ) {
     const effectiveCustomerId = this.requireTenant(customerId || user?.customerId);
-    const where: any = { customerId: effectiveCustomerId, status: 'ACTIVE', ...this.salesDepartmentWhere() };
+    const where: any = { customerId: effectiveCustomerId, status: 'ACTIVE', ...this.salesTelecallerWhere() };
     if (dto.scope === 'SELECTED') {
       if (!dto.employeeIds?.length) {
         throw new BadRequestException('Select at least one employee.');
