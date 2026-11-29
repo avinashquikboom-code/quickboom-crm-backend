@@ -8,6 +8,7 @@ import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { QueryMetaTemplateDto, CreateMetaTemplateDto } from './dto/meta-template.dto';
 import { WhatsAppCampaignService } from './whatsapp-campaign.service';
+import { MetaTemplateMediaService } from './meta-template-media.service';
 
 describe('MetaTemplateController & DTO Validation', () => {
   let controller: MetaTemplateController;
@@ -47,6 +48,7 @@ describe('MetaTemplateController & DTO Validation', () => {
       controllers: [MetaTemplateController],
       providers: [
         { provide: WhatsAppCampaignService, useValue: {} },
+        { provide: MetaTemplateMediaService, useValue: {} },
         {
           provide: MetaTemplateService,
           useValue: mockMetaTemplateService,

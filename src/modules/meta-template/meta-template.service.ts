@@ -7,7 +7,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import axios from 'axios';
-import { MetaTemplateMediaService } from './meta-template-media.service';
+import { MetaTemplateMediaService, TEMPLATE_MEDIA_LIMITS } from './meta-template-media.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { IntegrationSettingsService } from '../integration-settings/integration-settings.service';
 import {
@@ -313,12 +313,103 @@ export class MetaTemplateService {
       throw new BadRequestException('Header must be plain text on one line, without emojis, asterisks or formatting characters.');
     }
     if (dto.footer && (dto.footer.length > 60 || /[{}]/.test(dto.footer))) throw new BadRequestException('Footer must be at most 60 characters and cannot contain variables.');
-    if (dto.buttons != null && (!Array.isArray(dto.buttons) || dto.buttons.length > 10)) throw new BadRequestException('Buttons must be an array with at most 10 entries.');
-    for (const button of dto.buttons || []) {
-      if (!button || !['QUICK_REPLY', 'URL', 'PHONE_NUMBER'].includes(button.type) || typeof button.text !== 'string' || !button.text.trim() || button.text.length > 25) throw new BadRequestException('Each button requires a valid type and label of at most 25 characters.');
-      if (button.type === 'URL' && !/^https?:\/\//i.test(button.url || '')) throw new BadRequestException('URL buttons require an HTTP or HTTPS URL.');
-      if (button.type === 'PHONE_NUMBER' && !/^\+?[0-9]{8,15}$/.test(button.phone_number || button.phoneNumber || '')) throw new BadRequestException('Phone buttons require a valid phone number.');
-      if (button.type === 'URL' && /[{}]/.test(button.url)) throw new BadRequestException('Dynamic button URLs are not supported by this editor.');
+    const category = String(dto.category || 'UTILITY').toUpperCase();
+    const buttons = Array.isArray(dto.buttons) ? dto.buttons : [];
+    const maxButtons = category === 'AUTHENTICATION' ? 1 : 10;
+    if (dto.buttons != null && (!Array.isArray(dto.buttons) || buttons.length > maxButtons)) {
+      throw new BadRequestException(
+        category === 'AUTHENTICATION'
+          ? 'Authentication templates support at most 1 OTP button.'
+          : 'Buttons must be an array with at most 10 entries.',
+      );
+    }
+
+    const ALLOWED_TYPES = ['QUICK_REPLY', 'URL', 'PHONE_NUMBER', 'COPY_CODE', 'FLOW', 'OTP', 'VOICE_CALL', 'CATALOG', 'MPM'];
+    const typeCounts: Record<string, number> = {};
+    for (const button of buttons) {
+      const bType = String(button?.type || '').toUpperCase();
+      if (!button || !ALLOWED_TYPES.includes(bType)) {
+        throw new BadRequestException(`Unsupported button type "${button?.type || ''}".`);
+      }
+      typeCounts[bType] = (typeCounts[bType] || 0) + 1;
+
+      if (category === 'AUTHENTICATION' && bType !== 'OTP') {
+        throw new BadRequestException('Authentication templates only support OTP authentication buttons (Copy OTP, One-Tap Autofill, Zero-Tap).');
+      }
+      if (category !== 'AUTHENTICATION' && bType === 'OTP') {
+        throw new BadRequestException('OTP authentication buttons are only supported in Authentication templates.');
+      }
+
+      const labelRequired = !['COPY_CODE', 'OTP'].includes(bType);
+      if (labelRequired && (typeof button.text !== 'string' || !button.text.trim() || button.text.trim().length > 25)) {
+        throw new BadRequestException('Each button requires a label of at most 25 characters.');
+      }
+
+      if (bType === 'URL') {
+        const rawUrl = String(button.url || '').trim();
+        if (!/^https?:\/\//i.test(rawUrl)) {
+          throw new BadRequestException('URL buttons require an HTTP or HTTPS URL.');
+        }
+        const hasVars = /\{\{[^{}]+\}\}/.test(rawUrl);
+        if (hasVars) {
+          if (!/\{\{1\}\}/.test(rawUrl) || (rawUrl.match(/\{\{[^{}]+\}\}/g) || []).length > 1) {
+            throw new BadRequestException('Dynamic URL buttons support a single {{1}} variable.');
+          }
+          const sample = String(button.sampleValue || button.example?.[0] || button.example || '').trim();
+          if (submitting && !/^https?:\/\//i.test(sample)) {
+            throw new BadRequestException('Dynamic URL buttons require a valid HTTPS/HTTP sample URL before submitting to Meta.');
+          }
+        }
+      }
+
+      if (bType === 'PHONE_NUMBER') {
+        const rawPhone = String(button.phone_number || button.phoneNumber || '').replace(/[\s()-]/g, '');
+        if (!/^\+?[0-9]{8,15}$/.test(rawPhone)) {
+          throw new BadRequestException('Phone buttons require a valid phone number with country code (8-15 digits).');
+        }
+      }
+
+      if (bType === 'COPY_CODE') {
+        const sampleCode = String(button.example || button.sampleCode || '').trim();
+        if (submitting && (!sampleCode || sampleCode.length > 15)) {
+          throw new BadRequestException('Copy Code buttons require a sample coupon code (1-15 characters) before submitting to Meta.');
+        }
+      }
+
+      if (bType === 'FLOW') {
+        const flowId = String(button.flowId || button.flow_id || '').trim();
+        if (submitting && !flowId) {
+          throw new BadRequestException('WhatsApp Flow buttons require selecting a Flow from your connected WABA.');
+        }
+      }
+
+      if (bType === 'OTP') {
+        const otpType = String(button.otpType || button.otp_type || 'COPY_CODE').toUpperCase();
+        if (!['COPY_CODE', 'ONE_TAP', 'ZERO_TAP'].includes(otpType)) {
+          throw new BadRequestException('OTP button otp_type must be COPY_CODE, ONE_TAP, or ZERO_TAP.');
+        }
+        if (otpType === 'ONE_TAP' || otpType === 'ZERO_TAP') {
+          const pkg = String(button.packageName || button.package_name || '').trim();
+          const hash = String(button.signatureHash || button.signature_hash || '').trim();
+          if (submitting && (!pkg || !hash)) {
+            throw new BadRequestException(`${otpType} authentication requires Android package name and application signature hash.`);
+          }
+          if (otpType === 'ZERO_TAP' && submitting && button.zeroTapTermsAccepted !== true) {
+            throw new BadRequestException('Zero-Tap Authentication requires accepting Meta Zero-Tap terms & consent.');
+          }
+        }
+      }
+    }
+
+    if ((typeCounts.URL || 0) > 2) throw new BadRequestException('Meta allows at most 2 URL buttons per template.');
+    if ((typeCounts.PHONE_NUMBER || 0) > 1) throw new BadRequestException('Meta allows at most 1 Phone Number button per template.');
+    if ((typeCounts.COPY_CODE || 0) > 1) throw new BadRequestException('Meta allows at most 1 Copy Code button per template.');
+    if ((typeCounts.FLOW || 0) > 1) throw new BadRequestException('Meta allows at most 1 WhatsApp Flow button per template.');
+    if ((typeCounts.CATALOG || 0) > 1) throw new BadRequestException('Meta allows at most 1 Catalog button per template.');
+    if ((typeCounts.MPM || 0) > 1) throw new BadRequestException('Meta allows at most 1 Multi-Product (MPM) button per template.');
+    if ((typeCounts.VOICE_CALL || 0) > 1) throw new BadRequestException('Meta allows at most 1 WhatsApp Calling button per template.');
+    if ((typeCounts.CATALOG || 0) > 0 && (typeCounts.MPM || 0) > 0) {
+      throw new BadRequestException('Catalog and Multi-Product (MPM) buttons cannot be combined in the same template.');
     }
     const allKeys = this.extractVariables(`${dto.body} ${header === 'TEXT' ? dto.headerContent || '' : ''}`);
     if (allKeys.some(key => /^\d+$/.test(key)) && allKeys.some(key => !/^\d+$/.test(key))) throw new BadRequestException('Do not mix positional and named variables in a template.');
@@ -335,7 +426,7 @@ export class MetaTemplateService {
     }
     if (submitting && header === 'IMAGE' && !dto.headerContent?.trim()) throw new BadRequestException('Upload a header image before submitting to Meta.');
     if (submitting && header === 'DOCUMENT' && !dto.headerContent?.trim()) throw new BadRequestException('Upload a header PDF document before submitting to Meta.');
-    if (submitting && header === 'VIDEO') throw new BadRequestException('Video sample uploads are not yet supported.');
+    if (submitting && header === 'VIDEO' && !dto.headerContent?.trim()) throw new BadRequestException('Upload a header video before submitting to Meta.');
   }
 
   private buildMetaGraphComponents(dto: CreateMetaTemplateDto, mediaHandle?: string) {
@@ -359,19 +450,102 @@ export class MetaTemplateService {
       if (!mediaHandle) throw new BadRequestException('Meta did not return an image sample handle.');
       components.push({ type: 'HEADER', format: 'IMAGE', example: { header_handle: [mediaHandle] } });
     }
-    if (headerType === 'DOCUMENT') {
-      if (!mediaHandle) throw new BadRequestException('Meta did not return a document sample handle.');
-      components.push({ type: 'HEADER', format: 'DOCUMENT', example: { header_handle: [mediaHandle] } });
+    if (headerType === 'DOCUMENT' || headerType === 'VIDEO') {
+      if (!mediaHandle) throw new BadRequestException(`Meta did not return a ${headerType.toLowerCase()} sample handle.`);
+      components.push({ type: 'HEADER', format: headerType, example: { header_handle: [mediaHandle] } });
     }
     const text = dto.body.trim();
     const example = examples(text, 'body');
-    components.push({ type: 'BODY', text, ...(example ? { example } : {}) });
-    if (dto.footer?.trim()) components.push({ type: 'FOOTER', text: dto.footer.trim() });
-    if (dto.buttons?.length) components.push({ type: 'BUTTONS', buttons: dto.buttons.map(button => ({
-      type: button.type, text: button.text.trim(),
-      ...(button.type === 'URL' ? { url: button.url } : {}),
-      ...(button.type === 'PHONE_NUMBER' ? { phone_number: button.phone_number || button.phoneNumber } : {}),
-    })) });
+    const isAuthCategory = String(dto.category || '').toUpperCase() === 'AUTHENTICATION';
+    const firstOtpBtn = (dto.buttons || []).find((b: any) => String(b?.type || '').toUpperCase() === 'OTP');
+    components.push({
+      type: 'BODY',
+      ...(isAuthCategory && firstOtpBtn?.addSecurityRecommendation !== undefined
+        ? { add_security_recommendation: Boolean(firstOtpBtn.addSecurityRecommendation) }
+        : { text, ...(example ? { example } : {}) }),
+    });
+    if (isAuthCategory && firstOtpBtn?.codeExpirationMinutes) {
+      components.push({
+        type: 'FOOTER',
+        code_expiration_minutes: Math.min(90, Math.max(1, Number(firstOtpBtn.codeExpirationMinutes) || 10)),
+      });
+    } else if (dto.footer?.trim()) {
+      components.push({ type: 'FOOTER', text: dto.footer.trim() });
+    }
+    if (dto.buttons?.length) {
+      components.push({
+        type: 'BUTTONS',
+        buttons: dto.buttons.map((button: any) => {
+          const bType = String(button.type || '').toUpperCase();
+          if (bType === 'URL') {
+            const rawUrl = String(button.url || '').trim();
+            const hasVars = /\{\{1\}\}/.test(rawUrl);
+            const sample = String(button.sampleValue || (Array.isArray(button.example) ? button.example[0] : button.example) || '').trim();
+            return {
+              type: 'URL',
+              text: button.text.trim(),
+              url: rawUrl,
+              ...(hasVars && sample ? { example: [sample] } : {}),
+            };
+          }
+          if (bType === 'PHONE_NUMBER') {
+            return {
+              type: 'PHONE_NUMBER',
+              text: button.text.trim(),
+              phone_number: String(button.phone_number || button.phoneNumber || '').replace(/[\s()-]/g, ''),
+            };
+          }
+          if (bType === 'COPY_CODE') {
+            return {
+              type: 'COPY_CODE',
+              example: String(button.example || button.sampleCode || 'SAVE20').trim(),
+            };
+          }
+          if (bType === 'FLOW') {
+            return {
+              type: 'FLOW',
+              text: button.text.trim(),
+              flow_id: String(button.flowId || button.flow_id || '').trim(),
+              ...(button.flowAction || button.flow_action ? { flow_action: button.flowAction || button.flow_action } : { flow_action: 'navigate' }),
+              ...(button.navigateScreen || button.navigate_screen ? { navigate_screen: button.navigateScreen || button.navigate_screen } : {}),
+            };
+          }
+          if (bType === 'OTP') {
+            const otpType = String(button.otpType || button.otp_type || 'COPY_CODE').toUpperCase();
+            return {
+              type: 'OTP',
+              otp_type: otpType,
+              ...(button.text?.trim() ? { text: button.text.trim() } : {}),
+              ...(otpType === 'ONE_TAP' || otpType === 'ZERO_TAP'
+                ? {
+                    ...(button.autofillText?.trim() ? { autofill_text: button.autofillText.trim() } : {}),
+                    supported_apps: [
+                      {
+                        package_name: String(button.packageName || button.package_name || '').trim(),
+                        signature_hash: String(button.signatureHash || button.signature_hash || '').trim(),
+                      },
+                    ],
+                  }
+                : {}),
+            };
+          }
+          if (bType === 'VOICE_CALL') {
+            return { type: 'VOICE_CALL', text: button.text.trim() };
+          }
+          if (bType === 'CATALOG') {
+            return { type: 'CATALOG', text: button.text.trim() };
+          }
+          if (bType === 'MPM') {
+            return { type: 'MPM', text: button.text.trim() };
+          }
+          // QUICK_REPLY — strip internal payload & automationWorkflowId before sending to Meta
+          return {
+            type: 'QUICK_REPLY',
+            text: button.text.trim(),
+          };
+        }),
+      });
+    }
     return components;
   }
 
@@ -468,14 +642,23 @@ export class MetaTemplateService {
     }
 
     let mediaHandle: string | undefined;
-    const mediaHeaderType = (dto.headerType || 'NONE').toUpperCase();
-    if (mediaHeaderType === 'IMAGE' || mediaHeaderType === 'DOCUMENT') {
-      const isDocument = mediaHeaderType === 'DOCUMENT';
-      if (!/^\d+$/.test(appId)) throw new BadRequestException(`Configure a valid Meta App ID in Settings → Integrations → WhatsApp before submitting ${isDocument ? 'a document' : 'an image'} template.`);
-      if (!this.mediaService) throw new BadRequestException(`${isDocument ? 'Document' : 'Image'} storage service is unavailable.`);
-      let image: Awaited<ReturnType<MetaTemplateMediaService['readImage']>>;
-      try { image = isDocument ? await this.mediaService.readDocument(dto.headerContent, customerId) : await this.mediaService.readImage(dto.headerContent, customerId); }
-      catch { throw new BadRequestException(`Cannot read this ${isDocument ? 'PDF' : 'image'} from your workspace S3 storage. Use Upload File and try again.`); }
+    const mediaHeaderType = (dto.headerType || 'NONE').toUpperCase() as 'IMAGE' | 'VIDEO' | 'DOCUMENT' | 'TEXT' | 'NONE';
+    if (mediaHeaderType === 'IMAGE' || mediaHeaderType === 'VIDEO' || mediaHeaderType === 'DOCUMENT') {
+      const noun = mediaHeaderType === 'DOCUMENT' ? 'PDF' : mediaHeaderType === 'VIDEO' ? 'video' : 'image';
+      if (!/^\d+$/.test(appId)) throw new BadRequestException(`Configure a valid Meta App ID in Settings → Integrations → WhatsApp before submitting a template with a ${noun} header.`);
+      if (!this.mediaService) throw new BadRequestException('Template media storage service is unavailable.');
+      let image: { data: Buffer; mimeType: string; fileName: string };
+      try {
+        image = mediaHeaderType === 'IMAGE'
+          ? await this.mediaService.readImage(dto.headerContent, customerId)
+          : mediaHeaderType === 'VIDEO'
+            ? await this.mediaService.readVideo(dto.headerContent, customerId)
+            : await this.mediaService.readDocument(dto.headerContent, customerId);
+      }
+      catch (error: any) {
+        const reason = error instanceof BadRequestException ? ` ${error.message}` : '';
+        throw new BadRequestException(`Cannot read this ${noun} from your workspace S3 storage.${reason} Use Upload File and try again.`);
+      }
       try {
         const start = await axios.post(`https://graph.facebook.com/${apiVersion}/${appId}/uploads`, null, {
           params: { file_name: image.fileName, file_length: image.data.length, file_type: image.mimeType },
@@ -491,10 +674,11 @@ export class MetaTemplateService {
         if (sessionParts[2]) uploadUrl.searchParams.set('sig', sessionParts[2]);
         const uploaded = await axios.post(uploadUrl.toString(), image.data, {
           headers: { Authorization: `OAuth ${apiKey}`, file_offset: '0', 'Content-Type': 'application/octet-stream' },
-          timeout: 60000, maxBodyLength: (isDocument ? 25 : 5) * 1024 * 1024,
+          timeout: 120000, maxBodyLength: TEMPLATE_MEDIA_LIMITS[mediaHeaderType].maxBytes, maxContentLength: Infinity,
         });
         mediaHandle = typeof uploaded.data?.h === 'string' ? uploaded.data.h.trim() : '';
-        if (!mediaHandle || /^https?:/i.test(mediaHandle)) throw new Error('Meta did not return a valid upload handle.');
+        // A resumable-upload handle is opaque (e.g. "4::aW..."); never accept a URL or a numeric WhatsApp media ID here.
+        if (!mediaHandle || /^https?:/i.test(mediaHandle) || /^\d+$/.test(mediaHandle)) throw new Error('Meta did not return a valid upload handle.');
       } catch (error: any) { throw new BadRequestException(this.metaApiError(error, apiKey)); }
     }
     payload.components = this.buildMetaGraphComponents(dto, mediaHandle);
@@ -1269,10 +1453,20 @@ export class MetaTemplateService {
           const unchanged = existing.status === status && existing.language === language && existing.category === category &&
             String(existing.metaTemplateId || '') === String(nextMetaId || '') && existing.syncStatus === 'SYNCED' &&
             (existing.rejectionReason || null) === (mt.rejected_reason || null);
+          const prevButtons = Array.isArray(existing.buttons) ? (existing.buttons as any[]) : [];
+          const mergedButtons = buttonsList.map((btn: any, idx: number) => {
+            const prev = prevButtons[idx] || prevButtons.find((p: any) => p?.text === btn?.text && p?.type === btn?.type);
+            return {
+              ...btn,
+              ...(prev?.payload ? { payload: prev.payload } : {}),
+              ...(prev?.automationWorkflowId ? { automationWorkflowId: prev.automationWorkflowId } : {}),
+            };
+          });
           await this.prisma.metaTemplate.update({
             where: { id: existing.id },
             data: {
               status, language, category, metaTemplateId: nextMetaId,
+              ...(buttonsList.length > 0 ? { buttons: mergedButtons } : {}),
               rejectionReason: mt.rejected_reason || null,
               syncStatus: 'SYNCED', syncError: null, syncedWabaId: wabaId,
               lastSyncAttemptAt: now, lastSyncedAt: now,
@@ -1606,5 +1800,139 @@ export class MetaTemplateService {
         language: template.language,
       },
     };
+  }
+
+  async getCapabilities(customerId?: number | string | null) {
+    const { apiKey, wabaId, apiVersion } = await this.resolveWhatsAppCredentials(customerId);
+    const versionMatch = apiVersion.match(/(\d+)/);
+    const apiVersionNumber = versionMatch ? Number(versionMatch[1]) : 21;
+    const connected = Boolean(apiKey && wabaId);
+
+    let wabaInfo: any = null;
+    if (connected) {
+      try {
+        const res = await axios.get(`https://graph.facebook.com/${apiVersion}/${wabaId}`, {
+          headers: { Authorization: `Bearer ${apiKey}` },
+          params: { fields: 'id,name,account_review_status,business_verification_status' },
+          timeout: 8000,
+        });
+        wabaInfo = res.data || null;
+      } catch {
+        wabaInfo = null;
+      }
+    }
+
+    const flowsEligible = connected && apiVersionNumber >= 18;
+    const commerceEligible = connected && apiVersionNumber >= 18;
+    const callingEligible = connected && apiVersionNumber >= 21;
+
+    return {
+      connected,
+      wabaId: wabaId || null,
+      wabaName: wabaInfo?.name || null,
+      wabaStatus: wabaInfo?.account_review_status || null,
+      businessVerificationStatus: wabaInfo?.business_verification_status || null,
+      apiVersion,
+      apiVersionNumber,
+      eligibility: {
+        FLOW: { enabled: flowsEligible, reason: flowsEligible ? null : 'Connect a WABA on Graph API v18.0+ to fetch published WhatsApp Flows.' },
+        CATALOG: { enabled: commerceEligible, reason: commerceEligible ? null : 'Connect a WABA with a linked Commerce Catalog (v18.0+).' },
+        MPM: { enabled: commerceEligible, reason: commerceEligible ? null : 'Connect a WABA with a linked Commerce Catalog (v18.0+).' },
+        VOICE_CALL: { enabled: callingEligible, reason: callingEligible ? null : 'WhatsApp Calling requires an eligible WABA on Graph API v21.0+.' },
+      },
+      limits: {
+        MARKETING: { maxTotal: 10, URL: 2, PHONE_NUMBER: 1, COPY_CODE: 1, FLOW: 1, CATALOG: 1, MPM: 1, VOICE_CALL: 1, QUICK_REPLY: 10, OTP: 0 },
+        UTILITY: { maxTotal: 10, URL: 2, PHONE_NUMBER: 1, COPY_CODE: 1, FLOW: 1, CATALOG: 1, MPM: 1, VOICE_CALL: 1, QUICK_REPLY: 10, OTP: 0 },
+        AUTHENTICATION: { maxTotal: 1, URL: 0, PHONE_NUMBER: 0, COPY_CODE: 0, FLOW: 0, CATALOG: 0, MPM: 0, VOICE_CALL: 0, QUICK_REPLY: 0, OTP: 1 },
+      },
+    };
+  }
+
+  async getFlows(customerId?: number | string | null) {
+    const { apiKey, wabaId, apiVersion } = await this.resolveWhatsAppCredentials(customerId);
+    if (!apiKey || !wabaId) {
+      return { connected: false, flows: [], message: 'WhatsApp Business Account is not connected.' };
+    }
+    try {
+      const res = await axios.get(`https://graph.facebook.com/${apiVersion}/${wabaId}/flows`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        params: { fields: 'id,name,status,categories', limit: 100 },
+        timeout: 10000,
+      });
+      const flows = Array.isArray(res.data?.data) ? res.data.data : [];
+      return { connected: true, flows };
+    } catch (err: any) {
+      return {
+        connected: true,
+        flows: [],
+        message: err?.response?.data?.error?.message || 'Unable to fetch WhatsApp Flows from Meta.',
+      };
+    }
+  }
+
+  async getCatalogs(customerId?: number | string | null) {
+    const { apiKey, wabaId, apiVersion } = await this.resolveWhatsAppCredentials(customerId);
+    if (!apiKey || !wabaId) {
+      return { connected: false, catalogs: [], message: 'WhatsApp Business Account is not connected.' };
+    }
+    try {
+      const res = await axios.get(`https://graph.facebook.com/${apiVersion}/${wabaId}/product_catalogs`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        params: { fields: 'id,name,product_count', limit: 50 },
+        timeout: 10000,
+      });
+      const catalogs = Array.isArray(res.data?.data) ? res.data.data : [];
+      return { connected: true, catalogs };
+    } catch (err: any) {
+      return {
+        connected: true,
+        catalogs: [],
+        message: err?.response?.data?.error?.message || 'Unable to fetch Commerce Catalogs from Meta.',
+      };
+    }
+  }
+
+  async getCatalogProducts(customerId: number | string | null | undefined, catalogId: string) {
+    const { apiKey, apiVersion } = await this.resolveWhatsAppCredentials(customerId);
+    if (!apiKey || !catalogId) return { products: [] };
+    try {
+      const res = await axios.get(`https://graph.facebook.com/${apiVersion}/${encodeURIComponent(catalogId)}/products`, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        params: { fields: 'id,retailer_id,name,price,currency,availability,image_url', limit: 50 },
+        timeout: 10000,
+      });
+      return { products: Array.isArray(res.data?.data) ? res.data.data : [] };
+    } catch (err: any) {
+      return {
+        products: [],
+        message: err?.response?.data?.error?.message || 'Unable to fetch products for this catalog.',
+      };
+    }
+  }
+
+  async duplicate(id: number, customerId?: number | string | null) {
+    const source = await this.findOne(id, customerId);
+    const suffix = `_copy_${Date.now().toString().slice(-4)}`;
+    return this.prisma.metaTemplate.create({
+      data: {
+        customerId: source.customerId,
+        name: `${source.name} (Copy)`,
+        templateName: `${source.templateName}${suffix}`,
+        language: source.language,
+        category: source.category,
+        status: 'DRAFT',
+        syncStatus: 'NOT_SYNCED',
+        headerType: source.headerType,
+        headerContent: source.headerContent,
+        body: source.body,
+        footer: source.footer,
+        buttons: source.buttons as any,
+        variables: source.variables as any,
+        sampleValues: source.sampleValues as any,
+        isLocalActive: true,
+        isSystem: false,
+        source: 'QB_DUPLICATE',
+      },
+    });
   }
 }

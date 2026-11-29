@@ -99,6 +99,33 @@ export class MetaTemplateController {
     return this.metaTemplateService.getVariables();
   }
 
+  @Get('capabilities')
+  @ApiOperation({ summary: 'Get Meta Cloud API button capabilities, limits, and WABA eligibility' })
+  async getCapabilities(@CurrentUser() user: any) {
+    return this.metaTemplateService.getCapabilities(user?.customerId);
+  }
+
+  @Get('flows')
+  @ApiOperation({ summary: 'Fetch WhatsApp Flows from connected WABA' })
+  async getFlows(@CurrentUser() user: any) {
+    return this.metaTemplateService.getFlows(user?.customerId);
+  }
+
+  @Get('catalogs')
+  @ApiOperation({ summary: 'Fetch connected Commerce catalogs from WABA' })
+  async getCatalogs(@CurrentUser() user: any) {
+    return this.metaTemplateService.getCatalogs(user?.customerId);
+  }
+
+  @Get('catalogs/:catalogId/products')
+  @ApiOperation({ summary: 'Fetch products for a connected Commerce catalog' })
+  async getCatalogProducts(
+    @Param('catalogId') catalogId: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.metaTemplateService.getCatalogProducts(user?.customerId, catalogId);
+  }
+
   @Get('campaigns/stats')
   @ApiOperation({ summary: 'Campaign dashboard metrics (static route before :id)' })
   getCampaignStats(@CurrentUser() user: any) {
@@ -152,6 +179,13 @@ export class MetaTemplateController {
     return this.mediaService.uploadDocument(file, user?.customerId);
   }
 
+  @Post('media/video')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 16 * 1024 * 1024 } }))
+  @ApiOperation({ summary: 'Upload a WhatsApp template header video (MP4/3GP, H.264 + AAC)' })
+  async uploadVideo(@UploadedFile() file: Express.Multer.File, @CurrentUser() user: any) {
+    return this.mediaService.uploadVideo(file, user?.customerId);
+  }
+
   @Post('media/preview')
   @ApiOperation({ summary: 'Get a temporary preview URL for a workspace template image' })
   async previewImage(@Body('reference') reference: string, @CurrentUser() user: any) {
@@ -168,6 +202,12 @@ export class MetaTemplateController {
   @ApiOperation({ summary: 'Create a new Meta message template' })
   async create(@Body() dto: CreateMetaTemplateDto, @CurrentUser() user: any) {
     return this.metaTemplateService.create(dto, user?.customerId);
+  }
+
+  @Post(':id/duplicate')
+  @ApiOperation({ summary: 'Duplicate an existing Meta template as a local draft' })
+  async duplicate(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: any) {
+    return this.metaTemplateService.duplicate(id, user?.customerId);
   }
 
   @Put(':id')
