@@ -145,6 +145,13 @@ export class MetaTemplateController {
     return this.mediaService.uploadImage(file, user?.customerId);
   }
 
+  @Post('media/document')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 25 * 1024 * 1024 } }))
+  @ApiOperation({ summary: 'Upload a WhatsApp template header PDF document' })
+  async uploadDocument(@UploadedFile() file: Express.Multer.File, @CurrentUser() user: any) {
+    return this.mediaService.uploadDocument(file, user?.customerId);
+  }
+
   @Post('media/preview')
   @ApiOperation({ summary: 'Get a temporary preview URL for a workspace template image' })
   async previewImage(@Body('reference') reference: string, @CurrentUser() user: any) {

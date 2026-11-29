@@ -334,7 +334,8 @@ export class MetaTemplateService {
       if (header === 'TEXT' && text === dto.headerContent && new Set(matches).size > 1) throw new BadRequestException('Text headers support at most one variable.');
     }
     if (submitting && header === 'IMAGE' && !dto.headerContent?.trim()) throw new BadRequestException('Upload a header image before submitting to Meta.');
-    if (submitting && ['VIDEO', 'DOCUMENT'].includes(header)) throw new BadRequestException('Video and document sample uploads are not yet supported.');
+    if (submitting && header === 'DOCUMENT' && !dto.headerContent?.trim()) throw new BadRequestException('Upload a header PDF document before submitting to Meta.');
+    if (submitting && header === 'VIDEO') throw new BadRequestException('Video sample uploads are not yet supported.');
   }
 
   private buildMetaGraphComponents(dto: CreateMetaTemplateDto, mediaHandle?: string) {
@@ -357,6 +358,10 @@ export class MetaTemplateService {
     if (headerType === 'IMAGE') {
       if (!mediaHandle) throw new BadRequestException('Meta did not return an image sample handle.');
       components.push({ type: 'HEADER', format: 'IMAGE', example: { header_handle: [mediaHandle] } });
+    }
+    if (headerType === 'DOCUMENT') {
+      if (!mediaHandle) throw new BadRequestException('Meta did not return a document sample handle.');
+      components.push({ type: 'HEADER', format: 'DOCUMENT', example: { header_handle: [mediaHandle] } });
     }
     const text = dto.body.trim();
     const example = examples(text, 'body');
@@ -463,12 +468,14 @@ export class MetaTemplateService {
     }
 
     let mediaHandle: string | undefined;
-    if ((dto.headerType || 'NONE').toUpperCase() === 'IMAGE') {
-      if (!/^\d+$/.test(appId)) throw new BadRequestException('Configure a valid Meta App ID in Settings → Integrations → WhatsApp before submitting an image template.');
-      if (!this.mediaService) throw new BadRequestException('Image storage service is unavailable.');
+    const mediaHeaderType = (dto.headerType || 'NONE').toUpperCase();
+    if (mediaHeaderType === 'IMAGE' || mediaHeaderType === 'DOCUMENT') {
+      const isDocument = mediaHeaderType === 'DOCUMENT';
+      if (!/^\d+$/.test(appId)) throw new BadRequestException(`Configure a valid Meta App ID in Settings → Integrations → WhatsApp before submitting ${isDocument ? 'a document' : 'an image'} template.`);
+      if (!this.mediaService) throw new BadRequestException(`${isDocument ? 'Document' : 'Image'} storage service is unavailable.`);
       let image: Awaited<ReturnType<MetaTemplateMediaService['readImage']>>;
-      try { image = await this.mediaService.readImage(dto.headerContent, customerId); }
-      catch { throw new BadRequestException('Cannot read this image from your workspace S3 storage. Use Upload File and try again.'); }
+      try { image = isDocument ? await this.mediaService.readDocument(dto.headerContent, customerId) : await this.mediaService.readImage(dto.headerContent, customerId); }
+      catch { throw new BadRequestException(`Cannot read this ${isDocument ? 'PDF' : 'image'} from your workspace S3 storage. Use Upload File and try again.`); }
       try {
         const start = await axios.post(`https://graph.facebook.com/${apiVersion}/${appId}/uploads`, null, {
           params: { file_name: image.fileName, file_length: image.data.length, file_type: image.mimeType },
@@ -484,7 +491,7 @@ export class MetaTemplateService {
         if (sessionParts[2]) uploadUrl.searchParams.set('sig', sessionParts[2]);
         const uploaded = await axios.post(uploadUrl.toString(), image.data, {
           headers: { Authorization: `OAuth ${apiKey}`, file_offset: '0', 'Content-Type': 'application/octet-stream' },
-          timeout: 60000, maxBodyLength: 5 * 1024 * 1024,
+          timeout: 60000, maxBodyLength: (isDocument ? 25 : 5) * 1024 * 1024,
         });
         mediaHandle = typeof uploaded.data?.h === 'string' ? uploaded.data.h.trim() : '';
         if (!mediaHandle || /^https?:/i.test(mediaHandle)) throw new Error('Meta did not return a valid upload handle.');
