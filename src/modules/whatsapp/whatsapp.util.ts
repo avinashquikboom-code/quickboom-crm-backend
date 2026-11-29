@@ -199,10 +199,95 @@ export function buildStageTemplateComponents(
       components.push({ type: 'header', parameters: [{ type: mediaType, [mediaType]: id ? { id } : { link } }] });
     } else if (type === 'BUTTONS') {
       for (const [index, button] of (definition.buttons || []).entries()) {
-        if (button.type === 'URL' && button.url) {
+        const bType = String(button.type || '').toUpperCase();
+        if (bType === 'URL' && button.url) {
           const parameters = textParameters(button.url, `button_${index}`);
           if (parameters.length > 0) {
             components.push({ type: 'button', sub_type: 'url', index: String(index), parameters });
+          }
+        } else if (bType === 'QUICK_REPLY') {
+          const payload =
+            variables[`button_${index}_payload`] ||
+            variables[`quick_reply_${index}`] ||
+            button.payload ||
+            button.text;
+          if (payload) {
+            components.push({
+              type: 'button',
+              sub_type: 'quick_reply',
+              index: String(index),
+              parameters: [{ type: 'payload', payload: String(payload) }],
+            });
+          }
+        } else if (bType === 'COPY_CODE') {
+          const code =
+            variables[`button_${index}_coupon_code`] ||
+            variables.coupon_code ||
+            variables.couponCode ||
+            button.example ||
+            button.sampleCode;
+          if (code) {
+            components.push({
+              type: 'button',
+              sub_type: 'copy_code',
+              index: String(index),
+              parameters: [{ type: 'coupon_code', coupon_code: String(code) }],
+            });
+          }
+        } else if (bType === 'FLOW') {
+          const flowToken = variables[`button_${index}_flow_token`] || variables.flow_token || `flow_${Date.now()}`;
+          components.push({
+            type: 'button',
+            sub_type: 'flow',
+            index: String(index),
+            parameters: [
+              {
+                type: 'action',
+                action: {
+                  flow_token: String(flowToken),
+                  ...(button.navigateScreen ? { flow_action_data: { screen: button.navigateScreen } } : {}),
+                },
+              },
+            ],
+          });
+        } else if (bType === 'OTP') {
+          const otp = variables.otp || variables.code || variables['1'];
+          if (otp) {
+            components.push({
+              type: 'button',
+              sub_type: 'url',
+              index: String(index),
+              parameters: [{ type: 'text', text: String(otp) }],
+            });
+          }
+        } else if (bType === 'CATALOG') {
+          const thumbId = variables.thumbnail_product_retailer_id || button.thumbnailProductRetailerId;
+          if (thumbId) {
+            components.push({
+              type: 'button',
+              sub_type: 'catalog',
+              index: String(index),
+              parameters: [{ type: 'action', action: { thumbnail_product_retailer_id: String(thumbId) } }],
+            });
+          }
+        } else if (bType === 'MPM') {
+          const thumbId = variables.thumbnail_product_retailer_id || button.thumbnailProductRetailerId;
+          const sections = button.sections || [];
+          if (thumbId || sections.length > 0) {
+            components.push({
+              type: 'button',
+              sub_type: 'mpm',
+              index: String(index),
+              parameters: [
+                {
+                  type: 'action',
+                  action: {
+                    ...(thumbId ? { thumbnail_product_retailer_id: String(thumbId) } : {}),
+                    ...(sections.length > 0 ? { sections } : {}),
+                  },
+                },
+              ],
+            });
           }
         }
       }

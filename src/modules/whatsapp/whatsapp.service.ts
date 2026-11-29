@@ -2141,10 +2141,14 @@ export class WhatsappService {
       }
       case 'interactive': {
         const reply = message.interactive?.button_reply || message.interactive?.list_reply;
-        return reply?.title ? `[Reply: ${reply.title}]` : '[Interactive Response]';
+        const idTag = reply?.id ? ` (${reply.id})` : '';
+        return reply?.title ? `[Reply: ${reply.title}${idTag}]` : '[Interactive Response]';
       }
-      case 'button':
-        return message.button?.text ? `[Button: ${message.button.text}]` : '[Button Click]';
+      case 'button': {
+        const text = message.button?.text || 'Button Click';
+        const payload = message.button?.payload ? ` | payload=${message.button.payload}` : '';
+        return `[Button: ${text}${payload}]`;
+      }
       case 'reaction':
         return message.reaction?.emoji ? `[Reaction: ${message.reaction.emoji}]` : '[Reaction]';
       default:
