@@ -153,6 +153,7 @@ model Customer {
   telecallerActivityEvents    TelecallerActivityEvent[]
   dailyPerformanceSnapshots   DailyPerformanceSnapshot[]
   dailyPerformanceReports     DailyPerformanceReport[]
+  dataCaptureEmployeeQuotas   DataCaptureEmployeeQuota[]
 
   @@index([deletedAt])
   @@index([isActive])
@@ -1488,6 +1489,7 @@ model Employee {
   dailyPerformanceSnapshots  DailyPerformanceSnapshot[]
   dailyPerformanceReports    DailyPerformanceReport[]
   rewardWithdrawalRequests   RewardWithdrawalRequest[]
+  dataCaptureEmployeeQuota   DataCaptureEmployeeQuota?
 
   @@unique([customerId, employeeCode])
   @@index([customerId])
@@ -2470,6 +2472,7 @@ model WorkTask {
 model DataCaptureJob {
   id                Int                @id @default(autoincrement())
   jobId             String             @unique
+  requestId         String?
   customerId        Int
   userId            Int
   keyword           String
@@ -2484,6 +2487,7 @@ model DataCaptureJob {
   user              User               @relation(fields: [userId], references: [id], onDelete: Cascade)
   places            DataCapturePlace[]
 
+  @@unique([customerId, requestId])
   @@index([customerId])
   @@index([jobId])
   @@index([createdFrom])
@@ -5181,4 +5185,47 @@ model CandidateNotificationLog {
 
   @@index([applicationId, createdAt])
   @@map("candidate_notification_logs")
+}
+
+model DataCaptureEmployeeQuota {
+  id            Int                       @id @default(autoincrement())
+  customerId    Int
+  employeeId    Int                       @unique
+  assignedQuota Int                       @default(1000)
+  usedQuota     Int                       @default(0)
+  lastResetAt   DateTime?
+  updatedById   Int?
+  createdAt     DateTime                  @default(now())
+  updatedAt     DateTime                  @updatedAt
+  customer      Customer                  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  employee      Employee                  @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  histories     DataCaptureQuotaHistory[]
+
+  @@unique([customerId, employeeId])
+  @@index([customerId])
+  @@index([employeeId])
+  @@map("data_capture_employee_quotas")
+}
+
+model DataCaptureQuotaHistory {
+  id             Int                       @id @default(autoincrement())
+  customerId     Int
+  employeeId     Int
+  quotaId        Int?
+  action         String // INCREASE | EDIT | RESET | RESET_AND_ASSIGN | CAPTURE_DEDUCTION | BULK_INCREASE | BULK_EDIT | BULK_RESET
+  previousQuota  Int
+  newQuota       Int
+  previousUsed   Int
+  newUsed        Int
+  delta          Int                       @default(0)
+  reason         String?
+  idempotencyKey String?                   @unique
+  actorId        Int?
+  actorName      String?
+  createdAt      DateTime                  @default(now())
+  quota          DataCaptureEmployeeQuota? @relation(fields: [quotaId], references: [id], onDelete: SetNull)
+
+  @@index([customerId, employeeId, createdAt])
+  @@index([customerId, createdAt])
+  @@map("data_capture_quota_histories")
 }
