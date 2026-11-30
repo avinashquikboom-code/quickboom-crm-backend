@@ -5,6 +5,16 @@ export const SALARY_DAY_DIVISOR = 30;
 
 const DAY_NAMES = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
 
+/**
+ * Single rule for "this leave type is unpaid" (loss of pay), shared by payroll and HRM reports.
+ * Codes UL / LOP / LWP, or a name mentioning unpaid, loss of pay, LOP or LWP.
+ */
+export function isUnpaidLeaveType(code?: string | null, name?: string | null) {
+  const c = String(code || '').trim().toUpperCase();
+  const n = String(name || '').toLowerCase();
+  return ['UL', 'LOP', 'LWP'].includes(c) || n.includes('unpaid') || n.includes('loss of pay') || n.includes('without pay') || /\b(lop|lwp)\b/.test(n);
+}
+
 export function agreedMonthlySalary(structure?: { basicSalary?: number; grossSalary?: number } | null) {
   const gross = Number(structure?.grossSalary || 0);
   const basic = Number(structure?.basicSalary || 0);
@@ -152,7 +162,14 @@ export function countPayableAttendance(input: {
   attendance?: AttendanceMark[];
   leaves?: LeaveMark[];
   halfDayDeductionPct?: number;
+  /** Active public holidays in the period. A holiday on a scheduled workday is a paid holiday, never an absence. */
+  holidays?: Array<Date | string>;
 }) {
+  const holidayKeys = new Set(
+    (input.holidays || [])
+      .map((value) => (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : getBusinessDate(new Date(value))))
+      .filter(Boolean),
+  );
   const joining = asUtcDay(input.joiningDate);
   const exit = asUtcDay(input.exitDate);
   const start = utcDate(input.year, input.month, 1);
@@ -196,7 +213,7 @@ export function countPayableAttendance(input: {
       continue;
     }
     workingDays += 1;
-    if (status === 'HOLIDAY') {
+    if (status === 'HOLIDAY' || holidayKeys.has(keyOf(date))) {
       holidayDays += 1;
       continue;
     }

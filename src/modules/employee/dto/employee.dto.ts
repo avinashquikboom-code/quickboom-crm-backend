@@ -90,6 +90,10 @@ export class CreateEmployeeDto {
   @IsOptional()
   joiningDate?: string | Date;
 
+  @ApiPropertyOptional({ description: 'Last working day (YYYY-MM-DD). Empty or null clears it.' })
+  @IsOptional()
+  exitDate?: string | Date | null;
+
   @ApiPropertyOptional()
   @IsString()
   @IsOptional()
@@ -239,6 +243,10 @@ export class UpdateEmployeeDto {
   @ApiPropertyOptional()
   @IsOptional()
   joiningDate?: string | Date;
+
+  @ApiPropertyOptional({ description: 'Last working day (YYYY-MM-DD). Empty or null clears it.' })
+  @IsOptional()
+  exitDate?: string | Date | null;
 
   @ApiPropertyOptional()
   @IsString()

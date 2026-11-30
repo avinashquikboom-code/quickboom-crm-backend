@@ -1,185 +1,277 @@
+import { getBusinessDate } from '../../common/utils/timezone.util';
+import {
+  countPayableAttendance,
+  dateToMinutesInIST,
+  isScheduledWorkday,
+  isUnpaidLeaveType,
+  parseTimeStringToMinutes,
+} from '../payroll/salary-calculation';
+import type { LeaveLine } from './leave-report.calculator';
+
+/**
+ * Monthly attendance report.
+ *
+ * Totals come from payroll's countPayableAttendance with the same inputs payroll uses, so the
+ * attendance report and the salary slip can never disagree on present / absent / leave / holiday
+ * days. The day-wise rows add the detail payroll does not store (punches, late and early minutes,
+ * overtime, leave type). All dates are IST calendar dates, independent of the server timezone.
+ */
+
 export type AttendanceDay = {
   date: string;
   day: string;
-  shift: string;
+  status: string;
   checkIn: string;
   checkOut: string;
-  breakMinutes: number;
   workingHours: number;
+  lateMinutes: number;
+  earlyMinutes: number;
   overtimeHours: number;
-  status: string;
+  leaveType: string;
   remarks: string;
 };
 
 export type AttendanceSummary = {
   calendarDays: number;
-  scheduledDays: number;
+  inServiceDays: number;
+  scheduledWorkingDays: number;
   presentDays: number;
   absentDays: number;
   halfDays: number;
-  leaveDays: number;
-  holidays: number;
+  paidLeaveDays: number;
+  unpaidLeaveDays: number;
+  halfDayLeaves: number;
   weeklyOffs: number;
-  lateArrivals: number;
+  publicHolidays: number;
+  lateMarks: number;
+  totalLateMinutes: number;
   earlyDepartures: number;
-  overtimeHours: number;
+  totalEarlyMinutes: number;
   totalWorkingHours: number;
+  overtimeHours: number;
+  missingPunchOuts: number;
   attendancePercentage: number;
 };
 
-const DAY = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+export type LeaveTypeUsage = { leaveType: string; paid: boolean; days: number };
 
-export function isWeeklyOff(date: Date, workingDaysPerWeek: number) {
-  const day = date.getDay();
-  if (workingDaysPerWeek >= 7) return false;
-  if (workingDaysPerWeek <= 5) return day === 0 || day === 6;
-  return day === 0;
-}
+export type AttendanceReport = {
+  summary: AttendanceSummary;
+  days: AttendanceDay[];
+  leaveByType: LeaveTypeUsage[];
+  leaveBalances: LeaveLine[];
+  pendingCorrections: string[];
+};
 
-export function eachDate(start: Date, end: Date) {
-  const dates: Date[] = [];
-  const cursor = new Date(start.getFullYear(), start.getMonth(), start.getDate());
-  const last = new Date(end.getFullYear(), end.getMonth(), end.getDate());
-  while (cursor <= last) {
-    dates.push(new Date(cursor));
-    cursor.setDate(cursor.getDate() + 1);
-  }
-  return dates;
-}
+type Row = {
+  date: Date;
+  punchIn?: Date | null;
+  punchOut?: Date | null;
+  workingHours?: number | null;
+  isLate?: boolean | null;
+  lateMinutes?: number | null;
+  status?: string | null;
+};
 
-export function monthBounds(year: number, month: number) {
-  return {
-    start: new Date(year, month - 1, 1),
-    end: new Date(year, month, 0),
-  };
-}
+type Leave = {
+  fromDate: Date;
+  toDate: Date;
+  days?: number | null;
+  durationType?: string | null;
+  halfDaySession?: string | null;
+  leaveType?: { name?: string | null; code?: string | null } | null;
+};
 
-function keyOf(date: Date) {
-  const month = String(date.getMonth() + 1).padStart(2, '0');
-  const day = String(date.getDate()).padStart(2, '0');
-  return `${date.getFullYear()}-${month}-${day}`;
-}
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const round2 = (value: number) => Math.round(value * 100) / 100;
+/** Date-only fields are keyed exactly as payroll keys them (UTC calendar date). */
+const utcKey = (value: Date) => new Date(value).toISOString().slice(0, 10);
 
-function clock(value?: Date | null) {
+function hhmm(value?: Date | null) {
   if (!value) return '—';
-  return value.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' });
+  return dateToMinutesInIST(value).timeStr.slice(0, 5) || '—';
 }
 
-export function buildAttendanceReport(input: {
+export function buildMonthlyAttendanceReport(input: {
   year: number;
   month: number;
   joiningDate?: Date | null;
   exitDate?: Date | null;
-  shiftName?: string;
+  shift?: { startTime?: string | null; endTime?: string | null; workingDays?: string[] | null; isNightShift?: boolean | null } | null;
   workingDaysPerWeek: number;
-  minWorkingHours: number;
+  halfDayDeductionPct?: number;
   holidays: Array<{ date: Date; name: string }>;
-  attendance: Array<{
-    date: Date;
-    punchIn?: Date | null;
-    punchOut?: Date | null;
-    workingHours?: number | null;
-    breakDuration?: number | null;
-    isLate?: boolean | null;
-    status?: string | null;
-  }>;
-  approvedLeaveDates: string[];
-}) {
-  const { start, end } = monthBounds(input.year, input.month);
-  const holidayKeys = new Map(input.holidays.map((holiday) => [keyOf(holiday.date), holiday.name]));
-  const attendanceByDay = new Map(input.attendance.map((row) => [keyOf(row.date), row]));
-  const leave = new Set(input.approvedLeaveDates);
-  const days: AttendanceDay[] = [];
-  const summary: AttendanceSummary = {
-    calendarDays: 0,
-    scheduledDays: 0,
-    presentDays: 0,
-    absentDays: 0,
-    halfDays: 0,
-    leaveDays: 0,
-    holidays: 0,
-    weeklyOffs: 0,
-    lateArrivals: 0,
-    earlyDepartures: 0,
-    overtimeHours: 0,
-    totalWorkingHours: 0,
-    attendancePercentage: 0,
-  };
+  attendance: Row[];
+  /** APPROVED leave requests overlapping the month. */
+  leaves: Leave[];
+  /** APPROVED overtime requests in the month. */
+  overtime: Array<{ overtimeDate: Date; approvedMinutes?: number | null; totalMinutes?: number | null }>;
+  pending?: { leaveRequests?: number; overtimeRequests?: number };
+  leaveBalances?: LeaveLine[];
+}): AttendanceReport {
+  const shiftDays = input.shift?.workingDays?.length ? input.shift.workingDays : undefined;
+  const holidayByKey = new Map(input.holidays.map((holiday) => [getBusinessDate(new Date(holiday.date)), holiday.name]));
+  const leaveMarks = input.leaves.map((leave) => ({
+    from: leave.fromDate,
+    to: leave.toDate,
+    unpaid: isUnpaidLeaveType(leave.leaveType?.code, leave.leaveType?.name),
+    durationType: leave.durationType,
+    halfDaySession: leave.halfDaySession,
+    days: leave.days ?? null,
+  }));
 
-  for (const date of eachDate(start, end)) {
-    summary.calendarDays += 1;
-    const key = keyOf(date);
-    const joined = !input.joiningDate || date >= new Date(input.joiningDate.getFullYear(), input.joiningDate.getMonth(), input.joiningDate.getDate());
-    const exited = input.exitDate && date > new Date(input.exitDate.getFullYear(), input.exitDate.getMonth(), input.exitDate.getDate());
-    const row = attendanceByDay.get(key);
-    const holiday = holidayKeys.get(key);
-    const off = isWeeklyOff(date, input.workingDaysPerWeek);
-    let status = 'ABSENT';
+  const totals = countPayableAttendance({
+    year: input.year,
+    month: input.month,
+    joiningDate: input.joiningDate,
+    exitDate: input.exitDate,
+    shiftDays,
+    workingDaysPerWeek: input.workingDaysPerWeek,
+    halfDayDeductionPct: input.halfDayDeductionPct,
+    attendance: input.attendance.map((row) => ({ date: row.date, status: row.status })),
+    leaves: leaveMarks,
+    holidays: input.holidays.map((holiday) => holiday.date),
+  });
+
+  const rowByKey = new Map<string, Row>();
+  for (const row of input.attendance) rowByKey.set(getBusinessDate(new Date(row.date)), row);
+  const overtimeByKey = new Map<string, number>();
+  for (const request of input.overtime) {
+    const key = getBusinessDate(new Date(request.overtimeDate));
+    overtimeByKey.set(key, (overtimeByKey.get(key) || 0) + Number(request.approvedMinutes ?? request.totalMinutes ?? 0));
+  }
+  const shiftStart = parseTimeStringToMinutes(input.shift?.startTime);
+  const shiftEndRaw = parseTimeStringToMinutes(input.shift?.endTime);
+  const overnight = Boolean(input.shift?.isNightShift) || (shiftStart != null && shiftEndRaw != null && shiftEndRaw <= shiftStart);
+  const shiftEnd = shiftEndRaw == null ? null : shiftEndRaw + (overnight ? 1440 : 0);
+
+  const joiningKey = input.joiningDate ? utcKey(input.joiningDate) : null;
+  const exitKey = input.exitDate ? utcKey(input.exitDate) : null;
+  const daysInMonth = new Date(Date.UTC(input.year, input.month, 0)).getUTCDate();
+  const usage = new Map<string, LeaveTypeUsage>();
+  const days: AttendanceDay[] = [];
+  let lateMarks = 0;
+  let totalLateMinutes = 0;
+  let earlyDepartures = 0;
+  let totalEarlyMinutes = 0;
+  let totalWorkingHours = 0;
+  let overtimeMinutes = 0;
+  let missingPunchOuts = 0;
+  let halfDayLeaves = 0;
+
+  for (let d = 1; d <= daysInMonth; d += 1) {
+    const date = new Date(Date.UTC(input.year, input.month - 1, d));
+    const key = utcKey(date);
+    const row = rowByKey.get(key);
+    const status = String(row?.status || '').toUpperCase();
+    const worked = Number(row?.workingHours || 0);
+    const otMinutes = overtimeByKey.get(key) || 0;
+    const base = { date: key, day: DAY_NAMES[date.getUTCDay()], checkIn: hhmm(row?.punchIn), checkOut: hhmm(row?.punchOut), workingHours: round2(worked), lateMinutes: 0, earlyMinutes: 0, overtimeHours: round2(otMinutes / 60), leaveType: '', remarks: '' };
+
+    if (joiningKey && key < joiningKey) { days.push({ ...base, status: 'NOT JOINED', remarks: 'Before joining date' }); continue; }
+    if (exitKey && key > exitKey) { days.push({ ...base, status: 'EXITED', remarks: 'After last working day' }); continue; }
+
+    const scheduled = isScheduledWorkday(date, shiftDays, input.workingDaysPerWeek);
+    const holiday = holidayByKey.get(key);
+    const dayLeaves = input.leaves.filter((leave) => key >= utcKey(leave.fromDate) && key <= utcKey(leave.toDate));
+    const fullLeave = dayLeaves.find((leave) => !(String(leave.durationType || '').toUpperCase() === 'HALF_DAY' || Number(leave.days) === 0.5));
+    const halfLeaves = dayLeaves.filter((leave) => leave !== fullLeave && (String(leave.durationType || '').toUpperCase() === 'HALF_DAY' || Number(leave.days) === 0.5));
+    const addUsage = (leave: Leave, amount: number) => {
+      const name = leave.leaveType?.name || 'Leave';
+      const paid = !isUnpaidLeaveType(leave.leaveType?.code, leave.leaveType?.name);
+      const current = usage.get(name) || { leaveType: name, paid, days: 0 };
+      current.days = round2(current.days + amount);
+      usage.set(name, current);
+    };
+
+    // Same precedence as payroll: weekly off > holiday > full-day leave > half-day leave > attendance.
+    let dayStatus: string;
+    let leaveType = '';
     let remarks = '';
-    if (!joined) {
-      status = 'NOT_JOINED';
-      remarks = 'Before joining date';
-    } else if (exited) {
-      status = 'EXITED';
-      remarks = 'After exit date';
-    } else if (leave.has(key) || row?.status === 'LEAVE') {
-      status = 'LEAVE';
-      remarks = 'Approved leave';
-      summary.leaveDays += 1;
+    if (!scheduled) {
+      dayStatus = 'WEEKLY OFF';
+      if (row?.punchIn) remarks = 'Worked on weekly off';
     } else if (holiday) {
-      status = 'HOLIDAY';
+      dayStatus = 'HOLIDAY';
       remarks = holiday;
-      summary.holidays += 1;
-    } else if (off && row?.status !== 'PRESENT' && row?.status !== 'HALF_DAY' && row?.status !== 'LATE' && row?.status !== 'REMOTE') {
-      status = 'WEEKLY_OFF';
-      summary.weeklyOffs += 1;
-    } else if (row?.status === 'HALF_DAY') {
-      status = 'HALF_DAY';
-      summary.halfDays += 1;
-      summary.scheduledDays += 1;
-    } else if (row?.punchIn && !row.punchOut) {
-      status = 'MISSING_PUNCH';
-      remarks = 'Missing check-out';
-      summary.scheduledDays += 1;
-      summary.absentDays += 1;
-    } else if (row && ['PRESENT', 'LATE', 'REMOTE'].includes(String(row.status || 'PRESENT')) && (row.punchIn || row.workingHours)) {
-      status = row.status === 'LATE' || row.isLate ? 'LATE' : String(row.status);
-      summary.presentDays += 1;
-      summary.scheduledDays += 1;
-      if (row.isLate || row.status === 'LATE') summary.lateArrivals += 1;
-    } else if (!off && !holiday) {
-      status = 'ABSENT';
-      summary.scheduledDays += 1;
-      summary.absentDays += 1;
+    } else if (fullLeave) {
+      const unpaid = isUnpaidLeaveType(fullLeave.leaveType?.code, fullLeave.leaveType?.name);
+      dayStatus = unpaid ? 'UNPAID LEAVE' : 'PAID LEAVE';
+      leaveType = fullLeave.leaveType?.name || 'Leave';
+      addUsage(fullLeave, 1);
+    } else if (halfLeaves.length) {
+      halfDayLeaves += 1;
+      halfLeaves.forEach((leave) => addUsage(leave, 0.5));
+      leaveType = halfLeaves.map((leave) => `${leave.leaveType?.name || 'Leave'} (${leave.halfDaySession === 'SECOND_HALF' ? '2nd' : '1st'} half)`).join(', ');
+      dayStatus = ['PRESENT', 'LATE', 'REMOTE', 'WFH', 'HALF_DAY'].includes(status) ? 'HALF-DAY LEAVE + PRESENT' : 'HALF-DAY LEAVE + ABSENT';
+    } else if (status === 'HALF_DAY') {
+      dayStatus = 'HALF DAY';
+    } else if (['PRESENT', 'LATE', 'REMOTE', 'WFH'].includes(status)) {
+      dayStatus = status === 'LATE' || row?.isLate ? 'LATE' : status === 'PRESENT' ? 'PRESENT' : status;
+    } else {
+      dayStatus = 'ABSENT';
     }
 
-    const worked = Number(row?.workingHours || 0);
-    const overtime = status === 'WEEKLY_OFF' || status === 'HOLIDAY' ? worked : Math.max(0, worked - input.minWorkingHours);
-    if (['PRESENT', 'LATE', 'REMOTE', 'HALF_DAY'].includes(status)) {
-      summary.totalWorkingHours += worked;
-      summary.overtimeHours += overtime;
-      if (row?.punchOut && worked > 0 && worked + 0.25 < input.minWorkingHours && status !== 'HALF_DAY') {
-        summary.earlyDepartures += 1;
-        remarks = remarks || 'Early departure';
+    let lateMinutes = 0;
+    let earlyMinutes = 0;
+    const counted = scheduled && !holiday && !fullLeave;
+    if (counted && row?.punchIn) {
+      if (row.isLate || status === 'LATE') {
+        lateMinutes = Math.max(0, Number(row.lateMinutes || 0));
+        lateMarks += 1;
+        totalLateMinutes += lateMinutes;
+      }
+      if (!row.punchOut) {
+        missingPunchOuts += 1;
+        remarks = remarks || 'Missing check-out';
+      } else if (shiftEnd != null && !halfLeaves.length && status !== 'HALF_DAY') {
+        const outIst = dateToMinutesInIST(row.punchOut);
+        const out = outIst.minutes + (outIst.dateStr > key ? 1440 : 0);
+        if (out < shiftEnd) {
+          earlyMinutes = shiftEnd - out;
+          earlyDepartures += 1;
+          totalEarlyMinutes += earlyMinutes;
+        }
       }
     }
-    days.push({
-      date: key,
-      day: DAY[date.getDay()],
-      shift: input.shiftName || 'Assigned shift',
-      checkIn: clock(row?.punchIn),
-      checkOut: clock(row?.punchOut),
-      breakMinutes: Math.round(Number(row?.breakDuration || 0)),
-      workingHours: Math.round(worked * 100) / 100,
-      overtimeHours: Math.round(overtime * 100) / 100,
-      status,
-      remarks,
-    });
+    if (row?.punchIn) totalWorkingHours += worked;
+    overtimeMinutes += otMinutes;
+    days.push({ ...base, status: dayStatus, lateMinutes, earlyMinutes, leaveType, remarks });
   }
 
-  const attended = summary.presentDays + summary.halfDays * 0.5;
-  summary.attendancePercentage = summary.scheduledDays ? Math.round((attended / summary.scheduledDays) * 1000) / 10 : 0;
-  summary.totalWorkingHours = Math.round(summary.totalWorkingHours * 100) / 100;
-  summary.overtimeHours = Math.round(summary.overtimeHours * 100) / 100;
-  return { summary, days };
+  const scheduledWorkingDays = totals.workingDays - totals.holidayDays;
+  const attendanceBase = scheduledWorkingDays - totals.paidLeaveDays - totals.unpaidLeaveDays;
+  const attended = totals.presentDays + totals.halfDays * 0.5;
+  const pendingCorrections: string[] = [];
+  if (missingPunchOuts) pendingCorrections.push(`${missingPunchOuts} day(s) with a missing check-out (incomplete shift).`);
+  if (input.pending?.leaveRequests) pendingCorrections.push(`${input.pending.leaveRequests} leave request(s) still pending approval; not counted as leave.`);
+  if (input.pending?.overtimeRequests) pendingCorrections.push(`${input.pending.overtimeRequests} overtime request(s) still pending approval; not counted as overtime.`);
+
+  return {
+    summary: {
+      calendarDays: totals.calendarDays,
+      inServiceDays: totals.calendarDays - totals.nonServiceDays,
+      scheduledWorkingDays,
+      presentDays: round2(totals.presentDays),
+      absentDays: round2(totals.absentDays),
+      halfDays: totals.halfDays,
+      paidLeaveDays: round2(totals.paidLeaveDays),
+      unpaidLeaveDays: round2(totals.unpaidLeaveDays),
+      halfDayLeaves,
+      weeklyOffs: totals.weeklyOffDays,
+      publicHolidays: totals.holidayDays,
+      lateMarks,
+      totalLateMinutes,
+      earlyDepartures,
+      totalEarlyMinutes,
+      totalWorkingHours: round2(totalWorkingHours),
+      overtimeHours: round2(overtimeMinutes / 60),
+      missingPunchOuts,
+      attendancePercentage: attendanceBase > 0 ? Math.round((attended / attendanceBase) * 1000) / 10 : 0,
+    },
+    days,
+    leaveByType: [...usage.values()].sort((a, b) => b.days - a.days),
+    leaveBalances: input.leaveBalances || [],
+    pendingCorrections,
+  };
 }

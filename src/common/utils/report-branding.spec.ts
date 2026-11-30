@@ -110,8 +110,12 @@ describe('Centralized Official Report Branding (app_logo.png)', () => {
         employeeName: 'Test Employee',
         employeeCode: 'EMP-01',
         department: 'Sales',
+        designation: 'Executive',
         period: 'December 2026',
         provisional: false,
+        generatedAt: new Date(now),
+        sales: { target: 100000, achieved: 80000, achievementPct: 80, leadsAssigned: 12, leadsConverted: 3, dealsWon: 2, salesValue: 90000, paymentsReceived: 80000 },
+        policy: null,
         lines: [],
         summary: {
           generated: 5000,

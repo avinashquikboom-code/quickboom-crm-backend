@@ -1882,6 +1882,15 @@ export class EmployeeService {
       if (dto.dob !== undefined) updateData.dob = dto.dob ? new Date(dto.dob) : null;
       if (dto.joiningDate !== undefined)
         updateData.joiningDate = dto.joiningDate ? new Date(dto.joiningDate) : undefined;
+      if ((dto as any).exitDate !== undefined) {
+        const exit = (dto as any).exitDate ? new Date((dto as any).exitDate) : null;
+        if (exit && Number.isNaN(exit.getTime())) throw new BadRequestException('Last working day is not a valid date.');
+        const joining = updateData.joiningDate ?? existing?.joiningDate;
+        if (exit && joining && exit < new Date(new Date(joining).toISOString().slice(0, 10))) {
+          throw new BadRequestException('Last working day cannot be before the joining date.');
+        }
+        updateData.exitDate = exit;
+      }
       if (dto.address !== undefined) updateData.address = dto.address;
       if (dto.documents !== undefined) updateData.documents = dto.documents;
       if (dto.bankDetails !== undefined) updateData.bankDetails = dto.bankDetails;
@@ -3244,6 +3253,7 @@ export class EmployeeService {
       gender: employee.gender || '',
       dob: employee.dob ? employee.dob.toISOString().split('T')[0] : '',
       joiningDate: employee.joiningDate ? employee.joiningDate.toISOString().split('T')[0] : '',
+      exitDate: (employee as any).exitDate ? (employee as any).exitDate.toISOString().split('T')[0] : '',
       department: employee.department?.name || 'General',
       departmentId: employee.departmentId,
       designation: employee.designation?.name || 'Staff',

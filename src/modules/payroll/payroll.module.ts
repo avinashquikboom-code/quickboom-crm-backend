@@ -9,6 +9,6 @@ import { NotificationModule } from '../notification/notification.module';
   imports: [NotificationModule],
   controllers: [PayrollController],
   providers: [PayrollService, SalaryTargetService, DeductionsService],
-  exports: [PayrollService, DeductionsService],
+  exports: [PayrollService, DeductionsService, SalaryTargetService],
 })
 export class PayrollModule {}

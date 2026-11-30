@@ -9,12 +9,15 @@ export interface CommissionLine {
   orderNumber: string;
   product: string;
   invoiceAmount: number;
+  /** Deal (lead) value; invoiceAmount is the actual payment the commission was calculated on. */
+  dealValue: number;
   rateLabel: string;
   commissionAmount: number;
   employeeShare: number;
   leaderShare: number;
   status: string;
   paymentStatus: string;
+  paidAt: Date | null;
   createdAt: Date;
 }
 
@@ -55,12 +58,14 @@ export function presentCommission(row: any): CommissionLine {
     orderNumber: row.orderId || row.purchase?.orderNumber || '—',
     product: row.plan?.name || lead?.title || 'Service',
     invoiceAmount: Number(row.purchaseAmount) || 0,
+    dealValue: Number(lead?.value) || Number(row.purchaseAmount) || 0,
     rateLabel: row.commissionType === 'FIXED' ? `Fixed ${Number(row.commissionRate) || 0}` : `${Number(row.commissionRate) || 0}%`,
     commissionAmount: Number(row.commissionAmount) || 0,
     employeeShare: active ? Number(row.commissionAmount) || 0 : 0,
     leaderShare: 0,
     status,
     paymentStatus: status === 'PAID' ? 'PAID' : status === 'CANCELLED' ? 'REVERSED' : status === 'APPROVED' ? 'OUTSTANDING' : 'PENDING',
+    paidAt: row.paidAt ?? null,
     createdAt: row.createdAt,
   };
 }
