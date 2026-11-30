@@ -3,6 +3,7 @@ import { getBusinessMonthRange } from '../../common/utils/timezone.util';
 import {
   agreedMonthlySalary,
   countPayableAttendance,
+  isUnpaidLeaveType,
   calculatePerMinuteLateDeduction,
   lopDeduction,
   settleMonthlySalary,
@@ -34,6 +35,12 @@ export interface SalaryReportData {
   isProvisional: boolean;
   payrollStatus: string;
   payrollId: number | null;
+  /** PAYROLL: figures are payroll's saved item. ESTIMATE: payroll could not be calculated yet. */
+  basis: 'PAYROLL' | 'ESTIMATE';
+  /** Salary is PAID only once payroll records the settlement. */
+  payment: { status: 'PAID' | 'APPROVED_UNPAID' | 'NOT_FINAL'; label: string; paidOn: Date | null };
+  /** Sales commissions are settled via the Commission Wallet, never in payroll; shown for information. */
+  salesCommission?: { earned: number; approved: number; paid: number; pending: number } | null;
   attendance: {
     calendarDays: number;
     scheduledDays: number;
@@ -45,6 +52,7 @@ export interface SalaryReportData {
     weeklyOffDays: number;
     holidayDays: number;
     lateArrivals: number;
+    totalLateMinutes?: number;
     earlyDepartures: number;
     totalWorkingHours: number;
     totalBreakHours: number;
@@ -77,6 +85,13 @@ export interface SalaryReportData {
   deductions: {
     lopDays: number;
     lopDeduction: number;
+    /** Split of lopDeduction by cause, using payroll's per-day rate. */
+    absentDeduction?: number;
+    unpaidLeaveDeduction?: number;
+    halfDayDeduction?: number;
+    /** Payroll has no early-departure deduction; always 0 until such a policy exists. */
+    earlyDepartureDeduction?: number;
+    penaltyDeduction?: number;
     lateMarks: number;
     lateDeductions: number;
     pf: number;
@@ -119,36 +134,58 @@ export async function calculateEmployeeSalaryReport(
   });
   const companyName = customer?.companyName || customer?.name || 'QB Suite';
 
-  // Check for finalized payroll
-  const finalizedItem = await prisma.payrollItem.findFirst({
-    where: {
-      customerId,
-      employeeId: numEmpId,
-      payroll: {
-        month,
-        year,
-      },
-      OR: [
-        { payroll: { status: { in: ['PAID', 'APPROVED', 'GENERATED'] } } },
-        { salarySlips: { some: {} } },
-        { status: 'PAID' },
-      ],
-    },
-    include: {
-      payroll: true,
-    },
+  // Payroll's own saved item for this month (the monthly run calculates payroll first).
+  // Final when the payroll batch is APPROVED / GENERATED / PAID, a slip exists, or the item is PAID.
+  const payrollItem = await prisma.payrollItem.findFirst({
+    where: { customerId, employeeId: numEmpId, payroll: { month, year } },
+    include: { payroll: true, salarySlips: { select: { id: true } } },
+    orderBy: { id: 'desc' },
   });
 
   const fileName = `Salary_Summary_${employeeCode}_${monthName}_${year}.pdf`;
   const generatedAt = new Date();
 
-  if (finalizedItem) {
-    // -------------------------------------------------------------
-    // FINALIZED PAYROLL (MATCHES SALARY SLIP EXACTLY)
-    // -------------------------------------------------------------
-    const p = finalizedItem.payroll;
+  if (payrollItem) {
+    const item: any = payrollItem;
+    const p = item.payroll;
+    const isFinal = ['PAID', 'APPROVED', 'GENERATED'].includes(String(p.status)) || item.status === 'PAID' || (item.salarySlips?.length ?? 0) > 0;
+    const paid = p.status === 'PAID' || item.status === 'PAID';
     const structure = employee.salaryStructures?.[0];
-    const registered = agreedMonthlySalary(structure) || finalizedItem.basicSalary;
+    const registered = Number(item.registeredSalary) || agreedMonthlySalary(structure) || item.basicSalary;
+    const monthlySalary = Number(item.eligibleSalary) || registered;
+
+    // LOP is what payroll deducted beyond the itemised components it stores.
+    const itemised = ['pf', 'esi', 'professionalTax', 'tds', 'otherDeductions', 'loanDeduction', 'lateDeduction', 'penaltyDeduction']
+      .reduce((sum, key) => sum + (Number(item[key]) || 0), 0);
+    const lop = Math.max(0, Math.round((Number(item.totalDeductions) - itemised) * 100) / 100);
+    const absentDeduction = Math.min(lop, lopDeduction(monthlySalary, Number(item.absentDays) || 0));
+    const unpaidLeaveDeduction = Math.min(lop - absentDeduction, lopDeduction(monthlySalary, Number(item.unpaidLeaveDays) || 0));
+    const halfDayDeduction = Math.max(0, Math.round((lop - absentDeduction - unpaidLeaveDeduction) * 100) / 100);
+    const perDay = lopDeduction(monthlySalary, 1);
+    const lopDays = perDay > 0 ? Math.round((lop / perDay) * 100) / 100 : 0;
+
+    // Calendar context and actual hours (display only; every amount above comes from payroll).
+    const db: any = prisma;
+    const [attendancePolicy, holidays, attendances, overtime] = await Promise.all([
+      db.attendancePolicy?.findFirst ? db.attendancePolicy.findFirst({ where: { customerId, isActive: true } }) : null,
+      db.publicHoliday?.findMany
+        ? db.publicHoliday.findMany({ where: { customerId, isActive: true, date: { gte: new Date(attendancePeriod.start.getTime() - 86_400_000), lte: new Date(attendancePeriod.end.getTime() + 86_400_000) } } })
+        : [],
+      db.attendance?.findMany
+        ? db.attendance.findMany({ where: { customerId, employeeId: numEmpId, date: { gte: attendancePeriod.start, lte: attendancePeriod.end } }, select: { workingHours: true, breakDuration: true } })
+        : [],
+      db.overtimeRequest?.findMany
+        ? db.overtimeRequest.findMany({ where: { payrollItemId: item.id }, select: { approvedMinutes: true, totalMinutes: true } })
+        : [],
+    ]);
+    const calendar = countPayableAttendance({
+      year, month, joiningDate: employee.joiningDate, exitDate: employee.exitDate, shiftDays: employee.shift?.workingDays,
+      workingDaysPerWeek: attendancePolicy?.workingDaysPerWeek || 5, attendance: [], leaves: [],
+      holidays: (holidays || []).map((holiday: any) => holiday.date),
+    });
+    const hours = (rows: any[], key: string, divisor = 1) => Math.round((rows || []).reduce((sum, row) => sum + (Number(row[key]) || 0), 0) / divisor * 10) / 10;
+    const otMinutes = (overtime || []).reduce((sum: number, row: any) => sum + (Number(row.approvedMinutes ?? row.totalMinutes) || 0), 0);
+    const salesCommission = await commissionInfo(prisma, customerId, numEmpId, year, month);
 
     return {
       employee: {
@@ -161,64 +198,69 @@ export async function calculateEmployeeSalaryReport(
         designation: designationName,
         joiningDate: employee.joiningDate,
       },
-      company: {
-        name: companyName,
-        logo: customer?.logo || null,
-      },
-      period: {
-        year,
-        month,
-        monthName,
-        startDate,
-        endDate,
-        periodLabel,
-      },
-      isProvisional: false,
+      company: { name: companyName, logo: customer?.logo || null },
+      period: { year, month, monthName, startDate, endDate, periodLabel },
+      isProvisional: !isFinal,
       payrollStatus: p.status,
       payrollId: p.id,
+      basis: 'PAYROLL',
+      payment: {
+        status: paid ? 'PAID' : isFinal ? 'APPROVED_UNPAID' : 'NOT_FINAL',
+        label: paid ? 'Paid' : isFinal ? `Payroll ${String(p.status).toLowerCase()}, payment pending` : 'Payroll not yet approved',
+        paidOn: paid ? (p.disbursedAt ?? null) : null,
+      },
+      salesCommission,
       attendance: {
         calendarDays: daysInCalendarMonth,
-        scheduledDays: finalizedItem.workingDays,
-        presentDays: finalizedItem.presentDays,
-        absentDays: finalizedItem.absentDays,
-        halfDays: finalizedItem.halfDays ?? 0,
-        paidLeaveDays: finalizedItem.paidLeaveDays ?? 0,
-        unpaidLeaveDays: finalizedItem.unpaidLeaveDays ?? 0,
-        weeklyOffDays: Math.max(0, daysInCalendarMonth - finalizedItem.workingDays),
-        holidayDays: 0,
-        lateArrivals: finalizedItem.lateMarks ?? 0,
+        scheduledDays: item.workingDays,
+        presentDays: item.presentDays,
+        absentDays: item.absentDays,
+        halfDays: item.halfDays ?? 0,
+        paidLeaveDays: item.paidLeaveDays ?? 0,
+        unpaidLeaveDays: item.unpaidLeaveDays ?? 0,
+        weeklyOffDays: calendar.weeklyOffDays,
+        holidayDays: calendar.holidayDays,
+        lateArrivals: item.lateMarks ?? 0,
+        totalLateMinutes: item.totalLateMinutes ?? 0,
         earlyDepartures: 0,
-        totalWorkingHours: Math.round(finalizedItem.presentDays * 8 * 10) / 10,
-        totalBreakHours: Math.round(finalizedItem.presentDays * 1 * 10) / 10,
-        approvedOvertimeHours: finalizedItem.overtime > 0 ? Math.round((finalizedItem.overtime / 200) * 10) / 10 : 0,
+        totalWorkingHours: hours(attendances, 'workingHours'),
+        totalBreakHours: hours(attendances, 'breakDuration', 60),
+        approvedOvertimeHours: Math.round((otMinutes / 60) * 10) / 10,
       },
       earnings: {
         registeredSalary: registered,
-        basicSalary: finalizedItem.basicSalary,
-        hra: finalizedItem.hra,
-        allowances: finalizedItem.allowances,
-        specialAllowance: finalizedItem.specialAllowance,
-        bonus: finalizedItem.bonus,
-        commission: finalizedItem.commission,
-        overtime: finalizedItem.overtime,
-        reimbursement: finalizedItem.reimbursement,
-        otherEarnings: finalizedItem.otherEarnings,
-        grossSalary: finalizedItem.grossSalary,
+        basicSalary: item.basicSalary,
+        hra: item.hra,
+        allowances: item.allowances,
+        specialAllowance: item.specialAllowance,
+        bonus: item.bonus,
+        commission: item.commission,
+        overtime: item.overtime,
+        reimbursement: item.reimbursement,
+        otherEarnings: item.otherEarnings,
+        telecallerIncentive: item.telecallerIncentive ?? 0,
+        grossSalary: item.grossSalary,
       },
+      performanceIncentives: item.telecallerIncentiveDetails ?? null,
       deductions: {
-        lopDays: finalizedItem.unpaidLeaveDays || finalizedItem.absentDays,
-        lopDeduction: Math.round(finalizedItem.absentDays * (registered / 30)),
-        lateMarks: finalizedItem.lateMarks ?? 0,
-        lateDeductions: finalizedItem.lateDeduction ?? 0,
-        pf: finalizedItem.pf,
-        esi: finalizedItem.esi,
-        professionalTax: finalizedItem.professionalTax,
-        tds: finalizedItem.tds,
-        loanDeduction: finalizedItem.loanDeduction,
-        otherDeductions: finalizedItem.otherDeductions,
-        totalDeductions: finalizedItem.totalDeductions,
+        lopDays,
+        lopDeduction: lop,
+        absentDeduction,
+        unpaidLeaveDeduction,
+        halfDayDeduction,
+        earlyDepartureDeduction: 0,
+        penaltyDeduction: Number(item.penaltyDeduction) || 0,
+        lateMarks: item.lateMarks ?? 0,
+        lateDeductions: item.lateDeduction ?? 0,
+        pf: item.pf,
+        esi: item.esi,
+        professionalTax: item.professionalTax,
+        tds: item.tds,
+        loanDeduction: item.loanDeduction,
+        otherDeductions: item.otherDeductions,
+        totalDeductions: item.totalDeductions,
       },
-      netPayable: finalizedItem.netSalary,
+      netPayable: item.netSalary,
       fileName,
       generatedAt,
     };
@@ -266,23 +308,27 @@ export async function calculateEmployeeSalaryReport(
     include: { leaveType: true },
   });
 
+  const estimateHolidays = (prisma as any).publicHoliday?.findMany
+    ? await (prisma as any).publicHoliday.findMany({ where: { customerId, isActive: true, date: { gte: new Date(attendancePeriod.start.getTime() - 86_400_000), lte: new Date(attendancePeriod.end.getTime() + 86_400_000) } } })
+    : [];
   const attendanceMetrics = countPayableAttendance({
     year,
     month,
     joiningDate: employee.joiningDate,
+    exitDate: employee.exitDate,
+    holidays: (estimateHolidays || []).map((holiday: any) => holiday.date),
     shiftDays: employee.shift?.workingDays,
     workingDaysPerWeek: attendancePolicy?.workingDaysPerWeek || 5,
     halfDayDeductionPct: attendancePolicy?.halfDayDeductionPct ?? 50,
     attendance: attendances.map((r) => ({ date: r.date, status: r.status })),
-    leaves: approvedLeaves.map((l) => {
-      const code = l.leaveType?.code?.toUpperCase() || '';
-      const name = l.leaveType?.name?.toLowerCase() || '';
-      return {
-        from: l.fromDate,
-        to: l.toDate,
-        unpaid: code === 'UL' || code === 'LOP' || name.includes('unpaid') || name.includes('loss of pay'),
-      };
-    }),
+    leaves: approvedLeaves.map((l) => ({
+      from: l.fromDate,
+      to: l.toDate,
+      unpaid: isUnpaidLeaveType(l.leaveType?.code, l.leaveType?.name),
+      durationType: l.durationType,
+      halfDaySession: l.halfDaySession,
+      days: l.days,
+    })),
   });
 
   // Calculate working hours & breaks
@@ -477,6 +523,9 @@ export async function calculateEmployeeSalaryReport(
     isProvisional: true,
     payrollStatus: 'PROVISIONAL',
     payrollId: null,
+    basis: 'ESTIMATE',
+    payment: { status: 'NOT_FINAL', label: 'Payroll not yet calculated', paidOn: null },
+    salesCommission: await commissionInfo(prisma, customerId, numEmpId, year, month),
     attendance: {
       calendarDays: attendanceMetrics.calendarDays,
       scheduledDays: attendanceMetrics.workingDays,
@@ -511,6 +560,7 @@ export async function calculateEmployeeSalaryReport(
     deductions: {
       lopDays: attendanceMetrics.lopDays,
       lopDeduction: settlement.lopDeduction,
+      earlyDepartureDeduction: 0,
       lateMarks,
       lateDeductions: lateDeduction,
       pf,
@@ -524,5 +574,30 @@ export async function calculateEmployeeSalaryReport(
     netPayable: settlement.net,
     fileName,
     generatedAt,
+  };
+}
+
+/** Commissions earned this month (IST), for information on the salary slip. Not part of net pay. */
+async function commissionInfo(prisma: PrismaService, customerId: number, employeeId: number, year: number, month: number) {
+  const db: any = prisma;
+  if (!db.commission?.findMany) return null;
+  const last = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const rows = await db.commission.findMany({
+    where: {
+      customerId,
+      employeeId,
+      createdAt: { gte: new Date(`${year}-${pad(month)}-01T00:00:00.000+05:30`), lte: new Date(`${year}-${pad(month)}-${pad(last)}T23:59:59.999+05:30`) },
+      status: { not: 'CANCELLED' },
+    },
+    select: { commissionAmount: true, status: true },
+  });
+  if (!rows.length) return null;
+  const sum = (filter: (row: any) => boolean) => Math.round(rows.filter(filter).reduce((total: number, row: any) => total + (Number(row.commissionAmount) || 0), 0) * 100) / 100;
+  return {
+    earned: sum(() => true),
+    approved: sum((row) => row.status === 'APPROVED' || row.status === 'PAID'),
+    paid: sum((row) => row.status === 'PAID'),
+    pending: sum((row) => row.status === 'PENDING' || row.status === 'APPROVED'),
   };
 }

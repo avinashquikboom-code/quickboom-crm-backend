@@ -1,7 +1,7 @@
 import { Injectable, NotFoundException, BadRequestException, ForbiddenException } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { getBusinessMonthRange } from '../../common/utils/timezone.util';
-import { agreedMonthlySalary, countPayableAttendance, calculatePerMinuteLateDeduction, lopDeduction, settleMonthlySalary } from './salary-calculation';
+import { agreedMonthlySalary, countPayableAttendance, calculatePerMinuteLateDeduction, lopDeduction, settleMonthlySalary, isUnpaidLeaveType } from './salary-calculation';
 
 function otHours(rows: Array<{ totalMinutes?: number | null; approvedMinutes?: number | null; actualMinutes?: number | null }> | undefined, kind: 'actual' | 'approved' | 'payable') {
   const minutes = (rows || []).reduce((sum, row) => {
@@ -288,7 +288,13 @@ export class PayrollService {
       this.getLateMarkPolicy(numCustomerId),
       (this.prisma as any).publicHoliday
         ? (this.prisma as any).publicHoliday.findMany({
-            where: { customerId: numCustomerId, date: { gte: periodStart, lte: periodEnd } },
+            // Holiday dates may be stored at IST midnight (previous UTC day), so widen by a day;
+            // countPayableAttendance keys them by IST date and ignores days outside the month.
+            where: {
+              customerId: numCustomerId,
+              isActive: true,
+              date: { gte: new Date(periodStart.getTime() - 86_400_000), lte: new Date(periodEnd.getTime() + 86_400_000) },
+            },
           })
         : [],
     ]);
@@ -297,7 +303,16 @@ export class PayrollService {
     const esiPctConfig = payrollPolicy?.esiPercent ?? salaryPolicy?.esiPercent ?? 0.75;
 
     // 2. Fetch active employees
-    const whereClause: any = { customerId: numCustomerId, status: 'ACTIVE' };
+    // Everyone employed for any part of the month: active staff, plus people whose
+    // last working day (exitDate) falls in or after this month. nonServiceDays prorates both ends.
+    const whereClause: any = {
+      customerId: numCustomerId,
+      OR: [
+        { status: 'ACTIVE', OR: [{ exitDate: null }, { exitDate: { gte: periodStart } }] },
+        { exitDate: { gte: periodStart } },
+      ],
+      joiningDate: { lte: periodEnd },
+    };
     if (numDeptId) {
       whereClause.departmentId = numDeptId;
     }
@@ -416,17 +431,17 @@ export class PayrollService {
           year,
           month,
           joiningDate: emp.joiningDate,
+          exitDate: emp.exitDate,
+          holidays: publicHolidays.map((holiday: { date: Date }) => holiday.date),
           shiftDays: emp.shift?.workingDays,
           workingDaysPerWeek: attendancePolicy?.workingDaysPerWeek || 5,
           halfDayDeductionPct: attendancePolicy?.halfDayDeductionPct ?? 50,
           attendance: attendances.map((row) => ({ date: row.date, status: row.status })),
           leaves: approvedLeaves.map((leave) => {
-            const code = leave.leaveType?.code?.toUpperCase() || '';
-            const name = leave.leaveType?.name?.toLowerCase() || '';
             return {
               from: leave.fromDate,
               to: leave.toDate,
-              unpaid: code === 'UL' || code === 'LOP' || name.includes('unpaid') || name.includes('loss of pay') || name.includes('lop'),
+              unpaid: isUnpaidLeaveType(leave.leaveType?.code, leave.leaveType?.name),
               durationType: leave.durationType,
               halfDaySession: leave.halfDaySession,
               days: leave.days,
@@ -490,7 +505,7 @@ export class PayrollService {
           leaves: approvedLeaves.map((leave) => ({
             from: leave.fromDate,
             to: leave.toDate,
-            unpaid: leave.leaveType?.code === 'UL' || leave.leaveType?.code === 'LOP',
+            unpaid: isUnpaidLeaveType(leave.leaveType?.code, leave.leaveType?.name),
             durationType: leave.durationType,
             halfDaySession: leave.halfDaySession,
             days: leave.days,

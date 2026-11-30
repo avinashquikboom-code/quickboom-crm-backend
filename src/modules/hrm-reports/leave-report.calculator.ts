@@ -1,3 +1,5 @@
+import { isUnpaidLeaveType } from '../payroll/salary-calculation';
+
 export type LeaveLine = {
   leaveType: string;
   opening: number;
@@ -53,7 +55,7 @@ export function overlapLeaveDays(request: { fromDate: Date; toDate: Date; days: 
   return round((request.days || span) * (overlap / span));
 }
 
+/** Same rule as payroll, so reports and salary never disagree on paid vs unpaid leave. */
 export function isUnpaidLeave(code?: string | null, name?: string | null) {
-  const value = `${code || ''} ${name || ''}`.toLowerCase();
-  return value.includes('unpaid') || code === 'UL' || code === 'LWP';
+  return isUnpaidLeaveType(code, name);
 }

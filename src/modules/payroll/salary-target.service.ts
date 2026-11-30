@@ -235,6 +235,20 @@ export class SalaryTargetService {
     };
   }
 
+  /**
+   * The month's sales target and achievement exactly as target-based payroll evaluates them
+   * (month-specific policy, else the employee's default policy). Read-only; used by reports.
+   */
+  async monthlySalesTarget(db: any, customerId: number, employee: { id: number; userId?: number | null }, year: number, month: number) {
+    const policy = db?.salaryTargetPolicy?.findFirst
+      ? (await db.salaryTargetPolicy.findFirst({ where: { customerId, employeeId: employee.id, month, year, deletedAt: null } }))
+        || (await db.salaryTargetPolicy.findFirst({ where: { customerId, employeeId: employee.id, month: 0, year: 0, deletedAt: null } }))
+      : null;
+    const target = policy && policy.enabled ? Number(policy.monthlyTarget) || 0 : null;
+    const achieved = await this.achievement(db, customerId, employee, year, month);
+    return { target, achieved, achievementPct: target && target > 0 ? Math.round((achieved / target) * 1000) / 10 : null };
+  }
+
   private async achievement(db: any, customerId: number, employee: any, year: number, month: number) {
     if (!db.lead?.findMany) return 0;
     const start = new Date(Date.UTC(year, month - 1, 1));

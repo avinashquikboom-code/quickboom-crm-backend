@@ -10,12 +10,14 @@ import { NotificationService } from '../notification/notification.service';
 import { PayrollService } from '../payroll/payroll.service';
 import { S3Service } from '../s3/s3.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
-import { buildAttendanceReport } from './attendance-report.calculator';
+import { buildMonthlyAttendanceReport } from './attendance-report.calculator';
 import { commissionInPeriod, presentCommission, summarizeCommissions } from './commission-report.calculator';
 import { renderCommissionReportPdf } from './commission-report.pdf';
 import { isUnpaidLeave, leaveBalanceLine, overlapLeaveDays } from './leave-report.calculator';
 import { renderReportPdf } from './report-pdf';
 import { calculateEmployeeSalaryReport } from './salary-report.calculator';
+import { COLORS, inr, num, ReportPdf } from './report-pdf-kit';
+import { SalaryTargetService } from '../payroll/salary-target.service';
 import { renderSalaryReportPdf } from './salary-report.pdf';
 
 type ReportType = 'ATTENDANCE' | 'LEAVE_BALANCE' | 'SALARY_SUMMARY' | 'COMMISSION';
@@ -38,6 +40,7 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
     @Optional() private readonly s3Service?: S3Service,
     @Optional() private readonly payrollService?: PayrollService,
     @Optional() private readonly notificationService?: NotificationService,
+    @Optional() private readonly salaryTargetService?: SalaryTargetService,
   ) {}
 
   onModuleInit() {
@@ -236,7 +239,7 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
         customerId,
         eventType: 'MONTHLY_GENERATE',
         idempotencyKey: outboxKey,
-        payload: { runId: run.id, year, month, employeeIds: body.employeeIds || null, departmentId: body.departmentId || null, types: body.types || ['ATTENDANCE', 'LEAVE_BALANCE', 'SALARY_SUMMARY', 'COMMISSION'], channels: body.channels || ['EMAIL', 'WHATSAPP'], send: body.send !== false, force: body.force === true } as Prisma.InputJsonValue,
+        payload: { runId: run.id, year, month, employeeIds: body.employeeIds || null, departmentId: body.departmentId || null, types: body.types || ['ATTENDANCE', 'SALARY_SUMMARY', 'COMMISSION'], channels: body.channels || ['EMAIL', 'WHATSAPP'], send: body.send !== false, force: body.force === true } as Prisma.InputJsonValue,
         updatedAt: new Date(),
       },
     });
@@ -311,7 +314,7 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
     const year = Number(payload.year);
     const month = Number(payload.month);
     const settings = await this.getSettings(customerId);
-    let types = (payload.types as string[]) || ['ATTENDANCE', 'LEAVE_BALANCE', 'SALARY_SUMMARY', 'COMMISSION'];
+    let types = (payload.types as string[]) || ['ATTENDANCE', 'SALARY_SUMMARY', 'COMMISSION'];
     if (settings.attendanceEnabled === false) types = types.filter((type) => type !== 'ATTENDANCE');
     if (settings.leaveEnabled === false) types = types.filter((type) => type !== 'LEAVE_BALANCE');
     if (settings.salaryEnabled === false) types = types.filter((type) => type !== 'SALARY_SUMMARY');
@@ -325,10 +328,16 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
       payrollStatus = error instanceof BadRequestException ? 'FINAL' : 'PROVISIONAL';
       this.logger.warn(`Payroll period kept unchanged: ${error instanceof Error ? error.message : error}`);
     }
+    const period = this.istBounds(year, month);
     const employees = await this.prisma.employee.findMany({
       where: {
         customerId,
-        status: 'ACTIVE',
+        // Everyone employed for any part of the month, including people who left mid-month.
+        OR: [
+          { status: 'ACTIVE', OR: [{ exitDate: null }, { exitDate: { gte: period.start } }] },
+          { exitDate: { gte: period.start } },
+        ],
+        joiningDate: { lte: period.end },
         ...(Array.isArray(payload.employeeIds) ? { id: { in: payload.employeeIds.map(Number) } } : {}),
         ...(payload.departmentId ? { departmentId: Number(payload.departmentId) } : {}),
       },
@@ -344,8 +353,10 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
       if (types.includes('SALARY_SUMMARY')) built.push(await this.salaryPdf(customerId, employee, year, month, store));
       if (types.includes('COMMISSION')) {
         const commission = await this.commissionPdf(customerId, employee, company, year, month, store);
-        commissionProvisional = commissionProvisional || commission.provisional;
-        built.push({ ...commission.file, hasLines: commission.hasLines });
+        if (commission) {
+          commissionProvisional = commissionProvisional || commission.provisional;
+          built.push({ ...commission.file, hasLines: true });
+        }
       }
       if (payload.send !== false) await this.deliverReports(customerId, employee, built, year, month);
     }
@@ -358,98 +369,191 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  private async attendancePdf(customerId: number, employee: any, company: string, year: number, month: number, store: { force?: boolean } = {}) {
-    const { start, end } = this.bounds(year, month);
-    const [policy, holidays, attendance, leaves] = await Promise.all([
-      this.prisma.attendancePolicy.findFirst({ where: { customerId, isActive: true } }),
-      this.prisma.publicHoliday.findMany({ where: { customerId, isActive: true, date: { gte: start, lte: end } } }),
-      this.prisma.attendance.findMany({ where: { customerId, employeeId: employee.id, date: { gte: start, lte: end } } }),
-      this.prisma.leaveRequest.findMany({ where: { customerId, employeeId: employee.id, status: 'APPROVED', fromDate: { lte: end }, toDate: { gte: start } } }),
+  /** Leave balance lines for the month (IST month, payroll's unpaid rule) and their monthly snapshot. */
+  private async leaveBalanceLines(customerId: number, employee: { id: number }, year: number, month: number) {
+    const ist = this.istBounds(year, month);
+    const monthStart = new Date(Date.UTC(year, month - 1, 1));
+    const monthEnd = new Date(Date.UTC(year, month, 0));
+    const [balances, requests, adjustments] = await Promise.all([
+      this.prisma.employeeLeaveBalance.findMany({ where: { customerId, employeeId: employee.id, year }, include: { leaveType: true } }),
+      this.prisma.leaveRequest.findMany({ where: { customerId, employeeId: employee.id, status: 'APPROVED' }, include: { leaveType: true } }),
+      this.prisma.leaveAdjustmentHistory.findMany({ where: { customerId, employeeId: employee.id, createdAt: { gte: ist.start, lte: ist.end } } }),
     ]);
-    const approvedLeaveDates = leaves.flatMap((leave) => this.datesBetween(leave.fromDate, leave.toDate, start, end));
-    const report = buildAttendanceReport({
+    // Unpaid (loss-of-pay) types carry no entitlement, so they have no balance to report.
+    const lines = balances.filter((balance) => !isUnpaidLeave(balance.leaveType.code, balance.leaveType.name)).map((balance) => {
+      const unpaidType = false;
+      const mine = requests.filter((request) => request.leaveTypeId === balance.leaveTypeId);
+      const days = mine.reduce((sum, request) => sum + overlapLeaveDays(request, monthStart, monthEnd), 0);
+      const taken = unpaidType ? 0 : days;
+      const unpaid = unpaidType ? days : 0;
+      const forType = adjustments.filter((row) => row.leaveTypeId === balance.leaveTypeId);
+      const kind = (row: { adjustmentType: unknown }) => String(row.adjustmentType).toLowerCase();
+      const credited = forType.filter((row) => row.adjustmentAmount > 0 && !kind(row).includes('carry')).reduce((sum, row) => sum + row.adjustmentAmount, 0);
+      const expired = forType.filter((row) => kind(row).includes('expir')).reduce((sum, row) => sum + Math.abs(row.adjustmentAmount), 0);
+      const other = forType.filter((row) => row.adjustmentAmount < 0 && !kind(row).includes('expir')).reduce((sum, row) => sum + row.adjustmentAmount, 0);
+      return {
+        leaveTypeId: balance.leaveTypeId,
+        line: leaveBalanceLine({
+          leaveType: balance.leaveType.name,
+          allocated: balance.allocatedDays,
+          usedBeforeMonth: Math.max(0, balance.usedDays - taken),
+          credited,
+          carryForward: 0,
+          carryAlreadyInOpening: true,
+          taken,
+          adjustments: other,
+          expired,
+          unpaid,
+        }),
+      };
+    });
+    for (const { leaveTypeId, line } of lines) {
+      await this.prisma.hrmLeaveMonthlySnapshot.upsert({
+        where: { employeeId_leaveTypeId_year_month: { employeeId: employee.id, leaveTypeId, year, month } },
+        update: this.decimalLine(line),
+        create: { customerId, employeeId: employee.id, leaveTypeId, year, month, ...this.decimalLine(line) },
+      }).catch(() => undefined);
+    }
+    return lines.map((row) => row.line);
+  }
+
+  private async attendancePdf(customerId: number, employee: any, company: string, year: number, month: number, store: { force?: boolean } = {}) {
+    const { start, end } = this.istBounds(year, month);
+    const day = 86_400_000;
+    const [policy, holidays, attendance, leaves, overtime, pendingLeaves, pendingOvertime, leaveBalances] = await Promise.all([
+      this.prisma.attendancePolicy.findFirst({ where: { customerId, isActive: true } }),
+      this.prisma.publicHoliday.findMany({ where: { customerId, isActive: true, date: { gte: new Date(start.getTime() - day), lte: new Date(end.getTime() + day) } } }),
+      this.prisma.attendance.findMany({ where: { customerId, employeeId: employee.id, date: { gte: start, lte: end } } }),
+      this.prisma.leaveRequest.findMany({ where: { customerId, employeeId: employee.id, status: 'APPROVED', fromDate: { lte: new Date(end.getTime() + day) }, toDate: { gte: new Date(start.getTime() - day) } }, include: { leaveType: true } }),
+      this.prisma.overtimeRequest.findMany({ where: { customerId, employeeId: employee.id, status: 'APPROVED', deletedAt: null, overtimeDate: { gte: start, lte: end } } }),
+      this.prisma.leaveRequest.count({ where: { customerId, employeeId: employee.id, status: 'PENDING', fromDate: { lte: end }, toDate: { gte: start } } }),
+      this.prisma.overtimeRequest.count({ where: { customerId, employeeId: employee.id, status: 'PENDING', deletedAt: null, overtimeDate: { gte: start, lte: end } } }),
+      this.leaveBalanceLines(customerId, employee, year, month),
+    ]);
+    const report = buildMonthlyAttendanceReport({
       year,
       month,
       joiningDate: employee.joiningDate,
-      shiftName: employee.shift?.name,
+      exitDate: employee.exitDate,
+      shift: employee.shift,
       workingDaysPerWeek: policy?.workingDaysPerWeek || 5,
-      minWorkingHours: policy?.minWorkingHours || 8,
-      holidays,
+      halfDayDeductionPct: policy?.halfDayDeductionPct ?? 50,
+      holidays: holidays.map((holiday) => ({ date: holiday.date, name: holiday.name })),
       attendance,
-      approvedLeaveDates,
+      leaves,
+      overtime,
+      pending: { leaveRequests: pendingLeaves, overtimeRequests: pendingOvertime },
+      leaveBalances,
     });
-    const fileName = `Attendance_Report_${employee.employeeCode}_${MONTHS[month - 1]}_${year}.pdf`;
-    const buffer = await renderReportPdf({
+    const s = report.summary;
+    const istDate = (value?: Date | null) => (value ? new Date(value).toLocaleDateString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric' }) : '—');
+    const pdf = new ReportPdf({
       title: 'Monthly Attendance Report',
       companyName: company,
-      employeeName: `${employee.firstName} ${employee.lastName}`.trim(),
-      employeeCode: employee.employeeCode,
-      department: employee.department?.name || '—',
-      designation: employee.designation?.name || '—',
       period: `${MONTHS[month - 1]} ${year}`,
       generatedAt: new Date(),
-      summaryRows: Object.entries(report.summary).map(([label, value]) => [label, String(value)]),
-      tableHead: ['Date', 'Day', 'In', 'Out', 'Hours', 'Status'],
-      tableRows: report.days.map((day) => [day.date, day.day, day.checkIn, day.checkOut, String(day.workingHours), day.status]),
+      badge: report.pendingCorrections.length ? { text: 'Some attendance records still need correction or approval. See "Attendance Corrections" below.', color: COLORS.warn } : null,
+      employee: {
+        name: `${employee.firstName} ${employee.lastName}`.trim(),
+        code: employee.employeeCode,
+        department: employee.department?.name || '—',
+        designation: employee.designation?.name || '—',
+        extra: [
+          ['Shift', employee.shift ? `${employee.shift.name}` : 'Not assigned'],
+          ['Shift timing', employee.shift ? `${employee.shift.startTime} – ${employee.shift.endTime}` : '—'],
+          ['Joining date', istDate(employee.joiningDate)],
+          ...(employee.exitDate ? [['Last working day', istDate(employee.exitDate)] as [string, string]] : []),
+        ],
+      },
     });
-    const saved = await this.storeReport(customerId, employee, year, month, 'ATTENDANCE', fileName, buffer, report.summary, { force: store.force });
+    pdf.section('Attendance Summary', 'Day counts use the same rules as payroll: weekly off, then public holiday, then approved leave, then attendance.');
+    pdf.cards([
+      { label: 'Calendar days', value: num(s.calendarDays), sub: s.inServiceDays < s.calendarDays ? `${num(s.inServiceDays)} in service` : undefined },
+      { label: 'Scheduled working days', value: num(s.scheduledWorkingDays) },
+      { label: 'Present', value: num(s.presentDays), color: COLORS.good },
+      { label: 'Absent', value: num(s.absentDays), color: s.absentDays > 0 ? COLORS.bad : undefined },
+      { label: 'Half days', value: num(s.halfDays) },
+      { label: 'Paid leave', value: num(s.paidLeaveDays), sub: s.halfDayLeaves ? `${s.halfDayLeaves} half-day leave(s)` : undefined },
+      { label: 'Unpaid leave', value: num(s.unpaidLeaveDays), color: s.unpaidLeaveDays > 0 ? COLORS.warn : undefined },
+      { label: 'Attendance', value: `${num(s.attendancePercentage, 1)}%`, color: s.attendancePercentage >= 90 ? COLORS.good : COLORS.warn },
+      { label: 'Weekly offs', value: num(s.weeklyOffs) },
+      { label: 'Public holidays', value: num(s.publicHolidays) },
+      { label: 'Late marks', value: num(s.lateMarks), sub: `${num(s.totalLateMinutes)} min in total`, color: s.lateMarks > 0 ? COLORS.warn : undefined },
+      { label: 'Early departures', value: num(s.earlyDepartures), sub: `${num(s.totalEarlyMinutes)} min in total` },
+      { label: 'Working hours', value: num(s.totalWorkingHours) },
+      { label: 'Overtime hours', value: num(s.overtimeHours), sub: 'Approved overtime only' },
+    ]);
+    pdf.stackedBar([
+      { label: 'Present', value: s.presentDays, color: '#16A34A' },
+      { label: 'Half day', value: s.halfDays, color: '#86EFAC' },
+      { label: 'Paid leave', value: s.paidLeaveDays, color: '#2563EB' },
+      { label: 'Unpaid leave', value: s.unpaidLeaveDays, color: '#F59E0B' },
+      { label: 'Absent', value: s.absentDays, color: '#DC2626' },
+      { label: 'Holiday', value: s.publicHolidays, color: '#7C3AED' },
+      { label: 'Weekly off', value: s.weeklyOffs, color: '#94A3B8' },
+    ]);
+
+    pdf.section('Attendance Corrections', 'Regularization status: incomplete shifts and approvals still pending for this month.');
+    pdf.paragraph(report.pendingCorrections.length ? report.pendingCorrections.join('\n') : 'No pending attendance corrections, leave or overtime approvals for this month.', report.pendingCorrections.length ? COLORS.warn : COLORS.muted, 8.5);
+
+    pdf.section('Approved Leave by Type');
+    pdf.table([{ title: 'Leave type', width: 3 }, { title: 'Paid / unpaid', width: 1.4 }, { title: 'Days this month', width: 1.4, align: 'right' }],
+      report.leaveByType.map((row) => [row.leaveType, row.paid ? 'Paid' : 'Unpaid', num(row.days)]), { empty: 'No approved leave this month.' });
+
+    pdf.section('Leave Balance', 'Remaining balance after this month, from the leave ledger.');
+    pdf.table([
+      { title: 'Leave type', width: 2.4 }, { title: 'Opening', width: 1, align: 'right' }, { title: 'Credited', width: 1, align: 'right' },
+      { title: 'Taken', width: 1, align: 'right' }, { title: 'Unpaid', width: 1, align: 'right' }, { title: 'Adjusted / expired', width: 1.3, align: 'right' },
+      { title: 'Remaining', width: 1.1, align: 'right' },
+    ], report.leaveBalances.map((line) => [line.leaveType, num(line.opening), num(line.credited), num(line.taken), num(line.unpaid), num(line.adjustments - line.expired), num(line.closing)]),
+    { empty: 'No leave balances are configured for this employee.' });
+
+    const late = report.days.filter((row) => row.lateMinutes > 0);
+    pdf.section('Late Arrivals', `${s.lateMarks} late mark(s), ${num(s.totalLateMinutes)} minutes in total.`);
+    pdf.table([{ title: 'Date', width: 1.3 }, { title: 'Day', width: 0.8 }, { title: 'Check-in', width: 1 }, { title: 'Late by', width: 1, align: 'right' }],
+      late.map((row) => [row.date, row.day, row.checkIn, `${row.lateMinutes} min`]), { empty: 'No late arrivals this month.' });
+
+    const early = report.days.filter((row) => row.earlyMinutes > 0);
+    pdf.section('Early Departures', 'Compared with the assigned shift end time.');
+    pdf.table([{ title: 'Date', width: 1.3 }, { title: 'Day', width: 0.8 }, { title: 'Check-out', width: 1 }, { title: 'Left early by', width: 1.1, align: 'right' }],
+      early.map((row) => [row.date, row.day, row.checkOut, `${row.earlyMinutes} min`]), { empty: 'No early departures this month.' });
+
+    pdf.section('Daily Attendance');
+    pdf.table([
+      { title: 'Date', width: 1.15 }, { title: 'Day', width: 0.55 }, { title: 'Status', width: 1.6 }, { title: 'In', width: 0.65 }, { title: 'Out', width: 0.65 },
+      { title: 'Hours', width: 0.65, align: 'right' }, { title: 'Late', width: 0.6, align: 'right' }, { title: 'Early', width: 0.6, align: 'right' },
+      { title: 'OT h', width: 0.55, align: 'right' }, { title: 'Leave / remarks', width: 2 },
+    ], report.days.map((row) => [
+      row.date, row.day, row.status, row.checkIn, row.checkOut, row.workingHours ? num(row.workingHours) : '—',
+      row.lateMinutes ? `${row.lateMinutes}m` : '', row.earlyMinutes ? `${row.earlyMinutes}m` : '', row.overtimeHours ? num(row.overtimeHours) : '',
+      [row.leaveType, row.remarks].filter(Boolean).join(' · '),
+    ]), {
+      rowColor: (row) => (row[2] === 'ABSENT' ? '#FEF2F2' : row[2] === 'WEEKLY OFF' || row[2] === 'HOLIDAY' ? '#F1F5F9' : null),
+    });
+
+    const buffer = await pdf.finish();
+    const fileName = `Attendance_Report_${employee.employeeCode}_${MONTHS[month - 1]}_${year}.pdf`;
+    const saved = await this.storeReport(customerId, employee, year, month, 'ATTENDANCE', fileName, buffer, report, { force: store.force });
     return { ...saved, fileName: saved.fileName, type: 'ATTENDANCE' as const };
   }
 
+  /** Legacy stand-alone Leave Balance PDF, only when explicitly requested (the Attendance report now includes it). */
   private async leavePdf(customerId: number, employee: any, company: string, year: number, month: number, store: { force?: boolean } = {}) {
-    const { start, end } = this.bounds(year, month);
-    const [balances, requests, adjustments] = await Promise.all([
-      this.prisma.employeeLeaveBalance.findMany({ where: { customerId, employeeId: employee.id, year }, include: { leaveType: true } }),
-      this.prisma.leaveRequest.findMany({ where: { customerId, employeeId: employee.id }, include: { leaveType: true }, orderBy: { fromDate: 'desc' } }),
-      this.prisma.leaveAdjustmentHistory.findMany({ where: { customerId, employeeId: employee.id, createdAt: { gte: start, lte: end } } }),
-    ]);
-    const lines = balances.map((balance) => {
-      const unpaidType = isUnpaidLeave(balance.leaveType.code, balance.leaveType.name);
-      const monthRequests = requests.filter((request) => request.leaveTypeId === balance.leaveTypeId);
-      const taken = monthRequests.filter((request) => request.status === 'APPROVED' && !unpaidType).reduce((sum, request) => sum + overlapLeaveDays(request, start, end), 0);
-      const unpaid = monthRequests.filter((request) => request.status === 'APPROVED' && unpaidType).reduce((sum, request) => sum + overlapLeaveDays(request, start, end), 0);
-      const credited = adjustments.filter((row) => row.leaveTypeId === balance.leaveTypeId && row.adjustmentAmount > 0 && !String(row.adjustmentType).toLowerCase().includes('carry')).reduce((sum, row) => sum + row.adjustmentAmount, 0);
-      const expired = adjustments.filter((row) => row.leaveTypeId === balance.leaveTypeId && String(row.adjustmentType).toLowerCase().includes('expir')).reduce((sum, row) => sum + Math.abs(row.adjustmentAmount), 0);
-      const other = adjustments.filter((row) => row.leaveTypeId === balance.leaveTypeId && row.adjustmentAmount < 0 && !String(row.adjustmentType).toLowerCase().includes('expir')).reduce((sum, row) => sum + row.adjustmentAmount, 0);
-      const usedBefore = Math.max(0, balance.usedDays - taken);
-      return leaveBalanceLine({
-        leaveType: balance.leaveType.name,
-        allocated: balance.allocatedDays,
-        usedBeforeMonth: usedBefore,
-        credited,
-        carryForward: 0,
-        carryAlreadyInOpening: true,
-        taken,
-        adjustments: other,
-        expired,
-        unpaid,
-      });
-    });
-    for (const line of lines) {
-      await this.prisma.hrmLeaveMonthlySnapshot.upsert({
-        where: { employeeId_leaveTypeId_year_month: { employeeId: employee.id, leaveTypeId: balances.find((balance) => balance.leaveType.name === line.leaveType)?.leaveTypeId || 0, year, month } },
-        update: this.decimalLine(line),
-        create: { customerId, employeeId: employee.id, leaveTypeId: balances.find((balance) => balance.leaveType.name === line.leaveType)!.leaveTypeId, year, month, ...this.decimalLine(line) },
-      }).catch(() => undefined);
-    }
-    const fileName = `Leave_Balance_${employee.employeeCode}_${MONTHS[month - 1]}_${year}.pdf`;
-    const buffer = await renderReportPdf({
+    const lines = await this.leaveBalanceLines(customerId, employee, year, month);
+    const pdf = new ReportPdf({
       title: 'Monthly Leave Balance Report',
       companyName: company,
-      employeeName: `${employee.firstName} ${employee.lastName}`.trim(),
-      employeeCode: employee.employeeCode,
-      department: employee.department?.name || '—',
-      designation: employee.designation?.name || '—',
       period: `${MONTHS[month - 1]} ${year}`,
       generatedAt: new Date(),
-      summaryRows: [
-        ['Approved', String(requests.filter((request) => request.status === 'APPROVED').length)],
-        ['Rejected', String(requests.filter((request) => request.status === 'REJECTED').length)],
-        ['Pending', String(requests.filter((request) => request.status === 'PENDING').length)],
-      ],
-      tableHead: ['Type', 'Opening', 'Taken', 'Closing'],
-      tableRows: lines.map((line) => [line.leaveType, String(line.opening), String(line.taken), String(line.closing)]),
+      employee: { name: `${employee.firstName} ${employee.lastName}`.trim(), code: employee.employeeCode, department: employee.department?.name || '—', designation: employee.designation?.name || '—' },
     });
+    pdf.section('Leave Balance');
+    pdf.table([
+      { title: 'Leave type', width: 2.4 }, { title: 'Opening', width: 1, align: 'right' }, { title: 'Credited', width: 1, align: 'right' },
+      { title: 'Taken', width: 1, align: 'right' }, { title: 'Unpaid', width: 1, align: 'right' }, { title: 'Remaining', width: 1.1, align: 'right' },
+    ], lines.map((line) => [line.leaveType, num(line.opening), num(line.credited), num(line.taken), num(line.unpaid), num(line.closing)]), { empty: 'No leave balances are configured.' });
+    const buffer = await pdf.finish();
+    const fileName = `Leave_Balance_${employee.employeeCode}_${MONTHS[month - 1]}_${year}.pdf`;
     const saved = await this.storeReport(customerId, employee, year, month, 'LEAVE_BALANCE', fileName, buffer, { lines }, { force: store.force });
     return { ...saved, fileName: saved.fileName, type: 'LEAVE_BALANCE' as const };
   }
@@ -563,25 +667,43 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
   private async deliverReports(customerId: number, employee: any, reports: Array<{ type: ReportType; buffer: Buffer; fileName: string; id: number; note: string; isProvisional?: boolean; version?: number; hasLines?: boolean }>, year: number, month: number) {
     const settings = await this.getSettings(customerId);
     const period = `${MONTHS[month - 1]} ${year}`;
-    const notes = reports.map((report) => `<li>${report.fileName}: ${report.note}</li>`).join('');
     if (settings.emailEnabled) {
-      await this.sendChannel(customerId, employee, null, 'EMAIL', 'MONTHLY_REPORTS', `monthly-email:${customerId}:${employee.id}:${year}:${month}`, async () => {
-        if (!employee.email) return { status: 'SKIPPED' as const, error: 'Employee email is missing' };
-        await this.emailService?.sendEmail({
-          to: employee.email,
-          subject: `Your Monthly Attendance, Leave, Salary & Commission Reports - ${period}`,
-          html: `<p>Hello ${employee.firstName},</p><p>Your reports for ${period} are attached as four separate PDFs.</p><ul>${notes}</ul><p>Regards,<br/>${employee.customer?.name || 'QB Suite'} HR Department</p>`,
-          attachments: reports.map((report) => ({ filename: report.fileName, content: report.buffer, contentType: 'application/pdf' })),
+      const main = reports.filter((report) => report.type !== 'COMMISSION');
+      const commission = reports.find((report) => report.type === 'COMMISSION');
+      const salary = reports.find((report) => report.type === 'SALARY_SUMMARY');
+      if (main.length) {
+        await this.sendChannel(customerId, employee, null, 'EMAIL', 'MONTHLY_REPORTS', `monthly-email:${customerId}:${employee.id}:${year}:${month}`, async () => {
+          if (!employee.email) return { status: 'SKIPPED' as const, error: 'Employee email is missing' };
+          const email = await this.monthlyEmail(customerId, employee, 'MONTHLY_REPORTS', period, main, salary?.isProvisional === true);
+          await this.emailService?.sendEmail({
+            to: employee.email,
+            subject: email.subject,
+            html: email.html,
+            attachments: main.map((report) => ({ filename: report.fileName, content: report.buffer, contentType: 'application/pdf' })),
+          });
+          return { status: 'SENT' as const };
         });
-        return { status: 'SENT' as const };
-      });
+      }
+      if (commission) {
+        await this.sendChannel(customerId, employee, commission.id, 'EMAIL', 'MONTHLY_COMMISSION', `monthly-commission-email:${customerId}:${employee.id}:${year}:${month}`, async () => {
+          if (!employee.email) return { status: 'SKIPPED' as const, error: 'Employee email is missing' };
+          const email = await this.monthlyEmail(customerId, employee, 'MONTHLY_COMMISSION', period, [commission], commission.isProvisional === true);
+          await this.emailService?.sendEmail({
+            to: employee.email,
+            subject: email.subject,
+            html: email.html,
+            attachments: [{ filename: commission.fileName, content: commission.buffer, contentType: 'application/pdf' }],
+          });
+          return { status: 'SENT' as const };
+        });
+      }
     }
     if (settings.whatsappEnabled) {
       const summary = reports.map((report) => report.note).join(' ');
       await this.sendChannel(customerId, employee, null, 'WHATSAPP', 'MONTHLY_REPORTS', `monthly-wa-summary:${customerId}:${employee.id}:${year}:${month}`, async () => {
         if (!employee.whatsappReportsOptIn) return { status: 'SKIPPED' as const, error: 'Employee has not opted in to WhatsApp HR reports' };
         if (!employee.phone) return { status: 'SKIPPED' as const, error: 'Employee phone is missing' };
-        const result = await this.whatsappService?.sendTemplate(employee.phone, 'monthly_hrm_reports', [{ type: 'text', text: `${employee.firstName} ${period}. ${summary}`.slice(0, 900) }], 'en', `Hello ${employee.firstName}, your ${period} attendance, leave, salary and commission reports are ready. ${summary}`);
+        const result = await this.whatsappService?.sendTemplate(employee.phone, 'monthly_hrm_reports', [{ type: 'text', text: `${employee.firstName} ${period}. ${summary}`.slice(0, 900) }], 'en', `Hello ${employee.firstName}, your ${period} attendance, salary and commission reports are ready. ${summary}`);
         if (!result || result.skipped) return { status: 'SKIPPED' as const, error: result?.reason || 'WhatsApp is not configured' };
         if (!result.success) return { status: 'FAILED' as const, error: result.error || result.reason || 'WhatsApp delivery failed' };
         return { status: 'SENT' as const, messageId: result.messageId };
@@ -645,6 +767,56 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
       if (result?.delivered) return { status: 'SENT' as const };
       return { status: 'SKIPPED' as const, error: 'No active device token; saved as an in-app notification' };
     });
+  }
+
+  private escapeHtml(value: unknown) {
+    return String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c] as string));
+  }
+
+  /**
+   * Monthly email: the tenant's saved HrmNotificationTemplate (EMAIL) when present, else a branded default.
+   * Variables: {{employee_name}} {{first_name}} {{month_year}} {{company_name}} {{employee_code}} {{report_list}} {{provisional_note}}.
+   */
+  private async monthlyEmail(
+    customerId: number,
+    employee: any,
+    kind: 'MONTHLY_REPORTS' | 'MONTHLY_COMMISSION',
+    period: string,
+    reports: Array<{ type: ReportType; fileName: string; note: string; isProvisional?: boolean }>,
+    provisional: boolean,
+  ) {
+    const company = employee.customer?.name || 'QB Suite';
+    const label: Record<ReportType, string> = { ATTENDANCE: 'Monthly Attendance Report', LEAVE_BALANCE: 'Leave Balance Report', SALARY_SUMMARY: provisional ? 'Provisional Salary Statement' : 'Salary Slip', COMMISSION: 'Sales Commission Report' };
+    const list = reports.map((report) => `<li style="margin:4px 0"><strong>${this.escapeHtml(report.type === 'SALARY_SUMMARY' ? label.SALARY_SUMMARY : label[report.type])}</strong> &middot; ${this.escapeHtml(report.note)}</li>`).join('');
+    const provisionalNote = provisional
+      ? (kind === 'MONTHLY_COMMISSION'
+        ? 'Some commissions are still pending approval, so this report is provisional.'
+        : 'Payroll for this month is not yet approved. The attached salary statement is PROVISIONAL; your final salary slip will be sent after approval.')
+      : '';
+    const vars: Record<string, string> = {
+      employee_name: `${employee.firstName || ''} ${employee.lastName || ''}`.trim(),
+      first_name: employee.firstName || '',
+      month_year: period,
+      company_name: company,
+      employee_code: employee.employeeCode || '',
+      report_list: list,
+      provisional_note: provisionalNote,
+    };
+    const fill = (text: string, html: boolean) => text.replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (_, key) => (key === 'report_list' ? (html ? vars.report_list : '') : html ? this.escapeHtml(vars[key] ?? '') : vars[key] ?? ''));
+    const template = await this.prisma.hrmNotificationTemplate.findUnique({ where: { customerId_kind_channel: { customerId, kind, channel: 'EMAIL' } } }).catch(() => null);
+    const subject = template?.subject
+      ? fill(template.subject, false)
+      : kind === 'MONTHLY_COMMISSION'
+        ? `Your Sales Commission Report - ${period}`
+        : `Your Monthly Attendance & ${provisional ? 'Provisional Salary Statement' : 'Salary Slip'} - ${period}`;
+    const intro = kind === 'MONTHLY_COMMISSION'
+      ? `Your sales commission report for <strong>${this.escapeHtml(period)}</strong> is attached.`
+      : `Your attendance summary and ${provisional ? 'provisional salary statement' : 'salary slip'} for <strong>${this.escapeHtml(period)}</strong> are attached.`;
+    const body = template?.body
+      ? fill(template.body, true)
+      : `<p>Hello ${this.escapeHtml(vars.first_name)},</p><p>${intro}</p><ul style="padding-left:18px">${list}</ul>${provisionalNote ? `<p style="padding:10px 12px;background:#FEF3C7;border-left:3px solid #B45309;color:#78350F">${this.escapeHtml(provisionalNote)}</p>` : ''}<p>You can also view and download these reports in the App-CRM under HRM &rsaquo; Monthly Reports.</p><p>Regards,<br/>${this.escapeHtml(company)} HR Department</p>`;
+    const html = `<div style="font-family:Arial,Helvetica,sans-serif;max-width:620px;margin:0 auto;color:#0F172A;font-size:14px;line-height:1.5"><div style="background:#163A2E;color:#fff;padding:16px 20px;border-radius:8px 8px 0 0"><div style="font-size:18px;font-weight:bold">${this.escapeHtml(company)}</div><div style="font-size:12px;opacity:.85">${this.escapeHtml(kind === 'MONTHLY_COMMISSION' ? 'Monthly Sales Commission' : 'Monthly Attendance & Salary')} &middot; ${this.escapeHtml(period)}</div></div><div style="border:1px solid #E2E8F0;border-top:0;padding:18px 20px;border-radius:0 0 8px 8px">${body}</div><p style="font-size:11px;color:#64748B;text-align:center">This email contains confidential salary information intended only for ${this.escapeHtml(vars.employee_name)} (${this.escapeHtml(vars.employee_code)}).</p></div>`;
+    return { subject, html };
   }
 
   private async sendChannel(customerId: number, employee: { id: number }, reportId: number | null, channel: 'EMAIL' | 'WHATSAPP' | 'PUSH', kind: 'MONTHLY_REPORTS' | 'MONTHLY_ATTENDANCE' | 'MONTHLY_LEAVE_BALANCE' | 'MONTHLY_SALARY' | 'MONTHLY_COMMISSION' | 'LEAVE_APPROVED' | 'LEAVE_REJECTED', idempotencyKey: string, send: () => Promise<{ status: 'SENT' | 'FAILED' | 'SKIPPED'; error?: string; messageId?: string }>) {
@@ -1004,8 +1176,77 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
     return { ...saved, fileName: saved.fileName, type: 'SALARY_SUMMARY' as const, note: `Net salary ₹${Number(data.netPayable || 0).toLocaleString('en-IN')}. ${data.isProvisional ? 'Provisional until payroll is finalized.' : `Payroll ${data.payrollStatus}.`}`, data };
   }
 
+  private isSalesEmployee(employee: any) {
+    return [employee.department?.name, employee.department?.code].some((value) => /sales/i.test(String(value || '')));
+  }
+
+  /** Active commission policy for the employee: their own, or one linked to a role they hold. */
+  private async commissionPolicyFor(customerId: number, employee: { id: number; userId?: number | null }) {
+    const now = new Date();
+    const config = await this.prisma.commissionConfig.findFirst({
+      where: {
+        customerId,
+        status: 'ACTIVE',
+        AND: [
+          { OR: [{ startsAt: null }, { startsAt: { lte: now } }] },
+          { OR: [{ endsAt: null }, { endsAt: { gte: now } }] },
+        ],
+        OR: [
+          { employeeId: employee.id },
+          ...(employee.userId ? [{ role: { userRoles: { some: { userId: employee.userId } } } }] : []),
+        ],
+      },
+      include: { slabs: { where: { isActive: true }, orderBy: [{ displayOrder: 'asc' }, { minAmount: 'asc' }] } },
+      orderBy: { employeeId: 'asc' },
+    });
+    if (!config) return null;
+    const pct = (value: unknown) => `${num(Number(value) || 0)}%`;
+    return {
+      name: config.name || 'Commission policy',
+      basis: String(config.calculationBasis || '').replace(/_/g, ' ').toLowerCase().replace(/^./, (c) => c.toUpperCase()),
+      rate: config.slabs.length ? 'Slab-based (see below)' : config.commissionType === 'FIXED' ? `${inr(config.commissionValue)} per payment` : pct(config.commissionValue),
+      slabs: config.slabs.map((slab) => ({
+        range: `${inr(Number(slab.minAmount))} – ${slab.maxAmount != null ? inr(Number(slab.maxAmount)) : 'and above'}`,
+        rate: pct(slab.ratePercent),
+      })),
+    };
+  }
+
+  /** Lead and target figures for the commission report, using payroll's sales-target definition. */
+  private async salesFigures(customerId: number, employee: { id: number; userId?: number | null }, year: number, month: number) {
+    const { start, end } = this.istBounds(year, month);
+    const owner = [{ employeeId: employee.id }, { convertedByEmployeeId: employee.id }, ...(employee.userId ? [{ assignedToId: employee.userId }] : [])];
+    const [assigned, converted, target] = await Promise.all([
+      this.prisma.lead.count({ where: { customerId, deletedAt: null, createdAt: { gte: start, lte: end }, OR: owner } }),
+      this.prisma.lead.findMany({ where: { customerId, deletedAt: null, status: { in: ['WON', 'CONVERTED'] }, convertedAt: { gte: start, lte: end }, OR: owner }, select: { id: true, status: true, value: true, paidAmount: true } }),
+      this.salaryTargetService
+        ? this.salaryTargetService.monthlySalesTarget(this.prisma, customerId, employee, year, month)
+        : Promise.resolve({ target: null, achieved: 0, achievementPct: null }),
+    ]);
+    return {
+      target: target.target,
+      achieved: target.achieved,
+      achievementPct: target.achievementPct,
+      leadsAssigned: assigned,
+      leadsConverted: converted.length,
+      dealsWon: converted.filter((lead) => lead.status === 'WON').length,
+      salesValue: converted.reduce((sum, lead) => sum + (Number(lead.value) || 0), 0),
+      paymentsReceived: converted.reduce((sum, lead) => sum + (Number(lead.paidAmount) || 0), 0),
+    };
+  }
+
+  /**
+   * Sales Commission report, only for eligible Sales department employees: an active commission
+   * policy, a commission earned or reversed this month, or a sales target. Returns null otherwise.
+   */
   private async commissionPdf(customerId: number, employee: any, company: string, year: number, month: number, store: { force?: boolean } = {}) {
+    if (!this.isSalesEmployee(employee)) return null;
     const lines = await this.commissionRows(customerId, year, month, employee.id);
+    const [policy, sales] = await Promise.all([
+      this.commissionPolicyFor(customerId, employee),
+      this.salesFigures(customerId, employee, year, month),
+    ]);
+    if (!policy && !lines.length && sales.target == null) return null;
     const summary = summarizeCommissions(lines);
     const { customers, ...stored } = summary;
     const provisional = lines.some((line) => line.status === 'PENDING');
@@ -1015,20 +1256,28 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
       employeeName: `${employee.firstName} ${employee.lastName}`.trim(),
       employeeCode: employee.employeeCode,
       department: employee.department?.name || '—',
+      designation: employee.designation?.name || '—',
       period: `${MONTHS[month - 1]} ${year}`,
       provisional,
+      generatedAt: new Date(),
       lines,
       summary,
+      sales,
+      policy,
     });
-    const saved = await this.storeReport(customerId, employee, year, month, 'COMMISSION', fileName, buffer, { ...summary, customers }, { isProvisional: provisional, force: store.force });
-    const snapshotLines = lines.map((line) => ({ ...line, createdAt: line.createdAt.toISOString() })) as unknown as Prisma.InputJsonValue;
+    const saved = await this.storeReport(customerId, employee, year, month, 'COMMISSION', fileName, buffer, { ...summary, customers, sales, policy, lines }, { isProvisional: provisional, force: store.force });
+    const snapshotLines = lines.map((line) => ({ ...line, createdAt: line.createdAt.toISOString(), paidAt: line.paidAt ? new Date(line.paidAt).toISOString() : null })) as unknown as Prisma.InputJsonValue;
     await this.prisma.hrmCommissionMonthlySnapshot.upsert({
       where: { customerId_employeeId_year_month: { customerId, employeeId: employee.id, year, month } },
       update: { ...stored, provisional, lines: snapshotLines },
       create: { customerId, employeeId: employee.id, year, month, ...stored, provisional, lines: snapshotLines, updatedAt: new Date() },
     });
-    return { provisional, hasLines: lines.length > 0, file: { ...saved, fileName: saved.fileName, type: 'COMMISSION' as const, note: `Commission earned ${summary.netEarned}, paid ${summary.paid}, outstanding ${summary.outstanding}.` } };
+    return {
+      provisional,
+      file: { ...saved, fileName: saved.fileName, type: 'COMMISSION' as const, note: `Commission earned ${inr(summary.netEarned)}, paid ${inr(summary.paid)}, pending ${inr(summary.pending + summary.outstanding)}.` },
+    };
   }
+
 
   async myCommission(user: any, year?: number, month?: number) {
     const customerId = await this.customerId(user?.customerId);

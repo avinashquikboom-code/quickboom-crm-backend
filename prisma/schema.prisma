@@ -1417,6 +1417,8 @@ model Employee {
   gender                     String?
   dob                        DateTime?
   joiningDate                DateTime                       @default(now())
+  /// Last working day (IST calendar date). Payroll and monthly reports prorate up to it.
+  exitDate                   DateTime?
   departmentId               Int?
   designationId              Int?
   employmentType             String                         @default("FULL_TIME")

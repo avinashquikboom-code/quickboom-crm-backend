@@ -933,6 +933,12 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
             ? perf.exclusionReason
             : 'NOT_ASSIGNED',
         assignedTarget: perf.metrics.find((metric) => metric.metricKey === 'OUTGOING_CALLS')?.baseTarget ?? null,
+        // Why dailyTarget differs from assignedTarget today (null when it does not).
+        targetAdjustment: (() => {
+          const call = perf.metrics.find((metric) => metric.metricKey === 'OUTGOING_CALLS');
+          if (!call || call.excluded || call.effectiveTarget === call.baseTarget) return null;
+          return { reason: 'APPROVED_HALF_DAY_LEAVE', assignedTarget: call.baseTarget, effectiveTarget: call.effectiveTarget };
+        })(),
         targetAssignmentId: perf.metrics.find((metric) => metric.metricKey === 'OUTGOING_CALLS')?.assignmentId ?? null,
         // Card metrics: DT, C, NC, L, C/NC/L, N.
         dailyTarget: targetCalls,
@@ -1745,10 +1751,11 @@ export class TelecallerTargetsService implements OnModuleInit, OnModuleDestroy {
       leaves.some((l) => l.durationType !== 'HALF_DAY' && Number(l.days) !== 0.5) ||
       (leaves.some((l) => l.halfDaySession === 'FIRST_HALF') &&
         leaves.some((l) => l.halfDaySession === 'SECOND_HALF'));
-    const isHalfDayLeave = !isFullDayLeave && (
-      Boolean(attendance?.isHalfDayLeave) ||
-      leaves.some((l) => l.durationType === 'HALF_DAY' || Number(l.days) === 0.5)
-    );
+    // Leave state comes only from live APPROVED leave requests. The attendance row's
+    // isHalfDayLeave is a copy that is not cleared on every path (e.g. a leave rejected or
+    // cancelled outside LeaveService), and a stale copy silently halved the daily target.
+    const isHalfDayLeave = !isFullDayLeave &&
+      leaves.some((l) => l.durationType === 'HALF_DAY' || Number(l.days) === 0.5);
 
     const breakdown = computeShiftHalfDayBreakdown(businessDate, employee.shift, attPolicy);
     const halfDayRatio =
