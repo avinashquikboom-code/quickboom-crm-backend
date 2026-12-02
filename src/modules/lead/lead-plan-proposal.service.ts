@@ -156,7 +156,12 @@ export class LeadPlanProposalService {
     const where: Prisma.LeadPlanProposalWhereInput = { customerId };
     if (query.createdById) where.createdById = query.createdById;
     if (query.type) where.proposalType = query.type;
-    if (query.status) where.status = query.status;
+    if (query.status) {
+      where.status =
+        String(query.status).toUpperCase() === 'SENT'
+          ? { in: ['SENT', 'PARTIAL'] }
+          : query.status;
+    }
     if (query.search?.trim()) {
       const search = query.search.trim();
       where.OR = [
