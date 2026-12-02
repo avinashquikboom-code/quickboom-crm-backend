@@ -2463,7 +2463,6 @@ export class EmployeeService {
       attendanceCount,
       salarySlipCount,
       payrollItemCount,
-      salaryStructureCount,
       claimCount,
       loanCount,
       commissionCount,
@@ -2474,7 +2473,6 @@ export class EmployeeService {
       this.prisma.attendance.count({ where: { employeeId: numId } }),
       this.prisma.salarySlip.count({ where: { employeeId: numId } }),
       this.prisma.payrollItem.count({ where: { employeeId: numId } }),
-      this.prisma.salaryStructure.count({ where: { employeeId: numId } }),
       this.prisma.employeeClaim.count({ where: { employeeId: numId } }),
       this.prisma.employeeLoan.count({ where: { employeeId: numId } }),
       this.prisma.commission.count({ where: { employeeId: numId } }),
@@ -2487,7 +2485,6 @@ export class EmployeeService {
       (attendanceCount || 0) > 0 ||
       (salarySlipCount || 0) > 0 ||
       (payrollItemCount || 0) > 0 ||
-      (salaryStructureCount || 0) > 0 ||
       (claimCount || 0) > 0 ||
       (loanCount || 0) > 0 ||
       (commissionCount || 0) > 0 ||
@@ -2500,7 +2497,6 @@ export class EmployeeService {
       ["attendance", attendanceCount],
       ["salary slips", salarySlipCount],
       ["payroll items", payrollItemCount],
-      ["salary structures", salaryStructureCount],
       ["claims", claimCount],
       ["loans", loanCount],
       ["commissions", commissionCount],
@@ -2524,21 +2520,30 @@ export class EmployeeService {
       await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "Employee" WHERE "id" = ${numId} AND "customerId" = ${empCustomerId} FOR UPDATE`);
       const cascadeDependencies: Array<[string, string]> = [
         ['attendance', 'Attendance'], ['salarySlip', 'Payslips'], ['payrollItem', 'Payroll transactions'],
-        ['salaryStructure', 'Salary structures'], ['employeeClaim', 'Claims'], ['employeeLoan', 'Loans'],
+        ['employeeClaim', 'Claims'], ['employeeLoan', 'Loans'],
         ['commission', 'Commissions'], ['commissionWithdrawal', 'Commission withdrawals'],
         ['leaveRequest', 'Leave applications'], ['employeeDeduction', 'Payroll deductions'],
         ['remoteRequest', 'Remote work requests'], ['overtimeRequest', 'Overtime requests'], ['visit', 'Visits'],
-        ['employeeLocation', 'Location history'], ['employeeLeaveBalance', 'Leave balances'],
+        ['employeeLocation', 'Location history'],
         ['leaveAdjustmentHistory', 'Leave adjustments'], ['teamMember', 'Team memberships'],
-        ['employeeModuleOverride', 'Permission overrides'], ['employeeLeadLimit', 'Lead limits'],
-        ['locationTrackingSetting', 'Location tracking settings'], ['workAccessRequest', 'Work access requests'],
+        ['workAccessRequest', 'Work access requests'],
         ['overtimeNotificationEvent', 'Overtime notification events'], ['dataCaptureSearch', 'Data capture searches'],
-        ['commissionConfig', 'Commission configuration'], ['salaryTargetPolicy', 'Salary target policies'],
         ['salaryTargetReview', 'Salary target reviews'], ['hrmEmployeeMonthlyReport', 'Employee report history'],
         ['hrmLeaveMonthlySnapshot', 'Leave snapshots'], ['hrmNotificationDelivery', 'Notification history'],
         ['hrmCommissionMonthlySnapshot', 'Commission snapshots'],
       ];
+      // Setup-only records (configuration, not history). They never block a permanent delete
+      // and are removed below, together with the employee. Anything that records something that
+      // happened (payroll, attendance, leave taken, commissions, reports...) still blocks.
+      const setupOnlyModels = [
+        'salaryStructure', 'employeeLeaveBalance', 'employeeModuleOverride', 'employeeLeadLimit',
+        'locationTrackingSetting', 'commissionConfig', 'salaryTargetPolicy',
+      ] as const;
       const blockers: string[] = [];
+      if ((tx as any).employeeLeaveBalance?.count) {
+        const usedBalances = await (tx as any).employeeLeaveBalance.count({ where: { employeeId: numId, usedDays: { gt: 0 } } });
+        if (usedBalances > 0) blockers.push(`Leave balances with leave taken: ${usedBalances}`);
+      }
       for (const [model, label] of cascadeDependencies) {
         const delegate = (tx as any)[model];
         if (!delegate?.count) throw new InternalServerErrorException(`Cannot verify ${label} before employee deletion.`);
@@ -2579,6 +2584,13 @@ export class EmployeeService {
       }
       if (blockers.length) {
         throw new BadRequestException(`Employee cannot be permanently deleted while dependent records remain (${blockers.join(', ')}). Resolve or explicitly reset eligible dependencies first.`);
+      }
+
+      // No history: remove the employee's setup-only records explicitly (not left to FK cascades).
+      for (const model of setupOnlyModels) {
+        const delegate = (tx as any)[model];
+        if (!delegate?.deleteMany) throw new InternalServerErrorException(`Cannot remove ${model} before employee deletion.`);
+        await delegate.deleteMany({ where: { employeeId: numId } });
       }
 
       // Invalidate tokens/sessions
