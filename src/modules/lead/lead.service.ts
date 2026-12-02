@@ -5895,7 +5895,7 @@ Sent by ${senderOrgName} via CRM.
     if (!this.leadPlanProposalService) throw new BadRequestException('Plan proposal module is unavailable.');
     return this.leadPlanProposalService.listForTenant(Number(customerId), {
       ...query,
-      status: query?.status || 'SENT',
+      status: query?.status && query.status !== 'ALL' ? query.status : undefined,
       createdById: Number(userId),
     });
   }
