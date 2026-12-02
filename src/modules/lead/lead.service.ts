@@ -5891,6 +5891,15 @@ Sent by ${senderOrgName} via CRM.
     return this.leadPlanProposalService.listForTenant(Number(customerId), query);
   }
 
+  async listMyPlanProposals(customerId: string, userId: number, query: any) {
+    if (!this.leadPlanProposalService) throw new BadRequestException('Plan proposal module is unavailable.');
+    return this.leadPlanProposalService.listForTenant(Number(customerId), {
+      ...query,
+      status: query?.status || 'SENT',
+      createdById: Number(userId),
+    });
+  }
+
   async listAvailableProposalPlans(customerId: string, leadId: string) {
     if (!this.leadPlanProposalService) throw new BadRequestException('Plan proposal module is unavailable.');
     return this.leadPlanProposalService.availablePlans(Number(customerId), Number(leadId));

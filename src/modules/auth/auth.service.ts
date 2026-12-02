@@ -891,9 +891,38 @@ export class AuthService {
       throw new UnauthorizedException(inactiveEmployeeMessage);
     }
 
-    const isPasswordValid =
+    let isPasswordValid =
       (await bcrypt.compare(password, user.passwordHash)) ||
       (password !== password.trim() && (await bcrypt.compare(password.trim(), user.passwordHash)));
+
+    // Older Won-lead conversions created the customer account with a random,
+    // undisclosed password. On the first default-password login, repair only
+    // untouched accounts created alongside their linked lead-origin customer.
+    // A password/profile update changes User.updatedAt, and employee-linked
+    // accounts are excluded so this cannot reset an existing employee login.
+    const defaultCustomerPassword = process.env.CUSTOMER_DEFAULT_PASSWORD || '123456';
+    const isCustomerPortalLogin = ['CUSTOMER', 'CUSTOMER_MOBILE', 'CUSTOMER_ADMIN'].includes(upperExpectedRole);
+    const userCreatedAt = user.createdAt ? new Date(user.createdAt).getTime() : NaN;
+    const userUpdatedAt = user.updatedAt ? new Date(user.updatedAt).getTime() : NaN;
+    const customerCreatedAt = user.customer?.createdAt ? new Date(user.customer.createdAt).getTime() : NaN;
+    const isUntouchedWonLeadAccount =
+      isCustomerPortalLogin &&
+      Boolean(user.customerId) &&
+      !user.employee &&
+      Boolean(user.customer?.leadId) &&
+      Number.isFinite(userCreatedAt) &&
+      Number.isFinite(userUpdatedAt) &&
+      Number.isFinite(customerCreatedAt) &&
+      Math.abs(userCreatedAt - customerCreatedAt) <= 60_000 &&
+      Math.abs(userUpdatedAt - userCreatedAt) <= 5_000;
+    if (!isPasswordValid && password === defaultCustomerPassword && isUntouchedWonLeadAccount) {
+      const repairedHash = await bcrypt.hash(defaultCustomerPassword, 10);
+      const repair = await this.prisma.user.updateMany({
+        where: { id: user.id, passwordHash: user.passwordHash, updatedAt: user.updatedAt },
+        data: { passwordHash: repairedHash },
+      });
+      isPasswordValid = repair.count === 1;
+    }
     if (!isPasswordValid) {
       throw new UnauthorizedException({
         statusCode: 401,

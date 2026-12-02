@@ -408,6 +408,11 @@ export class LeadController {
     return this.leadService.getWhatsAppTemplates(customerId);
   }
 
+  @Get('plan-proposals/my')
+  async listMyProposals(@CurrentCustomer() customerId: string, @CurrentUser() user: any, @Query() query: any) {
+    return this.leadService.listMyPlanProposals(customerId, Number(user?.id), query);
+  }
+
   @Get('plan-proposals')
   @RequirePermissions({ module: 'PROPOSALS', action: 'VIEW' })
   async listTenantProposals(@CurrentCustomer() customerId: string, @CurrentUser() user: any, @Query() query: any) {
