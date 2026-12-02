@@ -130,6 +130,10 @@ describe('EmployeeService — Customer Data Isolation', () => {
     ]) {
       prisma[model] = { count: jest.fn().mockResolvedValue(0) };
     }
+    // Setup-only records are removed with the employee.
+    for (const model of ['salaryStructure', 'employeeLeaveBalance', 'employeeModuleOverride', 'employeeLeadLimit', 'locationTrackingSetting', 'commissionConfig', 'salaryTargetPolicy']) {
+      prisma[model].deleteMany = jest.fn().mockResolvedValue({ count: 0 });
+    }
 
     const module: TestingModule = await Test.createTestingModule({
       providers: [
@@ -588,6 +592,34 @@ describe('EmployeeService — Customer Data Isolation', () => {
       expect(prisma.employee.delete).toHaveBeenCalledWith({
         where: { id: 50 },
       });
+    });
+
+    it('remove: a salary structure and other setup-only records do not block, and are removed first', async () => {
+      prisma.employee.findFirst.mockResolvedValue(mockEmployee);
+      prisma.salaryStructure.count.mockResolvedValue(1); // the reported case
+      prisma.employeeLeaveBalance.count.mockImplementation(async ({ where }: any) => (where.usedDays ? 0 : 3)); // 3 unused balances from onboarding
+      const result = await service.remove({ id: 50, customerId: 1, isSuperAdmin: false });
+      expect(result.action).toBe('DELETED');
+      for (const model of ['salaryStructure', 'employeeLeaveBalance', 'employeeModuleOverride', 'employeeLeadLimit', 'locationTrackingSetting', 'commissionConfig', 'salaryTargetPolicy']) {
+        expect(prisma[model].deleteMany).toHaveBeenCalledWith({ where: { employeeId: 50 } });
+      }
+      expect(prisma.salaryStructure.deleteMany.mock.invocationCallOrder[0]).toBeLessThan(prisma.employee.delete.mock.invocationCallOrder[0]);
+    });
+
+    it('remove: leave actually taken still blocks, and nothing is deleted', async () => {
+      prisma.employee.findFirst.mockResolvedValue(mockEmployee);
+      prisma.employeeLeaveBalance.count.mockImplementation(async ({ where }: any) => (where.usedDays ? 1 : 2));
+      await expect(service.remove({ id: 50, customerId: 1, isSuperAdmin: false })).rejects.toThrow(/Leave balances with leave taken: 1/);
+      expect(prisma.salaryStructure.deleteMany).not.toHaveBeenCalled();
+      expect(prisma.employee.delete).not.toHaveBeenCalled();
+    });
+
+    it('remove: payroll history still blocks even when only setup data would otherwise remain', async () => {
+      prisma.employee.findFirst.mockResolvedValue(mockEmployee);
+      prisma.salaryStructure.count.mockResolvedValue(1);
+      prisma.payrollItem.count.mockResolvedValue(2);
+      await expect(service.remove({ id: 50, customerId: 1, isSuperAdmin: false })).rejects.toThrow(/payroll items: 2/);
+      expect(prisma.employee.delete).not.toHaveBeenCalled();
     });
   });
 });
