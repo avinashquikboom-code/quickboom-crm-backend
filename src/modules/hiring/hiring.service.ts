@@ -518,7 +518,26 @@ export class HiringService {
       departmentWise: Object.entries(deptMap).map(([department, count]) => ({ department, count })),
     };
 
-    return { success: true, data: { rows, stats } };
+    const convertedIds = rows
+      .map((r) => r.convertedEmployeeId)
+      .filter((id): id is number => typeof id === 'number' && id > 0);
+    let existingEmpIds = new Set<number>();
+    if (convertedIds.length > 0 && this.prisma.employee?.findMany) {
+      const existingEmps = await this.prisma.employee.findMany({
+        where: { customerId: numCustomerId, id: { in: convertedIds } },
+        select: { id: true },
+      });
+      existingEmpIds = new Set(existingEmps.map((e) => e.id));
+    }
+
+    const hydratedRows = rows.map((r) => {
+      if (r.convertedEmployeeId && convertedIds.length > 0 && !existingEmpIds.has(r.convertedEmployeeId)) {
+        return { ...r, convertedEmployeeId: null, convertedEmployeeMissing: true };
+      }
+      return r;
+    });
+
+    return { success: true, data: { rows: hydratedRows, stats } };
   }
 
   async updateApplication(
@@ -848,7 +867,15 @@ export class HiringService {
     });
     if (!app) throw new NotFoundException(`Application #${applicationId} not found`);
     if (app.convertedEmployeeId) {
-      throw new ConflictException(`Candidate already converted to Employee #${app.convertedEmployeeId}`);
+      const existingEmp = this.prisma.employee?.findFirst
+        ? await this.prisma.employee.findFirst({
+            where: { id: app.convertedEmployeeId, customerId: numCustomerId },
+            select: { id: true },
+          })
+        : { id: app.convertedEmployeeId };
+      if (existingEmp) {
+        throw new ConflictException(`Candidate already converted to Employee #${app.convertedEmployeeId}`);
+      }
     }
     if (!this.employeeService) {
       throw new BadRequestException('Employee service unavailable');
