@@ -858,13 +858,18 @@ export class HiringService {
     const firstName = nameParts[0] || app.candidateName;
     const lastName = nameParts.slice(1).join(' ') || 'Employee';
 
+    // Keep the mobile login identifier in the same canonical form used by the
+    // hiring form. Older candidate records may store spaces or dashes in either
+    // countryCode or mobileNumber; concatenation can otherwise create an
+    // identifier that the employee login lookup cannot match.
+    const candidatePhone = `${app.countryCode || '+91'}${app.mobileNumber || ''}`.replace(/[^\d+]/g, '');
     const createdEmp: any = await this.employeeService.create({
       customerId: numCustomerId,
       dto: {
         firstName,
         lastName,
         email: app.email,
-        phone: `${app.countryCode}${app.mobileNumber}`,
+        phone: candidatePhone || undefined,
         employeeCode: dto.employeeCode,
         departmentId: dto.departmentId ?? app.departmentId ?? undefined,
         designationId: dto.designationId,
