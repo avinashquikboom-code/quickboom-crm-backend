@@ -149,11 +149,12 @@ export class LeadPlanProposalService {
     return this.listForLead(customerId, leadId);
   }
 
-  async listForTenant(customerId: number, query: { page?: string; limit?: string; search?: string; type?: string; status?: string; startDate?: string; endDate?: string }) {
+  async listForTenant(customerId: number, query: { page?: string; limit?: string; search?: string; type?: string; status?: string; startDate?: string; endDate?: string; createdById?: number }) {
     const page = Math.max(1, Math.floor(Number(query.page) || 1));
     const limit = Math.max(1, Math.min(50, Math.floor(Number(query.limit) || 20)));
     if (!Number.isSafeInteger(page)) throw new BadRequestException('Invalid page.');
     const where: Prisma.LeadPlanProposalWhereInput = { customerId };
+    if (query.createdById) where.createdById = query.createdById;
     if (query.type) where.proposalType = query.type;
     if (query.status) where.status = query.status;
     if (query.search?.trim()) {
@@ -174,7 +175,7 @@ export class LeadPlanProposalService {
       where.createdAt = { gte: start, lte: end };
     }
     const [data, total] = await Promise.all([
-      this.prisma.leadPlanProposal.findMany({ where, skip: (page - 1) * limit, take: limit, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], include: { lead: { select: { companyName: true, firstName: true, lastName: true } }, createdBy: { select: { id: true, firstName: true, lastName: true } } } }),
+      this.prisma.leadPlanProposal.findMany({ where, skip: (page - 1) * limit, take: limit, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], include: { lead: { select: { id: true, companyName: true, firstName: true, lastName: true, email: true, phone: true } }, createdBy: { select: { id: true, firstName: true, lastName: true } } } }),
       this.prisma.leadPlanProposal.count({ where }),
     ]);
     return { data, meta: { page, limit, total } };

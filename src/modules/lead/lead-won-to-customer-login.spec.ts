@@ -13,6 +13,7 @@ import { S3Service } from '../s3/s3.service';
 import { AuthService } from '../auth/auth.service';
 import { MobileAuthController } from '../auth/mobile-auth.controller';
 import { CustomerService } from '../customer/customer.service';
+import { CustomerMobilePermissionService } from '../customer/customer-mobile-permission.service';
 import { CustomerController } from '../customer/customer.controller';
 import { WorkService } from '../work/work.service';
 import { AiCreditService } from '../ai-studio/ai-credit.service';
@@ -133,6 +134,7 @@ describe('Won Lead -> Customer -> Customer Login Complete Business Flow', () => 
         { provide: PrismaService, useValue: mockPrisma },
         { provide: AuthService, useValue: mockAuthService },
         { provide: CustomerService, useValue: mockCustomerService },
+        { provide: CustomerMobilePermissionService, useValue: {} },
         { provide: NotificationService, useValue: {} },
         { provide: PlanAccessService, useValue: {} },
         { provide: LeadLimitService, useValue: {} },
@@ -265,7 +267,7 @@ describe('Won Lead -> Customer -> Customer Login Complete Business Flow', () => 
         password: defaultPassword,
       });
 
-      expect(authService.login).toHaveBeenCalledWith('abc@gmail.com', defaultPassword, 'CUSTOMER');
+      expect(authService.login).toHaveBeenCalledWith('abc@gmail.com', defaultPassword, 'CUSTOMER_MOBILE', false);
       expect(loginResult.success).toBe(true);
       expect(loginResult.data.user.email).toBe('abc@gmail.com');
       expect(loginResult.data.user.role).toBe('CUSTOMER');
