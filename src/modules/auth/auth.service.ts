@@ -617,6 +617,45 @@ export class AuthService {
     });
   }
 
+  /**
+   * Employee IDs (e.g. EMP-011) are unique only within a company, so one ID can belong to
+   * active employees of several companies. When it does, return the one whose password matches.
+   * Returns null when the ID is not shared (normal lookup continues) or no password matches
+   * (normal lookup then reports "Invalid credentials"). Throws when the ID and password match
+   * employees in more than one company, so we never guess which account to open.
+   */
+  private async resolveSharedEmployeeId(employeeId: string, password: string) {
+    const sameCode = await this.prisma.user.findMany({
+      where: {
+        deletedAt: null,
+        employee: { is: { status: 'ACTIVE', mobileLoginEnabled: true, employeeCode: { equals: employeeId, mode: 'insensitive' } } },
+      },
+      include: {
+        customer: true,
+        employee: { include: { department: true, designation: true } },
+        userRoles: { include: { role: true } },
+      },
+      take: 50,
+    });
+    if (sameCode.length < 2) return null;
+    const matches: any[] = [];
+    for (const candidate of sameCode) {
+      if (!candidate.passwordHash) continue;
+      const ok = (await bcrypt.compare(password, candidate.passwordHash))
+        || (password !== password.trim() && (await bcrypt.compare(password.trim(), candidate.passwordHash)));
+      if (ok) matches.push(candidate);
+    }
+    if (matches.length > 1) {
+      throw new UnauthorizedException({
+        statusCode: 401,
+        message: 'This Employee ID is used in more than one company. Please log in with your email address or mobile number.',
+        code: 'AMBIGUOUS_EMPLOYEE_ID',
+        error: 'Unauthorized',
+      });
+    }
+    return matches[0] ?? null;
+  }
+
   async login(
     emailOrDto: string | LoginDto,
     passwordOrApp?: string,
@@ -693,7 +732,15 @@ export class AuthService {
 
     let user: any = null;
 
-    if (isEmployeeLogin) {
+    // Employee IDs (e.g. EMP-011) are unique only within a company, so the same ID can belong to
+    // employees of several companies. Picking the first match compared the password against the
+    // wrong person and failed with "Invalid credentials". When an ID matches more than one active,
+    // mobile-enabled employee, use the one whose password matches.
+    if (isEmployeeLogin && rawInput && !rawInput.includes('@')) {
+      user = await this.resolveSharedEmployeeId(rawInput, password);
+    }
+
+    if (isEmployeeLogin && !user) {
       // 1. Prioritize User account with an active linked Employee
       user = await this.prisma.user.findFirst({
         where: {
