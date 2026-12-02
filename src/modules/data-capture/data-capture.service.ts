@@ -1090,12 +1090,17 @@ export class DataCaptureService implements OnModuleInit {
       location = 'Vadodara';
     }
 
-    // 3. Verify Available Quota (employee-specific when employee is linked, else tenant-wide)
+    // 3. Verify Available Quota & Attendance Punch-In State
     const requestedResults = Math.min(Math.max(dto.maxResults || dto.limit || 20, 1), 60);
-    const usage = await this.getUsageSummary(
+    const usage: any = await this.getUsageSummary(
       effectiveCustomerId,
       user || { id: effectiveUserId },
     );
+    if (usage.canCapture === false) {
+      throw new BadRequestException(
+        usage.attendanceMessage || 'Please punch in first before using Data Capture.',
+      );
+    }
     if (usage.quotaRemaining <= 0) {
       throw new BadRequestException(
         `Data Capture Quota Exhausted: Your assigned quota (${usage.quotaLimit}) has been fully used. Available quota: 0. Please contact your administrator to increase or reset your quota.`,
@@ -4012,6 +4017,10 @@ export class DataCaptureService implements OnModuleInit {
     }
 
     const quotaRemaining = Math.max(quotaLimit - totalLeadsCaptured, 0);
+    const attendanceGate =
+      employeeId && this.prisma.attendance?.findFirst
+        ? await this.checkEmployeeAttendanceForCapture(employeeId)
+        : { canCapture: true, isPunchedIn: true, isPunchedOut: false, attendanceMessage: null };
 
     return {
       customerId: customerId ? String(customerId) : 'ALL',
@@ -4025,11 +4034,54 @@ export class DataCaptureService implements OnModuleInit {
       quotaRemaining,
       utilizationPct: quotaLimit > 0 ? Math.round((totalLeadsCaptured / quotaLimit) * 1000) / 10 : 0,
       lastResetAt,
+      canCapture: attendanceGate.canCapture,
+      isPunchedIn: attendanceGate.isPunchedIn,
+      isPunchedOut: attendanceGate.isPunchedOut,
+      attendanceMessage: attendanceGate.attendanceMessage,
       validatedCount,
       convertedCount,
       searches: searchesCount || 0,
       totalSearches: searchesCount || 0,
     } as any;
+  }
+
+  private async checkEmployeeAttendanceForCapture(employeeId: number): Promise<{
+    canCapture: boolean;
+    isPunchedIn: boolean;
+    isPunchedOut: boolean;
+    attendanceMessage: string | null;
+  }> {
+    const istYmd = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const start = new Date(`${istYmd}T00:00:00.000+05:30`);
+    const end = new Date(`${istYmd}T23:59:59.999+05:30`);
+    const att = await this.prisma.attendance.findFirst({
+      where: { employeeId, date: { gte: start, lte: end } },
+      orderBy: { id: 'desc' },
+      select: { id: true, punchIn: true, punchOut: true },
+    });
+
+    if (!att || !att.punchIn) {
+      return {
+        canCapture: false,
+        isPunchedIn: false,
+        isPunchedOut: false,
+        attendanceMessage: 'Please punch in first before using Data Capture.',
+      };
+    }
+    if (att.punchOut != null) {
+      return {
+        canCapture: false,
+        isPunchedIn: true,
+        isPunchedOut: true,
+        attendanceMessage: 'You have punched out for today. Data Capture is disabled after punch out.',
+      };
+    }
+    return {
+      canCapture: true,
+      isPunchedIn: true,
+      isPunchedOut: false,
+      attendanceMessage: null,
+    };
   }
 
   private async resolveTenantDefaultQuota(db: any, customerId: number): Promise<number> {
