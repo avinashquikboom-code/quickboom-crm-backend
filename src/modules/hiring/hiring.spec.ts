@@ -238,6 +238,7 @@ describe('HiringService', () => {
       convertedEmployeeId: 55,
       candidateName: 'Already Hired',
     });
+    prisma.employee.findFirst.mockResolvedValueOnce({ id: 55 });
 
     await expect(
       service.convertToEmployee(
@@ -252,5 +253,38 @@ describe('HiringService', () => {
       ),
     ).rejects.toThrow(ConflictException);
     expect(employeeServiceMock.create).not.toHaveBeenCalled();
+  });
+
+  it('allows re-importing when previously converted employee is missing from Employee table', async () => {
+    const prisma = makePrismaMock();
+    const employeeServiceMock = {
+      create: jest.fn().mockResolvedValue({ data: { id: 77, email: 'rehire@example.com' } }),
+    } as any;
+    const service = new HiringService(prisma, undefined, undefined, undefined, employeeServiceMock);
+
+    prisma.candidateApplication.findFirst.mockResolvedValue({
+      id: 101,
+      customerId: 1,
+      convertedEmployeeId: 55,
+      candidateName: 'Rehired Candidate',
+      email: 'rehire@example.com',
+      countryCode: '+91',
+      mobileNumber: '9876543210',
+      interviewStatus: 'JOINED',
+    });
+    prisma.employee.findFirst.mockResolvedValueOnce(null);
+
+    const res = await service.convertToEmployee(
+      { id: 7, customerId: 1 },
+      1,
+      101,
+      {
+        joiningDate: '2026-12-01',
+        departmentId: 10,
+        password: 'Password123!',
+      },
+    );
+    expect(employeeServiceMock.create).toHaveBeenCalledTimes(1);
+    expect(res.data.application.convertedEmployeeId).toBe(77);
   });
 });
