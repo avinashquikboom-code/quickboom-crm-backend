@@ -450,7 +450,7 @@ export class LeadController {
         stageKey,
         from,
         to,
-        dateFilter,
+        dateFilter: dateFilter || 'all',
         includeCounts: includeCounts === 'true',
         favouritesOnly: true,
       },
