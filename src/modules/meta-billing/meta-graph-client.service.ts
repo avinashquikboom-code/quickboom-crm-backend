@@ -219,6 +219,9 @@ export class MetaGraphClientService {
         data?: Array<{ permission: string; status: string }>;
       }>(`https://graph.facebook.com/${this.apiVersion}/me/permissions`, {
         access_token: accessToken,
+      }).catch((err) => {
+        if (err instanceof MetaGraphApiError && err.isTokenExpired) throw err;
+        return { data: [] };
       }),
     ]);
 
@@ -320,6 +323,49 @@ export class MetaGraphClientService {
     return results;
   }
 
+  async getWabaById(
+    wabaId: string,
+    accessToken: string,
+  ): Promise<MetaDiscoveredWaba | null> {
+    const cleanWabaId = String(wabaId || '').trim();
+    if (!cleanWabaId) return null;
+
+    const w = await this.requestWithRetry<any>(
+      `https://graph.facebook.com/${this.apiVersion}/${encodeURIComponent(cleanWabaId)}`,
+      {
+        fields: 'id,name,currency,timezone_id,account_review_status,on_behalf_of_business_info',
+        access_token: accessToken,
+      },
+    );
+
+    const phoneRes = await this.requestWithRetry<{ data?: any[] }>(
+      `https://graph.facebook.com/${this.apiVersion}/${encodeURIComponent(cleanWabaId)}/phone_numbers`,
+      {
+        fields: 'id,display_phone_number,verified_name,quality_rating,status',
+        limit: 50,
+        access_token: accessToken,
+      },
+    ).catch(() => ({ data: [] }));
+
+    const onBehalf = w?.on_behalf_of_business_info || null;
+    return {
+      wabaId: String(w?.id || cleanWabaId),
+      wabaName: w?.name || `WABA ${cleanWabaId}`,
+      currency: w?.currency || null,
+      timezoneId: w?.timezone_id ? String(w.timezone_id) : null,
+      accountReviewStatus: w?.account_review_status || null,
+      billingArrangement: onBehalf ? 'ON_BEHALF_OF' : 'DIRECT_META_BILLING',
+      onBehalfOfInfo: onBehalf,
+      phoneNumbers: (phoneRes?.data || []).map((p: any) => ({
+        id: String(p.id),
+        displayPhoneNumber: p.display_phone_number || '',
+        verifiedName: p.verified_name || null,
+        qualityRating: p.quality_rating || null,
+        status: p.status || null,
+      })),
+    };
+  }
+
   private parseMinorCurrency(raw: unknown): number | null {
     if (raw === null || raw === undefined || raw === '') return null;
     const num = Number(raw);
@@ -352,7 +398,7 @@ export class MetaGraphClientService {
 
     const balanceMajor = this.parseMinorCurrency(raw.balance);
     const availableFunds = isPrepay ? balanceMajor : null;
-    const outstandingAmount = !isPrepay && balanceMajor !== null && balanceMajor > 0 ? balanceMajor : 0;
+    const outstandingAmount = !isPrepay && balanceMajor !== null ? balanceMajor : null;
 
     return {
       adAccountId: cleanId,
@@ -401,6 +447,25 @@ export class MetaGraphClientService {
       const mapped = this.mapAdAccount(raw);
       if (mapped.adAccountId && !byId.has(mapped.adAccountId)) {
         byId.set(mapped.adAccountId, mapped);
+      }
+    }
+
+    if (byId.size === 0) {
+      const meAds = await this.requestWithRetry<{ data?: any[] }>(
+        `https://graph.facebook.com/${this.apiVersion}/me/adaccounts`,
+        { fields: `${fields},business{id}`, limit: 50, access_token: accessToken },
+      ).catch((err) => {
+        if (err instanceof MetaGraphApiError && err.isTokenExpired) throw err;
+        return { data: [] };
+      });
+      for (const raw of meAds?.data || []) {
+        if (raw?.business?.id && String(raw.business.id) !== String(businessId)) {
+          continue;
+        }
+        const mapped = this.mapAdAccount(raw);
+        if (mapped.adAccountId && !byId.has(mapped.adAccountId)) {
+          byId.set(mapped.adAccountId, mapped);
+        }
       }
     }
 

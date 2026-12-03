@@ -153,6 +153,21 @@ export class MetaBillingController {
     return { success: true, data };
   }
 
+  @Post('sync')
+  @ApiOperation({ summary: 'Synchronize all active Meta Business connections' })
+  async syncAll(
+    @CurrentUser() user: any,
+    @Query('customerId') customerIdQuery?: string,
+  ) {
+    this.checkAdminAccess(user);
+    const customerId = this.resolveCustomerId(user, customerIdQuery);
+    const data = await this.metaBillingService.syncAllConnections(
+      customerId,
+      user,
+    );
+    return { success: data.status !== 'FAILED', data };
+  }
+
   @Post('connections/:id/sync')
   @ApiOperation({ summary: 'Synchronize Meta Business assets and billing state' })
   async syncConnection(

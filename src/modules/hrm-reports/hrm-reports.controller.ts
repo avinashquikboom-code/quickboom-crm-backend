@@ -1,4 +1,4 @@
-import { Body, Controller, Get, Param, Patch, Post, Query, UseGuards } from '@nestjs/common';
+import { Body, Controller, Get, Param, Patch, Post, Query, StreamableFile, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -106,6 +106,13 @@ export class MyHrmReportsController {
     return this.reports.mySalaryHistory(user);
   }
 
+  @Get('my-salary-summary/:year/:month/pdf')
+  async downloadMySalaryPdf(@CurrentUser() user: any, @Param('year') year: string, @Param('month') month: string) {
+    const file = await this.reports.mySalaryPeriodPdf(user, Number(year), Number(month));
+    const safeName = file.fileName.replace(/[\r\n"\\]/g, '_');
+    return new StreamableFile(file.buffer, { type: 'application/pdf', disposition: `attachment; filename="${safeName}"` });
+  }
+
   @Get('my-commission')
   myCommission(@CurrentUser() user: any, @Query('year') year?: string, @Query('month') month?: string) {
     return this.reports.myCommission(user, year ? Number(year) : undefined, month ? Number(month) : undefined);
@@ -124,6 +131,13 @@ export class MyHrmReportsController {
   @Get('my-reports/:reportId/download')
   download(@CurrentUser() user: any, @Param('reportId') reportId: string) {
     return this.reports.download(user?.customerId, Number(reportId), user);
+  }
+
+  @Get('my-reports/:reportId/pdf')
+  async downloadMySalaryReportPdf(@CurrentUser() user: any, @Param('reportId') reportId: string) {
+    const file = await this.reports.mySalaryReportPdf(user, Number(reportId));
+    const safeName = file.fileName.replace(/[\r\n"\\]/g, '_');
+    return new StreamableFile(file.buffer, { type: 'application/pdf', disposition: `attachment; filename="${safeName}"` });
   }
 
   @Get('team/leaves')

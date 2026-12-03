@@ -9,6 +9,7 @@ import {
 import * as crypto from 'crypto';
 import { PrismaService } from '../../prisma/prisma.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
+import { IntegrationSettingsService } from '../integration-settings/integration-settings.service';
 import { decryptSecret, encryptSecret } from '../../common/utils/crypto.util';
 import {
   buildAdsPaymentSettingsUrl,
@@ -40,6 +41,7 @@ export class MetaBillingService {
     private readonly prisma: PrismaService,
     private readonly graphClient: MetaGraphClientService,
     @Optional() private readonly auditLogService?: AuditLogService,
+    @Optional() private readonly integrationSettings?: IntegrationSettingsService,
   ) {}
 
   private getStateSigningKey(): string {
@@ -544,12 +546,298 @@ export class MetaBillingService {
     return this.sanitizeConnection(updated);
   }
 
-  async getOverview(customerId: number) {
-    const [connections, wabas, adAccounts, payments] = await Promise.all([
-      this.prisma.metaBillingConnection.findMany({
-        where: { customerId, deletedAt: null },
+  /**
+   * Discover real Meta Business Portfolios / WABAs / Ad Accounts from an already-configured
+   * WHATSAPP IntegrationSetting token when no MetaBillingConnection exists yet.
+   * Never fabricates IDs or balances.
+   */
+  async bootstrapFromConfiguredWhatsApp(
+    customerId: number,
+    user?: any,
+  ): Promise<{ bootstrapped: number; error: string | null }> {
+    if (!this.integrationSettings) {
+      return { bootstrapped: 0, error: null };
+    }
+
+    let integration: any = null;
+    try {
+      integration = await this.integrationSettings.getIntegrationConfig('WHATSAPP');
+    } catch {
+      return { bootstrapped: 0, error: null };
+    }
+
+    const creds = integration?.credentials || {};
+    const cfg = integration?.config || {};
+    const token = String(
+      creds.accessToken || creds.apiKey || creds.token || '',
+    ).trim();
+    const configuredWabaId = String(
+      creds.businessAccountId ||
+        creds.wabaId ||
+        cfg.businessAccountId ||
+        cfg.wabaId ||
+        '',
+    ).trim();
+
+    if (!token) {
+      return { bootstrapped: 0, error: null };
+    }
+
+    const encryptedToken = encryptSecret(token);
+    const now = new Date();
+    let bootstrapped = 0;
+
+    try {
+      const me = await this.graphClient.getMeAndPermissions(token);
+      const granted = me.permissions?.granted || [];
+      const businesses = await this.graphClient
+        .discoverBusinesses(token)
+        .catch(() => []);
+
+      if (businesses.length > 0) {
+        const missingScopes = META_BILLING_REQUIRED_SCOPES.filter(
+          (s) => granted.length > 0 && !granted.includes(s),
+        );
+        for (const biz of businesses) {
+          const conn = await this.prisma.metaBillingConnection.upsert({
+            where: {
+              customerId_businessId: { customerId, businessId: biz.id },
+            },
+            update: {
+              metaUserId: me.id,
+              metaUserName: me.name,
+              businessName: biz.name,
+              encryptedAccessToken: encryptedToken,
+              grantedScopes: granted,
+              missingScopes,
+              status:
+                missingScopes.length > 0
+                  ? 'INSUFFICIENT_PERMISSIONS'
+                  : 'CONNECTED',
+              lastSyncedAt: now,
+              lastError:
+                missingScopes.length > 0
+                  ? `Missing required permissions: ${missingScopes.join(', ')}`
+                  : null,
+              deletedAt: null,
+            },
+            create: {
+              customerId,
+              metaUserId: me.id,
+              metaUserName: me.name,
+              businessId: biz.id,
+              businessName: biz.name,
+              encryptedAccessToken: encryptedToken,
+              grantedScopes: granted,
+              missingScopes,
+              status:
+                missingScopes.length > 0
+                  ? 'INSUFFICIENT_PERMISSIONS'
+                  : 'CONNECTED',
+              lastSyncedAt: now,
+              lastError:
+                missingScopes.length > 0
+                  ? `Missing required permissions: ${missingScopes.join(', ')}`
+                  : null,
+              connectedByUserId: user?.id ?? null,
+            },
+          });
+          await this.syncConnectionAssets(
+            customerId,
+            conn.id,
+            token,
+            granted.length > 0
+              ? granted
+              : ['business_management', 'whatsapp_business_management', 'ads_read'],
+          );
+          bootstrapped += 1;
+        }
+        return { bootstrapped, error: null };
+      }
+
+      if (configuredWabaId && typeof this.graphClient.getWabaById === 'function') {
+        const waba = await this.graphClient.getWabaById(configuredWabaId, token);
+        if (waba) {
+          const bizId = String(
+            waba.onBehalfOfInfo?.id || configuredWabaId,
+          );
+          const bizName =
+            waba.onBehalfOfInfo?.name || waba.wabaName || `Meta Business ${bizId}`;
+          const missingScopes = ['business_management', 'ads_read'];
+          const conn = await this.prisma.metaBillingConnection.upsert({
+            where: {
+              customerId_businessId: { customerId, businessId: bizId },
+            },
+            update: {
+              metaUserId: me.id,
+              metaUserName: me.name,
+              businessName: bizName,
+              encryptedAccessToken: encryptedToken,
+              grantedScopes: granted.length > 0 ? granted : ['whatsapp_business_management'],
+              missingScopes,
+              status: 'INSUFFICIENT_PERMISSIONS',
+              lastSyncedAt: now,
+              lastError:
+                'Synced WABA from WhatsApp Integration. Connect via Meta OAuth to grant business_management & ads_read for full Business Portfolio and Ads billing.',
+              deletedAt: null,
+            },
+            create: {
+              customerId,
+              metaUserId: me.id,
+              metaUserName: me.name,
+              businessId: bizId,
+              businessName: bizName,
+              encryptedAccessToken: encryptedToken,
+              grantedScopes: granted.length > 0 ? granted : ['whatsapp_business_management'],
+              missingScopes,
+              status: 'INSUFFICIENT_PERMISSIONS',
+              lastSyncedAt: now,
+              lastError:
+                'Synced WABA from WhatsApp Integration. Connect via Meta OAuth to grant business_management & ads_read for full Business Portfolio and Ads billing.',
+              connectedByUserId: user?.id ?? null,
+            },
+          });
+
+          await this.prisma.metaBillingWabaAccount.upsert({
+            where: {
+              customerId_wabaId: { customerId, wabaId: waba.wabaId },
+            },
+            update: {
+              connectionId: conn.id,
+              businessId: bizId,
+              wabaName: waba.wabaName,
+              currency: waba.currency,
+              timezoneId: waba.timezoneId,
+              accountReviewStatus: waba.accountReviewStatus,
+              billingArrangement: waba.billingArrangement,
+              onBehalfOfInfo: waba.onBehalfOfInfo ?? undefined,
+              phoneNumbers: waba.phoneNumbers,
+              authorizationStatus: 'AUTHORIZED',
+              lastSyncedAt: now,
+              lastError: null,
+            },
+            create: {
+              customerId,
+              connectionId: conn.id,
+              businessId: bizId,
+              wabaId: waba.wabaId,
+              wabaName: waba.wabaName,
+              currency: waba.currency,
+              timezoneId: waba.timezoneId,
+              accountReviewStatus: waba.accountReviewStatus,
+              billingArrangement: waba.billingArrangement,
+              onBehalfOfInfo: waba.onBehalfOfInfo ?? undefined,
+              phoneNumbers: waba.phoneNumbers,
+              authorizationStatus: 'AUTHORIZED',
+              lastSyncedAt: now,
+            },
+          });
+          bootstrapped += 1;
+        }
+      }
+
+      return { bootstrapped, error: null };
+    } catch (err: any) {
+      this.logger.warn(
+        `[META_BOOTSTRAP_WARN] Could not bootstrap from WHATSAPP integration: ${err?.message}`,
+      );
+      return { bootstrapped, error: err?.message || 'Meta sync failed' };
+    }
+  }
+
+  async syncAllConnections(customerId: number, user: any) {
+    let connections = await this.prisma.metaBillingConnection.findMany({
+      where: { customerId, deletedAt: null, status: { not: 'DISCONNECTED' } },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    if (connections.length === 0) {
+      const boot = await this.bootstrapFromConfiguredWhatsApp(customerId, user);
+      if (boot.error && boot.bootstrapped === 0) {
+        return {
+          status: 'FAILED',
+          syncedCount: 0,
+          failedCount: 1,
+          errors: [{ businessId: 'WHATSAPP_INTEGRATION', message: boot.error }],
+        };
+      }
+      connections = await this.prisma.metaBillingConnection.findMany({
+        where: { customerId, deletedAt: null, status: { not: 'DISCONNECTED' } },
         orderBy: { updatedAt: 'desc' },
-      }),
+      });
+    }
+
+    if (connections.length === 0) {
+      return {
+        status: 'NO_CONNECTED_ACCOUNTS',
+        syncedCount: 0,
+        failedCount: 0,
+        errors: [],
+      };
+    }
+
+    let syncedCount = 0;
+    const errors: Array<{
+      connectionId: number;
+      businessId: string;
+      businessName: string | null;
+      message: string;
+      isTokenExpired: boolean;
+      isPermissionError: boolean;
+    }> = [];
+
+    for (const conn of connections) {
+      try {
+        await this.syncConnection(customerId, conn.id, user);
+        syncedCount += 1;
+      } catch (err: any) {
+        errors.push({
+          connectionId: conn.id,
+          businessId: conn.businessId,
+          businessName: conn.businessName || null,
+          message: err?.message || 'Synchronization failed',
+          isTokenExpired:
+            err instanceof MetaGraphApiError ? err.isTokenExpired : false,
+          isPermissionError:
+            err instanceof MetaGraphApiError ? err.isPermissionError : false,
+        });
+      }
+    }
+
+    const status =
+      errors.length === 0
+        ? 'SYNC_COMPLETED'
+        : syncedCount > 0
+          ? 'PARTIAL_FAILURE'
+          : 'FAILED';
+
+    return {
+      status,
+      syncedCount,
+      failedCount: errors.length,
+      errors,
+    };
+  }
+
+  async getOverview(customerId: number) {
+    let connections = await this.prisma.metaBillingConnection.findMany({
+      where: { customerId, deletedAt: null },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    let bootstrapError: string | null = null;
+    if (connections.length === 0) {
+      const boot = await this.bootstrapFromConfiguredWhatsApp(customerId);
+      bootstrapError = boot.error;
+      if (boot.bootstrapped > 0) {
+        connections = await this.prisma.metaBillingConnection.findMany({
+          where: { customerId, deletedAt: null },
+          orderBy: { updatedAt: 'desc' },
+        });
+      }
+    }
+
+    const [wabas, adAccounts, payments] = await Promise.all([
       this.prisma.metaBillingWabaAccount.findMany({
         where: { customerId },
         orderBy: { updatedAt: 'desc' },
@@ -579,6 +867,7 @@ export class MetaBillingService {
         pendingVerificationCount,
       },
       recentPayments: payments,
+      bootstrapError,
     };
   }
 
