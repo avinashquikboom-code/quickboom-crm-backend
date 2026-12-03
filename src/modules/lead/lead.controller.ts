@@ -239,6 +239,7 @@ export class LeadController {
     @Query('captureJobId') captureJobId?: string,
     @Query('leadId') leadId?: string,
     @Query('includeCounts') includeCounts?: string,
+    @Query('favouritesOnly') favouritesOnly?: string,
   ) {
     return this.leadService.getLeads(
       customerId,
@@ -246,6 +247,7 @@ export class LeadController {
         page: page ? Number(page) : 1,
         limit: limit ? Number(limit) : 50,
         includeCounts: includeCounts === 'true',
+        favouritesOnly: favouritesOnly === 'true',
         search,
         status,
         stageId,
@@ -418,6 +420,75 @@ export class LeadController {
   async listTenantProposals(@CurrentCustomer() customerId: string, @CurrentUser() user: any, @Query() query: any) {
     if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
     return this.leadService.listTenantPlanProposals(customerId, query);
+  }
+
+  @Get('favourites')
+  @RequirePermissions({ module: 'LEADS', action: 'VIEW' })
+  @ApiOperation({ summary: 'Get authenticated employee favourite leads' })
+  async getFavouriteLeads(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('search') search?: string,
+    @Query('status') status?: string,
+    @Query('stageId') stageId?: string,
+    @Query('stageKey') stageKey?: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('dateFilter') dateFilter?: string,
+    @Query('includeCounts') includeCounts?: string,
+  ) {
+    return this.leadService.getLeads(
+      customerId,
+      {
+        page: page ? Number(page) : 1,
+        limit: limit ? Number(limit) : 50,
+        search,
+        status,
+        stageId,
+        stageKey,
+        from,
+        to,
+        dateFilter,
+        includeCounts: includeCounts === 'true',
+        favouritesOnly: true,
+      },
+      user,
+    );
+  }
+
+  @Get(':id/favourite')
+  @RequirePermissions({ module: 'LEADS', action: 'VIEW' })
+  @ApiOperation({ summary: 'Check if a lead is favourited by the authenticated employee' })
+  async getLeadFavouriteStatus(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.leadService.getLeadFavouriteStatus(customerId, id, user);
+  }
+
+  @Post(':id/favourite')
+  @RequirePermissions({ module: 'LEADS', action: 'VIEW' })
+  @ApiOperation({ summary: 'Add a lead to authenticated employee favourites' })
+  async addLeadFavourite(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.leadService.addLeadFavourite(customerId, id, user);
+  }
+
+  @Delete(':id/favourite')
+  @RequirePermissions({ module: 'LEADS', action: 'VIEW' })
+  @ApiOperation({ summary: 'Remove a lead from authenticated employee favourites' })
+  async removeLeadFavourite(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.leadService.removeLeadFavourite(customerId, id, user);
   }
 
   @Get(':id/status')
