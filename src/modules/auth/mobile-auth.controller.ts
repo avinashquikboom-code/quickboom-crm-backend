@@ -51,7 +51,12 @@ export class MobileAuthController {
     @Body() loginDto: LoginDto,
     @Headers('x-app') app?: string,
   ) {
-    return this.authService.login(loginDto.email, loginDto.password, 'CUSTOMER_MOBILE', false);
+    return this.authService.login(
+      loginDto,
+      'CUSTOMER_MOBILE',
+      undefined,
+      String(app || '').toLowerCase() === 'crm',
+    );
   }
 
   // ✅ EMPLOYEE LOGIN
