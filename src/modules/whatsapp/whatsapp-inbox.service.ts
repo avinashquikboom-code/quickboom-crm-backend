@@ -523,8 +523,8 @@ export class WhatsappInboxService {
     if (msgType === 'template') {
       approvedTemplate = await (this.prisma as any).metaTemplate.findFirst({
         where: {
-          customerId: tenantId,
           deletedAt: null,
+          OR: [{ customerId: tenantId }, { customerId: null, isSystem: true }],
           ...(dto.templateId ? { id: Number(dto.templateId) } : { templateName: dto.templateName }),
         },
       });
@@ -536,7 +536,13 @@ export class WhatsappInboxService {
           `Template "${approvedTemplate.name}" is ${approvedTemplate.status}. Only APPROVED templates can be sent.`,
         );
       }
-      cleanText = cleanText || this.sanitizeText(approvedTemplate.body) || `[Template: ${approvedTemplate.templateName}]`;
+      let renderedBody = this.sanitizeText(approvedTemplate.body);
+      if (Array.isArray(dto.templateParameters) && dto.templateParameters.length > 0) {
+        dto.templateParameters.forEach((val: any, idx: number) => {
+          renderedBody = renderedBody.replaceAll(`{{${idx + 1}}}`, String(val ?? ''));
+        });
+      }
+      cleanText = cleanText || renderedBody || `[Template: ${approvedTemplate.templateName}]`;
     } else if (msgType === 'text' && !cleanText) {
       throw new BadRequestException('Message text is required');
     } else if (['image', 'document', 'audio', 'video'].includes(msgType) && !dto.mediaUrl) {
@@ -669,11 +675,15 @@ export class WhatsappInboxService {
 
   private async dispatchMessageToMeta(phone: string, msg: any, dto: any): Promise<any> {
     if (msg.type === 'template') {
+      const params = Array.isArray(dto.templateParameters)
+        ? dto.templateParameters.map((v: any) => ({ type: 'text' as const, text: String(v ?? '') }))
+        : [];
       return this.whatsappService.sendTemplate(
         phone,
         msg.templateName,
-        msg.templateLanguage || 'en',
-        Array.isArray(dto.templateParameters) ? dto.templateParameters : [],
+        params,
+        msg.templateLanguage || 'en_US',
+        undefined,
         undefined,
         msg.customerId,
         msg.sentByUserId || undefined,
@@ -814,9 +824,9 @@ export class WhatsappInboxService {
   async listApprovedTemplates(tenantId: number) {
     return (this.prisma as any).metaTemplate.findMany({
       where: {
-        customerId: tenantId,
         deletedAt: null,
         status: 'APPROVED',
+        OR: [{ customerId: tenantId }, { customerId: null, isSystem: true }],
       },
       orderBy: [{ name: 'asc' }],
       select: {
@@ -829,6 +839,9 @@ export class WhatsappInboxService {
         headerType: true,
         headerContent: true,
         footer: true,
+        buttons: true,
+        variables: true,
+        sampleValues: true,
         status: true,
       },
     });
