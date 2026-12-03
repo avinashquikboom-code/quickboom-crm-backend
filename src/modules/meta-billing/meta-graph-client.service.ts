@@ -1,0 +1,390 @@
+import { Injectable, Logger } from '@nestjs/common';
+import axios, { AxiosError } from 'axios';
+import {
+  META_BILLING_ALL_OAUTH_SCOPES,
+  META_GRAPH_API_VERSION,
+} from './meta-billing.constants';
+
+export class MetaGraphApiError extends Error {
+  constructor(
+    message: string,
+    public readonly code: number | undefined,
+    public readonly httpStatus: number | undefined,
+    public readonly isTokenExpired: boolean = false,
+    public readonly isPermissionError: boolean = false,
+    public readonly isRateLimited: boolean = false,
+  ) {
+    super(message);
+    this.name = 'MetaGraphApiError';
+  }
+}
+
+export interface MetaPermissionStatus {
+  granted: string[];
+  declined: string[];
+}
+
+export interface MetaDiscoveredWaba {
+  wabaId: string;
+  wabaName: string;
+  currency: string | null;
+  timezoneId: string | null;
+  accountReviewStatus: string | null;
+  billingArrangement: string;
+  onBehalfOfInfo: Record<string, any> | null;
+  phoneNumbers: Array<{
+    id: string;
+    displayPhoneNumber: string;
+    verifiedName: string | null;
+    qualityRating: string | null;
+    status: string | null;
+  }>;
+}
+
+export interface MetaDiscoveredAdAccount {
+  adAccountId: string;
+  actId: string;
+  adAccountName: string;
+  currency: string | null;
+  timezoneName: string | null;
+  accountStatus: number | null;
+  disableReason: number | null;
+  billingType: 'PREPAID' | 'AUTOMATIC' | 'INVOICE' | 'UNKNOWN';
+  isPrepayAccount: boolean;
+  availableFunds: number | null;
+  outstandingAmount: number | null;
+  amountSpent: number | null;
+  spendCap: number | null;
+  fundingSourceDisplay: string | null;
+  fundingSourceType: number | null;
+}
+
+@Injectable()
+export class MetaGraphClientService {
+  private readonly logger = new Logger(MetaGraphClientService.name);
+  private readonly apiVersion = META_GRAPH_API_VERSION;
+
+  private getAppConfig() {
+    const appId = process.env.META_APP_ID || '';
+    const appSecret = process.env.META_APP_SECRET || '';
+    const defaultRedirectUri = process.env.META_OAUTH_REDIRECT_URI || '';
+    return { appId, appSecret, defaultRedirectUri };
+  }
+
+  buildOAuthUrl(state: string, redirectUri?: string): string {
+    const { appId, defaultRedirectUri } = this.getAppConfig();
+    const resolvedRedirect = redirectUri || defaultRedirectUri;
+    if (!appId) {
+      throw new Error('META_APP_ID is not configured on the server.');
+    }
+    if (!resolvedRedirect) {
+      throw new Error('META_OAUTH_REDIRECT_URI is not configured.');
+    }
+
+    const params = new URLSearchParams({
+      client_id: appId,
+      redirect_uri: resolvedRedirect,
+      state,
+      response_type: 'code',
+      scope: META_BILLING_ALL_OAUTH_SCOPES.join(','),
+    });
+
+    return `https://www.facebook.com/${this.apiVersion}/dialog/oauth?${params.toString()}`;
+  }
+
+  private async requestWithRetry<T = any>(
+    url: string,
+    params: Record<string, any>,
+    maxRetries = 2,
+  ): Promise<T> {
+    let attempt = 0;
+    while (true) {
+      try {
+        const res = await axios.get<T>(url, {
+          params,
+          timeout: 15000,
+        });
+        return res.data;
+      } catch (err) {
+        const axiosErr = err as AxiosError<any>;
+        const status = axiosErr?.response?.status;
+        const metaErr = axiosErr?.response?.data?.error;
+        const metaCode = typeof metaErr?.code === 'number' ? metaErr.code : undefined;
+        const message = metaErr?.message || axiosErr?.message || 'Meta Graph API request failed';
+
+        const isTokenExpired = metaCode === 190 || status === 401;
+        const isPermissionError =
+          metaCode === 10 || metaCode === 200 || metaCode === 294 || status === 403;
+        const isRateLimited =
+          status === 429 || metaCode === 4 || metaCode === 17 || metaCode === 32 || metaCode === 613;
+        const isTransient =
+          isRateLimited || status === 500 || status === 502 || status === 503 || status === 504;
+
+        if (isTransient && attempt < maxRetries) {
+          attempt += 1;
+          const backoffMs = 400 * Math.pow(2, attempt);
+          this.logger.warn(
+            `[META_GRAPH_RETRY] Attempt ${attempt}/${maxRetries} after ${backoffMs}ms (status=${status}, code=${metaCode})`,
+          );
+          await new Promise((r) => setTimeout(r, backoffMs));
+          continue;
+        }
+
+        throw new MetaGraphApiError(
+          message,
+          metaCode,
+          status,
+          isTokenExpired,
+          isPermissionError,
+          isRateLimited,
+        );
+      }
+    }
+  }
+
+  async exchangeCodeForLongLivedToken(
+    code: string,
+    redirectUri?: string,
+  ): Promise<{ accessToken: string; expiresInSeconds: number | null }> {
+    const { appId, appSecret, defaultRedirectUri } = this.getAppConfig();
+    const resolvedRedirect = redirectUri || defaultRedirectUri;
+    if (!appId || !appSecret) {
+      throw new Error('META_APP_ID and META_APP_SECRET must be configured on the server.');
+    }
+
+    const shortRes = await this.requestWithRetry<{
+      access_token: string;
+      expires_in?: number;
+    }>(`https://graph.facebook.com/${this.apiVersion}/oauth/access_token`, {
+      client_id: appId,
+      client_secret: appSecret,
+      redirect_uri: resolvedRedirect,
+      code,
+    });
+
+    try {
+      const longRes = await this.requestWithRetry<{
+        access_token: string;
+        expires_in?: number;
+      }>(`https://graph.facebook.com/${this.apiVersion}/oauth/access_token`, {
+        grant_type: 'fb_exchange_token',
+        client_id: appId,
+        client_secret: appSecret,
+        fb_exchange_token: shortRes.access_token,
+      });
+
+      return {
+        accessToken: longRes.access_token,
+        expiresInSeconds: longRes.expires_in ?? 60 * 24 * 3600,
+      };
+    } catch {
+      // Fall back to short-lived token if exchange is not supported for this token type
+      return {
+        accessToken: shortRes.access_token,
+        expiresInSeconds: shortRes.expires_in ?? null,
+      };
+    }
+  }
+
+  async getMeAndPermissions(accessToken: string): Promise<{
+    id: string;
+    name: string;
+    permissions: MetaPermissionStatus;
+  }> {
+    const [me, perms] = await Promise.all([
+      this.requestWithRetry<{ id: string; name?: string }>(
+        `https://graph.facebook.com/${this.apiVersion}/me`,
+        { fields: 'id,name', access_token: accessToken },
+      ),
+      this.requestWithRetry<{
+        data?: Array<{ permission: string; status: string }>;
+      }>(`https://graph.facebook.com/${this.apiVersion}/me/permissions`, {
+        access_token: accessToken,
+      }),
+    ]);
+
+    const granted: string[] = [];
+    const declined: string[] = [];
+    for (const item of perms?.data || []) {
+      if (item.status === 'granted') granted.push(item.permission);
+      else declined.push(item.permission);
+    }
+
+    return {
+      id: me.id,
+      name: me.name || `Meta User ${me.id}`,
+      permissions: { granted, declined },
+    };
+  }
+
+  async discoverBusinesses(
+    accessToken: string,
+  ): Promise<Array<{ id: string; name: string }>> {
+    const res = await this.requestWithRetry<{
+      data?: Array<{ id: string; name?: string }>;
+    }>(`https://graph.facebook.com/${this.apiVersion}/me/businesses`, {
+      fields: 'id,name,verification_status',
+      limit: 50,
+      access_token: accessToken,
+    });
+
+    return (res?.data || []).map((b) => ({
+      id: String(b.id),
+      name: b.name || `Business ${b.id}`,
+    }));
+  }
+
+  async discoverBusinessWabas(
+    businessId: string,
+    accessToken: string,
+  ): Promise<MetaDiscoveredWaba[]> {
+    const fields =
+      'id,name,currency,timezone_id,account_review_status,on_behalf_of_business_info';
+    const [owned, client] = await Promise.all([
+      this.requestWithRetry<{ data?: any[] }>(
+        `https://graph.facebook.com/${this.apiVersion}/${encodeURIComponent(businessId)}/owned_whatsapp_business_accounts`,
+        { fields, limit: 50, access_token: accessToken },
+      ).catch((err) => {
+        if (err instanceof MetaGraphApiError && err.isTokenExpired) throw err;
+        return { data: [] };
+      }),
+      this.requestWithRetry<{ data?: any[] }>(
+        `https://graph.facebook.com/${this.apiVersion}/${encodeURIComponent(businessId)}/client_whatsapp_business_accounts`,
+        { fields, limit: 50, access_token: accessToken },
+      ).catch((err) => {
+        if (err instanceof MetaGraphApiError && err.isTokenExpired) throw err;
+        return { data: [] };
+      }),
+    ]);
+
+    const byId = new Map<string, any>();
+    for (const w of [...(owned?.data || []), ...(client?.data || [])]) {
+      if (w?.id && !byId.has(String(w.id))) {
+        byId.set(String(w.id), w);
+      }
+    }
+
+    const results: MetaDiscoveredWaba[] = [];
+    for (const w of byId.values()) {
+      const phoneRes = await this.requestWithRetry<{ data?: any[] }>(
+        `https://graph.facebook.com/${this.apiVersion}/${encodeURIComponent(w.id)}/phone_numbers`,
+        {
+          fields: 'id,display_phone_number,verified_name,quality_rating,status',
+          limit: 50,
+          access_token: accessToken,
+        },
+      ).catch(() => ({ data: [] }));
+
+      const onBehalf = w.on_behalf_of_business_info || null;
+      const billingArrangement = onBehalf
+        ? 'ON_BEHALF_OF'
+        : 'DIRECT_META_BILLING';
+
+      results.push({
+        wabaId: String(w.id),
+        wabaName: w.name || `WABA ${w.id}`,
+        currency: w.currency || null,
+        timezoneId: w.timezone_id ? String(w.timezone_id) : null,
+        accountReviewStatus: w.account_review_status || null,
+        billingArrangement,
+        onBehalfOfInfo: onBehalf,
+        phoneNumbers: (phoneRes?.data || []).map((p: any) => ({
+          id: String(p.id),
+          displayPhoneNumber: p.display_phone_number || '',
+          verifiedName: p.verified_name || null,
+          qualityRating: p.quality_rating || null,
+          status: p.status || null,
+        })),
+      });
+    }
+
+    return results;
+  }
+
+  private parseMinorCurrency(raw: unknown): number | null {
+    if (raw === null || raw === undefined || raw === '') return null;
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return null;
+    return Number((num / 100).toFixed(2));
+  }
+
+  private mapAdAccount(raw: any): MetaDiscoveredAdAccount {
+    const cleanId = String(raw.account_id || raw.id || '').replace(/^act_/, '');
+    const actId = raw.id?.startsWith('act_') ? String(raw.id) : `act_${cleanId}`;
+    const isPrepay = raw.is_prepay_account === true;
+    const fundingType =
+      typeof raw.funding_source_details?.type === 'number'
+        ? raw.funding_source_details.type
+        : null;
+    const fundingDisplay = raw.funding_source_details?.display_string || null;
+
+    let billingType: 'PREPAID' | 'AUTOMATIC' | 'INVOICE' | 'UNKNOWN' = 'UNKNOWN';
+    if (isPrepay) {
+      billingType = 'PREPAID';
+    } else if (
+      fundingType === 20 ||
+      (typeof fundingDisplay === 'string' &&
+        fundingDisplay.toLowerCase().includes('invoice'))
+    ) {
+      billingType = 'INVOICE';
+    } else if (raw.funding_source_details) {
+      billingType = 'AUTOMATIC';
+    }
+
+    const balanceMajor = this.parseMinorCurrency(raw.balance);
+    const availableFunds = isPrepay ? balanceMajor : null;
+    const outstandingAmount = !isPrepay && balanceMajor !== null && balanceMajor > 0 ? balanceMajor : 0;
+
+    return {
+      adAccountId: cleanId,
+      actId,
+      adAccountName: raw.name || `Ad Account ${cleanId}`,
+      currency: raw.currency || null,
+      timezoneName: raw.timezone_name || null,
+      accountStatus: typeof raw.account_status === 'number' ? raw.account_status : null,
+      disableReason: typeof raw.disable_reason === 'number' ? raw.disable_reason : null,
+      billingType,
+      isPrepayAccount: isPrepay,
+      availableFunds,
+      outstandingAmount,
+      amountSpent: this.parseMinorCurrency(raw.amount_spent),
+      spendCap: this.parseMinorCurrency(raw.spend_cap),
+      fundingSourceDisplay: fundingDisplay,
+      fundingSourceType: fundingType,
+    };
+  }
+
+  async discoverBusinessAdAccounts(
+    businessId: string,
+    accessToken: string,
+  ): Promise<MetaDiscoveredAdAccount[]> {
+    const fields =
+      'id,account_id,name,currency,timezone_name,account_status,balance,amount_spent,spend_cap,funding_source_details,is_prepay_account,disable_reason';
+    const [owned, client] = await Promise.all([
+      this.requestWithRetry<{ data?: any[] }>(
+        `https://graph.facebook.com/${this.apiVersion}/${encodeURIComponent(businessId)}/owned_ad_accounts`,
+        { fields, limit: 50, access_token: accessToken },
+      ).catch((err) => {
+        if (err instanceof MetaGraphApiError && err.isTokenExpired) throw err;
+        return { data: [] };
+      }),
+      this.requestWithRetry<{ data?: any[] }>(
+        `https://graph.facebook.com/${this.apiVersion}/${encodeURIComponent(businessId)}/client_ad_accounts`,
+        { fields, limit: 50, access_token: accessToken },
+      ).catch((err) => {
+        if (err instanceof MetaGraphApiError && err.isTokenExpired) throw err;
+        return { data: [] };
+      }),
+    ]);
+
+    const byId = new Map<string, MetaDiscoveredAdAccount>();
+    for (const raw of [...(owned?.data || []), ...(client?.data || [])]) {
+      const mapped = this.mapAdAccount(raw);
+      if (mapped.adAccountId && !byId.has(mapped.adAccountId)) {
+        byId.set(mapped.adAccountId, mapped);
+      }
+    }
+
+    return Array.from(byId.values());
+  }
+}
