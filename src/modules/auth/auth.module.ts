@@ -11,12 +11,14 @@ import { JwtStrategy } from './jwt.strategy';
 import { QBIdGenerator } from './qb-id.generator';
 import { NotificationModule } from '../notification/notification.module';
 import { WorkModule } from '../work/work.module';
+import { WhatsappModule } from '../whatsapp/whatsapp.module';
 
 @Module({
   imports: [
     PassportModule.register({ defaultStrategy: 'jwt' }),
     JwtModule.register({}),
     NotificationModule,
+    WhatsappModule,
     forwardRef(() => WorkModule),
   ],
   controllers: [SelfProfileController, AuthController, MobileAuthController, AdminAuthController],

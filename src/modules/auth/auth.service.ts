@@ -22,6 +22,9 @@ import {
   RefreshTokenDto,
   ForgotPasswordDto,
   ResetPasswordDto,
+  CustomerPasswordResetRequestDto,
+  CustomerPasswordResetVerifyDto,
+  CustomerPasswordResetCompleteDto,
   SendOtpDto,
   VerifyMobileOtpDto,
   SendEmailOtpDto,
@@ -33,6 +36,7 @@ import { CrmEmployeeCategory, classifyCrmEmployee, isAuthorizedSalesTelecaller, 
 import { assertCrmAppEmployee, crmCategoryForEmployee } from '../../common/crm/crm-app-access';
 import { Msg91Service } from '../msg91/msg91.service';
 import { EmailService } from '../email/email.service';
+import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { NotificationService } from '../notification/notification.service';
 import { PlanScheduleGateway } from '../work/plan-schedule.gateway';
 import {
@@ -60,6 +64,7 @@ export class AuthService {
     private msg91Service: Msg91Service,
     @Optional() private emailService?: EmailService,
     @Optional() private notificationService?: NotificationService,
+    @Optional() private whatsappService?: WhatsappService,
     @Optional()
     @Inject(forwardRef(() => PlanScheduleGateway))
     private planScheduleGateway?: PlanScheduleGateway,

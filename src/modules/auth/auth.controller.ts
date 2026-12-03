@@ -8,6 +8,9 @@ import {
   RefreshTokenDto,
   ForgotPasswordDto,
   ResetPasswordDto,
+  CustomerPasswordResetRequestDto,
+  CustomerPasswordResetVerifyDto,
+  CustomerPasswordResetCompleteDto,
   SendOtpDto,
   VerifyMobileOtpDto,
   SendEmailOtpDto,
@@ -200,6 +203,30 @@ export class AuthController {
   @ApiOperation({ summary: 'Reset password using OTP token' })
   async resetPassword(@Body() dto: ResetPasswordDto) {
     return this.authService.resetPassword(dto);
+  }
+
+  @Public()
+  @Post('customer/password-reset/request')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Send one customer password-reset OTP to email and WhatsApp' })
+  async requestCustomerPasswordReset(@Body() dto: CustomerPasswordResetRequestDto) {
+    return this.authService.requestCustomerPasswordReset(dto);
+  }
+
+  @Public()
+  @Post('customer/password-reset/verify-otp')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Verify customer password-reset OTP and issue one-time reset authorization' })
+  async verifyCustomerPasswordResetOtp(@Body() dto: CustomerPasswordResetVerifyDto) {
+    return this.authService.verifyCustomerPasswordResetOtp(dto);
+  }
+
+  @Public()
+  @Post('customer/password-reset/complete')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Set a new password using one-time customer reset authorization' })
+  async completeCustomerPasswordReset(@Body() dto: CustomerPasswordResetCompleteDto) {
+    return this.authService.completeCustomerPasswordReset(dto);
   }
 
   @UseGuards(JwtAuthGuard)

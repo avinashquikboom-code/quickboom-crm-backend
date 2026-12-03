@@ -349,6 +349,12 @@ model User {
   otpExpiresAt                DateTime?
   otpAttempts                 Int                         @default(0)
   otpLastSentAt               DateTime?
+  customerPasswordResetOtpHash       String?
+  customerPasswordResetOtpExpiresAt  DateTime?
+  customerPasswordResetOtpAttempts   Int                         @default(0)
+  customerPasswordResetOtpLastSentAt DateTime?
+  customerPasswordResetAuthHash       String?
+  customerPasswordResetAuthExpiresAt  DateTime?
   createdAt                   DateTime                    @default(now())
   updatedAt                   DateTime                    @updatedAt
   deletedAt                   DateTime?

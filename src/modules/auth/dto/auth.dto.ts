@@ -174,6 +174,42 @@ export class ResetPasswordDto {
   newPassword: string;
 }
 
+export class CustomerPasswordResetRequestDto {
+  @ApiProperty({ example: 'customer@acme.com' })
+  @IsEmail({}, { message: 'Please provide a valid email address' })
+  @IsNotEmpty()
+  email: string;
+}
+
+export class CustomerPasswordResetVerifyDto {
+  @ApiProperty({ example: 'customer@acme.com' })
+  @IsEmail({}, { message: 'Please provide a valid email address' })
+  @IsNotEmpty()
+  email: string;
+
+  @ApiProperty({ example: '123456' })
+  @IsString()
+  @MinLength(6)
+  otp: string;
+}
+
+export class CustomerPasswordResetCompleteDto {
+  @ApiProperty({ example: 'customer@acme.com' })
+  @IsEmail({}, { message: 'Please provide a valid email address' })
+  @IsNotEmpty()
+  email: string;
+
+  @ApiProperty({ description: 'Short-lived, single-use authorization returned after OTP verification' })
+  @IsString()
+  @IsNotEmpty()
+  resetAuthorization: string;
+
+  @ApiProperty({ example: 'NewPassword123!' })
+  @IsString()
+  @MinLength(6)
+  newPassword: string;
+}
+
 export class SendEmailOtpDto {
   @ApiProperty({ example: 'admin@quickboom.com', description: 'Registered account email address' })
   @IsEmail({}, { message: 'Please provide a valid email address' })
