@@ -7,14 +7,18 @@ import {
   ConflictException,
   Logger,
   InternalServerErrorException,
+  Optional,
 } from '@nestjs/common';
+import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Prisma, RoleType, CommissionStatus, SubscriptionStatus, TaskStatus } from '@prisma/client';
 import {
+  AdminSetCustomerPasswordDto,
   CreateCustomerDto,
   UpdateCustomerDto,
   UpdateCustomerProfileDto,
 } from './dto/customer.dto';
+import { AuditLogService } from '../audit-log/audit-log.service';
 import { ScheduleService } from '../schedule/schedule.service';
 import { WorkService } from '../work/work.service';
 import { QBIdGenerator } from '../auth/qb-id.generator';
@@ -529,6 +533,8 @@ export class CustomerService {
     private readonly scheduleService: ScheduleService,
     private readonly qbIdGenerator: QBIdGenerator,
     private readonly workService?: WorkService,
+    @Optional()
+    private readonly auditLogService?: AuditLogService,
   ) {}
 
   /**
@@ -1804,6 +1810,9 @@ export class CustomerService {
             phone: true,
             firstName: true,
             lastName: true,
+            isActive: true,
+            mustChangePassword: true,
+            employee: { select: { id: true } },
           },
           take: 5,
         },
@@ -2136,6 +2145,13 @@ export class CustomerService {
         mobileRole: (c as any).mobileRole
           ? { id: (c as any).mobileRole.id, name: (c as any).mobileRole.name, audience: (c as any).mobileRole.audience }
           : null,
+        hasAuthAccount: Boolean(
+          Array.isArray((c as any).users) && (c as any).users.some((u: any) => !u.employee),
+        ),
+        authUserId:
+          (Array.isArray((c as any).users)
+            ? ((c as any).users.find((u: any) => !u.employee) || (c as any).users[0])?.id
+            : null) ?? null,
       };
     });
 
@@ -4780,5 +4796,347 @@ export class CustomerService {
     if (!record) throw new NotFoundException('Proposal not found for this customer');
 
     return generatePlanProposalPdfBuffer(await loadProposalDocument(this.prisma, record));
+  }
+
+  private assertAdminCustomerPasswordAccess(actor: any, targetCustomerId: number) {
+    const superAdmin = isUserSuperAdmin(actor);
+    const admin = isUserAdmin(actor);
+    const permissions = Array.isArray(actor?.permissions) ? actor.permissions : [];
+    const hasExplicitPermission = permissions.some((permission: any) => {
+      const code = String(
+        typeof permission === 'string'
+          ? permission
+          : permission?.code || `${permission?.module}:${permission?.action}`,
+      ).toUpperCase();
+      const [moduleName, permissionAction] = code.split(':');
+      return (
+        code === '*' ||
+        ((moduleName === 'CUSTOMER' || moduleName === 'CUSTOMERS') &&
+          ['ALL', 'MANAGE', 'EDIT', 'UPDATE'].includes(permissionAction))
+      );
+    });
+
+    if (!superAdmin && !admin && !hasExplicitPermission) {
+      throw new ForbiddenException(
+        'Access denied: authorized admin permission is required to manage customer passwords.',
+      );
+    }
+
+    if (!superAdmin && actor?.customerId && Number(actor.customerId) !== targetCustomerId) {
+      const isPlatformStaff = isUserAdminOrStaff(actor);
+      if (!isPlatformStaff) {
+        throw new ForbiddenException('Access denied: customer belongs to a different tenant.');
+      }
+    }
+  }
+
+  private validateCustomerPasswordInput(dto: AdminSetCustomerPasswordDto) {
+    const password = String(dto.newPassword || '');
+    const confirm = String(dto.confirmPassword || '');
+    if (password !== confirm) {
+      throw new BadRequestException('New password and confirm password do not match.');
+    }
+    if (password.length < 8) {
+      throw new BadRequestException('Password must be at least 8 characters long.');
+    }
+    if (Buffer.byteLength(password, 'utf8') > 72) {
+      throw new BadRequestException('Password must not exceed 72 UTF-8 bytes.');
+    }
+    const hasUpper = /[A-Z]/.test(password);
+    const hasLower = /[a-z]/.test(password);
+    const hasDigit = /\d/.test(password);
+    const hasSpecial = /[^A-Za-z0-9]/.test(password);
+    if (!hasUpper || !hasLower || !hasDigit || !hasSpecial) {
+      throw new BadRequestException(
+        'Password must include uppercase, lowercase, number, and special character.',
+      );
+    }
+  }
+
+  private async logCustomerPasswordAudit(params: {
+    adminUserId?: number;
+    customerId: number;
+    action: string;
+    status: 'SUCCESS' | 'FAILED';
+    details?: Record<string, any>;
+  }) {
+    try {
+      await this.auditLogService?.create({
+        action: params.action,
+        module: 'Customers',
+        entityType: 'Customer',
+        entityId: String(params.customerId),
+        userId: params.adminUserId,
+        customerId: params.customerId,
+        source: 'ADMIN_PANEL',
+        status: params.status,
+        details: {
+          customerId: params.customerId,
+          ...(params.details || {}),
+        },
+      });
+    } catch (err) {
+      this.logger.warn(`Audit log write skipped for ${params.action}: ${(err as Error)?.message}`);
+    }
+  }
+
+  private async findCustomerWithAuthAccount(customerId: number) {
+    const customer = await this.prisma.customer.findFirst({
+      where: {
+        id: customerId,
+        deletedAt: null,
+        NOT: { OR: SYSTEM_CUSTOMER_EXCLUSIONS },
+      },
+      select: {
+        id: true,
+        name: true,
+        companyName: true,
+        email: true,
+        phone: true,
+        isActive: true,
+        users: {
+          where: { deletedAt: null },
+          select: {
+            id: true,
+            email: true,
+            phone: true,
+            firstName: true,
+            lastName: true,
+            isActive: true,
+            isVerified: true,
+            isPhoneVerified: true,
+            mustChangePassword: true,
+            updatedAt: true,
+            employee: { select: { id: true } },
+            userRoles: {
+              select: {
+                role: { select: { id: true, name: true, type: true } },
+              },
+            },
+          },
+          orderBy: { id: 'asc' },
+        },
+      },
+    });
+
+    if (!customer) {
+      throw new NotFoundException('Customer not found');
+    }
+
+    const portalUsers = (customer.users || []).filter((u: any) => !u.employee);
+    const authUser =
+      portalUsers.find((u: any) =>
+        (u.userRoles || []).some((ur: any) => ur.role?.type === RoleType.CUSTOMER_ADMIN),
+      ) || portalUsers[0] || null;
+
+    return { customer, authUser };
+  }
+
+  async getCustomerAccountStatus(id: string | number, actor: any) {
+    const customerId = Number(id);
+    if (!Number.isFinite(customerId) || customerId <= 0) {
+      throw new BadRequestException('Invalid customer ID');
+    }
+    this.assertAdminCustomerPasswordAccess(actor, customerId);
+
+    const { customer, authUser } = await this.findCustomerWithAuthAccount(customerId);
+    const now = new Date();
+    let activeRefreshTokenCount = 0;
+    let activeSessionCount = 0;
+
+    if (authUser) {
+      const [refreshCount, sessionCount] = await Promise.all([
+        this.prisma.refreshToken.count({
+          where: {
+            userId: authUser.id,
+            isRevoked: false,
+            expiresAt: { gt: now },
+          },
+        }),
+        this.prisma.session.count({
+          where: { userId: authUser.id },
+        }),
+      ]);
+      activeRefreshTokenCount = refreshCount;
+      activeSessionCount = sessionCount;
+    }
+
+    return {
+      success: true,
+      data: {
+        customerId: customer.id,
+        customerName: customer.companyName || customer.name,
+        customerActive: customer.isActive !== false,
+        hasAuthAccount: Boolean(authUser),
+        userId: authUser?.id ?? null,
+        email: authUser?.email || customer.email || null,
+        phone: authUser?.phone || customer.phone || null,
+        isActive: authUser ? authUser.isActive !== false : customer.isActive !== false,
+        isVerified: authUser?.isVerified ?? false,
+        mustChangePassword: authUser?.mustChangePassword ?? false,
+        activeRefreshTokenCount,
+        activeSessionCount,
+        passwordUpdatedAt: authUser?.updatedAt ?? null,
+      },
+    };
+  }
+
+  async setOrResetCustomerPassword(params: {
+    id: string | number;
+    actor: any;
+    dto: AdminSetCustomerPasswordDto;
+    actionType?: 'SET' | 'RESET';
+  }) {
+    const customerId = Number(params.id);
+    if (!Number.isFinite(customerId) || customerId <= 0) {
+      throw new BadRequestException('Invalid customer ID');
+    }
+    this.assertAdminCustomerPasswordAccess(params.actor, customerId);
+
+    const actionType = params.actionType || params.dto.mode || 'SET';
+    const auditAction = actionType === 'RESET' ? 'CUSTOMER_PASSWORD_RESET' : 'CUSTOMER_PASSWORD_SET';
+
+    const { customer, authUser } = await this.findCustomerWithAuthAccount(customerId);
+
+    try {
+      this.validateCustomerPasswordInput(params.dto);
+
+      const passwordHash = await bcrypt.hash(params.dto.newPassword, 10);
+      const forcePasswordChange = Boolean(params.dto.forcePasswordChange);
+
+      let targetUserId: number;
+      let accountCreated = false;
+
+      if (authUser) {
+        await this.prisma.$transaction(async (tx) => {
+          await tx.user.update({
+            where: { id: authUser.id },
+            data: {
+              passwordHash,
+              mustChangePassword: forcePasswordChange,
+            },
+          });
+
+          await tx.refreshToken.updateMany({
+            where: { userId: authUser.id, isRevoked: false },
+            data: { isRevoked: true },
+          });
+
+          await tx.session.deleteMany({
+            where: { userId: authUser.id },
+          });
+        });
+        targetUserId = authUser.id;
+      } else {
+        if (actionType === 'RESET') {
+          throw new BadRequestException(
+            'Customer does not have an authentication account yet. Use Set Password to create login access.',
+          );
+        }
+
+        const normalizedEmail = String(customer.email || '').trim().toLowerCase();
+        if (!normalizedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+          throw new BadRequestException(
+            'Customer email is required to create login access. Please add a valid email address first.',
+          );
+        }
+
+        const cleanPhone = String(customer.phone || '').trim() || null;
+
+        targetUserId = await this.prisma.$transaction(async (tx) => {
+          const conflictingEmail = await tx.user.findFirst({
+            where: { email: normalizedEmail, deletedAt: null },
+            select: { id: true, customerId: true },
+          });
+          if (conflictingEmail) {
+            throw new ConflictException(
+              'A login account with this email address already exists. Duplicate accounts cannot be created.',
+            );
+          }
+
+          let customerRole = await tx.role.findFirst({
+            where: { customerId: customer.id, type: RoleType.CUSTOMER_ADMIN, deletedAt: null },
+          });
+          if (!customerRole) {
+            customerRole = await tx.role.create({
+              data: {
+                customerId: customer.id,
+                name: 'Customer Administrator',
+                type: RoleType.CUSTOMER_ADMIN,
+                description: 'Customer portal access',
+              },
+            });
+          }
+
+          const parts = String(customer.name || 'Customer').trim().split(/\s+/);
+          const firstName = parts[0] || 'Customer';
+          const lastName = parts.slice(1).join(' ');
+
+          const createdUser = await tx.user.create({
+            data: {
+              customerId: customer.id,
+              email: normalizedEmail,
+              phone: cleanPhone,
+              firstName,
+              lastName,
+              passwordHash,
+              isActive: customer.isActive !== false,
+              isVerified: true,
+              mustChangePassword: forcePasswordChange,
+            },
+          });
+
+          await tx.userRole.create({
+            data: {
+              userId: createdUser.id,
+              roleId: customerRole.id,
+            },
+          });
+
+          return createdUser.id;
+        });
+        accountCreated = true;
+      }
+
+      await this.logCustomerPasswordAudit({
+        adminUserId: params.actor?.id,
+        customerId: customer.id,
+        action: auditAction,
+        status: 'SUCCESS',
+        details: {
+          targetUserId,
+          accountCreated,
+          forcePasswordChange,
+          sessionsRevoked: !accountCreated,
+        },
+      });
+
+      return {
+        success: true,
+        message: accountCreated
+          ? 'Customer login access created and password set successfully.'
+          : actionType === 'RESET'
+            ? 'Customer password reset successfully. Active sessions have been invalidated.'
+            : 'Customer password updated successfully. Active sessions have been invalidated.',
+        customerId: customer.id,
+        userId: targetUserId,
+        accountCreated,
+        hasAuthAccount: true,
+        forcePasswordChange,
+        customerActive: customer.isActive !== false,
+      };
+    } catch (error) {
+      await this.logCustomerPasswordAudit({
+        adminUserId: params.actor?.id,
+        customerId: customer.id,
+        action: auditAction,
+        status: 'FAILED',
+        details: {
+          targetUserId: authUser?.id ?? null,
+          reason: (error as Error)?.message || 'Customer password update failed',
+        },
+      });
+      throw error;
+    }
   }
 }

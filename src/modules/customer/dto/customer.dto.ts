@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsEmail, IsNotEmpty, IsNumber, IsOptional, IsString } from 'class-validator';
+import { IsBoolean, IsEmail, IsEnum, IsNotEmpty, IsNumber, IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 
 export class CreateCustomerDto {
   @ApiProperty({ example: 'Acme Enterprise India' })
@@ -322,4 +322,28 @@ export class AssignCustomerTeamDto {
   @IsBoolean()
   @IsOptional()
   reassignPendingTasks?: boolean;
+}
+
+export class AdminSetCustomerPasswordDto {
+  @ApiProperty({ example: 'StrongPass@2026' })
+  @IsString()
+  @IsNotEmpty()
+  @MinLength(8, { message: 'Password must be at least 8 characters long.' })
+  @MaxLength(72, { message: 'Password must not exceed 72 characters.' })
+  newPassword: string;
+
+  @ApiProperty({ example: 'StrongPass@2026' })
+  @IsString()
+  @IsNotEmpty()
+  confirmPassword: string;
+
+  @ApiPropertyOptional({ example: true, default: false })
+  @IsBoolean()
+  @IsOptional()
+  forcePasswordChange?: boolean;
+
+  @ApiPropertyOptional({ enum: ['SET', 'RESET'], example: 'RESET' })
+  @IsOptional()
+  @IsEnum(['SET', 'RESET'])
+  mode?: 'SET' | 'RESET';
 }

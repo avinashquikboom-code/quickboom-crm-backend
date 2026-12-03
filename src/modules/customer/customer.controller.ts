@@ -16,6 +16,7 @@ import {
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
 import { CustomerService, CustomerTeamAssignmentActor } from './customer.service';
 import {
+  AdminSetCustomerPasswordDto,
   CreateCustomerDto,
   UpdateCustomerDto,
   UpdateCustomerProfileDto,
@@ -451,6 +452,47 @@ export class CustomerController {
     }
     const data = await this.aiCreditService.reduceCreditsAdmin(parseInt(id, 10), dto, user);
     return { statusCode: 200, success: true, message: data.message, data };
+  }
+
+  @Get([`${NUMERIC_CUSTOMER_ID}/account-status`, `admin/customers/${NUMERIC_CUSTOMER_ID}/account-status`])
+  @ApiOperation({ summary: 'Get safe customer authentication account status (Admin)' })
+  async getAccountStatus(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.getCustomerAccountStatus(id, user);
+  }
+
+  @Post([`${NUMERIC_CUSTOMER_ID}/set-password`, `admin/customers/${NUMERIC_CUSTOMER_ID}/set-password`])
+  @Patch([`${NUMERIC_CUSTOMER_ID}/set-password`, `admin/customers/${NUMERIC_CUSTOMER_ID}/set-password`])
+  @ApiOperation({ summary: 'Admin sets password or creates login access for a customer without OTP' })
+  async setPassword(
+    @Param('id') id: string,
+    @Body() dto: AdminSetCustomerPasswordDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.setOrResetCustomerPassword({
+      id,
+      actor: user,
+      dto,
+      actionType: 'SET',
+    });
+  }
+
+  @Post([`${NUMERIC_CUSTOMER_ID}/reset-password`, `admin/customers/${NUMERIC_CUSTOMER_ID}/reset-password`])
+  @Patch([`${NUMERIC_CUSTOMER_ID}/reset-password`, `admin/customers/${NUMERIC_CUSTOMER_ID}/reset-password`])
+  @ApiOperation({ summary: 'Admin resets existing customer password without OTP' })
+  async resetPassword(
+    @Param('id') id: string,
+    @Body() dto: AdminSetCustomerPasswordDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.setOrResetCustomerPassword({
+      id,
+      actor: user,
+      dto,
+      actionType: 'RESET',
+    });
   }
 }
 
