@@ -47,6 +47,9 @@ describe('Admin Customer Password Management', () => {
           if (state.conflictingEmailUser && where.email === state.conflictingEmailUser.email) {
             return state.conflictingEmailUser;
           }
+          if ((state as any).conflictingPhoneUser && where.phone === (state as any).conflictingPhoneUser.phone) {
+            return (state as any).conflictingPhoneUser;
+          }
           return null;
         }),
         create: jest.fn(async ({ data }: any) => {
@@ -292,4 +295,25 @@ describe('Admin Customer Password Management', () => {
       ).rejects.toThrow(BadRequestException);
     },
   );
+
+  it('creates customer login with phone=null if phone already exists on another user (avoids P2002)', async () => {
+    const prisma = createMockPrisma({ withAuthUser: false });
+    (prisma.state as any).conflictingPhoneUser = { id: 888, phone: '+919988776655' };
+    const service = new CustomerService(prisma, {} as any, {} as any);
+
+    const res = await service.setOrResetCustomerPassword({
+      id: 88,
+      actor: adminActor,
+      actionType: 'SET',
+      dto: {
+        newPassword: 'CustStrong@2026',
+        confirmPassword: 'CustStrong@2026',
+        forcePasswordChange: false,
+      },
+    });
+
+    expect(res.success).toBe(true);
+    expect(res.accountCreated).toBe(true);
+    expect(prisma.state.users[0].phone).toBeNull();
+  });
 });

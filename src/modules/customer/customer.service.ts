@@ -5088,6 +5088,17 @@ export class CustomerService {
             );
           }
 
+          let safePhone: string | null = cleanPhone;
+          if (cleanPhone) {
+            const phoneOwner = await tx.user.findFirst({
+              where: { phone: cleanPhone },
+              select: { id: true },
+            });
+            if (phoneOwner) {
+              safePhone = null;
+            }
+          }
+
           let customerRole = await tx.role.findFirst({
             where: { customerId: customer.id, type: RoleType.CUSTOMER_ADMIN, deletedAt: null },
           });
@@ -5110,7 +5121,7 @@ export class CustomerService {
             data: {
               customerId: customer.id,
               email: normalizedEmail,
-              phone: cleanPhone,
+              phone: safePhone,
               firstName,
               lastName,
               passwordHash,
