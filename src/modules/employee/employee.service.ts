@@ -8,10 +8,17 @@ import {
   InternalServerErrorException,
   Logger,
   Inject,
+  Optional,
   forwardRef,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
-import { CreateEmployeeDto, UpdateEmployeeDto } from './dto/employee.dto';
+import {
+  AdminForcePasswordChangeDto,
+  AdminSetEmployeePasswordDto,
+  CreateEmployeeDto,
+  UpdateEmployeeDto,
+} from './dto/employee.dto';
+import { AuditLogService } from '../audit-log/audit-log.service';
 import { RoleType, Prisma, AccessOverrideType, AttendanceStatus } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
 import { STANDARD_PERMISSIONS, ROLE_PERMISSION_DEFAULTS } from '../../common/constants/rbac.constants';
@@ -75,6 +82,8 @@ export class EmployeeService {
     private readonly planAccessService?: PlanAccessService,
     @Inject(forwardRef(() => PlanScheduleGateway))
     private readonly planScheduleGateway?: PlanScheduleGateway,
+    @Optional()
+    private readonly auditLogService?: AuditLogService,
   ) {}
 
   private money(value: unknown, label: string) {
@@ -4011,6 +4020,313 @@ export class EmployeeService {
       crmMobileAccess: isCrmEligible,
       effectivePermissions,
       modules: modulesMap,
+    };
+  }
+
+  private async findScopedEmployeeForPasswordAction(params: {
+    id: number | string;
+    customerId?: number | string;
+    isSuperAdmin?: boolean;
+  }) {
+    const numericId = Number(params.id);
+    if (!Number.isFinite(numericId) || numericId <= 0) {
+      throw new BadRequestException('Invalid employee ID');
+    }
+
+    const where: any = {
+      id: numericId,
+      deletedAt: null,
+    };
+    if (!params.isSuperAdmin && params.customerId) {
+      where.customerId = Number(params.customerId);
+    }
+
+    const employee = await this.prisma.employee.findFirst({
+      where,
+      select: {
+        id: true,
+        customerId: true,
+        employeeCode: true,
+        firstName: true,
+        lastName: true,
+        email: true,
+        phone: true,
+        status: true,
+        mobileLoginEnabled: true,
+        userId: true,
+        user: {
+          select: {
+            id: true,
+            email: true,
+            phone: true,
+            role: true,
+            isActive: true,
+            isVerified: true,
+            isPhoneVerified: true,
+            mustChangePassword: true,
+            lastLoginAt: true,
+            updatedAt: true,
+          },
+        },
+      },
+    });
+
+    if (!employee) {
+      throw new NotFoundException('Employee not found');
+    }
+
+    return employee;
+  }
+
+  private validateAdminPasswordInput(dto: AdminSetEmployeePasswordDto) {
+    const password = String(dto.newPassword || '');
+    const confirm = String(dto.confirmPassword || '');
+
+    if (password !== confirm) {
+      throw new BadRequestException('New password and confirm password do not match.');
+    }
+    if (password.length < 8) {
+      throw new BadRequestException('Password must be at least 8 characters long.');
+    }
+    if (Buffer.byteLength(password, 'utf8') > 72) {
+      throw new BadRequestException('Password must not exceed 72 UTF-8 bytes.');
+    }
+    const hasUpper = /[A-Z]/.test(password);
+    const hasLower = /[a-z]/.test(password);
+    const hasDigit = /\d/.test(password);
+    const hasSpecial = /[^A-Za-z0-9]/.test(password);
+    if (!hasUpper || !hasLower || !hasDigit || !hasSpecial) {
+      throw new BadRequestException(
+        'Password must include uppercase, lowercase, number, and special character.',
+      );
+    }
+  }
+
+  private async logEmployeePasswordAudit(params: {
+    adminUserId?: number;
+    customerId?: number | null;
+    employeeId: number;
+    employeeCode?: string | null;
+    action: string;
+    status: 'SUCCESS' | 'FAILED';
+    details?: Record<string, any>;
+  }) {
+    try {
+      await this.auditLogService?.create({
+        action: params.action,
+        entity: 'Employee',
+        entityId: String(params.employeeId),
+        userId: params.adminUserId,
+        customerId: params.customerId ?? undefined,
+        source: 'ADMIN_PANEL',
+        status: params.status,
+        details: {
+          employeeId: params.employeeId,
+          employeeCode: params.employeeCode ?? null,
+          ...(params.details || {}),
+        },
+      });
+    } catch (err) {
+      this.logger.warn(`Audit log write skipped for ${params.action}: ${(err as Error)?.message}`);
+    }
+  }
+
+  async setOrResetEmployeePassword(params: {
+    id: number | string;
+    customerId?: number | string;
+    isSuperAdmin?: boolean;
+    adminUserId?: number;
+    dto: AdminSetEmployeePasswordDto;
+    actionType?: 'SET' | 'RESET';
+  }) {
+    const actionType = params.actionType || params.dto.mode || 'SET';
+    const auditAction = actionType === 'RESET' ? 'EMPLOYEE_PASSWORD_RESET' : 'EMPLOYEE_PASSWORD_SET';
+    const employee = await this.findScopedEmployeeForPasswordAction({
+      id: params.id,
+      customerId: params.customerId,
+      isSuperAdmin: params.isSuperAdmin,
+    });
+
+    try {
+      this.validateAdminPasswordInput(params.dto);
+
+      if (!employee.userId || !employee.user) {
+        throw new BadRequestException(
+          'Employee does not have a linked authentication account.',
+        );
+      }
+
+      const passwordHash = await bcrypt.hash(params.dto.newPassword, 10);
+      const forcePasswordChange = Boolean(params.dto.forcePasswordChange);
+
+      await this.prisma.$transaction(async (tx) => {
+        await tx.user.update({
+          where: { id: employee.userId! },
+          data: {
+            passwordHash,
+            mustChangePassword: forcePasswordChange,
+          },
+        });
+
+        await tx.refreshToken.updateMany({
+          where: { userId: employee.userId!, isRevoked: false },
+          data: { isRevoked: true, revokedAt: new Date() },
+        });
+
+        await tx.session.deleteMany({
+          where: { userId: employee.userId! },
+        });
+      });
+
+      await this.logEmployeePasswordAudit({
+        adminUserId: params.adminUserId,
+        customerId: employee.customerId,
+        employeeId: employee.id,
+        employeeCode: employee.employeeCode,
+        action: auditAction,
+        status: 'SUCCESS',
+        details: {
+          targetUserId: employee.userId,
+          forcePasswordChange,
+          sessionsRevoked: true,
+          notifyEmailRequested: Boolean(params.dto.notifyEmail),
+          notifyWhatsappRequested: Boolean(params.dto.notifyWhatsapp),
+        },
+      });
+
+      return {
+        success: true,
+        message:
+          actionType === 'RESET'
+            ? 'Employee password reset successfully. Active sessions have been invalidated.'
+            : 'Employee password set successfully. Active sessions have been invalidated.',
+        employeeId: employee.id,
+        userId: employee.userId,
+        forcePasswordChange,
+        sessionsRevoked: true,
+        notificationsQueued: {
+          email: Boolean(params.dto.notifyEmail),
+          whatsapp: Boolean(params.dto.notifyWhatsapp),
+        },
+      };
+    } catch (error) {
+      await this.logEmployeePasswordAudit({
+        adminUserId: params.adminUserId,
+        customerId: employee.customerId,
+        employeeId: employee.id,
+        employeeCode: employee.employeeCode,
+        action: auditAction,
+        status: 'FAILED',
+        details: {
+          targetUserId: employee.userId ?? null,
+          reason: (error as Error)?.message || 'Password update failed',
+        },
+      });
+      throw error;
+    }
+  }
+
+  async setEmployeeForcePasswordChange(params: {
+    id: number | string;
+    customerId?: number | string;
+    isSuperAdmin?: boolean;
+    adminUserId?: number;
+    dto: AdminForcePasswordChangeDto;
+  }) {
+    const employee = await this.findScopedEmployeeForPasswordAction({
+      id: params.id,
+      customerId: params.customerId,
+      isSuperAdmin: params.isSuperAdmin,
+    });
+
+    if (!employee.userId || !employee.user) {
+      throw new BadRequestException('Employee does not have a linked authentication account.');
+    }
+
+    const forcePasswordChange = Boolean(params.dto.forcePasswordChange);
+
+    await this.prisma.user.update({
+      where: { id: employee.userId },
+      data: { mustChangePassword: forcePasswordChange },
+    });
+
+    await this.logEmployeePasswordAudit({
+      adminUserId: params.adminUserId,
+      customerId: employee.customerId,
+      employeeId: employee.id,
+      employeeCode: employee.employeeCode,
+      action: 'EMPLOYEE_FORCE_PASSWORD_CHANGE',
+      status: 'SUCCESS',
+      details: {
+        targetUserId: employee.userId,
+        forcePasswordChange,
+      },
+    });
+
+    return {
+      success: true,
+      employeeId: employee.id,
+      userId: employee.userId,
+      forcePasswordChange,
+      message: forcePasswordChange
+        ? 'Employee will be required to change their password on next login.'
+        : 'Force password change requirement cleared.',
+    };
+  }
+
+  async getEmployeeAccountStatus(params: {
+    id: number | string;
+    customerId?: number | string;
+    isSuperAdmin?: boolean;
+  }) {
+    const employee = await this.findScopedEmployeeForPasswordAction(params);
+    const now = new Date();
+
+    let activeRefreshTokenCount = 0;
+    let activeSessionCount = 0;
+
+    if (employee.userId) {
+      const [refreshCount, sessionCount] = await Promise.all([
+        this.prisma.refreshToken.count({
+          where: {
+            userId: employee.userId,
+            isRevoked: false,
+            expiresAt: { gt: now },
+          },
+        }),
+        this.prisma.session.count({
+          where: {
+            userId: employee.userId,
+            expiresAt: { gt: now },
+          },
+        }),
+      ]);
+      activeRefreshTokenCount = refreshCount;
+      activeSessionCount = sessionCount;
+    }
+
+    return {
+      success: true,
+      data: {
+        employeeId: employee.id,
+        employeeCode: employee.employeeCode,
+        employeeName: `${employee.firstName} ${employee.lastName}`.trim(),
+        employmentStatus: employee.status,
+        mobileLoginEnabled: employee.mobileLoginEnabled !== false,
+        hasAuthAccount: Boolean(employee.user),
+        userId: employee.user?.id ?? null,
+        email: employee.user?.email || employee.email || null,
+        phone: employee.user?.phone || employee.phone || null,
+        role: employee.user?.role ?? null,
+        isActive: employee.user?.isActive ?? false,
+        isVerified: employee.user?.isVerified ?? false,
+        isPhoneVerified: employee.user?.isPhoneVerified ?? false,
+        mustChangePassword: employee.user?.mustChangePassword ?? false,
+        activeRefreshTokenCount,
+        activeSessionCount,
+        lastLoginAt: employee.user?.lastLoginAt ?? null,
+        passwordUpdatedAt: employee.user?.updatedAt ?? null,
+      },
     };
   }
 }

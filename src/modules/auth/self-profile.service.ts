@@ -72,11 +72,12 @@ export class SelfProfileService {
     if (Buffer.byteLength(dto.newPassword, 'utf8') > 72) throw new BadRequestException('Password must not exceed 72 UTF-8 bytes.');
     const passwordHash = await bcrypt.hash(dto.newPassword, 12);
     await this.prisma.$transaction(async (tx) => {
-      const result = await tx.user.updateMany({ where: { id: userId, passwordHash: user.passwordHash }, data: { passwordHash } });
+      const result = await tx.user.updateMany({ where: { id: userId, passwordHash: user.passwordHash }, data: { passwordHash, mustChangePassword: false } });
       if (result.count !== 1) throw new ConflictException('Your password changed. Please sign in again.');
-      await tx.refreshToken.updateMany({ where: { userId, isRevoked: false }, data: { isRevoked: true } });
+      await tx.refreshToken.updateMany({ where: { userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
+      await tx.session.deleteMany({ where: { userId } });
     });
-    return { success: true };
+    return { success: true, mustChangePassword: false };
   }
 
   async photo(userId: number, file: Express.Multer.File) {

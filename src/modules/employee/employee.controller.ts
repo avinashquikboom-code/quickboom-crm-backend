@@ -16,7 +16,12 @@ import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger'
 import { EmployeeService } from './employee.service';
 import { WorkService } from '../work/work.service';
 import { WorkStatus } from '@prisma/client';
-import { CreateEmployeeDto, UpdateEmployeeDto } from './dto/employee.dto';
+import {
+  AdminForcePasswordChangeDto,
+  AdminSetEmployeePasswordDto,
+  CreateEmployeeDto,
+  UpdateEmployeeDto,
+} from './dto/employee.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CustomerGuard } from '../../common/guards/customer.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
@@ -603,6 +608,116 @@ export class EmployeeController {
       customerId: targetCustomerId,
       isSuperAdmin,
       actorUser: user,
+    });
+  }
+
+  @Post(':id/set-password')
+  @Patch(':id/set-password')
+  @ApiOperation({ summary: 'Admin manually sets an employee password without OTP' })
+  @ApiQuery({ name: 'customerId', required: false, description: 'Optional customerId for SUPER_ADMIN only' })
+  async setPassword(
+    @Param('id') id: string,
+    @Body() dto: AdminSetEmployeePasswordDto,
+    @CurrentUser() user: any,
+    @CurrentCustomer() customerId: number | string | undefined,
+    @Query('customerId') customerIdQuery?: string,
+  ) {
+    const isSuperAdmin = isUserSuperAdmin(user);
+    const targetCustomerId = isSuperAdmin ? (customerIdQuery || customerId) : user?.customerId;
+
+    if (!isSuperAdmin && !targetCustomerId) {
+      throw new ForbiddenException('User does not belong to any customer');
+    }
+    this.assertEmployeePermission(user, 'EDIT');
+
+    return this.employeeService.setOrResetEmployeePassword({
+      id,
+      customerId: targetCustomerId,
+      isSuperAdmin,
+      adminUserId: user?.id,
+      dto,
+      actionType: 'SET',
+    });
+  }
+
+  @Post(':id/reset-password')
+  @Patch(':id/reset-password')
+  @ApiOperation({ summary: 'Admin resets an existing employee password without OTP' })
+  @ApiQuery({ name: 'customerId', required: false, description: 'Optional customerId for SUPER_ADMIN only' })
+  async resetPassword(
+    @Param('id') id: string,
+    @Body() dto: AdminSetEmployeePasswordDto,
+    @CurrentUser() user: any,
+    @CurrentCustomer() customerId: number | string | undefined,
+    @Query('customerId') customerIdQuery?: string,
+  ) {
+    const isSuperAdmin = isUserSuperAdmin(user);
+    const targetCustomerId = isSuperAdmin ? (customerIdQuery || customerId) : user?.customerId;
+
+    if (!isSuperAdmin && !targetCustomerId) {
+      throw new ForbiddenException('User does not belong to any customer');
+    }
+    this.assertEmployeePermission(user, 'EDIT');
+
+    return this.employeeService.setOrResetEmployeePassword({
+      id,
+      customerId: targetCustomerId,
+      isSuperAdmin,
+      adminUserId: user?.id,
+      dto,
+      actionType: 'RESET',
+    });
+  }
+
+  @Patch(':id/force-password-change')
+  @Post(':id/force-password-change')
+  @ApiOperation({ summary: 'Toggle force password change on next login for an employee' })
+  @ApiQuery({ name: 'customerId', required: false, description: 'Optional customerId for SUPER_ADMIN only' })
+  async forcePasswordChange(
+    @Param('id') id: string,
+    @Body() dto: AdminForcePasswordChangeDto,
+    @CurrentUser() user: any,
+    @CurrentCustomer() customerId: number | string | undefined,
+    @Query('customerId') customerIdQuery?: string,
+  ) {
+    const isSuperAdmin = isUserSuperAdmin(user);
+    const targetCustomerId = isSuperAdmin ? (customerIdQuery || customerId) : user?.customerId;
+
+    if (!isSuperAdmin && !targetCustomerId) {
+      throw new ForbiddenException('User does not belong to any customer');
+    }
+    this.assertEmployeePermission(user, 'EDIT');
+
+    return this.employeeService.setEmployeeForcePasswordChange({
+      id,
+      customerId: targetCustomerId,
+      isSuperAdmin,
+      adminUserId: user?.id,
+      dto,
+    });
+  }
+
+  @Get(':id/account-status')
+  @ApiOperation({ summary: 'View safe authentication account status for an employee' })
+  @ApiQuery({ name: 'customerId', required: false, description: 'Optional customerId for SUPER_ADMIN only' })
+  async getAccountStatus(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+    @CurrentCustomer() customerId: number | string | undefined,
+    @Query('customerId') customerIdQuery?: string,
+  ) {
+    const isSuperAdmin = isUserSuperAdmin(user);
+    const targetCustomerId = isSuperAdmin ? (customerIdQuery || customerId) : user?.customerId;
+
+    if (!isSuperAdmin && !targetCustomerId) {
+      throw new ForbiddenException('User does not belong to any customer');
+    }
+    this.assertEmployeePermission(user, 'EDIT');
+
+    return this.employeeService.getEmployeeAccountStatus({
+      id,
+      customerId: targetCustomerId,
+      isSuperAdmin,
     });
   }
 }
