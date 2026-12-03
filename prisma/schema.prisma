@@ -5263,3 +5263,123 @@ model DataCaptureQuotaHistory {
   @@index([customerId, createdAt])
   @@map("data_capture_quota_histories")
 }
+
+model MetaBillingConnection {
+  id                   Int                     @id @default(autoincrement())
+  customerId           Int
+  metaUserId           String?
+  metaUserName         String?
+  businessId           String
+  businessName         String?
+  encryptedAccessToken String                  @db.Text
+  tokenExpiresAt       DateTime?
+  grantedScopes        Json?
+  missingScopes        Json?
+  status               String                  @default("CONNECTED") // CONNECTED | EXPIRED | INSUFFICIENT_PERMISSIONS | DISCONNECTED | ERROR
+  lastSyncedAt         DateTime?
+  lastError            String?                 @db.Text
+  connectedByUserId    Int?
+  createdAt            DateTime                @default(now())
+  updatedAt            DateTime                @updatedAt
+  deletedAt            DateTime?
+  wabaAccounts         MetaBillingWabaAccount[]
+  adAccounts           MetaBillingAdAccount[]
+  paymentRecords       MetaManualPaymentRecord[]
+
+  @@unique([customerId, businessId])
+  @@index([customerId, status])
+  @@map("meta_billing_connections")
+}
+
+model MetaBillingWabaAccount {
+  id                  Int                   @id @default(autoincrement())
+  customerId          Int
+  connectionId        Int
+  businessId          String
+  wabaId              String
+  wabaName            String?
+  currency            String?
+  timezoneId          String?
+  accountReviewStatus String?
+  billingArrangement  String?               @default("DIRECT_META_BILLING")
+  onBehalfOfInfo      Json?
+  phoneNumbers        Json?
+  authorizationStatus String                @default("AUTHORIZED")
+  lastSyncedAt        DateTime?
+  lastError           String?               @db.Text
+  createdAt           DateTime              @default(now())
+  updatedAt           DateTime              @updatedAt
+  connection          MetaBillingConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+
+  @@unique([customerId, wabaId])
+  @@index([connectionId])
+  @@index([customerId, businessId])
+  @@map("meta_billing_waba_accounts")
+}
+
+model MetaBillingAdAccount {
+  id                   Int                   @id @default(autoincrement())
+  customerId           Int
+  connectionId         Int
+  businessId           String
+  adAccountId          String
+  actId                String
+  adAccountName        String?
+  currency             String?
+  timezoneName         String?
+  accountStatus        Int?
+  disableReason        Int?
+  billingType          String                @default("UNKNOWN") // PREPAID | AUTOMATIC | INVOICE | UNKNOWN
+  isPrepayAccount      Boolean               @default(false)
+  availableFunds       Float?
+  outstandingAmount    Float?
+  amountSpent          Float?
+  spendCap             Float?
+  fundingSourceDisplay String?
+  fundingSourceType    Int?
+  authorizationStatus  String                @default("AUTHORIZED")
+  lastSyncedAt         DateTime?
+  lastError            String?               @db.Text
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+  connection           MetaBillingConnection @relation(fields: [connectionId], references: [id], onDelete: Cascade)
+
+  @@unique([customerId, adAccountId])
+  @@index([connectionId])
+  @@index([customerId, businessId])
+  @@map("meta_billing_ad_accounts")
+}
+
+model MetaManualPaymentRecord {
+  id                 Int                    @id @default(autoincrement())
+  customerId         Int
+  connectionId       Int?
+  metaBusinessId     String
+  accountType        String                 // WABA | AD_ACCOUNT
+  targetAccountId    String
+  targetAccountName  String?
+  paymentPurpose     String                 // WHATSAPP_BILLING | ADS_PREPAID_FUNDS | ADS_OUTSTANDING_PAYMENT | ADS_BILLING
+  amount             Float
+  currency           String                 @default("INR")
+  paymentDate        DateTime
+  metaTransactionRef String?
+  evidenceUrl        String?
+  submittedByUserId  Int
+  submittedByName    String?
+  verifiedByUserId   Int?
+  verifiedByName     String?
+  verifiedAt         DateTime?
+  verificationStatus String                 @default("PENDING_VERIFICATION") // INITIATED | PENDING_VERIFICATION | VERIFIED | FAILED | REJECTED
+  recordSource       String                 @default("QB_SUITE_INTERNAL")
+  notes              String?                @db.Text
+  rejectionReason    String?                @db.Text
+  createdAt          DateTime               @default(now())
+  updatedAt          DateTime               @updatedAt
+  connection         MetaBillingConnection? @relation(fields: [connectionId], references: [id], onDelete: SetNull)
+
+  @@unique([customerId, accountType, targetAccountId, metaTransactionRef])
+  @@index([customerId, verificationStatus])
+  @@index([customerId, targetAccountId])
+  @@map("meta_manual_payment_records")
+}
+
