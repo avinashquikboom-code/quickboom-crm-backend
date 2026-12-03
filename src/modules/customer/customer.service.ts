@@ -176,8 +176,13 @@ export function leadStageIsWon(lead: any): boolean {
   const key = String(lead.stage?.key || '').trim().toUpperCase();
   const name = String(lead.stage?.name || '').trim().toLowerCase();
   const status = String(lead.status || '').trim().toUpperCase();
-  if (lead.stage) return key === 'WON' || name === 'won';
-  return status === 'WON' || status === 'CONVERTED';
+  if (key === 'WON' || name === 'won') return true;
+  if (status === 'WON' || status === 'CONVERTED') {
+    // Only treat as not-WON if explicitly moved to a different non-WON stage
+    if (lead.stage && key && key !== 'WON' && name !== 'won') return false;
+    return true;
+  }
+  return false;
 }
 
 /** FINAL_CALL leads appear in Customers → Upcoming before WON conversion. */
@@ -855,33 +860,6 @@ export class CustomerService {
       return (numBytes / (1024 * 1024)).toFixed(1) + ' MB';
     };
 
-    // Helper to derive customer lifecycle status: ACTIVE, UPCOMING, COMPLETED
-    const computeCustomerStatus = (c: any): 'ACTIVE' | 'UPCOMING' | 'COMPLETED' => {
-      const sub = c.subscriptions?.[0];
-      const works = c.works || [];
-      const hasActiveWork = works.some((w: any) =>
-        ['IN_PROGRESS', 'ASSIGNED', 'PROCESSING', 'SUBMITTED', 'CUSTOMER_REVIEW', 'REVISION_REQUESTED', 'APPROVED', 'UNDER_REVIEW'].includes(w.status),
-      );
-      const hasUpcomingWork = works.some((w: any) =>
-        ['SCHEDULED'].includes(w.status),
-      );
-      const allWorksCompleted = works.length > 0 && works.every((w: any) =>
-        ['COMPLETED', 'CANCELLED'].includes(w.status),
-      );
-      const subStatus = sub?.status;
-
-      if (hasActiveWork || subStatus === 'ACTIVE') {
-        return 'ACTIVE';
-      }
-      if (hasUpcomingWork || subStatus === 'PENDING' || subStatus === 'TRIAL') {
-        return 'UPCOMING';
-      }
-      if (allWorksCompleted || subStatus === 'EXPIRED' || subStatus === 'CANCELED' || !c.isActive) {
-        return 'COMPLETED';
-      }
-      return c.isActive ? 'ACTIVE' : 'COMPLETED';
-    };
-
     // Calculate Global Aggregated KPIs
     let totalAllocatedSeats = 0;
     let totalMaxSeats = 0;
@@ -891,11 +869,13 @@ export class CustomerService {
     let upcomingCustomersCount = 0;
     let completedCustomersCount = 0;
 
+    // Derive customer status using the single centralized subscription-based calculation:
+    // ACTIVE only when customer is not suspended and has a valid ACTIVE subscription; otherwise INACTIVE.
     for (const c of allCustomersStats as any[]) {
-      const st = computeCustomerStatus(c);
+      const st = this.computeCustomerStatus(c);
       if (st === 'ACTIVE') activeCustomersCount++;
       else if (st === 'UPCOMING') upcomingCustomersCount++;
-      else if (st === 'COMPLETED') completedCustomersCount++;
+      else completedCustomersCount++;
 
       const userCount = c._count?.users || 0;
       const leadCount = c._count?.leads || 0;
@@ -925,7 +905,7 @@ export class CustomerService {
       const seatPct = maxUsers !== null && maxUsers > 0 ? Math.min(100, Math.round((users / maxUsers) * 100)) : null;
       const leadPct = maxLeads !== null && maxLeads > 0 ? Math.min(100, Math.round((leads / maxLeads) * 100)) : null;
 
-      const customerStatus = computeCustomerStatus(c);
+      const customerStatus = this.computeCustomerStatus(c);
       const linkedLead = (c as any).originLead || c.leads?.[0];
       const leadStatus = linkedLead?.status || (c.leads?.length > 0 ? 'WON' : null);
       const leadStageName = linkedLead?.stage?.name || (leadStatus ? 'Won' : null);
@@ -2162,7 +2142,7 @@ export class CustomerService {
     const unifiedDirectory = this.deduplicateCustomerDirectory([
       ...formatted,
       ...(query.wonOnly ? [] : unconvertedUpcomingLeads),
-      ...(query.wonOnly ? [] : unconvertedInactiveLeads),
+      ...unconvertedInactiveLeads,
       ...(query.wonOnly ? [] : unconvertedActiveLeads),
     ]);
 
@@ -2291,15 +2271,12 @@ export class CustomerService {
     _finalCallStageIds?: Set<number>,
     _followUpStageIds?: Set<number>,
   ): 'ACTIVE' | 'UPCOMING' | 'INACTIVE' {
-    const now = new Date();
-    const activeSub = c.subscriptions?.find(
-      (s: any) => s.status === 'ACTIVE' && (!s.endDate || new Date(s.endDate) >= now),
-    );
-    if (activeSub) {
-      return 'ACTIVE';
-    }
-    if (customerOriginIsWon(c)) {
+    if (c?.isActive === false) {
       return 'INACTIVE';
+    }
+    const resolved = this.resolveCustomerSubscription(c, new Date());
+    if (resolved.subscriptionStatus === 'ACTIVE') {
+      return 'ACTIVE';
     }
     return 'INACTIVE';
   }
