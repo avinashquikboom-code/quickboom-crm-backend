@@ -3261,8 +3261,19 @@ export class DataCaptureService implements OnModuleInit {
           businessName: isValidCapturedName(dbPlace.businessName)
             ? dbPlace.businessName
             : (isValidCapturedName(googlePreviewName) ? googlePreviewName : undefined),
-          phone: dbPlace.phone || undefined,
-          email: dbPlace.email || undefined,
+          phone:
+            dbPlace.phone ||
+            (location as any).phone ||
+            (location as any).mobile ||
+            (location as any).contactPhone ||
+            (location as any).phoneNumber ||
+            undefined,
+          email:
+            dbPlace.email ||
+            (location as any).email ||
+            (location as any).contactEmail ||
+            (location as any).contact_email ||
+            undefined,
           website: dbPlace.website || undefined,
           address: dbPlace.address || undefined,
           category: dbPlace.category || undefined,
