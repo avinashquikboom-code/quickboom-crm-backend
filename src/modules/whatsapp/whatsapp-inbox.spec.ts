@@ -5,6 +5,7 @@ import {
   WhatsAppMessageDirection,
 } from '@prisma/client';
 import { WhatsappInboxService } from './whatsapp-inbox.service';
+import { WhatsappInboxController } from './whatsapp-inbox.controller';
 
 describe('WhatsappInboxService', () => {
   const makeService = () => {
@@ -197,5 +198,15 @@ describe('WhatsappInboxService', () => {
 
     await expect(service.getConversationDetail(1, 1)).rejects.toThrow(NotFoundException);
     await expect(service.assignConversation(1, 1, 7, { id: 9 })).rejects.toThrow(NotFoundException);
+  });
+});
+
+describe('WhatsappInboxController', () => {
+  it('routes conversation list requests to the tenant scoped inbox service', async () => {
+    const service = { listConversations: jest.fn().mockResolvedValue({ data: [], meta: { total: 0 } }) };
+    const controller = new WhatsappInboxController(service as any, {} as any);
+    const query = { filter: 'ALL', page: '1', limit: '25' };
+    await expect(controller.listConversations('12', { id: 5 }, query)).resolves.toEqual({ data: [], meta: { total: 0 } });
+    expect(service.listConversations).toHaveBeenCalledWith(12, { id: 5 }, query);
   });
 });
