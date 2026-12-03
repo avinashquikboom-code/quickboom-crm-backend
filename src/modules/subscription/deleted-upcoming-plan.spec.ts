@@ -137,11 +137,13 @@ describe('Deleted Plan & Cancelled Upcoming Subscription Cleanup', () => {
         }),
       },
       subscriptionInstallment: {
+        findMany: jest.fn().mockResolvedValue([]),
         deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
-        create: jest.fn().mockImplementation(async ({ data }: any) => ({
-          id: 100 + data.installmentNumber,
-          ...data,
-        })),
+        create: jest.fn().mockImplementation(async ({ data }: any) => {
+          const row = { id: 100 + data.installmentNumber, ...data };
+          activeSub.installments.push(row as never);
+          return row;
+        }),
       },
       customer: {
         findUnique: jest.fn().mockResolvedValue({ id: 12, name: 'Test Customer' }),
