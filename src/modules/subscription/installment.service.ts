@@ -219,8 +219,9 @@ export class InstallmentService {
       sub = await this.prisma.customerSubscription.findFirst({
         where: {
           customerId: numCustomerId,
-          status: { in: [SubscriptionStatus.EXPIRED, SubscriptionStatus.CANCELED] },
+          status: SubscriptionStatus.EXPIRED,
           deletedAt: null,
+          plan: { deletedAt: null },
         },
         orderBy: { createdAt: 'desc' },
         include: {
@@ -244,7 +245,7 @@ export class InstallmentService {
       throw new NotFoundException(`Customer #${numCustomerId} not found`);
     }
 
-    if (!sub) {
+    if (!sub || sub.plan?.deletedAt) {
       return null;
     }
 
@@ -1009,15 +1010,16 @@ export class InstallmentService {
     const upcomingSub = await this.prisma.customerSubscription.findFirst({
       where: {
         customerId: numCustomerId,
-        status: { not: SubscriptionStatus.CANCELED },
+        status: { notIn: [SubscriptionStatus.CANCELED, SubscriptionStatus.EXPIRED] },
         deletedAt: null,
         startDate: { gt: now },
+        plan: { deletedAt: null },
       },
       orderBy: { startDate: 'asc' },
       include: { plan: true },
     });
 
-    const upcomingPlan = upcomingSub && upcomingSub.plan
+    const upcomingPlan = upcomingSub && upcomingSub.plan && !upcomingSub.plan.deletedAt
       ? {
           id: String(upcomingSub.id),
           subscriptionId: String(upcomingSub.id),
