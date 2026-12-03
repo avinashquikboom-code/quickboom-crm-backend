@@ -1,9 +1,10 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Logger, Optional } from '@nestjs/common';
 import axios, { AxiosError } from 'axios';
 import {
   META_BILLING_ALL_OAUTH_SCOPES,
   META_GRAPH_API_VERSION,
 } from './meta-billing.constants';
+import { IntegrationSettingsService } from '../integration-settings/integration-settings.service';
 
 export class MetaGraphApiError extends Error {
   constructor(
@@ -64,15 +65,33 @@ export class MetaGraphClientService {
   private readonly logger = new Logger(MetaGraphClientService.name);
   private readonly apiVersion = META_GRAPH_API_VERSION;
 
-  private getAppConfig() {
-    const appId = process.env.META_APP_ID || '';
-    const appSecret = process.env.META_APP_SECRET || '';
-    const defaultRedirectUri = process.env.META_OAUTH_REDIRECT_URI || '';
+  constructor(
+    @Optional() private readonly integrationSettings?: IntegrationSettingsService,
+  ) {}
+
+  private async getAppConfig() {
+    let integration: any = null;
+    try {
+      integration = await this.integrationSettings?.getIntegrationConfig('WHATSAPP');
+    } catch (error: any) {
+      this.logger.warn(`[META_APP_CONFIG] WhatsApp integration settings unavailable: ${error?.message || error}`);
+    }
+    const credentials = integration?.credentials || {};
+    const config = integration?.config || {};
+    const appId = String(
+      credentials.metaAppId || credentials.appId || config.metaAppId || config.appId || process.env.META_APP_ID || '',
+    ).trim();
+    const appSecret = String(
+      credentials.metaAppSecret || credentials.appSecret || config.metaAppSecret || process.env.META_APP_SECRET || '',
+    ).trim();
+    const defaultRedirectUri = String(
+      config.metaOAuthRedirectUri || config.oauthRedirectUri || config.redirectUri || process.env.META_OAUTH_REDIRECT_URI || '',
+    ).trim();
     return { appId, appSecret, defaultRedirectUri };
   }
 
-  buildOAuthUrl(state: string, redirectUri?: string): string {
-    const { appId, defaultRedirectUri } = this.getAppConfig();
+  async buildOAuthUrl(state: string, redirectUri?: string): Promise<string> {
+    const { appId, defaultRedirectUri } = await this.getAppConfig();
     const resolvedRedirect = redirectUri || defaultRedirectUri;
     if (!appId) {
       throw new Error('META_APP_ID is not configured on the server.');
@@ -146,7 +165,7 @@ export class MetaGraphClientService {
     code: string,
     redirectUri?: string,
   ): Promise<{ accessToken: string; expiresInSeconds: number | null }> {
-    const { appId, appSecret, defaultRedirectUri } = this.getAppConfig();
+    const { appId, appSecret, defaultRedirectUri } = await this.getAppConfig();
     const resolvedRedirect = redirectUri || defaultRedirectUri;
     if (!appId || !appSecret) {
       throw new Error('META_APP_ID and META_APP_SECRET must be configured on the server.');

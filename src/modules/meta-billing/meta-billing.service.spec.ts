@@ -153,7 +153,7 @@ describe('MetaBillingModule — OAuth, Discovery, Billing & Manual Payments', ()
       audit as any,
     );
 
-    const { state } = service.getOAuthStartUrl(
+    const { state } = await service.getOAuthStartUrl(
       101,
       10,
       'https://admin.qbapp.online/admin/settings/integrations/meta-billing',
@@ -196,7 +196,7 @@ describe('MetaBillingModule — OAuth, Discovery, Billing & Manual Payments', ()
       },
     });
     const service = new MetaBillingService(prisma as any, graph as any);
-    const { state } = service.getOAuthStartUrl(101, 10, 'https://cb.test');
+    const { state } = await service.getOAuthStartUrl(101, 10, 'https://cb.test');
     const result = await service.handleOAuthCallback(101, adminUser, {
       code: 'c',
       state,
