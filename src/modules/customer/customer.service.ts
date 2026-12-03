@@ -1015,10 +1015,8 @@ export class CustomerService {
         some: {
           deletedAt: null,
           status: SubscriptionStatus.ACTIVE,
-          AND: [
-            { OR: [{ startDate: null }, { startDate: { lte: currentTime } }] },
-            { OR: [{ endDate: null }, { endDate: { gte: currentTime } }] },
-          ],
+          startDate: { lte: currentTime },
+          endDate: { gte: currentTime },
         },
       },
     };
