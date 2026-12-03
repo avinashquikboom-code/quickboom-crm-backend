@@ -1099,6 +1099,22 @@ export class LeadRepository {
       const yest = new Date(Date.UTC(yy, mm - 1, dd - 1));
       const r = getBusinessDayRange(yest.toISOString().slice(0, 10));
       historicalRange = { start: r.start, end: r.end };
+    } else if (normDateFilter === 'last_week') {
+      const todayStr = getBusinessDate(new Date());
+      const [yy, mm, dd] = todayStr.split('-').map(Number);
+      const startD = new Date(Date.UTC(yy, mm - 1, dd - 7));
+      historicalRange = {
+        start: getBusinessDayRange(startD.toISOString().slice(0, 10)).start,
+        end: getBusinessDayRange(todayStr).end,
+      };
+    } else if (normDateFilter === 'last_month') {
+      const todayStr = getBusinessDate(new Date());
+      const [yy, mm, dd] = todayStr.split('-').map(Number);
+      const startD = new Date(Date.UTC(yy, mm - 1, dd - 30));
+      historicalRange = {
+        start: getBusinessDayRange(startD.toISOString().slice(0, 10)).start,
+        end: getBusinessDayRange(todayStr).end,
+      };
     } else if (normDateFilter === 'custom' && (options.from || options.to)) {
       const fromStr = options.from ? String(options.from).slice(0, 10) : getBusinessDate(new Date());
       const toStr = options.to ? String(options.to).slice(0, 10) : fromStr;
