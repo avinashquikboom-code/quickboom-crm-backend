@@ -100,8 +100,8 @@ export const PREDEFINED_SYSTEM_TEMPLATES: SystemTemplateDefinition[] = [
     category: 'AUTH',
     subject: 'Your QUIKBOOM password reset code',
     description: 'The customer password reset code, also sent to the registered WhatsApp number',
-    supportedVariables: ['companyName', 'userName', 'otp', 'logoUrl', 'primaryColor'],
-    body: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:24px"><h2>Password reset code</h2><p>Hello {{userName}},</p><p>Your password reset code is <strong style="font-size:28px;letter-spacing:5px">{{otp}}</strong>.</p><p>This code expires in 10 minutes. The same code was sent to your registered WhatsApp number. Never share it with anyone.</p><p>{{companyName}}</p></div>`,
+    supportedVariables: ['companyName', 'customerName', 'userName', 'otp', 'logoUrl', 'primaryColor'],
+    body: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:24px"><h2>Password reset code</h2><p>Hello {{customerName}},</p><p>Your password reset code is <strong style="font-size:28px;letter-spacing:5px">{{otp}}</strong>.</p><p>This code expires in 10 minutes. The same code was sent to your registered WhatsApp number. Never share it with anyone.</p><p>{{companyName}}</p></div>`,
   },
   {
     key: 'CUSTOMER_PASSWORD_RESET_SUCCESS',
@@ -109,8 +109,8 @@ export const PREDEFINED_SYSTEM_TEMPLATES: SystemTemplateDefinition[] = [
     category: 'AUTH',
     subject: 'Your QUIKBOOM password was changed',
     description: 'Confirms that a customer password reset completed',
-    supportedVariables: ['companyName', 'userName', 'logoUrl', 'primaryColor'],
-    body: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:24px"><h2>Password changed</h2><p>Hello {{userName}},</p><p>Your QUIKBOOM account password has been changed successfully. If you did not make this change, contact support.</p><p>{{companyName}}</p></div>`,
+    supportedVariables: ['companyName', 'customerName', 'userName', 'logoUrl', 'primaryColor'],
+    body: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;padding:24px"><h2>Password changed</h2><p>Hello {{customerName}},</p><p>Your QUIKBOOM account password has been changed successfully. If you did not make this change, contact support.</p><p>{{companyName}}</p></div>`,
   },
   {
     key: 'EMPLOYEE_WELCOME',

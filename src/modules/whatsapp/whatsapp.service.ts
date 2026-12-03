@@ -2488,6 +2488,15 @@ export class WhatsappService {
           data: { status: mapped, error: errorMessage || null },
         });
       }
+      if (mapped && this.prisma.customerPasswordResetDelivery?.updateMany) {
+        await this.prisma.customerPasswordResetDelivery.updateMany({
+          where: { providerMessageId: messageId, channel: 'WHATSAPP' },
+          data: {
+            deliveryStatus: mapped,
+            failureReason: mapped === 'FAILED' ? errorMessage || 'WhatsApp delivery failed' : null,
+          },
+        });
+      }
     } catch (reportErr: any) {
       this.logger.debug(`[WHATSAPP_STATUS_HRM_REPORT_ERR] ${reportErr?.message}`);
     }

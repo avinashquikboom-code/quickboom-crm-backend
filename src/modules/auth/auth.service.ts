@@ -1807,44 +1807,318 @@ export class AuthService {
     return crypto.timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(expected, 'hex'));
   }
 
-  private async findResetCustomer(email: string) {
-    const normalizedEmail = email.trim().toLowerCase();
+  private async findResetCustomer(identifier: string) {
+    const raw = (identifier || '').trim();
+    if (!raw) return null;
+
+    const normalizedEmail = raw.toLowerCase();
+    const digits = raw.replace(/\D/g, '');
+    const isEmailInput = raw.includes('@');
+
+    let where: any;
+    if (isEmailInput) {
+      where = { email: { equals: normalizedEmail, mode: 'insensitive' }, isActive: true, deletedAt: null };
+    } else if (digits.length >= 10) {
+      const last10 = digits.slice(-10);
+      const phoneVariants = Array.from(new Set([raw, digits, last10, `91${last10}`, `+91${last10}`]));
+      where = {
+        OR: [
+          ...phoneVariants.map((p) => ({ phone: p })),
+          ...phoneVariants.map((p) => ({ customer: { phone: p } })),
+        ],
+        isActive: true,
+        deletedAt: null,
+      };
+    } else {
+      where = { email: { equals: normalizedEmail, mode: 'insensitive' }, isActive: true, deletedAt: null };
+    }
+
     const user = await this.prisma.user.findFirst({
-      where: { email: { equals: normalizedEmail, mode: 'insensitive' }, isActive: true, deletedAt: null },
+      where,
       include: { customer: true, employee: true },
     });
     if (!user || !user.customerId || !user.customer || user.employee) return null;
     return user;
   }
 
-  private async deliverCustomerReset(email: string | undefined, phone: string | undefined, templateEmail: string, templateWhatsapp: string, variables: Record<string, string>, user: any) {
+  private async resolveWhatsAppResetTemplate(
+    eventType: 'OTP' | 'SUCCESS',
+    defaultTemplateName: string,
+    customerId: number,
+  ) {
+    if (!(this.prisma as any).metaTemplate?.findFirst) {
+      return { templateName: defaultTemplateName, language: undefined as string | undefined, dbTemplate: null as any };
+    }
+
+    const candidates =
+      eventType === 'OTP'
+        ? [defaultTemplateName]
+        : [defaultTemplateName, 'qb_password_reset_success_utility', 'customer_password_reset_success'];
+
+    const exact = await (this.prisma as any).metaTemplate.findFirst({
+      where: {
+        templateName: { in: candidates },
+        OR: [{ customerId }, { customerId: null }],
+      },
+      orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }],
+    });
+
+    if (eventType === 'SUCCESS' && (!exact || exact.status !== 'APPROVED')) {
+      const approvedUtility = await (this.prisma as any).metaTemplate.findFirst({
+        where: {
+          status: 'APPROVED',
+          category: 'UTILITY',
+          OR: [{ customerId }, { customerId: null }],
+          AND: [
+            { templateName: { contains: 'password', mode: 'insensitive' } },
+            { templateName: { contains: 'success', mode: 'insensitive' } },
+          ],
+        },
+        orderBy: { updatedAt: 'desc' },
+      });
+      if (approvedUtility) {
+        return {
+          templateName: approvedUtility.templateName,
+          language: approvedUtility.language || undefined,
+          dbTemplate: approvedUtility,
+        };
+      }
+    }
+
+    return {
+      templateName: exact?.templateName || defaultTemplateName,
+      language: exact?.language || undefined,
+      dbTemplate: exact || null,
+    };
+  }
+
+  private buildWhatsAppOtpMetadata(otp: string, dbTemplate: any) {
+    const components: any[] = [];
+    const tplComponents = Array.isArray(dbTemplate?.components) ? dbTemplate.components : null;
+
+    if (tplComponents) {
+      const bodyComp = tplComponents.find((c: any) => String(c?.type || '').toUpperCase() === 'BODY');
+      if (!bodyComp || /\{\{\d+\}\}/.test(String(bodyComp.text || '{{1}}'))) {
+        components.push({
+          type: 'body',
+          parameters: [{ type: 'text', text: otp }],
+        });
+      }
+      const buttonsComp = tplComponents.find((c: any) => String(c?.type || '').toUpperCase() === 'BUTTONS');
+      const buttons = Array.isArray(buttonsComp?.buttons) ? buttonsComp.buttons : [];
+      buttons.forEach((btn: any, idx: number) => {
+        const bType = String(btn?.type || '').toUpperCase();
+        if (bType === 'OTP' || bType === 'URL' || bType === 'COPY_CODE') {
+          components.push({
+            type: 'button',
+            sub_type: bType === 'COPY_CODE' ? 'copy_code' : 'url',
+            index: String(idx),
+            parameters: [{ type: 'text', text: otp }],
+          });
+        }
+      });
+    } else {
+      components.push(
+        { type: 'body', parameters: [{ type: 'text', text: otp }] },
+        { type: 'button', sub_type: 'url', index: '0', parameters: [{ type: 'text', text: otp }] },
+      );
+    }
+
+    return components.length > 0 ? { components } : undefined;
+  }
+
+  private async recordPasswordResetDelivery(params: {
+    customerId: number;
+    userId: number;
+    resetRequestId: string;
+    eventType: 'OTP' | 'SUCCESS';
+    channel: 'EMAIL' | 'WHATSAPP';
+    recipient: string;
+    templateName: string;
+    providerMessageId?: string | null;
+    acceptanceStatus: 'PROVIDER_ACCEPTED' | 'FAILED' | 'PENDING_APPROVED_TEMPLATE';
+    deliveryStatus?: string;
+    failureReason?: string | null;
+  }) {
+    if (!(this.prisma as any).customerPasswordResetDelivery?.create) return;
+    try {
+      await (this.prisma as any).customerPasswordResetDelivery.create({
+        data: {
+          customerId: params.customerId,
+          userId: params.userId,
+          resetRequestId: params.resetRequestId,
+          eventType: params.eventType,
+          channel: params.channel,
+          recipient: params.recipient,
+          templateName: params.templateName,
+          providerMessageId: params.providerMessageId || null,
+          acceptanceStatus: params.acceptanceStatus,
+          deliveryStatus: params.deliveryStatus || null,
+          failureReason: params.failureReason || null,
+        },
+      });
+    } catch (err: any) {
+      this.logger.warn(`[RESET_DELIVERY_LOG_SKIP] ${err?.message}`);
+    }
+  }
+
+  private async deliverCustomerReset(
+    email: string | undefined,
+    phone: string | undefined,
+    templateEmail: string,
+    templateWhatsapp: string,
+    variables: Record<string, string>,
+    user: any,
+    eventType: 'OTP' | 'SUCCESS' = variables.otp ? 'OTP' : 'SUCCESS',
+  ) {
+    const resetRequestId = crypto.randomUUID();
+    const resolvedWhatsapp = await this.resolveWhatsAppResetTemplate(
+      eventType,
+      templateWhatsapp,
+      user.customerId,
+    );
+
+    const whatsappBlockedReason =
+      eventType === 'SUCCESS' &&
+      (!resolvedWhatsapp.dbTemplate || resolvedWhatsapp.dbTemplate.status !== 'APPROVED')
+        ? resolvedWhatsapp.dbTemplate
+          ? `WhatsApp template "${resolvedWhatsapp.templateName}" is ${resolvedWhatsapp.dbTemplate.status}${
+              resolvedWhatsapp.dbTemplate.rejectedReason
+                ? ` (${resolvedWhatsapp.dbTemplate.rejectedReason})`
+                : ''
+            }. Pending an approved Utility template.`
+          : `WhatsApp template "${resolvedWhatsapp.templateName}" is pending Meta Utility template approval.`
+        : null;
+
+    const whatsappBodyParams: Array<{ type: 'text'; text: string }> =
+      eventType === 'SUCCESS' && Array.isArray(resolvedWhatsapp.dbTemplate?.components)
+        ? (() => {
+            const body = resolvedWhatsapp.dbTemplate.components.find(
+              (c: any) => String(c?.type || '').toUpperCase() === 'BODY',
+            );
+            const matches = String(body?.text || '').match(/\{\{\d+\}\}/g) || [];
+            return matches.length > 0
+              ? [{ type: 'text' as const, text: variables.customerName || variables.userName || 'Customer' }]
+              : [];
+          })()
+        : [];
+
     const [emailResult, whatsappResult] = await Promise.allSettled([
       email && this.emailService
-        ? this.emailService.sendTemplateEmail(templateEmail, email, variables, { recordType: 'CUSTOMER_PASSWORD_RESET', recordId: user.id }, user)
-        : Promise.reject(new Error('Email delivery is not configured')),
-      phone && this.whatsappService
-        ? this.whatsappService.sendTemplate(
-            phone,
-            templateWhatsapp,
-            [],
-            'en_US',
-            undefined,
-            undefined,
-            user.customerId,
-            user.id,
-            variables.otp
-              ? { components: [{ type: 'button', sub_type: 'otp', index: '0', parameters: [{ type: 'text', text: variables.otp }] }] }
-              : undefined,
+        ? this.emailService.sendTemplateEmail(
+            templateEmail,
+            email,
+            variables,
+            { recordType: 'CUSTOMER_PASSWORD_RESET', recordId: user.id },
+            user,
           )
-        : Promise.reject(new Error(phone ? 'WhatsApp delivery is not configured' : 'No registered WhatsApp number')),
+        : Promise.reject(new Error('Email delivery is not configured')),
+      whatsappBlockedReason
+        ? Promise.resolve({
+            success: false,
+            pendingTemplateApproval: true,
+            reason: 'PENDING_APPROVED_TEMPLATE',
+            message: whatsappBlockedReason,
+          })
+        : phone && this.whatsappService
+          ? this.whatsappService.sendTemplate(
+              phone,
+              resolvedWhatsapp.templateName,
+              whatsappBodyParams,
+              resolvedWhatsapp.language,
+              undefined,
+              undefined,
+              user.customerId,
+              user.id,
+              variables.otp
+                ? this.buildWhatsAppOtpMetadata(variables.otp, resolvedWhatsapp.dbTemplate)
+                : undefined,
+            )
+          : Promise.reject(
+              new Error(phone ? 'WhatsApp delivery is not configured' : 'No registered WhatsApp number'),
+            ),
     ]);
-    const status = (result: PromiseSettledResult<any>) => result.status === 'fulfilled' && result.value?.success === true && (result.value?.messageId || result.value?.providerMessageId)
-      ? { status: 'PROVIDER_ACCEPTED', messageId: result.value.messageId || result.value.providerMessageId }
-      : { status: 'FAILED', message: result.status === 'rejected' ? result.reason?.message || 'Delivery failed' : result.value?.message || result.value?.error || 'Provider did not accept message' };
-    const emailStatus = status(emailResult);
-    const whatsappStatus = status(whatsappResult);
-    const accepted = [emailStatus.status, whatsappStatus.status].filter((value) => value === 'PROVIDER_ACCEPTED').length;
-    return { email: emailStatus, whatsapp: whatsappStatus, overall: accepted === 2 ? 'BOTH_ACCEPTED' : accepted === 1 ? 'PARTIAL' : 'FAILED' };
+
+    const parseStatus = (result: PromiseSettledResult<any>) => {
+      if (result.status === 'fulfilled') {
+        if (result.value?.pendingTemplateApproval) {
+          return {
+            status: 'PENDING_APPROVED_TEMPLATE' as const,
+            messageId: null,
+            message: result.value.message,
+          };
+        }
+        if (result.value?.success === true && (result.value?.messageId || result.value?.providerMessageId)) {
+          return {
+            status: 'PROVIDER_ACCEPTED' as const,
+            messageId: result.value.messageId || result.value.providerMessageId,
+            message: null,
+          };
+        }
+        return {
+          status: 'FAILED' as const,
+          messageId: null,
+          message:
+            result.value?.message ||
+            result.value?.metaErrorMessage ||
+            result.value?.error ||
+            'Provider did not accept message',
+        };
+      }
+      return {
+        status: 'FAILED' as const,
+        messageId: null,
+        message: result.reason?.message || 'Delivery failed',
+      };
+    };
+
+    const emailStatus = parseStatus(emailResult);
+    const whatsappStatus = parseStatus(whatsappResult);
+
+    await Promise.all([
+      this.recordPasswordResetDelivery({
+        customerId: user.customerId,
+        userId: user.id,
+        resetRequestId,
+        eventType,
+        channel: 'EMAIL',
+        recipient: email || 'N/A',
+        templateName: templateEmail,
+        providerMessageId: emailStatus.messageId,
+        acceptanceStatus: emailStatus.status,
+        deliveryStatus: emailStatus.status === 'PROVIDER_ACCEPTED' ? 'ACCEPTED' : 'FAILED',
+        failureReason: emailStatus.message,
+      }),
+      this.recordPasswordResetDelivery({
+        customerId: user.customerId,
+        userId: user.id,
+        resetRequestId,
+        eventType,
+        channel: 'WHATSAPP',
+        recipient: phone || 'N/A',
+        templateName: resolvedWhatsapp.templateName,
+        providerMessageId: whatsappStatus.messageId,
+        acceptanceStatus: whatsappStatus.status,
+        deliveryStatus:
+          whatsappStatus.status === 'PROVIDER_ACCEPTED'
+            ? 'ACCEPTED'
+            : whatsappStatus.status === 'PENDING_APPROVED_TEMPLATE'
+              ? 'REJECTED'
+              : 'FAILED',
+        failureReason: whatsappStatus.message,
+      }),
+    ]);
+
+    const accepted = [emailStatus.status, whatsappStatus.status].filter(
+      (value) => value === 'PROVIDER_ACCEPTED',
+    ).length;
+
+    return {
+      resetRequestId,
+      email: emailStatus,
+      whatsapp: whatsappStatus,
+      overall: accepted === 2 ? 'BOTH_ACCEPTED' : accepted === 1 ? 'PARTIAL' : 'FAILED',
+    };
   }
 
   async requestCustomerPasswordReset(dto: CustomerPasswordResetRequestDto) {
@@ -1870,9 +2144,31 @@ export class AuthService {
     });
     if (!claimed.count) throw new BadRequestException('A reset request is already in progress. Please try again shortly.');
 
-    const variables = { otp, userName: `${user.firstName} ${user.lastName}`.trim() || 'Customer', companyName: 'QUIKBOOM' };
-    const delivery = await this.deliverCustomerReset(user.email, user.phone || undefined, 'CUSTOMER_PASSWORD_RESET_OTP', 'qb_password_reset_otp', variables, user);
-    return { success: delivery.overall !== 'FAILED', message: delivery.overall === 'BOTH_ACCEPTED' ? 'Reset code accepted by both delivery providers.' : delivery.overall === 'PARTIAL' ? 'Reset code delivery was partial. Use resend after 60 seconds if needed.' : 'Reset code could not be delivered. Use resend after 60 seconds.', delivery, expiresInSeconds: 600, resendAfterSeconds: 60 };
+    const fullName = `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.customer?.name || 'Customer';
+    const registeredPhone = (user.phone || user.customer?.phone || '').trim() || undefined;
+    const variables = { otp, customerName: fullName, userName: fullName, companyName: 'QUIKBOOM' };
+    const delivery = await this.deliverCustomerReset(
+      user.email,
+      registeredPhone,
+      'CUSTOMER_PASSWORD_RESET_OTP',
+      'qb_password_reset_otp',
+      variables,
+      user,
+      'OTP',
+    );
+    return {
+      success: delivery.overall !== 'FAILED',
+      resetRequestId: delivery.resetRequestId,
+      message:
+        delivery.overall === 'BOTH_ACCEPTED'
+          ? 'Reset code accepted by both delivery providers.'
+          : delivery.overall === 'PARTIAL'
+            ? 'Reset code delivery was partial. Use resend after 60 seconds if needed.'
+            : 'Reset code could not be delivered. Use resend after 60 seconds.',
+      delivery,
+      expiresInSeconds: 600,
+      resendAfterSeconds: 60,
+    };
   }
 
   async verifyCustomerPasswordResetOtp(dto: CustomerPasswordResetVerifyDto) {
@@ -1928,8 +2224,23 @@ export class AuthService {
       data: { passwordHash, isVerified: true, customerPasswordResetOtpHash: null, customerPasswordResetOtpExpiresAt: null, customerPasswordResetOtpAttempts: 0, customerPasswordResetAuthHash: null, customerPasswordResetAuthExpiresAt: null },
     });
     if (!updated.count) throw new BadRequestException('Reset authorization has already been used or expired.');
-    const delivery = await this.deliverCustomerReset(user.email, user.phone || undefined, 'CUSTOMER_PASSWORD_RESET_SUCCESS', 'qb_password_reset_success', { userName: `${user.firstName} ${user.lastName}`.trim() || 'Customer', companyName: 'QUIKBOOM' }, user);
-    return { success: true, message: 'Password reset successfully.', notifications: delivery };
+    const fullName = `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.customer?.name || 'Customer';
+    const registeredPhone = (user.phone || user.customer?.phone || '').trim() || undefined;
+    const delivery = await this.deliverCustomerReset(
+      user.email,
+      registeredPhone,
+      'CUSTOMER_PASSWORD_RESET_SUCCESS',
+      'qb_password_reset_success',
+      { customerName: fullName, userName: fullName, companyName: 'QUIKBOOM' },
+      user,
+      'SUCCESS',
+    );
+    return {
+      success: true,
+      resetRequestId: delivery.resetRequestId,
+      message: 'Password reset successfully.',
+      notifications: delivery,
+    };
   }
 
   async resetPassword(dto: ResetPasswordDto) {
