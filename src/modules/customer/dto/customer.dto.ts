@@ -325,10 +325,10 @@ export class AssignCustomerTeamDto {
 }
 
 export class AdminSetCustomerPasswordDto {
-  @ApiProperty({ example: 'StrongPass@2026' })
+  @ApiProperty({ example: '123456' })
   @IsString()
   @IsNotEmpty()
-  @MinLength(8, { message: 'Password must be at least 8 characters long.' })
+  @MinLength(6, { message: 'Password must be at least 6 characters long.' })
   @MaxLength(72, { message: 'Password must not exceed 72 characters.' })
   newPassword: string;
 

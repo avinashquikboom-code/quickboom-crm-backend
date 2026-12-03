@@ -245,4 +245,51 @@ describe('Admin Customer Password Management', () => {
       ),
     ).rejects.toThrow(ForbiddenException);
   });
+
+  it.each(['123456', 'abcdef', 'ABCDEF', '111111', 'hello1', '123abc'])(
+    'accepts 6+ char password without complexity restrictions: %s',
+    async (pwd) => {
+      const prisma = createMockPrisma({ withAuthUser: true });
+      const service = new CustomerService(prisma, {} as any, {} as any);
+
+      const res = await service.setOrResetCustomerPassword({
+        id: 88,
+        actor: adminActor,
+        actionType: 'RESET',
+        dto: {
+          newPassword: pwd,
+          confirmPassword: pwd,
+          forcePasswordChange: false,
+        },
+      });
+
+      expect(res.success).toBe(true);
+      expect(await bcrypt.compare(pwd, prisma.state.users[0].passwordHash)).toBe(true);
+    },
+  );
+
+  it.each([
+    ['12345', '12345'],
+    ['', ''],
+    ['123456', '654321'],
+  ])(
+    'rejects invalid or mismatched customer password (%s / %s)',
+    async (pwd, confirm) => {
+      const prisma = createMockPrisma({ withAuthUser: true });
+      const service = new CustomerService(prisma, {} as any, {} as any);
+
+      await expect(
+        service.setOrResetCustomerPassword({
+          id: 88,
+          actor: adminActor,
+          actionType: 'RESET',
+          dto: {
+            newPassword: pwd,
+            confirmPassword: confirm,
+            forcePasswordChange: false,
+          },
+        }),
+      ).rejects.toThrow(BadRequestException);
+    },
+  );
 });
