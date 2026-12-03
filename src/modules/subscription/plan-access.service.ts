@@ -51,6 +51,13 @@ export interface EffectivePlan {
   startDate: Date;
   endDate: Date;
   price: number;
+  totalAmount?: number;
+  paidAmount?: number;
+  pendingAmount?: number;
+  paymentStatus?: string;
+  dueDate?: Date | null;
+  nextDueDate?: Date | null;
+  installments?: Array<Record<string, any>>;
   basePrice: number;
   customPrice: number | null;
   isCustomized: boolean;
@@ -186,7 +193,10 @@ export class PlanAccessService {
       currentSubs.find((s) => s.status === SubscriptionStatus.ACTIVE && s.plan) ||
       currentSubs.find(
         (s) =>
-          (s.status === SubscriptionStatus.PENDING || s.status === SubscriptionStatus.PAST_DUE) &&
+          (s.status === SubscriptionStatus.PENDING ||
+            s.status === SubscriptionStatus.PAST_DUE ||
+            s.status === SubscriptionStatus.TRIAL ||
+            s.status === SubscriptionStatus.EXPIRED) &&
           s.plan &&
           !s.plan.deletedAt,
       );
@@ -385,10 +395,11 @@ export class PlanAccessService {
                   { serviceName: 'Stories', totalQty: 3, usedQty: 0, scheduledQty: 0, remainingQty: 3 },
                 ]));
 
-    const installments = this.prisma.subscriptionInstallment?.findMany
+    const installments = this.prisma.subscriptionInstallment?.findMany && sub?.id
       ? await this.prisma.subscriptionInstallment.findMany({
-          where: { customerId: numCustomerId, deletedAt: null },
+          where: { customerId: numCustomerId, subscriptionId: sub.id, deletedAt: null },
           orderBy: { installmentNumber: 'asc' },
+          include: { paymentHistory: { select: { status: true } } },
         })
       : [];
 
@@ -398,21 +409,35 @@ export class PlanAccessService {
 
     if (installments.length > 0) {
       fullTotalAmount = installments.reduce((sum, inst) => sum + Number(inst.totalAmount || 0), 0);
-      const paidInsts = installments.filter((inst) => inst.status === 'PAID');
+      const paidInsts = installments.filter(
+        (inst) => inst.status === 'PAID' && (!inst.paymentHistoryId || inst.paymentHistory?.status === 'SUCCESS'),
+      );
       totalPaid = paidInsts.reduce((sum, inst) => sum + Number(inst.totalAmount || 0), 0);
       remainingBalance = Math.max(0, fullTotalAmount - totalPaid);
     } else {
       const payments = this.prisma.paymentHistory?.findMany
         ? await this.prisma.paymentHistory.findMany({
-            where: { customerId: numCustomerId, status: 'SUCCESS' },
+            where: { customerId: numCustomerId, subscriptionId: sub?.id, status: 'SUCCESS', deletedAt: null },
           })
         : [];
-      totalPaid = Array.isArray(payments)
-        ? payments.reduce((sum, p) => sum + Number(p.totalAmount || 0), 0)
-        : 0;
+      const uniquePayments = new Map<string, any>();
+      for (const payment of Array.isArray(payments) ? payments : []) {
+        const key = payment.paymentId || payment.transactionId || payment.orderId || String(payment.id);
+        if (!uniquePayments.has(key)) uniquePayments.set(key, payment);
+      }
+      totalPaid = [...uniquePayments.values()].reduce(
+        (sum, payment) => sum + Number(payment.totalAmount || payment.amount || 0),
+        0,
+      );
       remainingBalance = Math.max(0, fullTotalAmount - totalPaid);
     }
 
+    const isVerifiedPaid = (inst: any) =>
+      inst.status === 'PAID' && (!inst.paymentHistoryId || inst.paymentHistory?.status === 'SUCCESS');
+    const dueInstallment = installments.find((inst) => !isVerifiedPaid(inst));
+    const isPaymentOverdue = Boolean(
+      dueInstallment && dueInstallment.dueDate && new Date(dueInstallment.dueDate) < now,
+    );
     const firstInstallmentAmount = Math.round(fullTotalAmount / (installments.length || 2));
     const secondInstallmentAmount = fullTotalAmount - firstInstallmentAmount;
     const isFullyPaid = remainingBalance === 0 && totalPaid >= fullTotalAmount;
@@ -453,7 +478,33 @@ export class PlanAccessService {
       paidAmount: totalPaid,
       pendingAmount: remainingBalance,
       totalAmount: fullTotalAmount,
-      paymentStatus: isFullyPaid ? 'PAID' : (totalPaid > 0 ? 'PARTIALLY_PAID' : (isExpired ? 'OVERDUE' : 'PENDING')),
+      paymentStatus: isFullyPaid
+        ? 'PAID'
+        : isPaymentOverdue
+          ? 'OVERDUE'
+          : totalPaid > 0
+            ? 'PARTIALLY_PAID'
+            : 'PENDING',
+      dueDate: dueInstallment?.dueDate ?? null,
+      nextDueDate: dueInstallment?.dueDate ?? null,
+      installments: installments.map((inst) => ({
+        id: inst.id,
+        installmentNumber: inst.installmentNumber,
+        totalInstallments: inst.totalInstallments,
+        title: inst.title,
+        amount: Number(inst.amount),
+        taxAmount: Number(inst.taxAmount),
+        totalAmount: Number(inst.totalAmount),
+        status: isVerifiedPaid(inst) ? 'PAID' : inst.status === 'PAID' ? 'PENDING' : inst.status,
+        displayStatus: isVerifiedPaid(inst)
+          ? 'PAID'
+          : inst.dueDate && new Date(inst.dueDate) < now
+            ? 'OVERDUE'
+            : inst.status,
+        dueDate: inst.dueDate,
+        expiryDate: inst.expiryDate,
+        paidAt: inst.paidAt,
+      })),
       isCustomized,
       userLimit: effectiveUserLimit,
       leadLimit: effectiveLeadLimit,

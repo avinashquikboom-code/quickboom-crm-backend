@@ -201,12 +201,14 @@ export class InstallmentService {
     const now = new Date();
 
     let sub = await this.prisma.customerSubscription.findFirst({
-      where: { customerId: numCustomerId, status: SubscriptionStatus.ACTIVE, deletedAt: null },
+      where: { customerId: numCustomerId, status: SubscriptionStatus.ACTIVE, deletedAt: null, plan: { deletedAt: null } },
       orderBy: { createdAt: 'desc' },
       include: {
         plan: true,
         installments: {
           orderBy: { installmentNumber: 'asc' },
+          where: { deletedAt: null },
+          include: { paymentHistory: { select: { status: true } } },
         },
         payments: {
           where: { status: 'SUCCESS' },
@@ -214,6 +216,27 @@ export class InstallmentService {
         },
       },
     });
+
+    if (!sub) {
+      sub = await this.prisma.customerSubscription.findFirst({
+        where: {
+          customerId: numCustomerId,
+          status: { in: [SubscriptionStatus.PENDING, SubscriptionStatus.PAST_DUE, SubscriptionStatus.TRIAL] },
+          deletedAt: null,
+          plan: { deletedAt: null },
+        },
+        orderBy: { createdAt: 'desc' },
+        include: {
+          plan: true,
+          installments: {
+            orderBy: { installmentNumber: 'asc' },
+            where: { deletedAt: null },
+            include: { paymentHistory: { select: { status: true } } },
+          },
+          payments: { where: { status: 'SUCCESS' }, orderBy: { createdAt: 'desc' } },
+        },
+      });
+    }
 
     if (!sub) {
       sub = await this.prisma.customerSubscription.findFirst({
@@ -228,6 +251,8 @@ export class InstallmentService {
           plan: true,
           installments: {
             orderBy: { installmentNumber: 'asc' },
+            where: { deletedAt: null },
+            include: { paymentHistory: { select: { status: true } } },
           },
           payments: {
             where: { status: 'SUCCESS' },
@@ -269,14 +294,17 @@ export class InstallmentService {
     }
 
     // Compute total plan amount and paid amount
+    const isVerifiedPaid = (item: any) =>
+      item.status === InstallmentStatus.PAID &&
+      (!item.paymentHistoryId || item.paymentHistory?.status === 'SUCCESS');
     const totalPlanAmount = installments.reduce((sum, item) => sum + Number(item.totalAmount || 0), 0);
-    const paidInstallments = installments.filter((item) => item.status === InstallmentStatus.PAID);
+    const paidInstallments = installments.filter(isVerifiedPaid);
     const totalPaidAmount = paidInstallments.reduce((sum, item) => sum + Number(item.totalAmount || 0), 0);
     const outstandingAmount = Math.max(0, totalPlanAmount - totalPaidAmount);
     const isFullyPaid = outstandingAmount === 0 && paidInstallments.length === installments.length;
 
     const breakdownItems: InstallmentBreakdownItem[] = installments.map((inst) => {
-      const isPaid = inst.status === InstallmentStatus.PAID;
+      const isPaid = isVerifiedPaid(inst);
       const isExpiryPassed = now > new Date(inst.expiryDate);
 
       let displayStatus: string = inst.status;
@@ -298,7 +326,7 @@ export class InstallmentService {
         amount: Number(inst.amount),
         taxAmount: Number(inst.taxAmount),
         totalAmount: Number(inst.totalAmount),
-        status: inst.status,
+        status: isPaid ? InstallmentStatus.PAID : inst.status === InstallmentStatus.PAID ? InstallmentStatus.PENDING : inst.status,
         dueDate: inst.dueDate,
         expiryDate: inst.expiryDate,
         bufferDays: 0,
@@ -1051,7 +1079,19 @@ export class InstallmentService {
       include: { plan: true },
     });
 
-    if (!summary && !activeSub) {
+    const assignedSub = activeSub || await this.prisma.customerSubscription.findFirst({
+      where: {
+        customerId: numCustomerId,
+        status: { in: [SubscriptionStatus.PENDING, SubscriptionStatus.PAST_DUE, SubscriptionStatus.TRIAL, SubscriptionStatus.EXPIRED] },
+        deletedAt: null,
+        startDate: { lte: now },
+        plan: { deletedAt: null },
+      },
+      orderBy: { createdAt: 'desc' },
+      include: { plan: true },
+    });
+
+    if (!summary && !assignedSub) {
       this.logger.log(`[SUBSCRIPTION_DEBUG] customerId: ${numCustomerId}, no active subscription found`);
       return {
         success: true,
@@ -1062,14 +1102,14 @@ export class InstallmentService {
     }
 
     this.logger.log(
-      `[SUBSCRIPTION_DEBUG] customerId: ${numCustomerId}, subscriptionId: ${activeSub?.id || summary?.subscriptionId}, planId: ${activeSub?.planId || summary?.planId}, status: ${activeSub?.status || summary?.planStatus}`,
+      `[SUBSCRIPTION_DEBUG] customerId: ${numCustomerId}, subscriptionId: ${assignedSub?.id || summary?.subscriptionId}, planId: ${assignedSub?.planId || summary?.planId}, status: ${assignedSub?.status || summary?.planStatus}`,
     );
 
     const paidInsts = (summary?.installments || []).filter((i) => i.status === InstallmentStatus.PAID);
     const lastPaidInst = paidInsts.length > 0 ? paidInsts[paidInsts.length - 1] : null;
     const currentInst = lastPaidInst || (summary?.installments && summary.installments.length > 0 ? summary.installments[0] : null);
 
-    if (!activeSub || activeSub.status !== SubscriptionStatus.ACTIVE) {
+    if (!assignedSub || !assignedSub.plan) {
       this.logger.log(
         `[SUBSCRIPTION_DEBUG] customerId: ${numCustomerId}, no active subscription found (planStatus: ${summary?.planStatus || 'NONE'})`,
       );
@@ -1082,42 +1122,48 @@ export class InstallmentService {
       };
     }
 
-    const subscriptionObj = activeSub && activeSub.plan ? {
-      id: String(activeSub.id),
-      status: activeSub.status,
+    const subscriptionObj = assignedSub && assignedSub.plan ? {
+      id: String(assignedSub.id),
+      status: assignedSub.status,
       customerId: String(numCustomerId),
       workspaceId: String(numCustomerId),
-      planId: String(activeSub.planId),
-      planName: activeSub.plan.name,
-      planCode: activeSub.plan.code,
-      billingCycle: activeSub.billingCycle || 'MONTHLY',
-      price: activeSub.customPrice !== null && activeSub.customPrice !== undefined
-        ? Number(activeSub.customPrice)
-        : (activeSub.billingCycle === SubscriptionBillingCycle.YEARLY
-            ? Number(activeSub.plan.yearlyPrice)
-            : Number(activeSub.plan.monthlyPrice)),
-      startDate: activeSub.startDate ? new Date(activeSub.startDate).toISOString() : null,
-      endDate: activeSub.endDate ? new Date(activeSub.endDate).toISOString() : null,
-      expiryDate: activeSub.endDate ? new Date(activeSub.endDate).toISOString() : null,
-      isActive: activeSub.status === SubscriptionStatus.ACTIVE,
+      planId: String(assignedSub.planId),
+      planName: assignedSub.plan.name,
+      planCode: assignedSub.plan.code,
+      billingCycle: assignedSub.billingCycle || 'MONTHLY',
+      price: assignedSub.customPrice !== null && assignedSub.customPrice !== undefined
+        ? Number(assignedSub.customPrice)
+        : (assignedSub.billingCycle === SubscriptionBillingCycle.YEARLY
+            ? Number(assignedSub.plan.yearlyPrice)
+            : Number(assignedSub.plan.monthlyPrice)),
+      startDate: assignedSub.startDate ? new Date(assignedSub.startDate).toISOString() : null,
+      endDate: assignedSub.endDate ? new Date(assignedSub.endDate).toISOString() : null,
+      expiryDate: assignedSub.endDate ? new Date(assignedSub.endDate).toISOString() : null,
+      isActive: summary?.isAccessAllowed ?? (activeSub?.status === SubscriptionStatus.ACTIVE),
     } : null;
 
     const currentData = {
-      id: String(activeSub.id),
-      subscriptionId: String(activeSub.id),
+      id: String(assignedSub.id),
+      subscriptionId: String(assignedSub.id),
       customerId: String(numCustomerId),
       workspaceId: String(numCustomerId),
-      planId: String(activeSub.planId),
-      planName: activeSub.plan?.name || summary?.planName || 'Active Plan',
-      planCode: activeSub.plan?.code || 'STANDARD',
-      billingCycle: activeSub.billingCycle || 'MONTHLY',
+      planId: String(assignedSub.planId),
+      planName: assignedSub.plan?.name || summary?.planName || 'Active Plan',
+      planCode: assignedSub.plan?.code || 'STANDARD',
+      billingCycle: assignedSub.billingCycle || 'MONTHLY',
       price: subscriptionObj?.price ?? summary?.originalPlanValue ?? 0,
       originalPlanValue: summary?.originalPlanValue ?? subscriptionObj?.price ?? 0,
       startDate: subscriptionObj?.startDate ?? null,
       endDate: subscriptionObj?.endDate ?? null,
       expiryDate: subscriptionObj?.endDate ?? null,
-      isActive: true,
-      status: activeSub.status,
+      isActive: summary?.isAccessAllowed ?? (activeSub?.status === SubscriptionStatus.ACTIVE),
+      status: assignedSub.status,
+      totalAmount: summary?.totalPlanAmount ?? 0,
+      paidAmount: summary?.totalPaidAmount ?? 0,
+      pendingAmount: summary?.outstandingAmount ?? 0,
+      paymentStatus: summary?.isFullyPaid ? 'PAID' : (summary?.totalPaidAmount ? 'PARTIALLY_PAID' : 'PENDING'),
+      dueDate: summary?.nextDueDate,
+      installments: summary?.installments || [],
       currentInstallment: currentInst
         ? {
             number: currentInst.installmentNumber,
@@ -1130,7 +1176,7 @@ export class InstallmentService {
           }
         : null,
       renewal: {
-        status: summary?.planStatus || activeSub.status,
+        status: summary?.planStatus || assignedSub.status,
         canRenew: summary?.canRenewCurrentPlan ?? false,
         bufferStartDate: summary?.bufferStartDate
           ? new Date(summary.bufferStartDate).toISOString().split('T')[0]
@@ -1171,12 +1217,19 @@ export class InstallmentService {
     }
 
     const sub = await this.prisma.customerSubscription.findFirst({
-      where: { customerId: numCustomerId, deletedAt: null },
+      where: {
+        customerId: numCustomerId,
+        deletedAt: null,
+        status: { not: SubscriptionStatus.CANCELED },
+        plan: { deletedAt: null },
+      },
       orderBy: { createdAt: 'desc' },
       include: {
         plan: true,
         installments: {
           orderBy: { installmentNumber: 'asc' },
+          where: { deletedAt: null },
+          include: { paymentHistory: { select: { status: true } } },
         },
       },
     });

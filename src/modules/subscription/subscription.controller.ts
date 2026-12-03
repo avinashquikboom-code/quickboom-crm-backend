@@ -331,9 +331,11 @@ export class SubscriptionController {
     try {
       const plan = await this.planAccessService.getEffectivePlan(customerId);
       const upcomingPlan = plan?.upcomingPlan || null;
-      const isCurrentActive = Boolean(plan && plan.isActive && plan.status === 'ACTIVE' && !plan.isExpired && plan.subscriptionId);
+      const hasAssignedPlan = Boolean(
+        plan && plan.subscriptionId && plan.planId && plan.status !== 'CANCELED',
+      );
 
-      const currentPlanData = isCurrentActive
+      const currentPlanData = hasAssignedPlan
         ? {
             id: String(plan.subscriptionId || plan.planId),
             subscriptionId: plan.subscriptionId ? String(plan.subscriptionId) : null,
@@ -347,6 +349,13 @@ export class SubscriptionController {
             workspaceId: String(plan.customerId || customerId),
             billingCycle: plan.billingCycle || 'MONTHLY',
             price: plan.price,
+            totalAmount: (plan as any).totalAmount,
+            paidAmount: (plan as any).paidAmount,
+            pendingAmount: (plan as any).pendingAmount,
+            paymentStatus: (plan as any).paymentStatus,
+            dueDate: (plan as any).dueDate,
+            nextDueDate: (plan as any).nextDueDate,
+            installments: (plan as any).installments || [],
             startDate: plan.startDate,
             endDate: plan.endDate,
             expiryDate: plan.endDate,
@@ -393,12 +402,8 @@ export class SubscriptionController {
           : 'No active subscription found',
       };
     } catch (err: any) {
-      return {
-        success: true,
-        data: null,
-        effectivePlan: null,
-        message: err?.message || 'No active subscription found',
-      };
+      this.logger.error(`[EFFECTIVE_PLAN_API] Failed to load customer ${customerId}: ${err?.message || err}`);
+      throw err;
     }
   }
 
