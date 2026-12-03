@@ -27,12 +27,7 @@ describe('Won Lead -> Customer -> Customer Login Complete Business Flow', () => 
   let mockPrisma: any;
   let mockLeadRepository: any;
 
-  const defaultPassword = process.env.CUSTOMER_DEFAULT_PASSWORD || '123456';
-  let hashedPassword = '';
-
-  beforeAll(async () => {
-    hashedPassword = await bcrypt.hash(defaultPassword, 10);
-  });
+  const existingCustomerPassword = 'CustomerSecure#2026';
 
   beforeEach(async () => {
     mockPrisma = {
@@ -76,7 +71,7 @@ describe('Won Lead -> Customer -> Customer Login Complete Business Flow', () => 
 
     const mockAuthService = {
       login: jest.fn().mockImplementation(async (email, password, expectedRole) => {
-        if (password !== defaultPassword) {
+        if (password !== existingCustomerPassword) {
           throw new UnauthorizedException({
             statusCode: 401,
             message: 'Invalid email or password.',
@@ -198,7 +193,7 @@ describe('Won Lead -> Customer -> Customer Login Complete Business Flow', () => 
         email: 'abc@gmail.com',
         firstName: 'John',
         lastName: 'Doe',
-        passwordHash: hashedPassword,
+        passwordHash: '$2b$10$oneTimeCredentialHashNeverReturned',
         isActive: true,
         isVerified: true,
       });
@@ -217,7 +212,9 @@ describe('Won Lead -> Customer -> Customer Login Complete Business Flow', () => 
       expect(conversion.customerName).toBe('ABC Company');
       expect(conversion.isNew).toBe(true);
       expect(conversion.userCreated).toBe(true);
-      expect(conversion.customer?.loginStatus).toBe('ACTIVE');
+      expect(conversion.customer?.loginStatus).toBe('PASSWORD_SETUP_REQUIRED');
+      expect(conversion.accountProvisioned).toBe(true);
+      expect(conversion.loginIdentifiers).toEqual({ email: true, mobile: true });
 
       // Verify real data mapping into Customer
       expect(mockPrisma.customer.create).toHaveBeenCalledWith(
@@ -246,30 +243,29 @@ describe('Won Lead -> Customer -> Customer Login Complete Business Flow', () => 
             firstName: 'John',
             lastName: 'Doe',
             isActive: true,
-            isVerified: true,
+            isVerified: false,
           }),
         }),
       );
 
-      // Verify password hash in User create is a valid bcrypt hash
+      // New conversions use a secret one-time seed, never a shared default.
       const userCreateArgs = mockPrisma.user.create.mock.calls[0][0];
       expect(userCreateArgs.data.passwordHash).toBeDefined();
-      expect(userCreateArgs.data.passwordHash).not.toBe(defaultPassword);
-      const isMatch = await bcrypt.compare(defaultPassword, userCreateArgs.data.passwordHash);
-      expect(isMatch).toBe(true);
+      expect(userCreateArgs.data.passwordHash).not.toBe('123456');
+      expect(await bcrypt.compare('123456', userCreateArgs.data.passwordHash)).toBe(false);
     });
   });
 
-  describe('TEST 3 & TEST 4: Customer Mobile Login with Default Password', () => {
-    it('TEST 3: Customer logs in successfully using abc@gmail.com + configured default password', async () => {
+  describe('TEST 3 & TEST 4: Customer Mobile Login', () => {
+    it('TEST 3: Customer login accepts a mobile identifier and user-set password', async () => {
       const loginResult = await mobileAuthController.loginCustomer({
-        email: 'abc@gmail.com',
-        password: defaultPassword,
+        email: '+919876543210',
+        password: existingCustomerPassword,
       });
 
-      expect(authService.login).toHaveBeenCalledWith('abc@gmail.com', defaultPassword, 'CUSTOMER_MOBILE', false);
+      expect(authService.login).toHaveBeenCalledWith('+919876543210', existingCustomerPassword, 'CUSTOMER_MOBILE', false);
       expect(loginResult.success).toBe(true);
-      expect(loginResult.data.user.email).toBe('abc@gmail.com');
+      expect(loginResult.data.user.email).toBe('+919876543210');
       expect(loginResult.data.user.role).toBe('CUSTOMER');
       expect(loginResult.data.tokens.accessToken).toBe('mock-jwt-customer-token');
       expect(loginResult.data.customer.id).toBe(123);
@@ -314,9 +310,12 @@ describe('Won Lead -> Customer -> Customer Login Complete Business Flow', () => 
         'WON',
       );
 
-      expect(conversion.success).toBe(true);
+      expect(conversion.success).toBe(false);
       expect(conversion.customerId).toBe(124);
       expect(conversion.userCreated).toBe(false);
+      expect(conversion.accountProvisioned).toBe(false);
+      expect(conversion.conversionCompleted).toBe(true);
+      expect(conversion.provisioningError).toMatch(/valid email address/i);
       expect(conversion.loginStatus).toBe('EMAIL_REQUIRED');
       expect(conversion.customer?.loginStatus).toBe('EMAIL_REQUIRED');
 

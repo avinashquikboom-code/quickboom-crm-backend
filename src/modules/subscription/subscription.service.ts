@@ -270,7 +270,7 @@ export class SubscriptionService {
     }
     const numCustomerId = Number(customerId);
 
-    const sub: any = await this.prisma.customerSubscription.findFirst({
+    const activeSub: any = await this.prisma.customerSubscription.findFirst({
       where: { customerId: numCustomerId, status: SubscriptionStatus.ACTIVE, deletedAt: null },
       orderBy: { createdAt: 'desc' },
       include: {
@@ -282,7 +282,23 @@ export class SubscriptionService {
       },
     });
 
-    if (!sub || sub.status !== SubscriptionStatus.ACTIVE) {
+    const sub: any = activeSub || (await this.prisma.customerSubscription.findFirst({
+      where: {
+        customerId: numCustomerId,
+        status: { in: [SubscriptionStatus.PENDING, SubscriptionStatus.PAST_DUE] },
+        deletedAt: null,
+      },
+      orderBy: { createdAt: 'desc' },
+      include: {
+        plan: true,
+        customPlanOrders: {
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+        },
+      },
+    }));
+
+    if (!sub) {
       return null;
     }
 
@@ -346,10 +362,31 @@ export class SubscriptionService {
       statusMessage = `Your plan expires in ${daysRemaining} days.`;
     }
 
+    const payments = this.prisma.paymentHistory?.findMany
+      ? await this.prisma.paymentHistory.findMany({
+          where: { subscriptionId: sub.id, status: { in: ['SUCCESS', 'PAID', 'COMPLETED'] } },
+          select: { totalAmount: true },
+        })
+      : [];
+    const paidFromHistory = Array.isArray(payments)
+      ? payments.reduce((sum: number, p: any) => sum + Number(p.totalAmount || 0), 0)
+      : 0;
+    const paidAmount = Math.max(Number(sub.paidAmount || 0), paidFromHistory);
+    const totalAmount = Number(sub.originalAmount ?? effectivePrice);
+    const pendingAmount = Math.max(0, totalAmount - paidAmount);
+    const paymentStatus = pendingAmount <= 0 && totalAmount > 0
+      ? 'PAID'
+      : paidAmount > 0
+        ? 'PARTIALLY_PAID'
+        : isExpired
+          ? 'OVERDUE'
+          : 'PENDING';
+
     return {
       id: sub.id,
       customerId: sub.customerId,
       planId: sub.planId,
+      proposalId: sub.proposalId ?? null,
       planName,
       planCode: sub.plan?.code || 'CUSTOM',
       planType,
@@ -360,12 +397,17 @@ export class SubscriptionService {
       purchaseDate: sub.startDate,
       expiryDate: sub.endDate,
       endDate: sub.endDate,
+      dueDate: sub.endDate,
       duration: sub.duration || 1,
       durationUnit: sub.durationUnit || 'MONTH',
       daysRemaining,
       reminder,
       statusMessage,
       price: effectivePrice,
+      totalAmount,
+      paidAmount,
+      pendingAmount,
+      paymentStatus,
       purchasedPrice: effectivePrice,
       basePrice: sub.billingCycle === SubscriptionBillingCycle.YEARLY ? planYearlyPrice : planMonthlyPrice,
       customPrice: sub.customPrice !== null ? Number(sub.customPrice) : (latestCustomOrder ? Number(latestCustomOrder.totalAmount) : null),
