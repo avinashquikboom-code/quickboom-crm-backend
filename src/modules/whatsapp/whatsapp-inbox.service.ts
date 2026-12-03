@@ -847,6 +847,59 @@ export class WhatsappInboxService {
     });
   }
 
+  async getConnectionStatus(tenantId: number) {
+    const [wabaAccount, creds] = await Promise.all([
+      (this.prisma as any).metaBillingWabaAccount?.findFirst?.({
+        where: {
+          customerId: tenantId,
+          connection: { deletedAt: null },
+        },
+        include: {
+          connection: {
+            select: { businessName: true, status: true },
+          },
+        },
+        orderBy: { updatedAt: 'desc' },
+      }) ?? null,
+      this.whatsappService.getWhatsAppCredentials({ forceFresh: true }).catch(() => null),
+    ]);
+
+    const phoneList: any[] = Array.isArray(wabaAccount?.phoneNumbers)
+      ? wabaAccount.phoneNumbers
+      : [];
+    const matchedPhone =
+      phoneList.find((p) => String(p?.id || '') === String(creds?.phoneNumberId || '')) ||
+      phoneList[0] ||
+      null;
+
+    const phoneNumberId =
+      creds?.phoneNumberId || (matchedPhone?.id ? String(matchedPhone.id) : null);
+    const wabaId =
+      wabaAccount?.wabaId || creds?.businessAccountId || null;
+    const businessName =
+      matchedPhone?.verified_name ||
+      wabaAccount?.wabaName ||
+      wabaAccount?.connection?.businessName ||
+      null;
+    const displayPhoneNumber =
+      matchedPhone?.display_phone_number ||
+      creds?.config?.displayPhoneNumber ||
+      null;
+    const connected = Boolean(
+      (creds?.isEnabled && creds?.apiKey && phoneNumberId) ||
+      (wabaAccount?.connection?.status === 'CONNECTED' && phoneNumberId),
+    );
+
+    return {
+      connected,
+      status: connected ? 'CONNECTED' : 'DISCONNECTED',
+      businessName,
+      displayPhoneNumber,
+      phoneNumberId,
+      wabaId,
+    };
+  }
+
   async searchCrmLeadsAndCustomers(tenantId: number, search: string) {
     const q = String(search || '').trim();
     const [leads, customers] = await Promise.all([
