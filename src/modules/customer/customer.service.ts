@@ -2922,11 +2922,61 @@ export class CustomerService {
     };
   }
 
+  private async resolveOrMaterializeCustomerId(id: number | string): Promise<number> {
+    const rawNum = Number(id);
+    if (Number.isInteger(rawNum) && rawNum < 0) {
+      const leadId = Math.abs(rawNum);
+      const existing = await this.prisma.customer.findFirst({
+        where: { leadId, deletedAt: null },
+        select: { id: true },
+      });
+      if (existing) {
+        return existing.id;
+      }
+
+      const lead = await this.prisma.lead.findFirst({
+        where: { id: leadId, deletedAt: null },
+        include: { employee: { select: { id: true, firstName: true, lastName: true } } },
+      });
+      if (!lead) {
+        throw new NotFoundException(`Customer or Lead #${leadId} not found.`);
+      }
+
+      const fullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ').trim();
+      const customerName = (lead.companyName || lead.title || fullName || `Lead #${lead.id}`).trim();
+      const assignedEmpName = lead.employee
+        ? `${lead.employee.firstName || ''} ${lead.employee.lastName || ''}`.trim()
+        : null;
+
+      const created = await this.prisma.customer.create({
+        data: {
+          name: customerName,
+          companyName: lead.companyName || customerName,
+          email: lead.email || null,
+          phone: lead.phone || null,
+          city: lead.city || null,
+          state: lead.state || null,
+          country: lead.country || 'India',
+          address: lead.address || null,
+          source: lead.source || 'LEAD_CONVERSION',
+          leadId: lead.id,
+          assignedEmployeeId: lead.employeeId || null,
+          assignedEmployee: assignedEmpName,
+          isActive: true,
+        },
+        select: { id: true },
+      });
+      return created.id;
+    }
+
+    return this.parseCustomerId(id);
+  }
+
   /**
    * Update Customer
    */
   async update(id: number | string, dto: UpdateCustomerDto) {
-    const numericId = this.parseCustomerId(id);
+    const numericId = await this.resolveOrMaterializeCustomerId(id);
     const existing = await this.prisma.customer.findUnique({
       where: { id: numericId },
     });
@@ -3179,7 +3229,7 @@ export class CustomerService {
     user?: CustomerTeamAssignmentActor,
     reassignPendingTasks = false,
   ) {
-    const numericId = this.parseCustomerId(id);
+    const numericId = await this.resolveOrMaterializeCustomerId(id);
 
     // Role authorization check: only super admin or admin/staff can assign teams
     if (user && !isUserAdminOrStaff(user)) {
@@ -4923,10 +4973,7 @@ export class CustomerService {
   }
 
   async getCustomerAccountStatus(id: string | number, actor: any) {
-    const customerId = Number(id);
-    if (!Number.isFinite(customerId) || customerId <= 0) {
-      throw new BadRequestException('Invalid customer ID');
-    }
+    const customerId = await this.resolveOrMaterializeCustomerId(id);
     this.assertAdminCustomerPasswordAccess(actor, customerId);
 
     const { customer, authUser } = await this.findCustomerWithAuthAccount(customerId);
@@ -4977,10 +5024,7 @@ export class CustomerService {
     dto: AdminSetCustomerPasswordDto;
     actionType?: 'SET' | 'RESET';
   }) {
-    const customerId = Number(params.id);
-    if (!Number.isFinite(customerId) || customerId <= 0) {
-      throw new BadRequestException('Invalid customer ID');
-    }
+    const customerId = await this.resolveOrMaterializeCustomerId(params.id);
     this.assertAdminCustomerPasswordAccess(params.actor, customerId);
 
     const actionType = params.actionType || params.dto.mode || 'SET';
