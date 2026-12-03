@@ -274,7 +274,7 @@ export class InstallmentService {
       return null;
     }
 
-    let installments = sub.installments || [];
+    let installments: any[] = sub.installments || [];
 
     // If no installment records exist in DB yet, generate them dynamically from plan value
     if (installments.length === 0) {
@@ -287,8 +287,9 @@ export class InstallmentService {
       const totalAmount = Math.round(planPrice * 1.18);
       await this.createInstallmentsForSubscription(numCustomerId, sub.id, totalAmount, 2, sub.startDate);
       const reloaded = await this.prisma.subscriptionInstallment.findMany({
-        where: { subscriptionId: sub.id },
+        where: { subscriptionId: sub.id, deletedAt: null },
         orderBy: { installmentNumber: 'asc' },
+        include: { paymentHistory: { select: { status: true } } },
       });
       installments = reloaded;
     }
