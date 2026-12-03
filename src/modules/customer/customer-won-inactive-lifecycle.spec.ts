@@ -67,9 +67,9 @@ describe('Customer WON Lifecycle: Inactive Until Valid Plan Purchase', () => {
     expect(listRes.items[0].customerStatus).toBe('INACTIVE');
     expect(listRes.items[0].subscriptionStatus).toBe('NOT_PURCHASED');
 
-    const metricsRes = await service.getMetrics({ page: 1, limit: 20 }, superAdmin);
-    expect(metricsRes.kpis.activeCustomers).toBe(0);
-    expect(metricsRes.kpis.completedCustomers).toBe(1);
+    const metricsRes = await service.getResourceConsumption({ page: 1, limit: 20 });
+    expect(metricsRes.summary.activeCustomers).toBe(0);
+    expect(metricsRes.summary.completedCustomers).toBe(1);
     expect(metricsRes.items[0].customerStatus).toBe('INACTIVE');
   });
 
@@ -131,8 +131,8 @@ describe('Customer WON Lifecycle: Inactive Until Valid Plan Purchase', () => {
     const inactiveOnly = await service.findAll({ wonOnly: true, status: 'INACTIVE' }, superAdmin);
     expect(inactiveOnly.items.map((c) => c.name).sort()).toEqual(['Cancelled Co', 'Expired Co', 'Pending Co']);
 
-    const metricsRes = await service.getMetrics({ page: 1, limit: 20 }, superAdmin);
-    expect(metricsRes.kpis.activeCustomers).toBe(1);
-    expect(metricsRes.kpis.completedCustomers).toBe(3);
+    const metricsRes = await service.getResourceConsumption({ page: 1, limit: 20 });
+    expect(metricsRes.summary.activeCustomers).toBe(1);
+    expect(metricsRes.summary.completedCustomers).toBe(3);
   });
 });

@@ -998,12 +998,6 @@ export class CustomerService {
       NOT: SYSTEM_CUSTOMER_EXCLUSIONS,
     };
 
-    if (filters?.status === 'ACTIVE') {
-      baseWhere.isActive = true;
-    } else if (filters?.status === 'INACTIVE') {
-      baseWhere.isActive = false;
-    }
-
     if (filters?.dateFrom || filters?.dateTo) {
       baseWhere.createdAt = {};
       if (filters.dateFrom) baseWhere.createdAt.gte = new Date(filters.dateFrom);
@@ -1014,20 +1008,47 @@ export class CustomerService {
       }
     }
 
+    const currentTime = new Date();
+    const activeSubscriptionWhere: Prisma.CustomerWhereInput = {
+      isActive: true,
+      subscriptions: {
+        some: {
+          deletedAt: null,
+          status: SubscriptionStatus.ACTIVE,
+          AND: [
+            { OR: [{ startDate: null }, { startDate: { lte: currentTime } }] },
+            { OR: [{ endDate: null }, { endDate: { gte: currentTime } }] },
+          ],
+        },
+      },
+    };
+
+    const statusWhere: Prisma.CustomerWhereInput =
+      filters?.status === 'ACTIVE'
+        ? activeSubscriptionWhere
+        : filters?.status === 'INACTIVE'
+        ? { NOT: activeSubscriptionWhere }
+        : {};
+
+    const scopedWhere: any = {
+      ...baseWhere,
+      ...statusWhere,
+    };
+
     const [totalCustomers, activeCustomers, inactiveCustomers, newCustomers, customersWithDeals, allCustomersForGrowth] =
       await Promise.all([
-        this.prisma.customer.count({ where: { ...baseWhere } }),
-        this.prisma.customer.count({ where: { ...baseWhere, isActive: true } }),
-        this.prisma.customer.count({ where: { ...baseWhere, isActive: false } }),
+        this.prisma.customer.count({ where: scopedWhere }),
+        this.prisma.customer.count({ where: { ...baseWhere, ...activeSubscriptionWhere } }),
+        this.prisma.customer.count({ where: { ...baseWhere, NOT: activeSubscriptionWhere } }),
         this.prisma.customer.count({
           where: {
-            ...baseWhere,
+            ...scopedWhere,
             createdAt: { gte: thirtyDaysAgo },
           },
         }),
         this.prisma.customer.count({
           where: {
-            ...baseWhere,
+            ...scopedWhere,
             deals: { some: { deletedAt: null, isWon: false, isLost: false } },
           },
         }),
@@ -1035,7 +1056,7 @@ export class CustomerService {
           where: {
             deletedAt: null,
             NOT: SYSTEM_CUSTOMER_EXCLUSIONS,
-            ...(filters?.status === 'ACTIVE' ? { isActive: true } : filters?.status === 'INACTIVE' ? { isActive: false } : {}),
+            ...statusWhere,
           },
           select: {
             id: true,
