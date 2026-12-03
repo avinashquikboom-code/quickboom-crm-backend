@@ -4235,6 +4235,9 @@ model Commission {
   commissionAmount    Float            @default(0)
   status              CommissionStatus @default(PENDING)
   paidAt              DateTime?
+  deletedAt           DateTime?
+  deletedById         Int?
+  deletionReason      String?
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
 
@@ -4251,6 +4254,7 @@ model Commission {
   @@index([purchaseId])
   @@index([orderId])
   @@index([status])
+  @@index([deletedAt])
   @@index([createdAt])
   @@map("commissions")
 }

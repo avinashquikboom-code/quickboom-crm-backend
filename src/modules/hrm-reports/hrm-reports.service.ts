@@ -1177,7 +1177,7 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
   private async commissionRows(customerId: number, year: number, month: number, employeeId?: number) {
     const bounds = this.istBounds(year, month);
     const rows = await this.prisma.commission.findMany({
-      where: { customerId, ...(employeeId ? { employeeId } : {}) },
+      where: { customerId, deletedAt: null, ...(employeeId ? { employeeId } : {}) },
       include: { employee: true, lead: true, plan: true, purchase: true },
     });
     return rows.filter((row) => commissionInPeriod(row, bounds.start, bounds.end)).map(presentCommission);

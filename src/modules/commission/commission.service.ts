@@ -307,6 +307,7 @@ export class CommissionService {
 
     const where: Prisma.CommissionWhereInput = {
       customerId,
+      deletedAt: null,
     };
 
     if (query.status) {
@@ -413,10 +414,10 @@ export class CommissionService {
       this.prisma.commission.count({ where }),
     ]);
 
-    // Summary totals calculated across entire tenant dataset (or filtered search)
+    // Summary totals calculated across entire tenant dataset (excluding soft-deleted records)
     const summaryAgg = await this.prisma.commission.groupBy({
       by: ['status'],
-      where: { customerId },
+      where: { customerId, deletedAt: null },
       _sum: {
         commissionAmount: true,
       },
@@ -493,6 +494,7 @@ export class CommissionService {
     const where: Prisma.CommissionWhereInput = {
       customerId,
       employeeId: employee.id,
+      deletedAt: null,
     };
 
     if (query.status) {
@@ -554,10 +556,10 @@ export class CommissionService {
       this.prisma.commission.count({ where }),
     ]);
 
-    // Employee summary totals
+    // Employee summary totals (excluding soft-deleted records)
     const summaryAgg = await this.prisma.commission.groupBy({
       by: ['status'],
-      where: { customerId, employeeId: employee.id },
+      where: { customerId, employeeId: employee.id, deletedAt: null },
       _sum: {
         commissionAmount: true,
       },
@@ -634,7 +636,7 @@ export class CommissionService {
       include: { employee: true },
     });
 
-    if (!commission || commission.customerId !== customerId) {
+    if (!commission || commission.customerId !== customerId || commission.deletedAt) {
       throw new NotFoundException('Commission record not found');
     }
 
@@ -679,6 +681,96 @@ export class CommissionService {
     );
 
     return updated;
+  }
+
+  /**
+   * Admin: Securely soft-delete an eligible commission record (PENDING, APPROVED, CANCELLED).
+   * Paid financial transactions are protected and cannot be deleted.
+   */
+  async deleteCommission(
+    customerId: number,
+    commissionId: number,
+    adminUser: any,
+    reason?: string,
+  ) {
+    if (!Number.isInteger(commissionId) || commissionId <= 0) {
+      throw new BadRequestException('Invalid commission ID');
+    }
+
+    const commission = await this.prisma.commission.findUnique({
+      where: { id: commissionId },
+      include: {
+        employee: { select: { id: true, firstName: true, lastName: true } },
+        lead: { select: { id: true, companyName: true, title: true } },
+      },
+    });
+
+    if (!commission || commission.customerId !== customerId || commission.deletedAt) {
+      throw new NotFoundException('Commission record not found');
+    }
+
+    if (commission.status === CommissionStatus.PAID) {
+      throw new BadRequestException(
+        'Paid commission records cannot be deleted because financial and payroll history must be preserved. Use an authorized reversal or adjustment workflow instead.',
+      );
+    }
+
+    const deletedAt = new Date();
+    const deletedById = Number(adminUser?.id) || null;
+    const deletionReason = reason?.trim() || 'Deleted by admin from HRM Commission';
+
+    const updated = await this.prisma.commission.update({
+      where: { id: commissionId },
+      data: {
+        deletedAt,
+        deletedById,
+        deletionReason,
+      },
+    });
+
+    try {
+      if ((this.prisma as any).auditLog?.create) {
+        const employeeName = commission.employee
+          ? `${commission.employee.firstName || ''} ${commission.employee.lastName || ''}`.trim()
+          : `Employee #${commission.employeeId}`;
+        await (this.prisma as any).auditLog.create({
+          data: {
+            customerId,
+            userId: deletedById,
+            action: 'DELETE',
+            entityType: 'COMMISSION',
+            entityId: String(commissionId),
+            metadata: {
+              commissionId,
+              employeeId: commission.employeeId,
+              employeeName,
+              leadId: commission.leadId,
+              orderId: commission.orderId,
+              commissionAmount: commission.commissionAmount,
+              previousStatus: commission.status,
+              deletedAt: deletedAt.toISOString(),
+              deletedById,
+              reason: deletionReason,
+            },
+          },
+        });
+      }
+    } catch (err) {
+      this.logger.warn(`[COMMISSION] Audit log creation skipped for delete #${commissionId}: ${err?.message || err}`);
+    }
+
+    this.logger.log(
+      `[COMMISSION] Admin #${deletedById || 'Unknown'} deleted Commission #${commissionId} (previous status: ${commission.status})`,
+    );
+
+    return {
+      success: true,
+      message: 'Commission record deleted successfully',
+      id: updated.id,
+      deletedAt: updated.deletedAt,
+      deletedById: updated.deletedById,
+      previousStatus: commission.status,
+    };
   }
 
   /**
