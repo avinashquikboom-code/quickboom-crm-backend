@@ -329,6 +329,8 @@ export class WhatsappService {
       'payment_success',
       'calendar_scheduled',
       'plan_expiry_reminder',
+      'qb_password_reset_otp',
+      'qb_password_reset_success',
       'hello_world',
     ];
     const isSystemTemplate = knownSystemTemplates.includes(resolvedTemplateName);

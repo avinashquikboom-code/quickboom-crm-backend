@@ -1790,6 +1790,148 @@ export class AuthService {
     return this.sendEmailOtp({ email: dto.email });
   }
 
+  private customerPasswordResetSecret(): string {
+    const secret = this.configService.get<string>('JWT_SECRET') || this.configService.get<string>('ENCRYPTION_KEY');
+    if (!secret || secret.length < 32) {
+      throw new Error('A 32-character JWT_SECRET or ENCRYPTION_KEY is required for password reset security');
+    }
+    return secret;
+  }
+
+  private customerResetDigest(value: string, purpose: string, userId: number): string {
+    return crypto.createHmac('sha256', this.customerPasswordResetSecret()).update(`${purpose}:${userId}:${value}`).digest('hex');
+  }
+
+  private timingSafeDigestMatch(actual: string | null | undefined, expected: string): boolean {
+    if (!actual || !/^[a-f0-9]{64}$/i.test(actual)) return false;
+    return crypto.timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(expected, 'hex'));
+  }
+
+  private async findResetCustomer(email: string) {
+    const normalizedEmail = email.trim().toLowerCase();
+    const user = await this.prisma.user.findFirst({
+      where: { email: { equals: normalizedEmail, mode: 'insensitive' }, isActive: true, deletedAt: null },
+      include: { customer: true, employee: true },
+    });
+    if (!user || !user.customerId || !user.customer || user.employee) return null;
+    return user;
+  }
+
+  private async deliverCustomerReset(email: string | undefined, phone: string | undefined, templateEmail: string, templateWhatsapp: string, variables: Record<string, string>, user: any) {
+    const [emailResult, whatsappResult] = await Promise.allSettled([
+      email && this.emailService
+        ? this.emailService.sendTemplateEmail(templateEmail, email, variables, { recordType: 'CUSTOMER_PASSWORD_RESET', recordId: user.id }, user)
+        : Promise.reject(new Error('Email delivery is not configured')),
+      phone && this.whatsappService
+        ? this.whatsappService.sendTemplate(
+            phone,
+            templateWhatsapp,
+            [],
+            'en_US',
+            undefined,
+            undefined,
+            user.customerId,
+            user.id,
+            variables.otp
+              ? { components: [{ type: 'button', sub_type: 'otp', index: '0', parameters: [{ type: 'text', text: variables.otp }] }] }
+              : undefined,
+          )
+        : Promise.reject(new Error(phone ? 'WhatsApp delivery is not configured' : 'No registered WhatsApp number')),
+    ]);
+    const status = (result: PromiseSettledResult<any>) => result.status === 'fulfilled' && result.value?.success === true && (result.value?.messageId || result.value?.providerMessageId)
+      ? { status: 'PROVIDER_ACCEPTED', messageId: result.value.messageId || result.value.providerMessageId }
+      : { status: 'FAILED', message: result.status === 'rejected' ? result.reason?.message || 'Delivery failed' : result.value?.message || result.value?.error || 'Provider did not accept message' };
+    const emailStatus = status(emailResult);
+    const whatsappStatus = status(whatsappResult);
+    const accepted = [emailStatus.status, whatsappStatus.status].filter((value) => value === 'PROVIDER_ACCEPTED').length;
+    return { email: emailStatus, whatsapp: whatsappStatus, overall: accepted === 2 ? 'BOTH_ACCEPTED' : accepted === 1 ? 'PARTIAL' : 'FAILED' };
+  }
+
+  async requestCustomerPasswordReset(dto: CustomerPasswordResetRequestDto) {
+    const user = await this.findResetCustomer(dto.email);
+    if (!user) return { success: true, message: 'If the account is eligible, reset instructions will be sent.' };
+    const now = new Date();
+    const lastSentAt = user.customerPasswordResetOtpLastSentAt;
+    const elapsed = lastSentAt ? now.getTime() - new Date(lastSentAt).getTime() : 60_000;
+    if (elapsed < 60_000) throw new BadRequestException(`Please wait ${Math.ceil((60_000 - elapsed) / 1000)} seconds before requesting another code.`);
+
+    const otp = crypto.randomInt(100000, 1000000).toString();
+    const otpHash = this.customerResetDigest(otp, 'customer-password-reset-otp', user.id);
+    const claimed = await this.prisma.user.updateMany({
+      where: { id: user.id, customerPasswordResetOtpLastSentAt: lastSentAt },
+      data: {
+        customerPasswordResetOtpHash: otpHash,
+        customerPasswordResetOtpExpiresAt: new Date(now.getTime() + 10 * 60_000),
+        customerPasswordResetOtpAttempts: 0,
+        customerPasswordResetOtpLastSentAt: now,
+        customerPasswordResetAuthHash: null,
+        customerPasswordResetAuthExpiresAt: null,
+      },
+    });
+    if (!claimed.count) throw new BadRequestException('A reset request is already in progress. Please try again shortly.');
+
+    const variables = { otp, userName: `${user.firstName} ${user.lastName}`.trim() || 'Customer', companyName: 'QUIKBOOM' };
+    const delivery = await this.deliverCustomerReset(user.email, user.phone || undefined, 'CUSTOMER_PASSWORD_RESET_OTP', 'qb_password_reset_otp', variables, user);
+    return { success: delivery.overall !== 'FAILED', message: delivery.overall === 'BOTH_ACCEPTED' ? 'Reset code accepted by both delivery providers.' : delivery.overall === 'PARTIAL' ? 'Reset code delivery was partial. Use resend after 60 seconds if needed.' : 'Reset code could not be delivered. Use resend after 60 seconds.', delivery, expiresInSeconds: 600, resendAfterSeconds: 60 };
+  }
+
+  async verifyCustomerPasswordResetOtp(dto: CustomerPasswordResetVerifyDto) {
+    const user = await this.findResetCustomer(dto.email);
+    const now = new Date();
+    if (!user || !user.customerPasswordResetOtpHash || !user.customerPasswordResetOtpExpiresAt || new Date(user.customerPasswordResetOtpExpiresAt) <= now) {
+      if (user?.customerPasswordResetOtpHash) await this.prisma.user.updateMany({ where: { id: user.id }, data: { customerPasswordResetOtpHash: null, customerPasswordResetOtpExpiresAt: null, customerPasswordResetOtpAttempts: 0 } });
+      throw new BadRequestException('Invalid or expired reset code. Request a new code.');
+    }
+    if (user.customerPasswordResetOtpAttempts >= 5) {
+      await this.prisma.user.updateMany({
+        where: { id: user.id, customerPasswordResetOtpHash: user.customerPasswordResetOtpHash },
+        data: { customerPasswordResetOtpHash: null, customerPasswordResetOtpExpiresAt: null },
+      });
+      throw new BadRequestException('Too many incorrect attempts. Request a new code.');
+    }
+    const expected = this.customerResetDigest(dto.otp, 'customer-password-reset-otp', user.id);
+    if (!this.timingSafeDigestMatch(user.customerPasswordResetOtpHash, expected)) {
+      const result = await this.prisma.user.updateMany({
+        where: { id: user.id, customerPasswordResetOtpHash: user.customerPasswordResetOtpHash, customerPasswordResetOtpAttempts: { lt: 5 } },
+        data: {
+          customerPasswordResetOtpAttempts: { increment: 1 },
+          ...(user.customerPasswordResetOtpAttempts >= 4 ? { customerPasswordResetOtpHash: null, customerPasswordResetOtpExpiresAt: null } : {}),
+        },
+      });
+      await this.prisma.user.updateMany({
+        where: { id: user.id, customerPasswordResetOtpAttempts: { gte: 5 } },
+        data: { customerPasswordResetOtpHash: null, customerPasswordResetOtpExpiresAt: null },
+      });
+      const attemptsRemaining = 4 - user.customerPasswordResetOtpAttempts;
+      throw new BadRequestException(!result.count || attemptsRemaining <= 0 ? 'Too many incorrect attempts. Request a new code.' : 'Invalid reset code.');
+    }
+    const resetAuthorization = crypto.randomBytes(32).toString('base64url');
+    const updated = await this.prisma.user.updateMany({
+      where: { id: user.id, customerPasswordResetOtpHash: user.customerPasswordResetOtpHash, customerPasswordResetOtpExpiresAt: { gt: now }, customerPasswordResetOtpAttempts: { lt: 5 } },
+      data: { customerPasswordResetOtpHash: null, customerPasswordResetOtpExpiresAt: null, customerPasswordResetOtpAttempts: 0, customerPasswordResetAuthHash: this.customerResetDigest(resetAuthorization, 'customer-password-reset-auth', user.id), customerPasswordResetAuthExpiresAt: new Date(now.getTime() + 10 * 60_000) },
+    });
+    if (!updated.count) throw new BadRequestException('Invalid or expired reset code. Request a new code.');
+    return { success: true, resetAuthorization, expiresInSeconds: 600 };
+  }
+
+  async completeCustomerPasswordReset(dto: CustomerPasswordResetCompleteDto) {
+    const user = await this.findResetCustomer(dto.email);
+    const now = new Date();
+    if (!user || !user.customerPasswordResetAuthHash || !user.customerPasswordResetAuthExpiresAt || new Date(user.customerPasswordResetAuthExpiresAt) <= now) {
+      throw new BadRequestException('Reset authorization is invalid or expired. Verify a new code.');
+    }
+    const authHash = this.customerResetDigest(dto.resetAuthorization, 'customer-password-reset-auth', user.id);
+    if (!this.timingSafeDigestMatch(user.customerPasswordResetAuthHash, authHash)) throw new BadRequestException('Reset authorization is invalid or expired. Verify a new code.');
+    const passwordHash = await bcrypt.hash(dto.newPassword, 10);
+    const updated = await this.prisma.user.updateMany({
+      where: { id: user.id, customerPasswordResetAuthHash: user.customerPasswordResetAuthHash, customerPasswordResetAuthExpiresAt: { gt: now } },
+      data: { passwordHash, isVerified: true, customerPasswordResetOtpHash: null, customerPasswordResetOtpExpiresAt: null, customerPasswordResetOtpAttempts: 0, customerPasswordResetAuthHash: null, customerPasswordResetAuthExpiresAt: null },
+    });
+    if (!updated.count) throw new BadRequestException('Reset authorization has already been used or expired.');
+    const delivery = await this.deliverCustomerReset(user.email, user.phone || undefined, 'CUSTOMER_PASSWORD_RESET_SUCCESS', 'qb_password_reset_success', { userName: `${user.firstName} ${user.lastName}`.trim() || 'Customer', companyName: 'QUIKBOOM' }, user);
+    return { success: true, message: 'Password reset successfully.', notifications: delivery };
+  }
+
   async resetPassword(dto: ResetPasswordDto) {
     const user = await this.prisma.user.findFirst({
       where: {

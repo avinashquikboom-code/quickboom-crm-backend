@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsBoolean, IsEmail, IsEnum, IsNotEmpty, IsOptional, IsString, MinLength } from 'class-validator';
+import { IsBoolean, IsEmail, IsEnum, IsNotEmpty, IsOptional, IsString, Matches, MinLength } from 'class-validator';
 
 export class LoginDto {
   @ApiProperty({ example: 'admin@quikboom.com' })
@@ -189,6 +189,7 @@ export class CustomerPasswordResetVerifyDto {
 
   @ApiProperty({ example: '123456' })
   @IsString()
+  @Matches(/^\d{6}$/, { message: 'OTP must be exactly 6 digits' })
   @MinLength(6)
   otp: string;
 }
