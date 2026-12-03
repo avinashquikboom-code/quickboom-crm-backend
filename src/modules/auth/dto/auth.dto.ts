@@ -175,15 +175,15 @@ export class ResetPasswordDto {
 }
 
 export class CustomerPasswordResetRequestDto {
-  @ApiProperty({ example: 'customer@acme.com' })
-  @IsEmail({}, { message: 'Please provide a valid email address' })
-  @IsNotEmpty()
+  @ApiProperty({ example: 'customer@acme.com', description: 'Registered email address or mobile number' })
+  @IsString()
+  @IsNotEmpty({ message: 'Please provide your registered email address or mobile number' })
   email: string;
 }
 
 export class CustomerPasswordResetVerifyDto {
-  @ApiProperty({ example: 'customer@acme.com' })
-  @IsEmail({}, { message: 'Please provide a valid email address' })
+  @ApiProperty({ example: 'customer@acme.com', description: 'Registered email address or mobile number' })
+  @IsString()
   @IsNotEmpty()
   email: string;
 
@@ -195,8 +195,8 @@ export class CustomerPasswordResetVerifyDto {
 }
 
 export class CustomerPasswordResetCompleteDto {
-  @ApiProperty({ example: 'customer@acme.com' })
-  @IsEmail({}, { message: 'Please provide a valid email address' })
+  @ApiProperty({ example: 'customer@acme.com', description: 'Registered email address or mobile number' })
+  @IsString()
   @IsNotEmpty()
   email: string;
 

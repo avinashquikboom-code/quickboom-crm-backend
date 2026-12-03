@@ -5389,3 +5389,25 @@ model MetaManualPaymentRecord {
   @@map("meta_manual_payment_records")
 }
 
+model CustomerPasswordResetDelivery {
+  id                Int      @id @default(autoincrement())
+  customerId        Int
+  userId            Int
+  resetRequestId    String
+  eventType         String   // OTP | SUCCESS
+  channel           String   // EMAIL | WHATSAPP
+  recipient         String
+  templateName      String
+  providerMessageId String?
+  acceptanceStatus  String   // PROVIDER_ACCEPTED | FAILED | PENDING_APPROVED_TEMPLATE
+  deliveryStatus    String?  // ACCEPTED | SENT | DELIVERED | READ | FAILED | REJECTED
+  failureReason     String?  @db.Text
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  @@index([customerId, resetRequestId])
+  @@index([providerMessageId])
+  @@map("customer_password_reset_deliveries")
+}
+
+

@@ -288,6 +288,7 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
         if (!claimed.count) continue;
         try {
           if (job.eventType === 'MONTHLY_GENERATE') await this.runMonthly(job.customerId, job.payload as Record<string, unknown>);
+          else if (job.eventType === 'AUTO_SALARY_PDF') await this.runAutomaticSalaryPdfs(job.customerId, job.payload as Record<string, unknown>);
           else if (job.eventType === 'SALARY_FINAL') await this.runSalaryFinal(job.customerId, job.payload as Record<string, unknown>);
           else if (job.eventType === 'RETRY_DELIVERY') await this.retryDelivery(job.customerId, Number((job.payload as { deliveryId?: number }).deliveryId));
           else await this.sendLeaveNotice(job.customerId, job.payload as Record<string, unknown>, job.eventType);
@@ -993,13 +994,54 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
 
   async mySalaryHistory(user: any) {
     const customerId = await this.customerId(user?.customerId);
-    const employee = await this.prisma.employee.findFirst({ where: { userId: Number(user?.id), customerId } });
+    const employee = await this.prisma.employee.findFirst({
+      where: { userId: Number(user?.id), customerId },
+      include: { department: true, designation: true, shift: true, customer: true, salaryStructures: { where: { status: 'ACTIVE' }, take: 1 } },
+    });
     if (!employee) throw new ForbiddenException('Employee record not found for this account');
+    const now = this.istParts();
+    const index = now.year * 12 + (now.month - 1) - 1;
+    const year = Math.floor(index / 12);
+    const month = (index % 12) + 1;
+    if (this.monthEnded(year, month)) {
+      const setting = this.prisma.hrmReportSetting?.findUnique
+        ? await this.prisma.hrmReportSetting.findUnique({ where: { customerId }, select: { salaryEnabled: true } })
+        : null;
+      if (setting?.salaryEnabled !== false) {
+        await this.salaryPdf(customerId, employee, year, month, { reason: 'MOBILE_HISTORY_REFRESH' });
+      }
+    }
     return this.prisma.hrmEmployeeMonthlyReport.findMany({
-      where: { customerId, employeeId: employee.id, reportType: 'SALARY_SUMMARY' },
+      where: { customerId, employeeId: employee.id, reportType: 'SALARY_SUMMARY', status: 'GENERATED' },
       orderBy: [{ year: 'desc' }, { month: 'desc' }],
       take: 24,
     });
+  }
+
+  async mySalaryReportPdf(user: any, reportId: number) {
+    const customerId = await this.customerId(user?.customerId);
+    const employee = await this.prisma.employee.findFirst({ where: { userId: Number(user?.id), customerId }, select: { id: true } });
+    if (!employee) throw new ForbiddenException('Employee record not found for this account');
+    const report = await this.prisma.hrmEmployeeMonthlyReport.findFirst({
+      where: { id: reportId, customerId, employeeId: employee.id, reportType: 'SALARY_SUMMARY', status: 'GENERATED' },
+    });
+    if (!report?.storageKey) throw new NotFoundException('Salary PDF not found');
+    return { buffer: await this.readStoredPdf(report.storageKey), fileName: report.fileName };
+  }
+
+  async mySalaryPeriodPdf(user: any, year: number, month: number) {
+    if (!Number.isInteger(year) || !Number.isInteger(month) || month < 1 || month > 12) {
+      throw new BadRequestException('Select a valid salary month and year.');
+    }
+    if (!this.monthEnded(year, month)) throw new BadRequestException('Salary PDFs are available after the month ends.');
+    const customerId = await this.customerId(user?.customerId);
+    const employee = await this.prisma.employee.findFirst({
+      where: { userId: Number(user?.id), customerId },
+      include: { department: true, designation: true, shift: true, customer: true, salaryStructures: { where: { status: 'ACTIVE' }, take: 1 } },
+    });
+    if (!employee) throw new ForbiddenException('Employee record not found for this account');
+    const salary = await this.salaryPdf(customerId, employee, year, month, { reason: 'MOBILE_PDF_DOWNLOAD' });
+    return { buffer: salary.buffer, fileName: salary.fileName };
   }
 
   async employeeSalarySummary(customerIdValue: number | string | undefined, employeeId: number, year: number, month: number, user: any) {
@@ -1321,8 +1363,80 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
           .catch((error) => this.logger.warn(`Monthly HRM report run failed for tenant ${setting.customerId} ${year}-${month}: ${error?.message}`));
       }
     }
+    await this.enqueueAutomaticSalaryPdfs();
     await this.enqueueFinalSalarySlips();
     await this.processOutbox(5);
+  }
+
+  /** Store salary PDFs for the just-ended month without sending automatic notifications. */
+  private async enqueueAutomaticSalaryPdfs() {
+    if (!this.prisma.customer?.findMany || !this.prisma.hrmNotificationOutbox?.upsert) return;
+    const now = this.istParts();
+    const nowMs = Date.now();
+    const customers = await this.prisma.customer.findMany({
+      where: { isActive: true, deletedAt: null },
+      select: { id: true },
+    });
+    for (const back of [1, 2]) {
+      const index = now.year * 12 + (now.month - 1) - back;
+      const year = Math.floor(index / 12);
+      const month = (index % 12) + 1;
+      const due = this.autoRunDueAt(year, month, '00:00').getTime();
+      if (nowMs < due || nowMs - due > AUTO_RUN_CATCH_UP_DAYS * 86_400_000) continue;
+      for (const customer of customers) {
+        const setting = this.prisma.hrmReportSetting?.findUnique
+          ? await this.prisma.hrmReportSetting.findUnique({ where: { customerId: customer.id }, select: { salaryEnabled: true } })
+          : null;
+        if (setting?.salaryEnabled === false) continue;
+        const idempotencyKey = `auto-salary-pdf:${customer.id}:${year}:${month}`;
+        await this.prisma.hrmNotificationOutbox.upsert({
+          where: { idempotencyKey },
+          update: {},
+          create: {
+            customerId: customer.id,
+            eventType: 'AUTO_SALARY_PDF',
+            idempotencyKey,
+            payload: { year, month } as Prisma.InputJsonValue,
+            updatedAt: new Date(),
+          },
+        });
+      }
+    }
+  }
+
+  private async runAutomaticSalaryPdfs(customerId: number, payload: Record<string, unknown>) {
+    const year = Number(payload.year);
+    const month = Number(payload.month);
+    const setting = this.prisma.hrmReportSetting?.findUnique
+      ? await this.prisma.hrmReportSetting.findUnique({ where: { customerId }, select: { salaryEnabled: true } })
+      : null;
+    if (setting?.salaryEnabled === false) return;
+    const period = this.istBounds(year, month);
+    const employees = await this.prisma.employee.findMany({
+      where: {
+        customerId,
+        OR: [
+          { status: 'ACTIVE', OR: [{ exitDate: null }, { exitDate: { gte: period.start } }] },
+          { exitDate: { gte: period.start } },
+        ],
+        joiningDate: { lte: period.end },
+      },
+      include: {
+        department: true,
+        designation: true,
+        shift: true,
+        customer: true,
+        salaryStructures: { where: { status: 'ACTIVE' }, take: 1 },
+      },
+    });
+    for (const employee of employees) {
+      try {
+        await this.salaryPdf(customerId, employee, year, month, { reason: 'AUTO_MONTH_END' });
+      } catch (error) {
+        this.logger.warn(`Automatic salary PDF failed for employee ${employee.id}, tenant ${customerId}, ${year}-${month}: ${error instanceof Error ? error.message : error}`);
+        throw error;
+      }
+    }
   }
 
   /**

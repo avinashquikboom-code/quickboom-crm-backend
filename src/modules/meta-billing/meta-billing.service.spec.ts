@@ -380,4 +380,59 @@ describe('MetaBillingModule — OAuth, Discovery, Billing & Manual Payments', ()
     );
     expect(mockService.getOverview).toHaveBeenCalledWith(101);
   });
+
+  it('bootstraps real WABA from configured WHATSAPP IntegrationSetting and reports partial sync failures on Refresh', async () => {
+    const prisma = makePrismaMock();
+    prisma.metaBillingConnection.findMany
+      .mockResolvedValueOnce([]) // initial empty
+      .mockResolvedValueOnce([{ id: 1, customerId: 101, businessId: 'waba_99', status: 'INSUFFICIENT_PERMISSIONS' }]) // after bootstrap
+      .mockResolvedValueOnce([{ id: 1, customerId: 101, businessId: 'waba_99', status: 'INSUFFICIENT_PERMISSIONS' }]); // syncAllConnections
+    prisma.metaBillingConnection.findFirst.mockResolvedValueOnce({
+      id: 1,
+      customerId: 101,
+      businessId: 'waba_99',
+      status: 'INSUFFICIENT_PERMISSIONS',
+      encryptedAccessToken: encryptSecret('EAAB_WA_SYSTEM_TOKEN'),
+    });
+
+    const graph = makeGraphMock();
+    graph.discoverBusinesses.mockResolvedValueOnce([]);
+    (graph as any).getWabaById = jest.fn().mockResolvedValueOnce({
+      wabaId: 'waba_99',
+      wabaName: 'QB Live WABA',
+      currency: 'INR',
+      timezoneId: '1',
+      accountReviewStatus: 'APPROVED',
+      billingArrangement: 'DIRECT_META_BILLING',
+      onBehalfOfInfo: null,
+      phoneNumbers: [{ id: 'ph_99', displayPhoneNumber: '+91 9999988888', verifiedName: 'QB', qualityRating: 'GREEN', status: 'CONNECTED' }],
+    });
+
+    const integrationSettings = {
+      getIntegrationConfig: jest.fn().mockResolvedValue({
+        isEnabled: true,
+        credentials: { accessToken: 'EAAB_WA_SYSTEM_TOKEN', businessAccountId: 'waba_99' },
+        config: {},
+      }),
+    };
+
+    const service = new MetaBillingService(
+      prisma as any,
+      graph as any,
+      undefined,
+      integrationSettings as any,
+    );
+
+    const overview = await service.getOverview(101);
+    expect(overview.connections).toHaveLength(1);
+    expect(prisma.metaBillingWabaAccount.upsert).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { customerId_wabaId: { customerId: 101, wabaId: 'waba_99' } },
+      }),
+    );
+
+    const syncRes = await service.syncAllConnections(101, adminUser);
+    expect(syncRes.status).toBe('SYNC_COMPLETED');
+    expect(syncRes.syncedCount).toBe(1);
+  });
 });
