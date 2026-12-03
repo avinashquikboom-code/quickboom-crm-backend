@@ -1091,7 +1091,12 @@ export class LeadService {
         const stage = await this.leadRepository.findStageById(resolvedStageId);
         if (stage) {
           const normKey = normalizeLeadStatus(stage.key);
-          if (ALL_LEAD_STATUSES.includes(normKey)) {
+          const requestedNew = !dto.status || normalizeLeadStatus(dto.status) === 'NEW';
+          if (requestedNew && normKey !== 'NEW') {
+            // Prevent stale frontend stageId (e.g. HOT_DEAL first in pipeline) from overriding NEW
+            resolvedStageId = undefined;
+            resolvedStatus = LeadStatus.NEW;
+          } else if (ALL_LEAD_STATUSES.includes(normKey)) {
             resolvedStatus = normKey as LeadStatus;
           }
         }
@@ -1538,8 +1543,47 @@ export class LeadService {
     }
   }
 
+  private async resolveLeadMediaUrls<T = any>(lead: T): Promise<T> {
+    if (!lead || typeof lead !== 'object' || !this.s3Service?.getPresignedUrl) {
+      return lead;
+    }
+    const target: any = lead;
+    if (Array.isArray(target.images) && target.images.length > 0) {
+      target.images = await Promise.all(
+        target.images.map(async (img: any) => {
+          if (typeof img === 'string') {
+            const signed = await this.s3Service!.getPresignedUrl(img, 3600).catch(() => img);
+            return signed || img;
+          }
+          if (img && typeof img === 'object') {
+            const ref = img.key || img.url;
+            const signed = ref
+              ? await this.s3Service!.getPresignedUrl(ref, 3600).catch(() => img.url)
+              : img.url;
+            return { ...img, url: signed || img.url };
+          }
+          return img;
+        }),
+      );
+    }
+    if (target.imageUrl && typeof target.imageUrl === 'string') {
+      const signedMain = await this.s3Service
+        .getPresignedUrl(target.imageUrl, 3600)
+        .catch(() => target.imageUrl);
+      if (signedMain) target.imageUrl = signedMain;
+    } else if (Array.isArray(target.images) && target.images.length > 0) {
+      const first = target.images[0];
+      target.imageUrl = typeof first === 'string' ? first : first?.url || target.imageUrl;
+    }
+    return target;
+  }
+
   async getLeads(customerId: number | string | undefined, query: { page?: number; limit?: number; search?: string; status?: string; stageId?: string | number; stageKey?: string; createdFrom?: string; priority?: string; source?: string; category?: string; assignedToId?: string | number; employeeIds?: string; departmentId?: string; from?: string; to?: string; dateFilter?: string; followUps?: boolean; captureJobId?: string; leadId?: string; includeCounts?: boolean }, user?: any) {
-    return this.leadRepository.findAll(customerId, query, user);
+    const res: any = await this.leadRepository.findAll(customerId, query, user);
+    if (res && Array.isArray(res.data)) {
+      res.data = await Promise.all(res.data.map((l: any) => this.resolveLeadMediaUrls(l)));
+    }
+    return res;
   }
 
   async bulkUpdateLeads(
@@ -1645,7 +1689,7 @@ export class LeadService {
       }
     }
 
-    return lead;
+    return this.resolveLeadMediaUrls(lead);
   }
 
   private async assertCsvLeadAssignment(lead: any, user?: any) {
@@ -6082,12 +6126,26 @@ Sent by ${senderOrgName} via CRM.
       caption ? `Lead photo uploaded: ${caption}` : 'New lead photo uploaded',
     );
 
+    if (image && this.s3Service?.getPresignedUrl) {
+      const signed = await this.s3Service.getPresignedUrl(image.key || image.url, 3600).catch(() => image.url);
+      if (signed) (image as any).url = signed;
+    }
+
     return image;
   }
 
   async getLeadImages(customerId: number | string, leadId: number | string) {
     const lead = await this.getLeadById(customerId, leadId);
-    return this.leadRepository.findImagesByLeadId(Number(lead.id));
+    const images = await this.leadRepository.findImagesByLeadId(Number(lead.id));
+    if (Array.isArray(images) && this.s3Service?.getPresignedUrl) {
+      return Promise.all(
+        images.map(async (img: any) => {
+          const signed = await this.s3Service!.getPresignedUrl(img.key || img.url, 3600).catch(() => img.url);
+          return { ...img, url: signed || img.url };
+        }),
+      );
+    }
+    return images;
   }
 
   async setPrimaryImage(

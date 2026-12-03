@@ -95,4 +95,54 @@ describe('New Lead Form -> Optional Images & WON Customer Default-Password Login
       { id: 2 },
     );
   });
+
+  it('enforces NEW stage even if a stale HOT_DEAL stageId is sent on manual createLead, and resolves S3 presigned URLs', async () => {
+    let createdData: any = null;
+    const mockRepo: any = {
+      findStageById: jest.fn().mockResolvedValue({ id: 9, key: 'HOT_DEAL', name: 'Hot Deal' }),
+      create: jest.fn(async (_custId, _userId, data) => {
+        createdData = { id: 50, ...data };
+        return createdData;
+      }),
+      isVisitorUser: jest.fn().mockResolvedValue(false),
+      findOne: jest.fn(async () => ({
+        id: 50,
+        customerId: 1,
+        status: 'NEW',
+        imageUrl: 'https://bucket.s3.ap-south-1.amazonaws.com/leads/1/50/photo.jpg',
+        images: [{ id: 1, key: 'leads/1/50/photo.jpg', url: 'https://bucket.s3.ap-south-1.amazonaws.com/leads/1/50/photo.jpg' }],
+      })),
+      logTimeline: jest.fn(),
+    };
+    const mockPrisma: any = {
+      leadStage: {
+        findFirst: jest.fn().mockResolvedValue({ id: 1, key: 'NEW', name: 'New' }),
+      },
+      lead: {
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn(async ({ data }) => {
+          createdData = { id: 50, ...data };
+          return createdData;
+        }),
+      },
+      $transaction: jest.fn(async (fn: any) => fn(mockPrisma)),
+    };
+    const mockS3: any = {
+      getPresignedUrl: jest.fn(async (keyOrUrl: string) => `https://signed.s3.test/${keyOrUrl}?X-Amz-Signature=ok`),
+    };
+
+    const service = new LeadService(mockRepo, mockPrisma, undefined, undefined, undefined, undefined, undefined, mockS3);
+    const created = await service.createLead(1, { id: 2, role: 'ADMIN' }, {
+      companyName: 'Fresh Bakery',
+      stageId: 9, // stale HOT_DEAL stageId
+      status: 'NEW' as any,
+    });
+
+    expect(created.status).toBe('NEW');
+    expect(createdData.stageId).toBe(1);
+
+    const fetched = await service.getLeadById(1, 50, { id: 2, role: 'ADMIN' });
+    expect(fetched.imageUrl).toContain('X-Amz-Signature=ok');
+    expect(fetched.images[0].url).toContain('X-Amz-Signature=ok');
+  });
 });
