@@ -800,7 +800,11 @@ export class CustomerService {
             where: { deletedAt: null },
             orderBy: { createdAt: 'desc' },
             take: 1,
-            include: { plan: true },
+            include: {
+              plan: true,
+              payments: { where: { deletedAt: null }, select: { id: true, status: true, amount: true, totalAmount: true } },
+              installments: { where: { deletedAt: null }, select: { id: true, status: true, amount: true, totalAmount: true } },
+            },
           },
           originLead: {
             include: { stage: true },
@@ -837,7 +841,11 @@ export class CustomerService {
             where: { deletedAt: null },
             orderBy: { createdAt: 'desc' },
             take: 1,
-            include: { plan: true },
+            include: {
+              plan: true,
+              payments: { where: { deletedAt: null }, select: { id: true, status: true, amount: true, totalAmount: true } },
+              installments: { where: { deletedAt: null }, select: { id: true, status: true, amount: true, totalAmount: true } },
+            },
           },
           works: { select: { status: true } },
           _count: {
@@ -1014,9 +1022,19 @@ export class CustomerService {
       subscriptions: {
         some: {
           deletedAt: null,
-          status: SubscriptionStatus.ACTIVE,
-          startDate: { lte: currentTime },
           endDate: { gte: currentTime },
+          OR: [
+            { status: SubscriptionStatus.ACTIVE },
+            {
+              status: SubscriptionStatus.PENDING,
+              payments: {
+                some: {
+                  deletedAt: null,
+                  status: { in: ['SUCCESS', 'PAID', 'COMPLETED'] },
+                },
+              },
+            },
+          ],
         },
       },
     };
@@ -1149,6 +1167,27 @@ export class CustomerService {
   resolveCustomerSubscription(customer: any, now: Date = new Date()) {
     const subs: any[] = Array.isArray(customer?.subscriptions) ? customer.subscriptions : [];
     const nonDeletedSubs = subs.filter((s) => !s.deletedAt);
+    const confirmedStatuses = new Set(['SUCCESS', 'PAID', 'COMPLETED']);
+
+    const getConfirmedPaidAmount = (sub: any): number => {
+      if (!sub) return 0;
+      const payments: any[] = Array.isArray(sub.payments)
+        ? sub.payments.filter((p: any) => !p.deletedAt && confirmedStatuses.has(String(p.status || '').toUpperCase()))
+        : [];
+      if (payments.length > 0) {
+        return payments.reduce((sum: number, p: any) => sum + Math.max(0, Number(p.totalAmount ?? p.amount ?? 0)), 0);
+      }
+      const paidInstallments: any[] = Array.isArray(sub.installments)
+        ? sub.installments.filter((i: any) => !i.deletedAt && String(i.status || '').toUpperCase() === 'PAID')
+        : [];
+      if (paidInstallments.length > 0) {
+        return paidInstallments.reduce((sum: number, i: any) => sum + Math.max(0, Number(i.totalAmount ?? i.amount ?? 0)), 0);
+      }
+      if (sub.paidAmount != null && Number(sub.paidAmount) > 0) {
+        return Number(sub.paidAmount);
+      }
+      return 0;
+    };
 
     if (nonDeletedSubs.length === 0) {
       return {
@@ -1159,6 +1198,9 @@ export class CustomerService {
         plan: 'Not Purchased',
         planCode: 'NONE',
         subscriptionStatus: 'NOT_PURCHASED',
+        paymentStatus: 'NONE',
+        paidAmount: 0,
+        remainingBalance: 0,
         subscriptionStartDate: null,
         subscriptionEndDate: null,
         startDate: null,
@@ -1172,13 +1214,16 @@ export class CustomerService {
       };
     }
 
-    // Check for actively running subscriptions (status is ACTIVE, not future, not expired)
+    // A subscription is actively running when not cancelled/expired, endDate is valid, and either
+    // status is ACTIVE or it is PENDING with at least one confirmed payment (partial or full).
     const activeSubs = nonDeletedSubs.filter((s) => {
-      const isStatusActive = s.status === 'ACTIVE' || (SubscriptionStatus && s.status === SubscriptionStatus.ACTIVE);
-      if (!isStatusActive) return false;
-      const startPassed = !s.startDate || new Date(s.startDate) <= now;
+      const upperStatus = String(s.status || '').toUpperCase();
+      if (['CANCELLED', 'CANCELED', 'EXPIRED'].includes(upperStatus)) return false;
       const endValid = !s.endDate || new Date(s.endDate) >= now;
-      return startPassed && endValid;
+      if (!endValid) return false;
+      const isStatusActive = upperStatus === 'ACTIVE' || (SubscriptionStatus && s.status === SubscriptionStatus.ACTIVE);
+      const hasConfirmedPayment = upperStatus === 'PENDING' && getConfirmedPaidAmount(s) > 0;
+      return isStatusActive || hasConfirmedPayment;
     });
 
     let isMultipleActiveDetected = false;
@@ -1203,19 +1248,19 @@ export class CustomerService {
       const latestSub = nonDeletedSubs[0];
       selectedSub = latestSub;
       const isExpiredByDate = latestSub.endDate && new Date(latestSub.endDate) < now;
-      const isFutureStart = latestSub.startDate && new Date(latestSub.startDate) > now;
+      const upperLatest = String(latestSub.status || '').toUpperCase();
 
-      if (latestSub.status === 'ACTIVE') {
-        derivedStatus = isExpiredByDate ? 'EXPIRED' : isFutureStart ? 'INACTIVE' : 'ACTIVE';
-      } else if (latestSub.status === 'EXPIRED' || isExpiredByDate) {
-        derivedStatus = 'EXPIRED';
-      } else if (latestSub.status === 'CANCELED' || latestSub.status === 'CANCELLED') {
+      if (upperLatest === 'CANCELED' || upperLatest === 'CANCELLED') {
         derivedStatus = 'CANCELLED';
-      } else if (latestSub.status === 'TRIAL') {
-        derivedStatus = isExpiredByDate ? 'EXPIRED' : 'TRIAL';
-      } else if (latestSub.status === 'PAST_DUE') {
+      } else if (upperLatest === 'EXPIRED' || isExpiredByDate) {
+        derivedStatus = 'EXPIRED';
+      } else if (upperLatest === 'ACTIVE') {
+        derivedStatus = 'ACTIVE';
+      } else if (upperLatest === 'TRIAL') {
+        derivedStatus = 'TRIAL';
+      } else if (upperLatest === 'PAST_DUE') {
         derivedStatus = 'PAST_DUE';
-      } else if (latestSub.status === 'PENDING') {
+      } else if (upperLatest === 'PENDING') {
         derivedStatus = 'PENDING';
       } else {
         derivedStatus = 'INACTIVE';
@@ -1239,6 +1284,22 @@ export class CustomerService {
     const totalAmount = basePrice + gst;
     const mrr = billingCycle === 'YEARLY' ? Math.round(planYearlyPrice / 12) : planMonthlyPrice;
 
+    const paidAmount = Math.round(getConfirmedPaidAmount(selectedSub) * 100) / 100;
+    const remainingBalance = Math.max(0, Math.round((totalAmount - paidAmount) * 100) / 100);
+    const hasFailedPayment = Array.isArray(selectedSub.payments)
+      ? selectedSub.payments.some(
+          (p: any) => !p.deletedAt && ['FAILED', 'REJECTED'].includes(String(p.status || '').toUpperCase()),
+        )
+      : false;
+    const paymentStatus =
+      paidAmount > 0
+        ? totalAmount <= 0 || paidAmount >= totalAmount
+          ? 'PAID'
+          : 'PARTIALLY_PAID'
+        : hasFailedPayment
+        ? 'FAILED'
+        : 'PENDING';
+
     return {
       subscription: {
         id: selectedSub.id,
@@ -1249,6 +1310,9 @@ export class CustomerService {
         planCode,
         status: derivedStatus,
         rawStatus: selectedSub.status,
+        paymentStatus,
+        paidAmount,
+        remainingBalance,
         billingCycle,
         customPrice: selectedSub.customPrice,
         customFeatures: selectedSub.customFeatures,
@@ -1266,6 +1330,9 @@ export class CustomerService {
       plan: actualPlanName,
       planCode,
       subscriptionStatus: derivedStatus,
+      paymentStatus,
+      paidAmount,
+      remainingBalance,
       subscriptionStartDate: selectedSub.startDate || null,
       subscriptionEndDate: selectedSub.endDate || null,
       startDate: selectedSub.startDate || null,
@@ -1560,9 +1627,15 @@ export class CustomerService {
           where: { deletedAt: null },
           select: {
             status: true,
+            startDate: true,
             endDate: true,
+            billingCycle: true,
+            customPrice: true,
+            paidAmount: true,
             planId: true,
-            plan: { select: { id: true, name: true, code: true } },
+            plan: { select: { id: true, name: true, code: true, monthlyPrice: true, yearlyPrice: true } },
+            payments: { where: { deletedAt: null }, select: { id: true, status: true, amount: true, totalAmount: true } },
+            installments: { where: { deletedAt: null }, select: { id: true, status: true, amount: true, totalAmount: true } },
           },
           orderBy: { createdAt: 'desc' },
         },
@@ -1817,7 +1890,11 @@ export class CustomerService {
         },
         subscriptions: {
           where: { deletedAt: null },
-          include: { plan: true },
+          include: {
+            plan: true,
+            payments: { where: { deletedAt: null }, orderBy: { createdAt: 'desc' } },
+            installments: { where: { deletedAt: null }, orderBy: { installmentNumber: 'asc' } },
+          },
           orderBy: { createdAt: 'desc' },
         },
         leads: {
@@ -2117,6 +2194,11 @@ export class CustomerService {
         planCode,
         billingCycle,
         subscriptionStatus: subStatus,
+        paymentStatus: resolvedSub.paymentStatus,
+        paidAmount: resolvedSub.paidAmount,
+        totalPaid: resolvedSub.paidAmount,
+        remainingBalance: resolvedSub.remainingBalance,
+        balanceAmount: resolvedSub.remainingBalance,
         subscriptionStartDate: resolvedSub.subscriptionStartDate,
         subscriptionEndDate: resolvedSub.subscriptionEndDate,
         startDate: resolvedSub.startDate,
@@ -2351,7 +2433,11 @@ export class CustomerService {
         },
         subscriptions: {
           where: { deletedAt: null },
-          include: { plan: true },
+          include: {
+            plan: true,
+            payments: { where: { deletedAt: null }, orderBy: { createdAt: 'desc' } },
+            installments: { where: { deletedAt: null }, orderBy: { installmentNumber: 'asc' } },
+          },
           orderBy: { createdAt: 'desc' },
         },
         users: {
@@ -2702,6 +2788,11 @@ export class CustomerService {
       planCode: resolvedSub.planCode,
       billingCycle: resolvedSub.billingCycle,
       subscriptionStatus: subStatus,
+      paymentStatus: resolvedSub.paymentStatus,
+      paidAmount: resolvedSub.paidAmount,
+      totalPaid: resolvedSub.paidAmount,
+      remainingBalance: resolvedSub.remainingBalance,
+      balanceAmount: resolvedSub.remainingBalance,
       subscriptionStartDate: resolvedSub.subscriptionStartDate,
       subscriptionEndDate: resolvedSub.subscriptionEndDate,
       startDate: resolvedSub.startDate,
