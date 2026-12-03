@@ -1436,6 +1436,7 @@ export class AuthService {
       lastName: cleanUserLastName,
       fullName: personFullName || user.firstName,
       avatar: user.avatar || null,
+      mustChangePassword: Boolean((user as any).mustChangePassword),
       role: userRole,
       roleId: roleId,
       roleType: userRoleType,

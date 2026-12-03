@@ -4,9 +4,10 @@ import { EmployeeService } from './employee.service';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { SubscriptionModule } from '../subscription/subscription.module';
 import { WorkModule } from '../work/work.module';
+import { AuditLogModule } from '../audit-log/audit-log.module';
 
 @Module({
-  imports: [PrismaModule, SubscriptionModule, WorkModule],
+  imports: [PrismaModule, SubscriptionModule, WorkModule, AuditLogModule],
   controllers: [EmployeeController],
   providers: [EmployeeService],
   exports: [EmployeeService],

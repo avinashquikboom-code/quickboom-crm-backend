@@ -1,6 +1,6 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
 import { Type } from 'class-transformer';
-import { IsEmail, IsEnum, IsNotEmpty, IsNumber, IsOptional, IsString, Min } from 'class-validator';
+import { IsBoolean, IsEmail, IsEnum, IsNotEmpty, IsNumber, IsOptional, IsString, MaxLength, Min, MinLength } from 'class-validator';
 
 export class CreateEmployeeDto {
   // employeeCode is intentionally NOT accepted from the client.
@@ -327,4 +327,44 @@ export class UpdateEmployeeDto {
   @Min(0)
   @IsOptional()
   otherEarnings?: number;
+}
+
+export class AdminSetEmployeePasswordDto {
+  @ApiProperty({ example: 'StrongPass@2026' })
+  @IsString()
+  @IsNotEmpty()
+  @MinLength(8, { message: 'Password must be at least 8 characters long.' })
+  @MaxLength(72, { message: 'Password must not exceed 72 characters.' })
+  newPassword: string;
+
+  @ApiProperty({ example: 'StrongPass@2026' })
+  @IsString()
+  @IsNotEmpty()
+  confirmPassword: string;
+
+  @ApiPropertyOptional({ example: true, default: false })
+  @IsBoolean()
+  @IsOptional()
+  forcePasswordChange?: boolean;
+
+  @ApiPropertyOptional({ example: false, default: false })
+  @IsBoolean()
+  @IsOptional()
+  notifyEmail?: boolean;
+
+  @ApiPropertyOptional({ example: false, default: false })
+  @IsBoolean()
+  @IsOptional()
+  notifyWhatsapp?: boolean;
+
+  @ApiPropertyOptional({ enum: ['SET', 'RESET'], example: 'SET' })
+  @IsOptional()
+  @IsEnum(['SET', 'RESET'])
+  mode?: 'SET' | 'RESET';
+}
+
+export class AdminForcePasswordChangeDto {
+  @ApiProperty({ example: true })
+  @IsBoolean()
+  forcePasswordChange: boolean;
 }
