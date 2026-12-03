@@ -1039,7 +1039,19 @@ export class InstallmentService {
         }
       : null;
 
-    if (!summary) {
+    const activeSub = await this.prisma.customerSubscription.findFirst({
+      where: {
+        customerId: numCustomerId,
+        status: SubscriptionStatus.ACTIVE,
+        deletedAt: null,
+        startDate: { lte: now },
+        endDate: { gte: now },
+      },
+      orderBy: { createdAt: 'desc' },
+      include: { plan: true },
+    });
+
+    if (!summary && !activeSub) {
       this.logger.log(`[SUBSCRIPTION_DEBUG] customerId: ${numCustomerId}, no active subscription found`);
       return {
         success: true,
@@ -1050,22 +1062,16 @@ export class InstallmentService {
     }
 
     this.logger.log(
-      `[SUBSCRIPTION_DEBUG] customerId: ${numCustomerId}, subscriptionId: ${summary.subscriptionId}, planId: ${summary.planId}, status: ${summary.planStatus}`,
+      `[SUBSCRIPTION_DEBUG] customerId: ${numCustomerId}, subscriptionId: ${activeSub?.id || summary?.subscriptionId}, planId: ${activeSub?.planId || summary?.planId}, status: ${activeSub?.status || summary?.planStatus}`,
     );
 
-    const paidInsts = (summary.installments || []).filter((i) => i.status === InstallmentStatus.PAID);
+    const paidInsts = (summary?.installments || []).filter((i) => i.status === InstallmentStatus.PAID);
     const lastPaidInst = paidInsts.length > 0 ? paidInsts[paidInsts.length - 1] : null;
-    const currentInst = lastPaidInst || (summary.installments && summary.installments.length > 0 ? summary.installments[0] : null);
+    const currentInst = lastPaidInst || (summary?.installments && summary.installments.length > 0 ? summary.installments[0] : null);
 
-    const activeSub = await this.prisma.customerSubscription.findFirst({
-      where: { customerId: numCustomerId, status: SubscriptionStatus.ACTIVE, deletedAt: null },
-      orderBy: { createdAt: 'desc' },
-      include: { plan: true },
-    });
-
-    if (!activeSub || activeSub.status !== SubscriptionStatus.ACTIVE || summary.planStatus === 'PENDING') {
+    if (!activeSub || activeSub.status !== SubscriptionStatus.ACTIVE) {
       this.logger.log(
-        `[SUBSCRIPTION_DEBUG] customerId: ${numCustomerId}, no active subscription found (planStatus: ${summary.planStatus})`,
+        `[SUBSCRIPTION_DEBUG] customerId: ${numCustomerId}, no active subscription found (planStatus: ${summary?.planStatus || 'NONE'})`,
       );
       return {
         success: true,
@@ -1097,21 +1103,21 @@ export class InstallmentService {
     } : null;
 
     const currentData = {
-      id: String(activeSub?.id || summary.subscriptionId || ''),
-      subscriptionId: summary.subscriptionId ? String(summary.subscriptionId) : null,
+      id: String(activeSub.id),
+      subscriptionId: String(activeSub.id),
       customerId: String(numCustomerId),
       workspaceId: String(numCustomerId),
-      planId: summary.planId ? String(summary.planId) : null,
-      planName: summary.planName || (activeSub?.plan?.name) || 'No Active Plan',
-      planCode: activeSub?.plan?.code || 'STANDARD',
-      billingCycle: activeSub?.billingCycle || 'MONTHLY',
-      price: subscriptionObj?.price ?? summary.originalPlanValue,
-      originalPlanValue: summary.originalPlanValue,
+      planId: String(activeSub.planId),
+      planName: activeSub.plan?.name || summary?.planName || 'Active Plan',
+      planCode: activeSub.plan?.code || 'STANDARD',
+      billingCycle: activeSub.billingCycle || 'MONTHLY',
+      price: subscriptionObj?.price ?? summary?.originalPlanValue ?? 0,
+      originalPlanValue: summary?.originalPlanValue ?? subscriptionObj?.price ?? 0,
       startDate: subscriptionObj?.startDate ?? null,
       endDate: subscriptionObj?.endDate ?? null,
       expiryDate: subscriptionObj?.endDate ?? null,
-      isActive: summary.planStatus === 'ACTIVE' || activeSub?.status === SubscriptionStatus.ACTIVE,
-      status: summary.planStatus,
+      isActive: true,
+      status: activeSub.status,
       currentInstallment: currentInst
         ? {
             number: currentInst.installmentNumber,
@@ -1124,18 +1130,18 @@ export class InstallmentService {
           }
         : null,
       renewal: {
-        status: summary.planStatus,
-        canRenew: summary.canRenewCurrentPlan,
-        bufferStartDate: summary.bufferStartDate
+        status: summary?.planStatus || activeSub.status,
+        canRenew: summary?.canRenewCurrentPlan ?? false,
+        bufferStartDate: summary?.bufferStartDate
           ? new Date(summary.bufferStartDate).toISOString().split('T')[0]
           : null,
-        bufferEndDate: summary.bufferEndDate
+        bufferEndDate: summary?.bufferEndDate
           ? new Date(summary.bufferEndDate).toISOString().split('T')[0]
           : null,
-        daysRemaining: summary.bufferRemainingDays,
+        daysRemaining: summary?.bufferRemainingDays ?? null,
       },
-      newPlanRequired: summary.isRenewalFailed,
-      newPlanPrice: summary.isRenewalFailed ? summary.newPlanPrice : null,
+      newPlanRequired: summary?.isRenewalFailed ?? false,
+      newPlanPrice: summary?.isRenewalFailed ? summary.newPlanPrice : null,
     };
 
     this.logger.log(

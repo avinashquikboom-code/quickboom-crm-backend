@@ -103,4 +103,59 @@ describe('Deleted Plan & Cancelled Upcoming Subscription Cleanup', () => {
     expect(currentPlan.upcomingPlan).toBeNull();
     expect(currentPlan.currentPlan).toBeNull();
   });
+
+  it('InstallmentService.getCurrentSubscription returns active subscription even when no installment schedule rows exist', async () => {
+    const past = new Date(Date.now() - 5 * 86400_000);
+    const future = new Date(Date.now() + 25 * 86400_000);
+    const activeSub = {
+      id: 99,
+      customerId: 12,
+      planId: 9,
+      status: SubscriptionStatus.ACTIVE,
+      billingCycle: 'MONTHLY',
+      startDate: past,
+      endDate: future,
+      customPrice: null,
+      deletedAt: null,
+      installments: [],
+      payments: [],
+      plan: {
+        id: 9,
+        name: 'Business Growth Plan',
+        code: 'BGP',
+        monthlyPrice: 9000,
+        yearlyPrice: 90000,
+        deletedAt: null,
+      },
+    };
+
+    const prisma: any = {
+      customerSubscription: {
+        findFirst: jest.fn().mockImplementation(({ where }: any) => {
+          if (where?.startDate?.gt) return Promise.resolve(null);
+          return Promise.resolve(activeSub);
+        }),
+      },
+      subscriptionInstallment: {
+        deleteMany: jest.fn().mockResolvedValue({ count: 0 }),
+        create: jest.fn().mockImplementation(async ({ data }: any) => ({
+          id: 100 + data.installmentNumber,
+          ...data,
+        })),
+      },
+      customer: {
+        findUnique: jest.fn().mockResolvedValue({ id: 12, name: 'Test Customer' }),
+      },
+    };
+
+    const service = new InstallmentService(prisma);
+    const res = await service.getCurrentSubscription(12);
+
+    expect(res.currentPlan).toBeTruthy();
+    expect(res.currentPlan?.planName).toBe('Business Growth Plan');
+    expect(res.currentPlan?.status).toBe(SubscriptionStatus.ACTIVE);
+    expect(res.currentPlan?.isActive).toBe(true);
+    expect(res.subscription?.planName).toBe('Business Growth Plan');
+    expect(res.upcomingPlan).toBeNull();
+  });
 });
