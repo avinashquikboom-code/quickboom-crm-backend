@@ -2825,10 +2825,32 @@ export class WhatsappService {
 
     // 6. Persist to WhatsApp Inbox conversation & message tables
     try {
-      const resolvedTenantId =
+      let resolvedTenantId =
         matchingLead?.customerId ||
-        matchingContact?.customerId ||
-        (await this.prisma.customer?.findFirst?.({ where: { deletedAt: null }, select: { id: true }, orderBy: { id: 'asc' } }))?.id;
+        matchingContact?.customerId;
+
+      if (!resolvedTenantId && phoneNumberId && (this.prisma as any).metaBillingWabaAccount?.findMany) {
+        const wabas = await (this.prisma as any).metaBillingWabaAccount.findMany({
+          where: { connection: { deletedAt: null } },
+          select: { customerId: true, phoneNumbers: true },
+        });
+        const matchedWaba = (wabas || []).find(
+          (w: any) =>
+            Array.isArray(w.phoneNumbers) &&
+            w.phoneNumbers.some((p: any) => String(p?.id || '') === String(phoneNumberId)),
+        );
+        if (matchedWaba?.customerId) resolvedTenantId = matchedWaba.customerId;
+      }
+
+      if (!resolvedTenantId) {
+        resolvedTenantId = (
+          await this.prisma.customer?.findFirst?.({
+            where: { deletedAt: null },
+            select: { id: true },
+            orderBy: { id: 'asc' },
+          })
+        )?.id;
+      }
       if (resolvedTenantId) {
         await this.getInboxService()?.recordIncomingWebhookMessage({
           customerId: Number(resolvedTenantId),

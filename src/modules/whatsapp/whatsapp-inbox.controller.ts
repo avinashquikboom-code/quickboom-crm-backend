@@ -153,6 +153,13 @@ export class WhatsappInboxController {
     return this.inboxService.linkCrmRecord(Number(tenantId), id, body);
   }
 
+  @Get('connection')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
+  @ApiOperation({ summary: 'Get connected WhatsApp Business number & WABA status (no secrets exposed)' })
+  getConnection(@CurrentCustomer() tenantId: string) {
+    return this.inboxService.getConnectionStatus(Number(tenantId));
+  }
+
   @Get('templates/approved')
   @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
   @ApiOperation({ summary: 'List approved WhatsApp templates for inbox replies' })
