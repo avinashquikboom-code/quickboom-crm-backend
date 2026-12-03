@@ -74,7 +74,7 @@ export class SelfProfileService {
     await this.prisma.$transaction(async (tx) => {
       const result = await tx.user.updateMany({ where: { id: userId, passwordHash: user.passwordHash }, data: { passwordHash, mustChangePassword: false } });
       if (result.count !== 1) throw new ConflictException('Your password changed. Please sign in again.');
-      await tx.refreshToken.updateMany({ where: { userId, isRevoked: false }, data: { isRevoked: true, revokedAt: new Date() } });
+      await tx.refreshToken.updateMany({ where: { userId, isRevoked: false }, data: { isRevoked: true } });
       await tx.session.deleteMany({ where: { userId } });
     });
     return { success: true, mustChangePassword: false };

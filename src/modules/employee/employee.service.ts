@@ -4059,12 +4059,10 @@ export class EmployeeService {
             id: true,
             email: true,
             phone: true,
-            role: true,
             isActive: true,
             isVerified: true,
             isPhoneVerified: true,
             mustChangePassword: true,
-            lastLoginAt: true,
             updatedAt: true,
           },
         },
@@ -4114,7 +4112,8 @@ export class EmployeeService {
     try {
       await this.auditLogService?.create({
         action: params.action,
-        entity: 'Employee',
+        module: 'Employees',
+        entityType: 'Employee',
         entityId: String(params.employeeId),
         userId: params.adminUserId,
         customerId: params.customerId ?? undefined,
@@ -4170,7 +4169,7 @@ export class EmployeeService {
 
         await tx.refreshToken.updateMany({
           where: { userId: employee.userId!, isRevoked: false },
-          data: { isRevoked: true, revokedAt: new Date() },
+          data: { isRevoked: true },
         });
 
         await tx.session.deleteMany({
@@ -4297,7 +4296,6 @@ export class EmployeeService {
         this.prisma.session.count({
           where: {
             userId: employee.userId,
-            expiresAt: { gt: now },
           },
         }),
       ]);
@@ -4317,14 +4315,13 @@ export class EmployeeService {
         userId: employee.user?.id ?? null,
         email: employee.user?.email || employee.email || null,
         phone: employee.user?.phone || employee.phone || null,
-        role: employee.user?.role ?? null,
+        role: 'EMPLOYEE',
         isActive: employee.user?.isActive ?? false,
         isVerified: employee.user?.isVerified ?? false,
         isPhoneVerified: employee.user?.isPhoneVerified ?? false,
         mustChangePassword: employee.user?.mustChangePassword ?? false,
         activeRefreshTokenCount,
         activeSessionCount,
-        lastLoginAt: employee.user?.lastLoginAt ?? null,
         passwordUpdatedAt: employee.user?.updatedAt ?? null,
       },
     };
