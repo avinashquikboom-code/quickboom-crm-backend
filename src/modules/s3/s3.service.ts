@@ -359,7 +359,7 @@ export class S3Service {
         // marketing/videos, marketing/thumbnails, notifications/offers,
         // ai-posters, ai-studio
         const match = pathname.match(
-          /((?:marketing\/(?:banners|trending|social-media|videos|thumbnails)|notifications\/offers|ai-posters(?:\/\d+)?|ai-studio(?:\/[^\/?]+)?)\/[^\/?]+)/i,
+          /((?:leads(?:\/\d+){1,2}|marketing\/(?:banners|trending|social-media|videos|thumbnails)|notifications\/offers|ai-posters(?:\/\d+)?|ai-studio(?:\/[^\/?]+)?)\/[^\/?]+)/i,
         );
         if (match) {
           return match[1];
@@ -405,6 +405,23 @@ export class S3Service {
       ).replace(/\/+$/, '');
       const pathPart = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
       return `${apiHost}${pathPart}`;
+    }
+
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      try {
+        const parsed = new URL(trimmed);
+        const isS3Host =
+          parsed.hostname.includes('amazonaws.com') ||
+          trimmed.includes('/leads/') ||
+          trimmed.includes('/marketing/') ||
+          trimmed.includes('/ai-posters/') ||
+          trimmed.includes('/ai-studio/');
+        if (!isS3Host) {
+          return trimmed;
+        }
+      } catch {
+        return trimmed;
+      }
     }
 
     const key = this.extractKey(trimmed);
