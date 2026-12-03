@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS "employee_lead_favourites" (
 
   CONSTRAINT "employee_lead_favourites_pkey" PRIMARY KEY ("id"),
   CONSTRAINT "employee_lead_favourites_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "customers"("id") ON DELETE CASCADE ON UPDATE CASCADE,
-  CONSTRAINT "employee_lead_favourites_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "employees"("id") ON DELETE CASCADE ON UPDATE CASCADE,
+  CONSTRAINT "employee_lead_favourites_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "Employee"("id") ON DELETE CASCADE ON UPDATE CASCADE,
   CONSTRAINT "employee_lead_favourites_leadId_fkey" FOREIGN KEY ("leadId") REFERENCES "Lead"("id") ON DELETE CASCADE ON UPDATE CASCADE
 );
 
