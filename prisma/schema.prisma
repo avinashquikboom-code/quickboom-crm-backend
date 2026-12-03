@@ -104,6 +104,9 @@ model Customer {
   employeeModuleOverrides     EmployeeModuleOverride[]
   roleLeadLimits              RoleLeadLimit[]
   leadFavourites              EmployeeLeadFavourite[]
+  whatsappConversations       WhatsAppConversation[] @relation("TenantWhatsAppConversations")
+  linkedWhatsappConversations WhatsAppConversation[] @relation("LinkedCustomerWhatsAppConversations")
+  whatsappMessages            WhatsAppMessage[]
   employeeLeadLimits          EmployeeLeadLimit[]
   assignedEmployeeRel         Employee?                      @relation("CustomerAssignedStaff", fields: [assignedEmployeeId], references: [id], onDelete: SetNull)
   createdByEmployeeRel        Employee?                      @relation("CustomerCreatedStaff", fields: [createdByEmployeeId], references: [id], onDelete: SetNull)
@@ -546,6 +549,7 @@ model Lead {
   stageEmailDeliveries    LeadStageEmailDelivery[]
   planProposals           LeadPlanProposal[]
   favourites              EmployeeLeadFavourite[]
+  whatsappConversations   WhatsAppConversation[]
 
   planPreferenceType     String?
   customerRequirements   String?   @db.Text
@@ -1504,6 +1508,7 @@ model Employee {
   rewardWithdrawalRequests   RewardWithdrawalRequest[]
   dataCaptureEmployeeQuota   DataCaptureEmployeeQuota?
   leadFavourites             EmployeeLeadFavourite[]
+  assignedWhatsappChats      WhatsAppConversation[]
 
   @@unique([customerId, employeeCode])
   @@index([customerId])
@@ -5434,6 +5439,89 @@ model EmployeeLeadFavourite {
   @@index([employeeId])
   @@index([leadId])
   @@map("employee_lead_favourites")
+}
+
+enum WhatsAppConversationStatus {
+  OPEN
+  CLOSED
+}
+
+enum WhatsAppMessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum WhatsAppMessageDeliveryStatus {
+  SENDING
+  SENT
+  DELIVERED
+  READ
+  FAILED
+}
+
+model WhatsAppConversation {
+  id                    Int                        @id @default(autoincrement())
+  customerId            Int
+  phoneNumberId         String?
+  phone                 String
+  profileName           String?
+  status                WhatsAppConversationStatus @default(OPEN)
+  unreadCount           Int                        @default(0)
+  lastMessageAt         DateTime?
+  lastMessagePreview    String?
+  lastCustomerMessageAt DateTime?
+  assignedEmployeeId    Int?
+  linkedCustomerId      Int?
+  linkedLeadId          Int?
+  createdAt             DateTime                   @default(now())
+  updatedAt             DateTime                   @updatedAt
+
+  customer         Customer          @relation("TenantWhatsAppConversations", fields: [customerId], references: [id], onDelete: Cascade)
+  assignedEmployee Employee?         @relation(fields: [assignedEmployeeId], references: [id], onDelete: SetNull)
+  linkedCustomer   Customer?         @relation("LinkedCustomerWhatsAppConversations", fields: [linkedCustomerId], references: [id], onDelete: SetNull)
+  linkedLead       Lead?             @relation(fields: [linkedLeadId], references: [id], onDelete: SetNull)
+  messages         WhatsAppMessage[]
+
+  @@unique([customerId, phone])
+  @@index([customerId, status, lastMessageAt])
+  @@index([customerId, assignedEmployeeId])
+  @@index([customerId, unreadCount])
+  @@index([phone])
+  @@map("whatsapp_conversations")
+}
+
+model WhatsAppMessage {
+  id               Int                           @id @default(autoincrement())
+  customerId       Int
+  conversationId   Int
+  waMessageId      String?                       @unique
+  direction        WhatsAppMessageDirection
+  type             String                        @default("text")
+  body             String?                       @db.Text
+  templateName     String?
+  templateLanguage String?
+  mediaUrl         String?                       @db.Text
+  mediaMimeType    String?
+  fileName         String?
+  status           WhatsAppMessageDeliveryStatus @default(SENT)
+  errorCode        String?
+  errorMessage     String?                       @db.Text
+  sentByUserId     Int?
+  sentByName       String?
+  sentAt           DateTime?
+  deliveredAt      DateTime?
+  readAt           DateTime?
+  rawPayload       Json?
+  createdAt        DateTime                      @default(now())
+  updatedAt        DateTime                      @updatedAt
+
+  customer     Customer             @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  conversation WhatsAppConversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@index([customerId, createdAt])
+  @@index([waMessageId])
+  @@map("whatsapp_messages")
 }
 
 
