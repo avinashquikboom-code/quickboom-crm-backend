@@ -304,13 +304,16 @@ export class MetaBillingService {
       grantedScopes.includes('ads_read') ||
       grantedScopes.includes('ads_management');
 
-    if (hasWabaScope) {
-      const wabas = await this.graphClient.discoverBusinessWabas(
-        conn.businessId,
-        accessToken,
-      );
+    const wabas = hasWabaScope
+      ? await this.graphClient.discoverBusinessWabas(conn.businessId, accessToken)
+      : [];
+    const adAccounts = hasAdsScope
+      ? await this.graphClient.discoverBusinessAdAccounts(conn.businessId, accessToken)
+      : [];
+
+    const persistAssets = async (tx: any) => {
       for (const w of wabas) {
-        await this.prisma.metaBillingWabaAccount.upsert({
+        await tx.metaBillingWabaAccount.upsert({
           where: {
             customerId_wabaId: { customerId, wabaId: w.wabaId },
           },
@@ -345,15 +348,9 @@ export class MetaBillingService {
           },
         });
       }
-    }
 
-    if (hasAdsScope) {
-      const adAccounts = await this.graphClient.discoverBusinessAdAccounts(
-        conn.businessId,
-        accessToken,
-      );
       for (const ad of adAccounts) {
-        await this.prisma.metaBillingAdAccount.upsert({
+        await tx.metaBillingAdAccount.upsert({
           where: {
             customerId_adAccountId: { customerId, adAccountId: ad.adAccountId },
           },
@@ -402,6 +399,12 @@ export class MetaBillingService {
           },
         });
       }
+    };
+
+    if (typeof (this.prisma as any).$transaction === 'function') {
+      await (this.prisma as any).$transaction(persistAssets);
+    } else {
+      await persistAssets(this.prisma);
     }
   }
 
