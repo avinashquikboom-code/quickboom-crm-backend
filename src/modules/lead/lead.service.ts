@@ -1588,12 +1588,102 @@ export class LeadService {
     return target;
   }
 
-  async getLeads(customerId: number | string | undefined, query: { page?: number; limit?: number; search?: string; status?: string; stageId?: string | number; stageKey?: string; createdFrom?: string; priority?: string; source?: string; category?: string; assignedToId?: string | number; employeeIds?: string; departmentId?: string; from?: string; to?: string; dateFilter?: string; followUps?: boolean; captureJobId?: string; leadId?: string; includeCounts?: boolean }, user?: any) {
+  async getLeads(customerId: number | string | undefined, query: { page?: number; limit?: number; search?: string; status?: string; stageId?: string | number; stageKey?: string; createdFrom?: string; priority?: string; source?: string; category?: string; assignedToId?: string | number; employeeIds?: string; departmentId?: string; from?: string; to?: string; dateFilter?: string; followUps?: boolean; captureJobId?: string; leadId?: string; includeCounts?: boolean; favouritesOnly?: boolean }, user?: any) {
     const res: any = await this.leadRepository.findAll(customerId, query, user);
     if (res && Array.isArray(res.data)) {
       res.data = await Promise.all(res.data.map((l: any) => this.resolveLeadMediaUrls(l)));
     }
     return res;
+  }
+
+  private async resolveAuthenticatedEmployeeId(customerId: number | string | undefined, user: any): Promise<number> {
+    const numCustomerId = Number(customerId ?? user?.customerId);
+    let employeeId = user?.employee?.id ?? user?.employeeId;
+    if (!employeeId && user?.id && this.prisma?.employee?.findFirst) {
+      const emp = await this.prisma.employee.findFirst({
+        where: {
+          userId: Number(user.id),
+          ...(numCustomerId > 0 ? { customerId: numCustomerId } : {}),
+        },
+        select: { id: true },
+      });
+      employeeId = emp?.id;
+    }
+    const numericEmpId = Number(employeeId);
+    if (!Number.isInteger(numericEmpId) || numericEmpId <= 0) {
+      throw new ForbiddenException('Authenticated employee profile is required to manage lead favourites.');
+    }
+    return numericEmpId;
+  }
+
+  async addLeadFavourite(customerId: number | string, leadId: number | string, user: any) {
+    const lead = await this.getLeadById(customerId, leadId, user);
+    const employeeId = await this.resolveAuthenticatedEmployeeId(lead.customerId ?? customerId, user);
+    const numLeadId = Number(lead.id);
+    const numCustomerId = Number(lead.customerId ?? customerId);
+
+    await this.prisma.employeeLeadFavourite.upsert({
+      where: {
+        employeeId_leadId: {
+          employeeId,
+          leadId: numLeadId,
+        },
+      },
+      create: {
+        customerId: numCustomerId,
+        employeeId,
+        leadId: numLeadId,
+      },
+      update: {},
+    });
+
+    return {
+      success: true,
+      leadId: numLeadId,
+      isFavourite: true,
+    };
+  }
+
+  async removeLeadFavourite(customerId: number | string, leadId: number | string, user: any) {
+    const lead = await this.getLeadById(customerId, leadId, user);
+    const employeeId = await this.resolveAuthenticatedEmployeeId(lead.customerId ?? customerId, user);
+    const numLeadId = Number(lead.id);
+    const numCustomerId = Number(lead.customerId ?? customerId);
+
+    await this.prisma.employeeLeadFavourite.deleteMany({
+      where: {
+        customerId: numCustomerId,
+        employeeId,
+        leadId: numLeadId,
+      },
+    });
+
+    return {
+      success: true,
+      leadId: numLeadId,
+      isFavourite: false,
+    };
+  }
+
+  async getLeadFavouriteStatus(customerId: number | string, leadId: number | string, user: any) {
+    const lead = await this.getLeadById(customerId, leadId, user);
+    const employeeId = await this.resolveAuthenticatedEmployeeId(lead.customerId ?? customerId, user);
+    const numLeadId = Number(lead.id);
+    const numCustomerId = Number(lead.customerId ?? customerId);
+
+    const existing = await this.prisma.employeeLeadFavourite.findFirst({
+      where: {
+        customerId: numCustomerId,
+        employeeId,
+        leadId: numLeadId,
+      },
+      select: { id: true },
+    });
+
+    return {
+      leadId: numLeadId,
+      isFavourite: Boolean(existing),
+    };
   }
 
   async bulkUpdateLeads(

@@ -103,6 +103,7 @@ model Customer {
   workAccessRequests          WorkAccessRequest[]
   employeeModuleOverrides     EmployeeModuleOverride[]
   roleLeadLimits              RoleLeadLimit[]
+  leadFavourites              EmployeeLeadFavourite[]
   employeeLeadLimits          EmployeeLeadLimit[]
   assignedEmployeeRel         Employee?                      @relation("CustomerAssignedStaff", fields: [assignedEmployeeId], references: [id], onDelete: SetNull)
   createdByEmployeeRel        Employee?                      @relation("CustomerCreatedStaff", fields: [createdByEmployeeId], references: [id], onDelete: SetNull)
@@ -544,6 +545,7 @@ model Lead {
   stageWhatsappDeliveries LeadStageWhatsAppDelivery[]
   stageEmailDeliveries    LeadStageEmailDelivery[]
   planProposals           LeadPlanProposal[]
+  favourites              EmployeeLeadFavourite[]
 
   planPreferenceType     String?
   customerRequirements   String?   @db.Text
@@ -1501,6 +1503,7 @@ model Employee {
   dailyPerformanceReports    DailyPerformanceReport[]
   rewardWithdrawalRequests   RewardWithdrawalRequest[]
   dataCaptureEmployeeQuota   DataCaptureEmployeeQuota?
+  leadFavourites             EmployeeLeadFavourite[]
 
   @@unique([customerId, employeeCode])
   @@index([customerId])
@@ -5413,6 +5416,24 @@ model CustomerPasswordResetDelivery {
   @@index([customerId, resetRequestId])
   @@index([providerMessageId])
   @@map("customer_password_reset_deliveries")
+}
+
+model EmployeeLeadFavourite {
+  id         Int      @id @default(autoincrement())
+  customerId Int
+  employeeId Int
+  leadId     Int
+  createdAt  DateTime @default(now())
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  lead     Lead     @relation(fields: [leadId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, leadId])
+  @@index([customerId, employeeId])
+  @@index([employeeId])
+  @@index([leadId])
+  @@map("employee_lead_favourites")
 }
 
 

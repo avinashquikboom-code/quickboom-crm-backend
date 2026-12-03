@@ -923,7 +923,7 @@ export class LeadRepository {
 
   async findAll(
     customerId: number | string | undefined,
-    options: { page?: number; limit?: number; search?: string; status?: string; stageId?: string | number; stageKey?: string; assignedToId?: string | number; employeeIds?: string; departmentId?: string; createdFrom?: string; priority?: string; source?: string; category?: string; from?: string; to?: string; dateFilter?: string; followUps?: boolean; captureJobId?: string; leadId?: string; includeCounts?: boolean },
+    options: { page?: number; limit?: number; search?: string; status?: string; stageId?: string | number; stageKey?: string; assignedToId?: string | number; employeeIds?: string; departmentId?: string; createdFrom?: string; priority?: string; source?: string; category?: string; from?: string; to?: string; dateFilter?: string; followUps?: boolean; captureJobId?: string; leadId?: string; includeCounts?: boolean; favouritesOnly?: boolean },
     user?: any,
   ) {
     const numCustomerId = Number(customerId ?? user?.customerId);
@@ -1202,6 +1202,26 @@ export class LeadRepository {
       });
     }
 
+    let authEmployeeId: number | null = user?.employee?.id ?? user?.employeeId ?? null;
+    if (!authEmployeeId && user?.id && this.prisma?.employee?.findFirst) {
+      const emp = await this.prisma.employee.findFirst({
+        where: { userId: Number(user.id), ...(numCustomerId > 0 ? { customerId: numCustomerId } : {}) },
+        select: { id: true },
+      });
+      authEmployeeId = emp?.id ?? null;
+    }
+
+    if (options.favouritesOnly) {
+      andConditions.push({
+        favourites: {
+          some: {
+            customerId: numCustomerId > 0 ? numCustomerId : 0,
+            employeeId: authEmployeeId ? Number(authEmployeeId) : -1,
+          },
+        },
+      });
+    }
+
     if (options.search && options.search.trim()) {
       const s = options.search.trim();
       andConditions.push({
@@ -1340,15 +1360,59 @@ export class LeadRepository {
       await this.attachPlacePhotos(data, false);
       await this.resolveMissingLeadVisitedAndWonEmployees(data);
       if (options.followUps) await this.attachFollowUpContext(data);
+
+      if (authEmployeeId && this.prisma?.employeeLeadFavourite?.findMany) {
+        const leadIds = data.map((l: any) => Number(l.id)).filter((id: number) => id > 0);
+        const favRows = leadIds.length
+          ? await this.prisma.employeeLeadFavourite.findMany({
+              where: {
+                customerId: numCustomerId > 0 ? numCustomerId : undefined,
+                employeeId: Number(authEmployeeId),
+                leadId: { in: leadIds },
+              },
+              select: { leadId: true },
+            })
+          : [];
+        const favSet = new Set(favRows.map((r: any) => Number(r.leadId)));
+        for (const lead of data) {
+          lead.isFavourite = favSet.has(Number(lead.id));
+        }
+      } else {
+        for (const lead of data) {
+          lead.isFavourite = false;
+        }
+      }
+    }
+
+    let favouriteCount: number | undefined;
+    if (options.includeCounts && authEmployeeId && this.prisma?.employeeLeadFavourite?.count) {
+      const favCountWhere: any = { ...countWhere };
+      delete favCountWhere.AND;
+      const baseAnd = Array.isArray(countWhere.AND)
+        ? countWhere.AND.filter((c: any) => !c?.favourites)
+        : [];
+      if (baseAnd.length) favCountWhere.AND = baseAnd;
+      favouriteCount = await this.prisma.lead.count({
+        where: {
+          ...favCountWhere,
+          favourites: {
+            some: {
+              customerId: numCustomerId > 0 ? numCustomerId : 0,
+              employeeId: Number(authEmployeeId),
+            },
+          },
+        },
+      });
     }
 
     return {
-      data: Array.isArray(data) ? data.map((l) => this.enrichLeadRecord(l)) : [],
+      data: Array.isArray(data) ? data.map((l) => ({ ...this.enrichLeadRecord(l), isFavourite: Boolean(l.isFavourite) })) : [],
       meta: {
         total: Number(total) || 0,
         page,
         limit,
         totalPages: Math.max(Math.ceil((Number(total) || 0) / limit), 1),
+        ...(favouriteCount !== undefined ? { favouriteCount } : {}),
         ...(stageCounts ? { counts: stageCounts, stageCounts: stageCountMap, durationMs: Date.now() - startedAt } : { durationMs: Date.now() - startedAt }),
       },
     };
