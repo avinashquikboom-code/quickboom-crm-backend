@@ -4829,25 +4829,19 @@ export class CustomerService {
   }
 
   private validateCustomerPasswordInput(dto: AdminSetCustomerPasswordDto) {
-    const password = String(dto.newPassword || '');
-    const confirm = String(dto.confirmPassword || '');
+    const password = String(dto.newPassword ?? '');
+    const confirm = String(dto.confirmPassword ?? '');
+    if (!password) {
+      throw new BadRequestException('New password is required.');
+    }
     if (password !== confirm) {
       throw new BadRequestException('New password and confirm password do not match.');
     }
-    if (password.length < 8) {
-      throw new BadRequestException('Password must be at least 8 characters long.');
+    if (password.length < 6) {
+      throw new BadRequestException('Password must be at least 6 characters long.');
     }
     if (Buffer.byteLength(password, 'utf8') > 72) {
       throw new BadRequestException('Password must not exceed 72 UTF-8 bytes.');
-    }
-    const hasUpper = /[A-Z]/.test(password);
-    const hasLower = /[a-z]/.test(password);
-    const hasDigit = /\d/.test(password);
-    const hasSpecial = /[^A-Za-z0-9]/.test(password);
-    if (!hasUpper || !hasLower || !hasDigit || !hasSpecial) {
-      throw new BadRequestException(
-        'Password must include uppercase, lowercase, number, and special character.',
-      );
     }
   }
 
