@@ -131,12 +131,12 @@ export class PlanAccessService {
     // Allow small 60-second grace buffer for clock skew on newly activated subscriptions
     const clockGraceTime = new Date(now.getTime() + 60 * 1000);
 
-    // 1. Separate Future / Upcoming Subscriptions (startDate > clockGraceTime)
+    // 1. Separate Future / Upcoming Subscriptions (startDate > clockGraceTime, non-deleted plan)
     const upcomingSubs = subs
       .filter((s) => {
         if (s.status === SubscriptionStatus.CANCELED || s.status === SubscriptionStatus.EXPIRED) return false;
-        if (!s.startDate) return false;
-        return new Date(s.startDate) > clockGraceTime && s.plan;
+        if (!s.startDate || !s.plan || s.plan.deletedAt) return false;
+        return new Date(s.startDate) > clockGraceTime;
       })
       .sort((a, b) => new Date(a.startDate).getTime() - new Date(b.startDate).getTime());
 
@@ -180,14 +180,15 @@ export class PlanAccessService {
         }
       : null;
 
-    // 5. Select active subscription with a plan, or fall back to PENDING / PAST_DUE (e.g., WON lead proposal awaiting payment)
+    // 5. Select active subscription with a plan, or fall back to PENDING / PAST_DUE (only when plan is not deleted)
     const sub =
       activeSub ||
       currentSubs.find((s) => s.status === SubscriptionStatus.ACTIVE && s.plan) ||
       currentSubs.find(
         (s) =>
           (s.status === SubscriptionStatus.PENDING || s.status === SubscriptionStatus.PAST_DUE) &&
-          s.plan,
+          s.plan &&
+          !s.plan.deletedAt,
       );
 
     let basePlan = sub?.plan;

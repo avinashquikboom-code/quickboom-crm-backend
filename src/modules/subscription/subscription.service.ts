@@ -1422,20 +1422,53 @@ export class SubscriptionService {
       throw new NotFoundException(`Plan with ID ${planId} not found or already deleted`);
     }
 
-    const activeSubscriptions = await this.prisma.customerSubscription.count({ where: { planId, deletedAt: null, status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL] }, endDate: { gte: new Date() } } });
-    if (activeSubscriptions > 0) throw new BadRequestException('This plan has active subscribers. Reassign or expire their subscriptions before deleting it.');
-
-    // Soft-delete / deactivate plan so existing customer subscriptions and records remain linked
-    const plan = await this.prisma.plan.update({
-      where: { id: planId },
-      data: {
-        isActive: false,
-        deletedAt: new Date(),
+    const now = new Date();
+    const activeSubscriptions = await this.prisma.customerSubscription.count({
+      where: {
+        planId,
+        deletedAt: null,
+        status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL] },
+        startDate: { lte: now },
+        endDate: { gte: now },
       },
+    });
+    if (activeSubscriptions > 0) {
+      throw new BadRequestException(
+        'This plan has active subscribers. Reassign or expire their subscriptions before deleting it.',
+      );
+    }
+
+    // Soft-delete / deactivate plan and cancel any upcoming or unpaid pending assignments
+    // while preserving completed subscriptions and historical payment/invoice records.
+    const { plan, cancelledUpcomingCount } = await this.prisma.$transaction(async (tx) => {
+      const updatedPlan = await tx.plan.update({
+        where: { id: planId },
+        data: {
+          isActive: false,
+          deletedAt: now,
+        },
+      });
+
+      const cancelled = await tx.customerSubscription.updateMany({
+        where: {
+          planId,
+          deletedAt: null,
+          OR: [
+            { startDate: { gt: now } },
+            { status: SubscriptionStatus.PENDING },
+          ],
+        },
+        data: {
+          status: SubscriptionStatus.CANCELED,
+          deletedAt: now,
+        },
+      });
+
+      return { plan: updatedPlan, cancelledUpcomingCount: cancelled.count };
     });
 
     this.logger.log(
-      `[PLAN_DELETE_DEBUG]\nplanId: ${planId}\ndeleteResponse: SUCCESS\ndatabaseStatusAfterDelete: isActive=${plan.isActive}, deletedAt=${plan.deletedAt}`,
+      `[PLAN_DELETE_DEBUG]\nplanId: ${planId}\ndeleteResponse: SUCCESS\ncancelledUpcomingCount: ${cancelledUpcomingCount}\ndatabaseStatusAfterDelete: isActive=${plan.isActive}, deletedAt=${plan.deletedAt}`,
     );
 
     return {
@@ -1444,6 +1477,7 @@ export class SubscriptionService {
       code: plan.code,
       isActive: plan.isActive,
       deletedAt: plan.deletedAt,
+      cancelledUpcomingCount,
       message: `Plan "${plan.name}" (${planId}) deactivated successfully`,
     };
   }
