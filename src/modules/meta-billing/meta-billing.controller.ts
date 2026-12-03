@@ -78,6 +78,8 @@ export class MetaBillingController {
     @CurrentUser() user: any,
     @Query('redirectUri') redirectUri?: string,
     @Query('customerId') customerIdQuery?: string,
+    @Query('reauthorize') reauthorize?: string,
+    @Query('connectionId') connectionId?: string,
   ) {
     this.checkAdminAccess(user);
     const customerId = this.resolveCustomerId(user, customerIdQuery);
@@ -85,6 +87,10 @@ export class MetaBillingController {
       customerId,
       Number(user?.id || 0),
       redirectUri,
+      {
+        reauthorize: reauthorize === 'true' || reauthorize === '1',
+        connectionId: connectionId ? Number(connectionId) : undefined,
+      },
     );
     return {
       success: true,

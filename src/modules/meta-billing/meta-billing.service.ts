@@ -15,8 +15,11 @@ import {
   buildAdsPaymentSettingsUrl,
   buildAdsPrepaidAddFundsUrl,
   buildMetaBusinessBillingUrl,
+  buildMetaBusinessSettingsUrl,
   buildWhatsAppBillingUrl,
+  META_BILLING_ADS_SCOPES,
   META_BILLING_REQUIRED_SCOPES,
+  META_BILLING_WHATSAPP_SCOPES,
   STALE_SYNC_THRESHOLD_MS,
 } from './meta-billing.constants';
 import {
@@ -121,12 +124,28 @@ export class MetaBillingService {
     const expired =
       Boolean(conn.tokenExpiresAt && new Date(conn.tokenExpiresAt) <= new Date()) ||
       conn.status === 'EXPIRED';
+    const grantedSet = new Set<string>(Array.isArray(conn.grantedScopes) ? conn.grantedScopes : []);
+    const mapScopeState = (scope: string) => ({
+      scope,
+      granted: grantedSet.has(scope),
+      status: grantedSet.has(scope)
+        ? 'GRANTED'
+        : expired
+        ? 'REAUTHORIZATION_REQUIRED'
+        : 'MISSING',
+    });
+
     return {
       ...safe,
       status: expired && conn.status === 'CONNECTED' ? 'EXPIRED' : conn.status,
       isTokenExpired: expired,
       isStale: this.isStale(conn.lastSyncedAt),
       officialBillingUrl: buildMetaBusinessBillingUrl(conn.businessId),
+      officialSettingsUrl: buildMetaBusinessSettingsUrl(conn.businessId),
+      permissionBreakdown: {
+        whatsapp: META_BILLING_WHATSAPP_SCOPES.map(mapScopeState),
+        adsAndPortfolio: META_BILLING_ADS_SCOPES.map(mapScopeState),
+      },
     };
   }
 
@@ -172,13 +191,23 @@ export class MetaBillingService {
     customerId: number,
     userId: number,
     redirectUri?: string,
-  ): Promise<{ url: string; state: string; requiredScopes: readonly string[] }> {
-    const state = this.signState({ customerId, userId, ts: Date.now() });
-    const url = await this.graphClient.buildOAuthUrl(state, redirectUri);
+    options?: { reauthorize?: boolean; connectionId?: number },
+  ): Promise<{ url: string; state: string; requiredScopes: readonly string[]; reauthorize: boolean }> {
+    const state = this.signState({
+      customerId,
+      userId,
+      ts: Date.now(),
+      ...(options?.connectionId ? { connectionId: options.connectionId } : {}),
+      ...(options?.reauthorize ? { reauthorize: true } : {}),
+    });
+    const url = await this.graphClient.buildOAuthUrl(state, redirectUri, {
+      reauthorize: Boolean(options?.reauthorize),
+    });
     return {
       url,
       state,
       requiredScopes: META_BILLING_REQUIRED_SCOPES,
+      reauthorize: Boolean(options?.reauthorize),
     };
   }
 
@@ -187,7 +216,7 @@ export class MetaBillingService {
     user: any,
     dto: MetaOAuthCallbackDto,
   ) {
-    this.verifyState(dto.state, customerId);
+    const verifiedState: any = this.verifyState(dto.state, customerId);
 
     const { accessToken, expiresInSeconds } =
       await this.graphClient.exchangeCodeForLongLivedToken(
@@ -205,15 +234,53 @@ export class MetaBillingService {
     );
 
     const businesses = await this.graphClient.discoverBusinesses(accessToken);
-    if (businesses.length === 0) {
-      throw new BadRequestException(
-        'No Meta Business Portfolios were returned for this account. Ensure business_management permission is granted.',
-      );
-    }
-
     const encryptedToken = encryptSecret(accessToken);
     const now = new Date();
     const connections: any[] = [];
+
+    if (businesses.length === 0) {
+      const existingConnections = await this.prisma.metaBillingConnection.findMany({
+        where: {
+          customerId,
+          deletedAt: null,
+          ...(verifiedState?.connectionId ? { id: Number(verifiedState.connectionId) } : {}),
+        },
+      });
+      if (existingConnections.length === 0) {
+        throw new BadRequestException(
+          'No Meta Business Portfolios were returned for this account. Ensure business_management permission is approved and granted in Meta App Dashboard.',
+        );
+      }
+
+      for (const existing of existingConnections) {
+        const updated = await this.prisma.metaBillingConnection.update({
+          where: { id: existing.id },
+          data: {
+            metaUserId: me.id,
+            metaUserName: me.name,
+            encryptedAccessToken: encryptedToken,
+            tokenExpiresAt,
+            grantedScopes: me.permissions.granted,
+            missingScopes,
+            status: missingScopes.length > 0 ? 'INSUFFICIENT_PERMISSIONS' : 'CONNECTED',
+            lastSyncedAt: now,
+            lastError:
+              missingScopes.length > 0
+                ? `Missing required permissions: ${missingScopes.join(', ')}`
+                : null,
+            connectedByUserId: user?.id ?? existing.connectedByUserId,
+          },
+        });
+        await this.syncConnectionAssets(customerId, updated.id, accessToken, me.permissions.granted);
+        connections.push(this.sanitizeConnection(updated));
+      }
+
+      return {
+        connections,
+        missingScopes,
+        grantedScopes: me.permissions.granted,
+      };
+    }
 
     for (const biz of businesses) {
       const connectionStatus =
