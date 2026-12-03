@@ -1143,20 +1143,30 @@ export class LeadService {
     const assignment = await this.validateEmployeeAssignment(customerId, cleaned.assignedToId);
     const resolvedCreatedFrom = resolveCreatedFrom(req, userOrId, cleaned.createdFrom);
 
-    const sanitizedDto = {
-      ...cleaned,
-      source: cleaned.source || (isGoogleDiscovery ? 'Google Discovery' : 'WEBSITE'),
-      status: resolvedStatus,
-      createdFrom: resolvedCreatedFrom,
-      ...(resolvedStageId ? { stageId: resolvedStageId } : {}),
-      ...(assignment !== undefined ? { assignedToId: assignment.assignedToId, employeeId: assignment.employeeId } : {}),
-    };
-
     // Pre-transaction resolution: Fetch employee permissions and limit configuration outside transaction
     const hasEligibilityMethod = typeof this.leadLimitService?.resolveAndValidateEmployeeEligibility === 'function';
     const eligibility = hasEligibilityMethod
       ? await this.leadLimitService.resolveAndValidateEmployeeEligibility(customerId, user)
       : { employeeId: null, isExempt: true };
+
+    const isEmployeeCreated =
+      Boolean(eligibility?.employeeId || user?.employee?.id || user?.employeeId) ||
+      resolvedCreatedFrom === 'MOBILE_APP';
+
+    const sanitizedDto = {
+      ...cleaned,
+      source:
+        cleaned.source ||
+        (isGoogleDiscovery
+          ? 'Google Discovery'
+          : isEmployeeCreated
+            ? 'Employee App'
+            : 'WEBSITE'),
+      status: resolvedStatus,
+      createdFrom: resolvedCreatedFrom,
+      ...(resolvedStageId ? { stageId: resolvedStageId } : {}),
+      ...(assignment !== undefined ? { assignedToId: assignment.assignedToId, employeeId: assignment.employeeId } : {}),
+    };
 
     const txStartTime = Date.now();
     // Concurrency-safe atomic check and lead creation within a transaction

@@ -145,4 +145,35 @@ describe('New Lead Form -> Optional Images & WON Customer Default-Password Login
     expect(fetched.imageUrl).toContain('X-Amz-Signature=ok');
     expect(fetched.images[0].url).toContain('X-Amz-Signature=ok');
   });
+
+  it('marks employee-created mobile leads with source "Employee App", createdFrom "MOBILE_APP", and NEW stage', async () => {
+    let createdData: any = null;
+    const mockRepo: any = {
+      create: jest.fn(async (_custId, _userId, data) => {
+        createdData = { id: 60, ...data };
+        return createdData;
+      }),
+      logTimeline: jest.fn(),
+    };
+    const mockPrisma: any = {
+      leadStage: {
+        findFirst: jest.fn().mockResolvedValue({ id: 1, key: 'NEW', name: 'New' }),
+      },
+      lead: {
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
+      $transaction: jest.fn(async (fn: any) => fn(mockPrisma)),
+    };
+
+    const service = new LeadService(mockRepo, mockPrisma);
+    const created = await service.createLead(
+      1,
+      { id: 12, role: 'EMPLOYEE', employee: { id: 7, firstName: 'Riya', lastName: 'Sharma' } },
+      { companyName: 'Metro Mart', createdFrom: 'MOBILE_APP' } as any,
+    );
+
+    expect(created.status).toBe('NEW');
+    expect(createdData.source).toBe('Employee App');
+    expect(createdData.createdFrom).toBe('MOBILE_APP');
+  });
 });
