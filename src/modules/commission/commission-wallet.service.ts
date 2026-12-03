@@ -62,6 +62,7 @@ export class CommissionWalletService {
     const earnedWhere: Prisma.CommissionWhereInput = {
       customerId,
       employeeId,
+      deletedAt: null,
       status: { in: [...EARNED] },
       ...(createdAt ? { createdAt } : {}),
     };
@@ -113,7 +114,7 @@ export class CommissionWalletService {
     const createdAt = this.range(query);
     const totals = await this.summary(customerId, employee.id, createdAt);
     const rows = await this.prisma.commission.findMany({
-      where: { customerId, employeeId: employee.id, status: { in: [...EARNED] }, createdAt },
+      where: { customerId, employeeId: employee.id, deletedAt: null, status: { in: [...EARNED] }, createdAt },
       select: { commissionAmount: true, createdAt: true },
     });
     const byDay = new Map<string, number>();
@@ -194,7 +195,7 @@ export class CommissionWalletService {
         c."purchaseAmount" AS "saleAmount", c."commissionRate" AS "appliedRate", c.purchase_id AS "paymentId",
         COALESCE(l."companyName", l.title) AS "businessName"
       FROM commissions c LEFT JOIN "Lead" l ON l.id = c."leadId"
-      WHERE c."customerId" = ${customerId} AND c."employeeId" = ${employee.id} AND c.status IN ('APPROVED', 'PAID', 'CANCELLED')
+      WHERE c."customerId" = ${customerId} AND c."employeeId" = ${employee.id} AND c."deletedAt" IS NULL AND c.status IN ('APPROVED', 'PAID', 'CANCELLED')
       UNION ALL
       SELECT 'wd-' || id::text, 'WITHDRAWAL', NULL::integer, amount, status::text, 'DEBIT', "requestedAt", NULL::double precision, NULL::double precision, NULL::integer, NULL::text
       FROM commission_withdrawals WHERE "customerId" = ${customerId} AND "employeeId" = ${employee.id}
@@ -271,10 +272,10 @@ export class CommissionWalletService {
 
   async adminDashboard(customerId: number) {
     const [earned, paidOut, pending, closed] = await Promise.all([
-      this.prisma.commission.aggregate({ where: { customerId, status: { in: [...EARNED] } }, _sum: { commissionAmount: true, purchaseAmount: true } }),
+      this.prisma.commission.aggregate({ where: { customerId, deletedAt: null, status: { in: [...EARNED] } }, _sum: { commissionAmount: true, purchaseAmount: true } }),
       this.prisma.commissionWithdrawal.aggregate({ where: { customerId, status: 'PAID' }, _sum: { amount: true } }),
       this.prisma.commissionWithdrawal.aggregate({ where: { customerId, status: { in: ['PENDING', 'APPROVED'] } }, _sum: { amount: true }, _count: { id: true } }),
-      this.prisma.commission.count({ where: { customerId, status: { in: [...EARNED] }, leadId: { not: null } } }),
+      this.prisma.commission.count({ where: { customerId, deletedAt: null, status: { in: [...EARNED] }, leadId: { not: null } } }),
     ]);
     const totalGenerated = this.round(earned._sum.commissionAmount || 0);
     const totalPaid = this.round(paidOut._sum.amount || 0);
@@ -292,7 +293,7 @@ export class CommissionWalletService {
 
   async adminEmployees(customerId: number) {
     const [earned, reserved, paid, employees] = await Promise.all([
-      this.prisma.commission.groupBy({ by: ['employeeId'], where: { customerId, status: { in: [...EARNED] } }, _sum: { commissionAmount: true, purchaseAmount: true }, _count: { id: true } }),
+      this.prisma.commission.groupBy({ by: ['employeeId'], where: { customerId, deletedAt: null, status: { in: [...EARNED] } }, _sum: { commissionAmount: true, purchaseAmount: true }, _count: { id: true } }),
       this.prisma.commissionWithdrawal.groupBy({ by: ['employeeId'], where: { customerId, status: { in: ['PENDING', 'APPROVED'] } }, _sum: { amount: true } }),
       this.prisma.commissionWithdrawal.groupBy({ by: ['employeeId'], where: { customerId, status: 'PAID' }, _sum: { amount: true } }),
       this.prisma.employee.findMany({ where: { customerId }, select: { id: true, firstName: true, lastName: true, employeeCode: true, department: { select: { name: true } } } }),

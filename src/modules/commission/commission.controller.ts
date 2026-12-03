@@ -4,6 +4,7 @@ import {
   Get,
   Post,
   Patch,
+  Delete,
   Param,
   Body,
   Query,
@@ -129,6 +130,28 @@ export class CommissionController {
       id,
       dto,
       user,
+    );
+  }
+
+  /**
+   * Admin: Delete an eligible commission record (PENDING / APPROVED / CANCELLED).
+   * Paid commission records are protected and cannot be silently deleted.
+   */
+  @Delete(':id')
+  @RequirePermissions({ module: 'COMMISSION', action: 'MANAGE' })
+  @ApiOperation({ summary: 'Delete an eligible commission record' })
+  async deleteCommission(
+    @CurrentCustomer() customerId: string,
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+    @Body() body?: { reason?: string },
+    @Query('reason') queryReason?: string,
+  ) {
+    return this.commissionService.deleteCommission(
+      Number(customerId),
+      id,
+      user,
+      body?.reason || queryReason,
     );
   }
 
