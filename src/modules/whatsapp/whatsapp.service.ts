@@ -7,6 +7,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { IntegrationSettingsService } from '../integration-settings/integration-settings.service';
 import { MetaTemplateMediaService } from '../meta-template/meta-template-media.service';
 import { decryptSecret } from '../../common/utils/crypto.util';
+import { WhatsappInboxService } from './whatsapp-inbox.service';
 
 export * from './whatsapp.util';
 import {
@@ -36,6 +37,15 @@ export class WhatsappService {
     try {
       if (!this.moduleRef) return null;
       return this.moduleRef.get('NotificationService', { strict: false });
+    } catch {
+      return null;
+    }
+  }
+
+  private getInboxService(): WhatsappInboxService | null {
+    try {
+      if (!this.moduleRef) return null;
+      return this.moduleRef.get(WhatsappInboxService, { strict: false });
     } catch {
       return null;
     }
@@ -911,6 +921,80 @@ export class WhatsappService {
    * Resolves the primary customer phone number from the database.
    * Checks customer.phone -> customer.alternatePhone -> linked user.phone.
    */
+  async sendInboxMediaMessage(params: {
+    to: string;
+    type: 'image' | 'document' | 'audio' | 'video';
+    mediaUrl: string;
+    caption?: string;
+    fileName?: string;
+    customerId?: number;
+    userId?: number;
+  }): Promise<WhatsAppSendResult> {
+    const normalizedTo = this.normalizePhoneNumber(params.to);
+    if (!normalizedTo) {
+      return {
+        success: false,
+        provider: 'WHATSAPP',
+        errorCode: WHATSAPP_ERROR_CODES.NO_PHONE,
+        message: 'Invalid recipient phone number.',
+      };
+    }
+
+    const creds = await this.getWhatsAppCredentials({ forceFresh: true });
+    if (!creds.isEnabled || !creds.apiKey || !creds.phoneNumberId) {
+      return {
+        success: false,
+        provider: 'WHATSAPP',
+        errorCode: WHATSAPP_ERROR_CODES.CONFIGURATION_ERROR,
+        message: 'WhatsApp credentials are not configured or integration is disabled.',
+      };
+    }
+
+    const apiVersion = String(creds.config?.apiVersion || 'v25.0').trim();
+    const endpoint = `https://graph.facebook.com/${apiVersion}/${creds.phoneNumberId}/messages`;
+    const mediaPayload: Record<string, any> = { link: params.mediaUrl };
+    if (params.caption && (params.type === 'image' || params.type === 'document' || params.type === 'video')) {
+      mediaPayload.caption = params.caption;
+    }
+    if (params.fileName && params.type === 'document') {
+      mediaPayload.filename = params.fileName;
+    }
+
+    try {
+      const response = await axios.post(
+        endpoint,
+        {
+          messaging_product: 'whatsapp',
+          recipient_type: 'individual',
+          to: normalizedTo,
+          type: params.type,
+          [params.type]: mediaPayload,
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${creds.apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          timeout: 15000,
+        },
+      );
+      return {
+        success: true,
+        provider: 'WHATSAPP',
+        messageId: response?.data?.messages?.[0]?.id,
+      };
+    } catch (err: any) {
+      const fbError = err?.response?.data?.error;
+      const metaMessage = fbError?.message || err?.message || 'Failed to send WhatsApp media';
+      return {
+        success: false,
+        provider: 'WHATSAPP',
+        errorCode: fbError?.code ? String(fbError.code) : 'MEDIA_SEND_FAILED',
+        message: metaMessage,
+      };
+    }
+  }
+
   async resolveCustomerPhone(customerId: number): Promise<{ phone: string | null; customerName: string }> {
     try {
       const customer = await this.prisma.customer.findUnique({
@@ -2311,6 +2395,12 @@ export class WhatsappService {
     const errorCode = errObj?.code ? String(errObj.code) : undefined;
     const errorMessage = errObj?.message || errObj?.title || undefined;
 
+    try {
+      await this.getInboxService()?.recordWebhookStatusUpdate(messageId, status, rawStatus);
+    } catch (err: any) {
+      this.logger.warn(`[WHATSAPP_INBOX_STATUS_WARN] ${err?.message}`);
+    }
+
     // 1. Update LeadActivityTimeline records that track this WhatsApp message
     try {
       const timelines = await this.prisma.leadActivityTimeline.findMany({
@@ -2731,6 +2821,32 @@ export class WhatsappService {
       } catch (err: any) {
         this.logger.warn(`[WHATSAPP_COMM_HISTORY_ERR] ${err?.message}`);
       }
+    }
+
+    // 6. Persist to WhatsApp Inbox conversation & message tables
+    try {
+      const resolvedTenantId =
+        matchingLead?.customerId ||
+        matchingContact?.customerId ||
+        (await this.prisma.customer?.findFirst?.({ where: { deletedAt: null }, select: { id: true }, orderBy: { id: 'asc' } }))?.id;
+      if (resolvedTenantId) {
+        await this.getInboxService()?.recordIncomingWebhookMessage({
+          customerId: Number(resolvedTenantId),
+          messageId,
+          from,
+          type,
+          textContent,
+          timestamp,
+          contactName,
+          phoneNumberId,
+          linkedLeadId: matchingLead?.id ?? null,
+          linkedCustomerId: matchingContact?.customerId ?? null,
+          assignedEmployeeId: matchingLead?.employeeId ?? null,
+          rawMessage: params.rawMessage,
+        });
+      }
+    } catch (err: any) {
+      this.logger.warn(`[WHATSAPP_INBOX_RECORD_ERR] ${err?.message}`);
     }
   }
 }
