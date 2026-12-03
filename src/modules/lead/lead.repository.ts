@@ -190,8 +190,14 @@ export class LeadRepository {
     const resolvedCity = (leadData.city || location || '').trim() || null;
     const rawPin = leadData.pincode ?? postalCode ?? zipCode ?? pinCode ?? pin_code;
     const resolvedPincode = rawPin && String(rawPin).trim() !== 'N/A' && String(rawPin).trim() !== 'null' ? String(rawPin).trim() : null;
-    const rawFirstName = leadData.firstName !== undefined && leadData.firstName !== null ? String(leadData.firstName).trim() : '';
-    const rawLastName = leadData.lastName !== undefined && leadData.lastName !== null ? String(leadData.lastName).trim() : '';
+    const titleParts = typeof leadData.title === 'string' ? leadData.title.trim().split(/\s+/) : [];
+    const titleLooksLikeContact = titleParts.length > 1 && (leadData.title === name || leadData.title === full_name);
+    const rawFirstName = leadData.firstName !== undefined && leadData.firstName !== null && String(leadData.firstName).trim()
+      ? String(leadData.firstName).trim()
+      : (titleLooksLikeContact ? titleParts[0] : '');
+    const rawLastName = leadData.lastName !== undefined && leadData.lastName !== null && String(leadData.lastName).trim()
+      ? String(leadData.lastName).trim()
+      : (titleLooksLikeContact ? titleParts.slice(1).join(' ') : '');
     const isFakeName = (s: string) => ['business', 'lead', 'owner', 'unknown', 'direct', 'prospect'].includes(s.toLowerCase());
     let resolvedFirstName: string | null = isFakeName(rawFirstName) ? '' : rawFirstName;
     let resolvedLastName: string | null = isFakeName(rawLastName) ? '' : rawLastName;
@@ -257,10 +263,10 @@ export class LeadRepository {
       resolvedFirstName = null;
       resolvedLastName = null;
     }
-    if (resolvedFirstName && resolvedBusinessName && resolvedFirstName.toLowerCase() === resolvedBusinessName.toLowerCase()) {
+    if (resolvedFirstName && resolvedBusinessName && resolvedFirstName.toLowerCase() === resolvedBusinessName.toLowerCase() && resolvedBusinessName !== leadData.title && resolvedBusinessName !== name) {
       resolvedFirstName = null;
     }
-    if (resolvedLastName && resolvedBusinessName && resolvedLastName.toLowerCase() === resolvedBusinessName.toLowerCase()) {
+    if (resolvedLastName && resolvedBusinessName && resolvedLastName.toLowerCase() === resolvedBusinessName.toLowerCase() && resolvedBusinessName !== leadData.title && resolvedBusinessName !== name) {
       resolvedLastName = null;
     }
 

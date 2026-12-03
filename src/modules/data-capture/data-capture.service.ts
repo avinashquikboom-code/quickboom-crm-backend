@@ -2746,14 +2746,14 @@ export class DataCaptureService implements OnModuleInit {
     }
 
     if (!firstName) {
-      firstName = (place.firstName || rawData.firstName || rawData.first_name || nested.firstName || nested.first_name || '').trim();
+      firstName = (place.firstName || rawData.firstName || rawData.first_name || rawData.contactPerson?.firstName || rawData.contactPerson?.first_name || nested.firstName || nested.first_name || '').trim();
     }
     if (!lastName) {
-      lastName = (place.lastName || rawData.lastName || rawData.last_name || nested.lastName || nested.last_name || '').trim();
+      lastName = (place.lastName || rawData.lastName || rawData.last_name || rawData.contactPerson?.lastName || rawData.contactPerson?.last_name || nested.lastName || nested.last_name || '').trim();
     }
 
     if (!firstName && !lastName) {
-      const name = place.contactName || rawData.name || rawData.full_name || nested.name || nested.full_name;
+      const name = place.contactName || rawData.contactName || rawData.contact_name || rawData.contactPerson || rawData.contact_person || rawData.name || rawData.fullName || rawData.full_name || nested.name || nested.full_name;
       if (name && typeof name === 'string' && !name.startsWith('places/') && name.trim() !== 'Business Lead') {
         const parts = name.trim().split(/\s+/);
         firstName = parts[0];
@@ -3337,8 +3337,9 @@ export class DataCaptureService implements OnModuleInit {
       };
       const resolvedCountry = fields.country || (captureLocation as any).country || (parsedAddress.state || parsedAddress.city ? 'India' : null);
       const resolvedDescription = fields.description || dbPlace.notes || (dbPlace.rawData as any)?.description || (dbPlace.rawData as any)?.notes || null;
-      const genuineFirstName = '';
-      const genuineLastName = '';
+      const contact = this.extractContactFromPlace(dbPlace);
+      const genuineFirstName = contact.firstName;
+      const genuineLastName = contact.lastName;
       const storedSocialMedia = this.extractSocialMediaFromPlace(dbPlace) || {};
       const placeSocialMedia = Object.keys(userSocialMedia).length || Object.keys(storedSocialMedia).length
         ? { ...storedSocialMedia, ...userSocialMedia }

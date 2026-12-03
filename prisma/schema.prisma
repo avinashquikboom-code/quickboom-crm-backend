@@ -193,6 +193,7 @@ model CustomerSubscription {
   id                 Int                       @id @default(autoincrement())
   customerId         Int
   planId             Int
+  proposalId         Int?
   status             SubscriptionStatus        @default(TRIAL)
   billingCycle       SubscriptionBillingCycle  @default(MONTHLY)
   startDate          DateTime
@@ -227,6 +228,7 @@ model CustomerSubscription {
 
   @@index([customerId])
   @@index([planId])
+  @@index([proposalId])
   @@index([status])
   @@index([deletedAt])
   @@map("customer_subscriptions")

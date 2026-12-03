@@ -146,6 +146,40 @@ describe('Customer Mobile Login Role Validation', () => {
     );
   });
 
+  it('Accepts a registered mobile number as the customer login identifier', async () => {
+    const mockUser = {
+      id: 12,
+      customerId: 13,
+      email: 'mobile-customer@example.org',
+      phone: '+919876543210',
+      firstName: 'Mobile',
+      lastName: 'Customer',
+      passwordHash: mockHashedPassword,
+      isActive: true,
+      isVerified: true,
+      deletedAt: null,
+      customer: { id: 13, name: 'Mobile Customer', isActive: true, deletedAt: null },
+      userRoles: [{ role: { id: 8, type: RoleType.CUSTOMER_ADMIN, name: 'Customer Administrator' } }],
+    };
+    prisma.user.findFirst.mockResolvedValue(mockUser);
+    prisma.customerSubscription = { findMany: jest.fn().mockResolvedValue([]) };
+
+    const result = await mobileAuthController.loginCustomer({
+      email: '+919876543210',
+      password: 'validPassword123',
+    });
+
+    expect(prisma.user.findFirst).toHaveBeenCalledWith(expect.objectContaining({
+      where: expect.objectContaining({
+        OR: expect.arrayContaining([
+          { phone: { equals: '+919876543210', mode: 'insensitive' } },
+        ]),
+      }),
+    }));
+    expect(result.success).toBe(true);
+    expect(result.data.user.email).toBe('mobile-customer@example.org');
+  });
+
   it('2. Allows normal CUSTOMER role user to login via customer mobile endpoint', async () => {
     const mockUser = {
       id: 20,

@@ -1195,7 +1195,7 @@ isInBuffer: ${summary ? summary.isInBuffer : false}`);
     this.logger.log(`[RENEWAL_STATUS_DEBUG]
 renewalStatus: ${summary ? summary.planStatus : (sub ? sub.status : 'NO_SUBSCRIPTION')}`);
 
-    if (!sub || !summary) {
+    if (!sub) {
       return {
         success: true,
         data: {
@@ -1209,6 +1209,55 @@ renewalStatus: ${summary ? summary.planStatus : (sub ? sub.status : 'NO_SUBSCRIP
           originalPlanValue: 0,
           nextInstallment: null,
           newPlanRequired: true,
+        },
+      };
+    }
+
+    if (!summary) {
+      const payments = this.prisma.paymentHistory?.findMany
+        ? await this.prisma.paymentHistory.findMany({
+            where: { subscriptionId: sub.id, status: { in: ['SUCCESS', 'PAID', 'COMPLETED'] } },
+            select: { totalAmount: true },
+          })
+        : [];
+      const paidFromHistory = Array.isArray(payments)
+        ? payments.reduce((sum: number, p: any) => sum + Number(p.totalAmount || 0), 0)
+        : 0;
+      const paidAmount = Math.max(Number(sub.paidAmount || 0), paidFromHistory);
+      const basePlanPrice = sub.billingCycle === 'YEARLY'
+        ? Number(sub.plan?.yearlyPrice || 0)
+        : Number(sub.plan?.monthlyPrice || 0);
+      const totalAmount = Number(sub.originalAmount ?? sub.customPrice ?? basePlanPrice);
+      const pendingAmount = Math.max(0, totalAmount - paidAmount);
+      const isOverdue = Boolean(sub.endDate && now > new Date(sub.endDate) && pendingAmount > 0);
+      const payStatus = pendingAmount <= 0 && totalAmount > 0
+        ? 'PAID'
+        : paidAmount > 0
+          ? 'PARTIAL_PAYMENT'
+          : isOverdue
+            ? 'OVERDUE'
+            : 'PENDING_PAYMENT';
+
+      return {
+        success: true,
+        data: {
+          subscriptionId: String(sub.id),
+          proposalId: (sub as any).proposalId ?? null,
+          planName: sub.plan?.name || 'Assigned Plan',
+          subscriptionStatus: sub.status,
+          status: payStatus,
+          canRenew: false,
+          bufferPeriodActive: false,
+          bufferStartDate: null,
+          bufferEndDate: null,
+          daysRemaining,
+          originalPlanValue: totalAmount,
+          totalAmount,
+          paidAmount,
+          pendingAmount,
+          dueDate: sub.endDate ? new Date(sub.endDate).toISOString().split('T')[0] : null,
+          nextInstallment: null,
+          newPlanRequired: false,
         },
       };
     }

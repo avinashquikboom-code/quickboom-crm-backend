@@ -2,6 +2,7 @@ import { BadRequestException, ForbiddenException, Injectable, Logger, NotFoundEx
 import { ModuleRef } from '@nestjs/core';
 import { LeadStatus } from '@prisma/client';
 import * as bcrypt from 'bcrypt';
+import * as crypto from 'crypto';
 import { resolveCreatedFrom } from '../../common/utils/platform.util';
 import { LeadRepository } from './lead.repository';
 import { NotificationService } from '../notification/notification.service';
@@ -291,7 +292,7 @@ export class LeadService {
     // 3. Extract direct Google Discovery fields (including snake_case & nested)
     const directFirstName = payload.firstName || payload.first_name || nested.firstName || nested.first_name;
     const directLastName = payload.lastName || payload.last_name || nested.lastName || nested.last_name;
-    const directFullName = payload.name || payload.full_name || nested.name || nested.full_name;
+    const directFullName = payload.name || payload.full_name || payload.title || nested.name || nested.full_name;
     const directEmail =
       payload.email ||
       payload.user_email ||
@@ -357,10 +358,8 @@ export class LeadService {
       !result.lastName &&
       directFullName &&
       !isGenericContact(directFullName) &&
-      directFullName !== directCompany &&
-      directFullName !== payload.companyName &&
-      directFullName !== payload.businessName &&
-      directFullName !== payload.title
+      (directFullName === payload.title || directFullName === payload.name ||
+        (directFullName !== directCompany && directFullName !== payload.companyName && directFullName !== payload.businessName))
     ) {
       const parts = String(directFullName).trim().split(/\s+/);
       result.firstName = parts[0];
@@ -493,6 +492,25 @@ export class LeadService {
     // 3. Resolve Contact Name Aliases (firstName, first_name, lastName, last_name, name, full_name)
     let rawFirstName = cleaned.firstName ?? cleaned.first_name;
     let rawLastName = cleaned.lastName ?? cleaned.last_name;
+    // A title often contains the contact's full name for manually captured leads.
+    // Use it only when there is no explicit company name to avoid treating a
+    // business title as a person's name.
+    if (
+      (!rawFirstName || isInvalid(rawFirstName)) &&
+      (!rawLastName || isInvalid(rawLastName)) &&
+      (!cleaned.companyName || cleaned.companyName === cleaned.title || cleaned.companyName === cleaned.name || cleaned.name === cleaned.title) &&
+      cleaned.title &&
+      cleaned.title !== 'Business Lead' &&
+      cleaned.title !== 'Direct Lead' &&
+      cleaned.title !== 'New Lead' &&
+      String(cleaned.title).trim().includes(' ')
+    ) {
+      const titleParts = String(cleaned.title).trim().split(/\s+/);
+      if (titleParts[0]) {
+        rawFirstName = titleParts[0];
+        rawLastName = titleParts.slice(1).join(' ') || titleParts[0];
+      }
+    }
 
     if (
       (!rawFirstName || isInvalid(rawFirstName)) &&
@@ -518,8 +536,19 @@ export class LeadService {
       cleaned.lastName = isInvalid(rawLastName) ? '' : String(rawLastName).trim();
     }
 
+    if (
+      (!cleaned.firstName || !cleaned.lastName) &&
+      typeof cleaned.title === 'string' &&
+      cleaned.title.trim().includes(' ') &&
+      (!cleaned.companyName || cleaned.companyName === cleaned.title)
+    ) {
+      const titleParts = cleaned.title.trim().split(/\s+/);
+      cleaned.firstName = cleaned.firstName || titleParts[0];
+      cleaned.lastName = cleaned.lastName || titleParts.slice(1).join(' ') || titleParts[0];
+    }
+
     // If firstName is still empty, only derive from explicit human name fields (not business title or companyName)
-    const rawContactName = cleaned.contactName || cleaned.contact_name || cleaned.fullName || cleaned.full_name;
+    const rawContactName = cleaned.contactName || cleaned.contact_name || cleaned.fullName || cleaned.full_name || cleaned.contactPerson || cleaned.contact_person;
     if (
       !cleaned.firstName &&
       rawContactName &&
@@ -894,10 +923,10 @@ export class LeadService {
       cleaned.firstName = '';
       cleaned.lastName = '';
     }
-    if (cleaned.firstName && cleaned.companyName && cleaned.firstName.toLowerCase() === cleaned.companyName.toLowerCase()) {
+    if (cleaned.firstName && cleaned.companyName && cleaned.firstName.toLowerCase() === cleaned.companyName.toLowerCase() && cleaned.companyName !== cleaned.title) {
       cleaned.firstName = '';
     }
-    if (cleaned.lastName && cleaned.companyName && cleaned.lastName.toLowerCase() === cleaned.companyName.toLowerCase()) {
+    if (cleaned.lastName && cleaned.companyName && cleaned.lastName.toLowerCase() === cleaned.companyName.toLowerCase() && cleaned.companyName !== cleaned.title) {
       cleaned.lastName = '';
     }
 
@@ -2400,6 +2429,9 @@ export class LeadService {
     alreadyConverted?: boolean;
     userCreated?: boolean;
     userExisted?: boolean;
+    accountProvisioned?: boolean;
+    loginIdentifiers?: { email: boolean; mobile: boolean };
+    provisioningError?: string;
     loginStatus?: string;
     lead?: { id: number; stage: string };
     customer?: { id: number; leadId: number; email: string | null; name: string; loginStatus: string; assignedEmployeeId?: number | null; createdByEmployeeId?: number | null; wonByEmployeeId?: number | null; wonByName?: string | null; wonAt?: any };
@@ -2407,6 +2439,10 @@ export class LeadService {
     createdByEmployeeId?: number | null;
     wonByEmployeeId?: number | null;
     wonByName?: string | null;
+    planAssignment?: any;
+    assignedPlan?: any;
+    conversionCompleted?: boolean;
+    customerCreated?: boolean;
     error?: string;
   }> {
     try {
@@ -2604,18 +2640,32 @@ export class LeadService {
       // 4. Create or Link Customer User Account
       let userCreated = false;
       let userExisted = false;
+      let accountProvisioned = false;
+      let loginPhoneAvailable = false;
+      let passwordSetupRequired = false;
+      let provisioningError: string | undefined;
 
       if (validLoginEmail) {
         let customerUser: any = await this.prisma.user.findFirst({
           where: {
-            OR: [
-              { email: { equals: validLoginEmail, mode: 'insensitive' } },
-              ...(normalizedPhone ? [{ phone: normalizedPhone }] : []),
-            ],
+            email: { equals: validLoginEmail, mode: 'insensitive' },
             deletedAt: null,
           },
           include: { userRoles: { include: { role: true } } },
         });
+
+        // Email is the stable account identity. A phone match with a different
+        // email must never cause another tenant's account to be reassigned.
+        if (!customerUser && normalizedPhone) {
+          customerUser = await this.prisma.user.findFirst({
+            where: { phone: normalizedPhone, deletedAt: null },
+            include: { userRoles: { include: { role: true } } },
+          });
+          if (customerUser && String(customerUser.email).toLowerCase() !== validLoginEmail) {
+            provisioningError = 'The lead mobile number is already linked to a different login email.';
+            customerUser = null;
+          }
+        }
 
         if (customerUser) {
           userExisted = true;
@@ -2625,28 +2675,103 @@ export class LeadService {
                 select: { id: true, customerId: true },
               })
             : null;
-          const keepsCompanyTenant = Boolean(
-            linkedEmployee &&
-            linkedEmployee.customerId &&
-            Number(linkedEmployee.customerId) !== Number(customer.id),
+          const belongsToAnotherTenant = Boolean(
+            (linkedEmployee && Number(linkedEmployee.customerId) !== Number(customer.id)) ||
+            (customerUser.customerId && Number(customerUser.customerId) !== Number(customer.id)),
           );
-          if (keepsCompanyTenant) {
+          if (belongsToAnotherTenant) {
             this.logger.warn(
-              `[LEAD_WON_CONVERSION] User #${customerUser.id} is an employee of company ${linkedEmployee.customerId}. Not moving them onto converted customer #${customer.id}.`,
+              `[LEAD_WON_CONVERSION] Existing login user #${customerUser.id} belongs to another tenant; not reassigning it to customer #${customer.id}.`,
             );
-          } else {
-            const userUpdateData: any = {
-              isActive: true,
-              isVerified: true,
-            };
-            if (!customerUser.customerId || customerUser.customerId !== customer.id) {
-              userUpdateData.customerId = customer.id;
+            provisioningError = 'This email already belongs to another customer account. Contact support to link it safely.';
+          } else if (!customerUser.isActive) {
+            provisioningError = 'The existing login account is inactive and was not reactivated.';
+          } else if (!customerUser.isVerified) {
+            passwordSetupRequired = true;
+            let customerRole: any = this.prisma.role
+              ? await this.prisma.role.findFirst({
+                  where: { customerId: customer.id, type: 'CUSTOMER_ADMIN', deletedAt: null },
+                })
+              : null;
+            if (!customerRole && this.prisma.role?.create) {
+              customerRole = await this.prisma.role.create({
+                data: { customerId: customer.id, name: 'Customer Administrator', type: 'CUSTOMER_ADMIN', description: 'Customer portal access' },
+              });
             }
-            await this.prisma.user.update({
-              where: { id: customerUser.id },
-              data: userUpdateData,
-            });
-            this.logger.log(`[LEAD_WON_CONVERSION] Activated existing login user #${customerUser.id} (${customerUser.email}) for Customer #${customer.id}`);
+            const hasRole = (customerUser.userRoles || []).some(
+              (entry: any) => Number(entry.roleId ?? entry.role?.id) === Number(customerRole?.id),
+            );
+            if (customerRole && !hasRole && this.prisma.userRole?.create) {
+              await this.prisma.userRole.create({ data: { userId: customerUser.id, roleId: customerRole.id } });
+            }
+            const setupLinkData: any = {};
+            if (!customerUser.customerId) setupLinkData.customerId = customer.id;
+            if (normalizedPhone && !customerUser.phone) {
+              const phoneConflict = await this.prisma.user.findFirst({
+                where: { phone: normalizedPhone, deletedAt: null },
+                select: { id: true },
+              });
+              if (!phoneConflict) {
+                setupLinkData.phone = normalizedPhone;
+                loginPhoneAvailable = true;
+              }
+            } else if (customerUser.phone && ContactExtractor.normalizePhoneNumber(customerUser.phone) === normalizedPhone) {
+              loginPhoneAvailable = true;
+            }
+            if (Object.keys(setupLinkData).length) {
+              await this.prisma.user.update({ where: { id: customerUser.id }, data: setupLinkData });
+            }
+            accountProvisioned = Boolean(customerRole);
+            if (!customerRole) provisioningError = 'Customer role could not be provisioned for this workspace.';
+          } else {
+            let customerRole: any = this.prisma.role
+              ? await this.prisma.role.findFirst({
+                  where: { customerId: customer.id, type: 'CUSTOMER_ADMIN', deletedAt: null },
+                })
+              : null;
+            if (!customerRole && this.prisma.role?.create) {
+              customerRole = await this.prisma.role.create({
+                data: {
+                  customerId: customer.id,
+                  name: 'Customer Administrator',
+                  type: 'CUSTOMER_ADMIN',
+                  description: 'Customer portal access',
+                },
+              });
+            }
+            const alreadyHasCustomerRole = (customerUser.userRoles || []).some(
+              (entry: any) => Number(entry.roleId ?? entry.role?.id) === Number(customerRole?.id),
+            );
+            if (customerRole && !alreadyHasCustomerRole && this.prisma.userRole?.create) {
+              await this.prisma.userRole.create({
+                data: { userId: customerUser.id, roleId: customerRole.id },
+              });
+            }
+            const userUpdateData: any = {};
+            if (!customerUser.customerId) userUpdateData.customerId = customer.id;
+            if (normalizedPhone) {
+              const existingPhone = customerUser.phone
+                ? ContactExtractor.normalizePhoneNumber(customerUser.phone)
+                : null;
+              if (existingPhone === normalizedPhone) {
+                loginPhoneAvailable = true;
+              } else if (!customerUser.phone) {
+                const phoneConflict = await this.prisma.user.findFirst({
+                  where: { phone: normalizedPhone, deletedAt: null },
+                  select: { id: true },
+                });
+                if (!phoneConflict) {
+                  userUpdateData.phone = normalizedPhone;
+                  loginPhoneAvailable = true;
+                }
+              }
+            }
+            if (Object.keys(userUpdateData).length) {
+              await this.prisma.user.update({ where: { id: customerUser.id }, data: userUpdateData });
+            }
+            accountProvisioned = Boolean(customerRole);
+            if (!customerRole) provisioningError = 'Customer role could not be provisioned for this workspace.';
+            this.logger.log(`[LEAD_WON_CONVERSION] Linked existing login user #${customerUser.id} to Customer #${customer.id}`);
           }
         } else {
           let safePhone: string | null = normalizedPhone;
@@ -2659,25 +2784,29 @@ export class LeadService {
               safePhone = null;
             }
           }
+          loginPhoneAvailable = Boolean(safePhone);
 
-          // A newly created Won-lead customer account must be usable in the
-          // customer app immediately. Match the default used by customer
-          // registration and the login flow; deployments may override it.
-          const defaultCustomerPassword = process.env.CUSTOMER_DEFAULT_PASSWORD || '123456';
-          const passwordHash = await bcrypt.hash(defaultCustomerPassword, 10);
+          // Seed an unguessable credential. Customers set their own password
+          // through the email OTP recovery flow; never share a default password.
+          const oneTimeSecret = crypto.randomBytes(48).toString('base64url');
+          const passwordHash = await bcrypt.hash(oneTimeSecret, 10);
           const firstName = updatedLead.firstName || customer?.name?.split(' ')[0] || 'Customer';
           const lastName = updatedLead.lastName || customer?.name?.split(' ').slice(1).join(' ') || '';
 
-          let customerRole: any = null;
-          if (this.prisma.role) {
-            customerRole = await this.prisma.role.findFirst({
-              where: { name: { in: ['CUSTOMER', 'Customer'] } },
+          let customerRole: any = this.prisma.role
+            ? await this.prisma.role.findFirst({
+                where: { customerId: customer.id, type: 'CUSTOMER_ADMIN', deletedAt: null },
+              })
+            : null;
+          if (!customerRole && this.prisma.role?.create) {
+            customerRole = await this.prisma.role.create({
+              data: {
+                customerId: customer.id,
+                name: 'Customer Administrator',
+                type: 'CUSTOMER_ADMIN',
+                description: 'Customer portal access',
+              },
             });
-            if (!customerRole) {
-              customerRole = await this.prisma.role.findFirst({
-                where: { name: { contains: 'CUSTOMER', mode: 'insensitive' } },
-              });
-            }
           }
 
           customerUser = await this.prisma.user.create({
@@ -2689,7 +2818,7 @@ export class LeadService {
               lastName,
               passwordHash,
               isActive: true,
-              isVerified: true,
+              isVerified: false,
             },
           });
 
@@ -2703,10 +2832,16 @@ export class LeadService {
           }
 
           userCreated = true;
-          this.logger.log(`[LEAD_WON_CONVERSION] Created Customer User login account for ${validLoginEmail} (User ID: ${customerUser.id})`);
+          passwordSetupRequired = true;
+          accountProvisioned = Boolean(customerRole);
+          if (!customerRole) provisioningError = 'Customer role could not be provisioned for this workspace.';
+          this.logger.log(`[LEAD_WON_CONVERSION] Created Customer User login account #${customerUser.id}; password setup is required.`);
         }
       } else {
-        this.logger.log(`[LEAD_WON_CONVERSION] Lead #${leadId} has no valid email. Customer created but login user skipped (status: EMAIL_REQUIRED).`);
+        provisioningError = normalizedEmail
+          ? 'The lead email is not a valid login email address.'
+          : 'A valid email address is required to provision the customer login account.';
+        this.logger.log(`[LEAD_WON_CONVERSION] Lead #${leadId} cannot provision login without valid email.`);
       }
 
       // 5. Update Lead convertedAt, status, and convertedByEmployeeId
@@ -2726,17 +2861,27 @@ export class LeadService {
         });
       }
 
+      // 6. Assign Telecaller's proposed plan to the converted customer (if a sent/accepted proposal exists)
+      const planAssignment = await this.assignProposedPlanToConvertedCustomer(leadId, customer.id);
+
       this.logger.log(
         `[LEAD_WON_CONVERSION] Completed successfully. Lead #${leadId} -> Customer #${customer.id}. ` +
-        `AssignedEmp: ${ownerEmpId}, WonByEmp: ${convertingEmpId || ownerEmpId}, UserCreated: ${userCreated}, UserExisted: ${userExisted}`,
+        `AssignedEmp: ${ownerEmpId}, WonByEmp: ${convertingEmpId || ownerEmpId}, UserCreated: ${userCreated}, UserExisted: ${userExisted}, ` +
+        `PlanAssignment: ${planAssignment?.status || 'SKIPPED'}`,
       );
 
       const loginStatus = !validLoginEmail
         ? 'EMAIL_REQUIRED'
-        : (userCreated || userExisted ? 'ACTIVE' : 'NOT_ACTIVATED');
+        : provisioningError
+          ? 'PROVISIONING_BLOCKED'
+          : passwordSetupRequired
+            ? 'PASSWORD_SETUP_REQUIRED'
+            : 'EXISTING_ACCOUNT';
 
       return {
-        success: true,
+        success: accountProvisioned,
+        conversionCompleted: true,
+        customerCreated: true,
         lead: {
           id: leadId,
           stage: 'WON',
@@ -2759,11 +2904,27 @@ export class LeadService {
         alreadyConverted: !isNewCustomer,
         userCreated,
         userExisted,
+        accountProvisioned,
+        loginIdentifiers: { email: Boolean(validLoginEmail && accountProvisioned), mobile: Boolean(loginPhoneAvailable && accountProvisioned) },
+        provisioningError,
         loginStatus,
         assignedEmployeeId: customer.assignedEmployeeId || ownerEmpId,
         createdByEmployeeId: customer.createdByEmployeeId || createdByEmpId,
         wonByEmployeeId: convertingEmpId || customer.assignedEmployeeId || ownerEmpId,
         wonByName: convertingEmpName || customer.assignedEmployee || ownerEmpName,
+        planAssignment,
+        assignedPlan: planAssignment?.planId
+          ? {
+              planId: planAssignment.planId,
+              planCode: planAssignment.planCode,
+              planName: planAssignment.planName,
+              proposalId: planAssignment.proposalId,
+              subscriptionId: planAssignment.subscriptionId,
+              subscriptionStatus: planAssignment.subscriptionStatus,
+              billingCycle: planAssignment.billingCycle,
+              totalAmount: planAssignment.totalAmount,
+            }
+          : null,
       };
     } catch (err: any) {
       this.logger.error(`[LEAD_WON_CONVERSION] Failed to convert Lead #${updatedLead?.id} to Customer: ${err?.message}`, err?.stack);
@@ -2772,6 +2933,184 @@ export class LeadService {
         error: err?.message || 'Conversion failed',
       };
     }
+  }
+
+  /**
+   * Assign the Telecaller's proposed plan to the converted customer as a PENDING subscription.
+   * Preserves existing ACTIVE subscriptions, prevents duplicates on repeated WON calls,
+   * and never fabricates payments or assigns an arbitrary default plan.
+   */
+  async assignProposedPlanToConvertedCustomer(leadId: number, customerId: number): Promise<any> {
+    if (!this.prisma.leadPlanProposal || !this.prisma.customerSubscription || !this.prisma.plan) {
+      return null;
+    }
+
+    // 1. Preserve existing ACTIVE subscription if the customer already has one
+    const existingActive = await this.prisma.customerSubscription.findFirst({
+      where: { customerId, status: 'ACTIVE' },
+      include: { plan: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (existingActive) {
+      return {
+        status: 'PRESERVED_EXISTING_ACTIVE',
+        subscriptionId: existingActive.id,
+        planId: existingActive.planId,
+        planCode: existingActive.plan?.code || null,
+        planName: existingActive.plan?.name || null,
+        proposalId: existingActive.proposalId ?? null,
+        subscriptionStatus: existingActive.status,
+        billingCycle: existingActive.billingCycle,
+        totalAmount: Number(existingActive.customPrice ?? existingActive.originalAmount ?? existingActive.plan?.monthlyPrice ?? 0),
+      };
+    }
+
+    // 2. Find the lead's ACCEPTED or most recent SENT proposal
+    const proposals = await this.prisma.leadPlanProposal.findMany({
+      where: {
+        leadId,
+        status: { in: ['ACCEPTED', 'SENT'] },
+      },
+      orderBy: [{ sentAt: 'desc' }, { updatedAt: 'desc' }, { id: 'desc' }],
+    });
+
+    const selectedProposal =
+      proposals.find((p: any) => p.status === 'ACCEPTED') ||
+      proposals.find((p: any) => p.status === 'SENT') ||
+      null;
+
+    if (!selectedProposal) {
+      this.logger.warn(`[LEAD_WON_PLAN] Lead #${leadId} has no ACCEPTED or SENT plan proposal.`);
+      return {
+        status: 'NO_PROPOSAL',
+        message: 'No sent or accepted plan proposal found for this lead.',
+      };
+    }
+
+    if (!selectedProposal.planId) {
+      this.logger.warn(`[LEAD_WON_PLAN] Proposal #${selectedProposal.id} for Lead #${leadId} has no planId.`);
+      return {
+        status: 'PROPOSAL_MISSING_PLAN',
+        proposalId: selectedProposal.id,
+        message: 'Proposed plan does not reference a valid catalog plan.',
+      };
+    }
+
+    // 3. Fetch and validate the exact proposed plan
+    const plan = await this.prisma.plan.findUnique({
+      where: { id: selectedProposal.planId },
+    });
+    if (!plan || !plan.isActive) {
+      this.logger.warn(
+        `[LEAD_WON_PLAN] Proposed Plan #${selectedProposal.planId} (Proposal #${selectedProposal.id}) is missing or inactive.`,
+      );
+      return {
+        status: 'PLAN_UNAVAILABLE',
+        proposalId: selectedProposal.id,
+        planId: selectedProposal.planId,
+        message: 'The proposed plan is no longer available or has been deactivated.',
+      };
+    }
+
+    // 4. Idempotency: reuse existing PENDING/PAST_DUE subscription for this proposal
+    const existingForProposal = await this.prisma.customerSubscription.findFirst({
+      where: {
+        customerId,
+        proposalId: selectedProposal.id,
+        status: { in: ['PENDING', 'PAST_DUE'] },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (existingForProposal) {
+      return {
+        status: 'ALREADY_ASSIGNED',
+        subscriptionId: existingForProposal.id,
+        proposalId: selectedProposal.id,
+        proposalVersion: selectedProposal.version,
+        planId: plan.id,
+        planCode: plan.code,
+        planName: plan.name,
+        billingCycle: existingForProposal.billingCycle,
+        totalAmount: Number(existingForProposal.customPrice ?? existingForProposal.originalAmount ?? plan.monthlyPrice ?? 0),
+        subscriptionStatus: existingForProposal.status,
+      };
+    }
+
+    const customConfig = (selectedProposal.customConfig as Record<string, any> | null) || {};
+    const rawCycle = String(customConfig.billingCycle || 'MONTHLY').toUpperCase();
+    const billingCycle =
+      rawCycle === 'YEARLY' || rawCycle === 'ANNUAL'
+        ? 'ANNUAL'
+        : rawCycle === 'HALF_YEARLY'
+          ? 'HALF_YEARLY'
+          : rawCycle === 'QUARTERLY'
+            ? 'QUARTERLY'
+            : 'MONTHLY';
+
+    const now = new Date();
+    const durationDays =
+      billingCycle === 'ANNUAL' ? 365 : billingCycle === 'HALF_YEARLY' ? 180 : billingCycle === 'QUARTERLY' ? 90 : 30;
+    const endDate = new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000);
+
+    const fallbackPrice =
+      billingCycle === 'ANNUAL' ? Number(plan.yearlyPrice ?? plan.monthlyPrice ?? 0) : Number(plan.monthlyPrice ?? 0);
+    const originalAmount = Number(selectedProposal.planPrice ?? fallbackPrice);
+    const discountAmount = Number(selectedProposal.discount ?? 0);
+    const totalAmount = Math.max(0, originalAmount - discountAmount);
+
+    const runTx = async (tx: any) => {
+      const sub = await tx.customerSubscription.create({
+        data: {
+          customerId,
+          planId: plan.id,
+          proposalId: selectedProposal.id,
+          status: 'PENDING',
+          billingCycle: billingCycle as any,
+          startDate: now,
+          endDate,
+          autoRenew: false,
+          originalAmount,
+          discountAmount,
+          paidAmount: 0,
+          customPrice: selectedProposal.proposalType === 'CUSTOM' ? totalAmount : null,
+          customFeatures: Array.isArray(customConfig.features) ? customConfig.features : undefined,
+          customUserLimit: typeof customConfig.userLimit === 'number' ? customConfig.userLimit : undefined,
+          customLeadLimit: typeof customConfig.leadLimit === 'number' ? customConfig.leadLimit : undefined,
+        },
+      });
+
+      if (selectedProposal.status === 'SENT' && tx.leadPlanProposal?.update) {
+        await tx.leadPlanProposal.update({
+          where: { id: selectedProposal.id },
+          data: {
+            status: 'ACCEPTED',
+          },
+        });
+      }
+
+      return sub;
+    };
+
+    const subscription = typeof this.prisma.$transaction === 'function'
+      ? await this.prisma.$transaction(runTx)
+      : await runTx(this.prisma);
+
+    this.logger.log(
+      `[LEAD_WON_PLAN] Assigned Plan #${plan.id} (${plan.name}) from Proposal #${selectedProposal.id} to Customer #${customerId} as PENDING Subscription #${subscription.id}.`,
+    );
+
+    return {
+      status: 'ASSIGNED',
+      subscriptionId: subscription.id,
+      proposalId: selectedProposal.id,
+      proposalVersion: selectedProposal.version,
+      planId: plan.id,
+      planCode: plan.code,
+      planName: plan.name,
+      billingCycle: subscription.billingCycle,
+      totalAmount,
+      subscriptionStatus: subscription.status,
+    };
   }
 
   /** Record every channel outcome, including validation skips before provider calls. */

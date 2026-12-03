@@ -180,10 +180,15 @@ export class PlanAccessService {
         }
       : null;
 
-    // 5. Select active subscription with a plan for limits evaluation
+    // 5. Select active subscription with a plan, or fall back to PENDING / PAST_DUE (e.g., WON lead proposal awaiting payment)
     const sub =
       activeSub ||
-      currentSubs.find((s) => s.status === SubscriptionStatus.ACTIVE && s.plan);
+      currentSubs.find((s) => s.status === SubscriptionStatus.ACTIVE && s.plan) ||
+      currentSubs.find(
+        (s) =>
+          (s.status === SubscriptionStatus.PENDING || s.status === SubscriptionStatus.PAST_DUE) &&
+          s.plan,
+      );
 
     let basePlan = sub?.plan;
 
@@ -297,11 +302,11 @@ export class PlanAccessService {
 
     const isCustomized = Boolean(
       sub && (
-        sub.customUserLimit !== null ||
-        sub.customLeadLimit !== null ||
-        sub.customStorageLimit !== null ||
-        sub.customFeatures !== null ||
-        sub.customPrice !== null
+        sub.customUserLimit != null ||
+        sub.customLeadLimit != null ||
+        sub.customStorageLimit != null ||
+        sub.customFeatures != null ||
+        sub.customPrice != null
       )
     );
 
@@ -428,9 +433,10 @@ export class PlanAccessService {
 
     const bufferRemainingDays = 0;
 
-    const result: EffectivePlan = {
+    const result: any = {
       customerId: numCustomerId,
       subscriptionId: sub?.id,
+      proposalId: (sub as any)?.proposalId ?? null,
       planId: basePlan.id,
       planName: isCustomized ? 'Custom Plan' : basePlan.name,
       planCode: isCustomized ? 'CUSTOM' : basePlan.code,
@@ -443,6 +449,10 @@ export class PlanAccessService {
       price: effectivePrice,
       basePrice,
       customPrice: sub?.customPrice !== null && sub?.customPrice !== undefined ? Number(sub.customPrice) : null,
+      paidAmount: totalPaid,
+      pendingAmount: remainingBalance,
+      totalAmount: fullTotalAmount,
+      paymentStatus: isFullyPaid ? 'PAID' : (totalPaid > 0 ? 'PARTIALLY_PAID' : (isExpired ? 'OVERDUE' : 'PENDING')),
       isCustomized,
       userLimit: effectiveUserLimit,
       leadLimit: effectiveLeadLimit,
