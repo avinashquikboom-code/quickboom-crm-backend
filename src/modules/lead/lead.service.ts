@@ -2786,10 +2786,13 @@ export class LeadService {
           }
           loginPhoneAvailable = Boolean(safePhone);
 
-          // Seed an unguessable credential. Customers set their own password
-          // through the email OTP recovery flow; never share a default password.
-          const oneTimeSecret = crypto.randomBytes(48).toString('base64url');
-          const passwordHash = await bcrypt.hash(oneTimeSecret, 10);
+          // Use configured backend default password when present; otherwise seed an unguessable secret.
+          const configuredDefault = process.env.CUSTOMER_DEFAULT_PASSWORD?.trim();
+          const initialSecret =
+            configuredDefault && configuredDefault.length >= 6
+              ? configuredDefault
+              : crypto.randomBytes(48).toString('base64url');
+          const passwordHash = await bcrypt.hash(initialSecret, 10);
           const firstName = updatedLead.firstName || customer?.name?.split(' ')[0] || 'Customer';
           const lastName = updatedLead.lastName || customer?.name?.split(' ').slice(1).join(' ') || '';
 

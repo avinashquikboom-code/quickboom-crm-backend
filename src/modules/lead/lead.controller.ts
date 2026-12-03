@@ -519,6 +519,8 @@ export class LeadController {
     @CurrentCustomer() customerId: string,
     @Param('id') id: string,
     @UploadedFile() file?: Express.Multer.File,
+    @Body('isPrimary') isPrimaryRaw?: any,
+    @Body('caption') caption?: string,
     @CurrentUser() user?: any,
   ) {
     const allowed = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'];
@@ -526,7 +528,8 @@ export class LeadController {
     if (!allowed.includes(String(file.mimetype || '').toLowerCase())) {
       throw new BadRequestException('Use a JPG, JPEG, PNG, or WebP image.');
     }
-    return this.leadService.addImage(customerId, id, file, { isPrimary: true }, user);
+    const isPrimary = isPrimaryRaw === undefined ? true : isPrimaryRaw === true || String(isPrimaryRaw).toLowerCase() === 'true';
+    return this.leadService.addImage(customerId, id, file, { isPrimary, caption }, user);
   }
 
   @Get(':id/stage-whatsapp/history')
