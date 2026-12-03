@@ -3,8 +3,21 @@ export const META_GRAPH_API_VERSION =
 
 export const META_BILLING_REQUIRED_SCOPES = [
   'business_management',
-  'whatsapp_business_management',
   'ads_read',
+  'whatsapp_business_management',
+  'whatsapp_business_messaging',
+  'public_profile',
+] as const;
+
+export const META_BILLING_WHATSAPP_SCOPES = [
+  'whatsapp_business_management',
+  'whatsapp_business_messaging',
+] as const;
+
+export const META_BILLING_ADS_SCOPES = [
+  'business_management',
+  'ads_read',
+  'public_profile',
 ] as const;
 
 export const META_BILLING_OPTIONAL_SCOPES = ['ads_management'] as const;
@@ -25,6 +38,11 @@ export const MANUAL_PAYMENT_STATUSES = [
 ] as const;
 
 export type ManualPaymentStatus = (typeof MANUAL_PAYMENT_STATUSES)[number];
+
+export function buildMetaBusinessSettingsUrl(businessId: string): string {
+  const params = new URLSearchParams({ business_id: businessId });
+  return `https://business.facebook.com/settings/info?${params.toString()}`;
+}
 
 export function buildMetaBusinessBillingUrl(
   businessId: string,

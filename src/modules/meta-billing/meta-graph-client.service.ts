@@ -90,7 +90,11 @@ export class MetaGraphClientService {
     return { appId, appSecret, defaultRedirectUri };
   }
 
-  async buildOAuthUrl(state: string, redirectUri?: string): Promise<string> {
+  async buildOAuthUrl(
+    state: string,
+    redirectUri?: string,
+    options?: { reauthorize?: boolean; scopes?: readonly string[] },
+  ): Promise<string> {
     const { appId, defaultRedirectUri } = await this.getAppConfig();
     const resolvedRedirect = redirectUri || defaultRedirectUri;
     if (!appId) {
@@ -100,13 +104,21 @@ export class MetaGraphClientService {
       throw new Error('META_OAUTH_REDIRECT_URI is not configured.');
     }
 
+    const scopes = options?.scopes?.length
+      ? options.scopes
+      : META_BILLING_ALL_OAUTH_SCOPES;
+
     const params = new URLSearchParams({
       client_id: appId,
       redirect_uri: resolvedRedirect,
       state,
       response_type: 'code',
-      scope: META_BILLING_ALL_OAUTH_SCOPES.join(','),
+      scope: scopes.join(','),
     });
+
+    if (options?.reauthorize) {
+      params.set('auth_type', 'rerequest');
+    }
 
     return `https://www.facebook.com/${this.apiVersion}/dialog/oauth?${params.toString()}`;
   }

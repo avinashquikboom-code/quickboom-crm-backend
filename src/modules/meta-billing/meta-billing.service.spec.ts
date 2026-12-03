@@ -47,8 +47,8 @@ describe('MetaBillingModule — OAuth, Discovery, Billing & Manual Payments', ()
   function makeGraphMock() {
     return {
       buildOAuthUrl: jest.fn(
-        (state: string, redirectUri?: string) =>
-          `https://www.facebook.com/v21.0/dialog/oauth?state=${state}&redirect_uri=${redirectUri || ''}`,
+        (state: string, redirectUri?: string, options?: { reauthorize?: boolean }) =>
+          `https://www.facebook.com/v21.0/dialog/oauth?state=${state}&redirect_uri=${redirectUri || ''}${options?.reauthorize ? '&auth_type=rerequest' : ''}`,
       ),
       exchangeCodeForLongLivedToken: jest.fn().mockResolvedValue({
         accessToken: 'EAAB_MOCK_SECRET_TOKEN',
@@ -60,8 +60,10 @@ describe('MetaBillingModule — OAuth, Discovery, Billing & Manual Payments', ()
         permissions: {
           granted: [
             'business_management',
-            'whatsapp_business_management',
             'ads_read',
+            'whatsapp_business_management',
+            'whatsapp_business_messaging',
+            'public_profile',
           ],
           declined: [],
         },
@@ -203,10 +205,34 @@ describe('MetaBillingModule — OAuth, Discovery, Billing & Manual Payments', ()
     });
 
     expect(result.missingScopes).toEqual([
-      'whatsapp_business_management',
       'ads_read',
+      'whatsapp_business_management',
+      'whatsapp_business_messaging',
+      'public_profile',
     ]);
     expect(result.connections[0].status).toBe('INSUFFICIENT_PERMISSIONS');
+  });
+
+  it('passes reauthorize=true to build auth_type=rerequest URL and updates existing portfolio without duplication', async () => {
+    const prisma = makePrismaMock();
+    const graph = makeGraphMock();
+    const service = new MetaBillingService(prisma as any, graph as any);
+
+    const startRes = await service.getOAuthStartUrl(101, 10, 'https://cb.test', {
+      reauthorize: true,
+      connectionId: 7,
+    });
+    expect(startRes.reauthorize).toBe(true);
+    expect(startRes.url).toContain('auth_type=rerequest');
+
+    const cbRes = await service.handleOAuthCallback(101, adminUser, {
+      code: 'rerequest_code',
+      state: startRes.state,
+      redirectUri: 'https://cb.test',
+    });
+    expect(cbRes.connections[0].status).toBe('CONNECTED');
+    expect(cbRes.connections[0].permissionBreakdown.whatsapp).toHaveLength(2);
+    expect(cbRes.connections[0].permissionBreakdown.adsAndPortfolio).toHaveLength(3);
   });
 
   it('handles expired tokens, API failures, and disconnected accounts safely', async () => {
