@@ -74,20 +74,21 @@ export class MetaBillingController {
 
   @Get('oauth/url')
   @ApiOperation({ summary: 'Get official Meta OAuth authorization URL' })
-  getOAuthUrl(
+  async getOAuthUrl(
     @CurrentUser() user: any,
     @Query('redirectUri') redirectUri?: string,
     @Query('customerId') customerIdQuery?: string,
   ) {
     this.checkAdminAccess(user);
     const customerId = this.resolveCustomerId(user, customerIdQuery);
+    const data = await this.metaBillingService.getOAuthStartUrl(
+      customerId,
+      Number(user?.id || 0),
+      redirectUri,
+    );
     return {
       success: true,
-      data: this.metaBillingService.getOAuthStartUrl(
-        customerId,
-        Number(user?.id || 0),
-        redirectUri,
-      ),
+      data,
     };
   }
 

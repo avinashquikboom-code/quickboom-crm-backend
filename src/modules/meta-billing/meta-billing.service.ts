@@ -166,13 +166,13 @@ export class MetaBillingService {
     }
   }
 
-  getOAuthStartUrl(
+  async getOAuthStartUrl(
     customerId: number,
     userId: number,
     redirectUri?: string,
-  ): { url: string; state: string; requiredScopes: readonly string[] } {
+  ): Promise<{ url: string; state: string; requiredScopes: readonly string[] }> {
     const state = this.signState({ customerId, userId, ts: Date.now() });
-    const url = this.graphClient.buildOAuthUrl(state, redirectUri);
+    const url = await this.graphClient.buildOAuthUrl(state, redirectUri);
     return {
       url,
       state,
