@@ -33,8 +33,8 @@ import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
 import { CustomerMobilePermissionService } from './customer-mobile-permission.service';
 
-/** Numeric PK only — prevents /customer/:id from capturing paths like /customer/influencers */
-const NUMERIC_CUSTOMER_ID = ':id(\\d+)';
+/** Numeric PK (or negative synthetic lead ID) — prevents /customer/:id from capturing paths like /customer/influencers */
+const NUMERIC_CUSTOMER_ID = ':id(-?\\d+)';
 
 @ApiTags('Customers & Tenant Management')
 @ApiBearerAuth()
