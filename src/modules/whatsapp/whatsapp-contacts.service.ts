@@ -552,6 +552,24 @@ export class WhatsappContactsService {
     return { imported, updated, skipped, failed, invalidRows };
   }
 
+  private isDirectoryAdmin(user?: any): boolean {
+    if (!user) return true;
+    if (user?.isSuperAdmin === true) return true;
+    const roleTokens: string[] = [
+      user?.role,
+      user?.roleType,
+      user?.roleName,
+      ...(Array.isArray(user?.roles) ? user.roles.map((r: any) => (typeof r === 'string' ? r : r?.name || r?.key)) : []),
+    ]
+      .filter(Boolean)
+      .map((r) => String(r).trim().toUpperCase());
+    return roleTokens.some((token) =>
+      ['SUPER_ADMIN', 'SUPER ADMINISTRATOR', 'ADMIN', 'COMPANY_ADMIN', 'TENANT_ADMIN', 'MANAGER'].some((adminRole) =>
+        token.includes(adminRole),
+      ),
+    );
+  }
+
   async listDirectory(
     tenantId: number,
     query: {
@@ -564,10 +582,38 @@ export class WhatsappContactsService {
       page?: number;
       limit?: number;
     },
+    user?: any,
   ) {
     const page = Math.max(1, Number(query.page) || 1);
     const limit = Math.min(100, Math.max(1, Number(query.limit) || 25));
     const tab = String(query.tab || 'ALL').toUpperCase();
+
+    const isAdmin = this.isDirectoryAdmin(user);
+    const rawUserId = user?.id ?? user?.userId ?? user?.sub ?? null;
+    const userId = rawUserId != null && !isNaN(Number(rawUserId)) ? Number(rawUserId) : null;
+    const rawEmpId = user?.employee?.id ?? user?.employeeId ?? null;
+    let myEmpId: number | null = rawEmpId != null && !isNaN(Number(rawEmpId)) ? Number(rawEmpId) : null;
+    if (!isAdmin && myEmpId == null && userId != null && (this.prisma as any).employee?.findFirst) {
+      const emp = await (this.prisma as any).employee.findFirst({
+        where: { userId, customerId: tenantId },
+        select: { id: true },
+      });
+      if (emp?.id != null) myEmpId = Number(emp.id);
+    }
+
+    const leadWhere: any = { customerId: tenantId, deletedAt: null };
+    if (!isAdmin) {
+      if (myEmpId != null && userId != null) {
+        leadWhere.OR = [{ employeeId: myEmpId }, { employeeId: null, createdById: userId }];
+      } else if (myEmpId != null) {
+        leadWhere.employeeId = myEmpId;
+      } else if (userId != null) {
+        leadWhere.employeeId = null;
+        leadWhere.createdById = userId;
+      } else {
+        leadWhere.id = -1;
+      }
+    }
 
     const [contacts, leads, customers, conversations] = await Promise.all([
       (this.prisma as any).contact.findMany({
@@ -576,7 +622,7 @@ export class WhatsappContactsService {
         take: 500,
       }),
       (this.prisma as any).lead.findMany({
-        where: { customerId: tenantId, deletedAt: null },
+        where: leadWhere,
         include: {
           stage: { select: { id: true, name: true, key: true, color: true } },
           employee: { select: { id: true, firstName: true, lastName: true } },
@@ -599,6 +645,8 @@ export class WhatsappContactsService {
             select: {
               id: true,
               customerId: true,
+              employeeId: true,
+              createdById: true,
               title: true,
               status: true,
               source: true,
@@ -611,6 +659,8 @@ export class WhatsappContactsService {
             select: {
               id: true,
               customerId: true,
+              employeeId: true,
+              createdById: true,
               status: true,
               source: true,
               stage: { select: { id: true, name: true, key: true } },
@@ -673,7 +723,17 @@ export class WhatsappContactsService {
       });
     };
 
+    const eligibleLeadIds = new Set<number>();
+    const eligibleCustomerIds = new Set<number>();
+
     for (const l of leads || []) {
+      if (!isAdmin) {
+        const isMine =
+          (myEmpId != null && l.employeeId != null && Number(l.employeeId) === myEmpId) ||
+          (l.employeeId == null && userId != null && l.createdById != null && Number(l.createdById) === userId);
+        if (!isMine) continue;
+      }
+      if (l.id != null) eligibleLeadIds.add(Number(l.id));
       const norm = this.normalizeWhatsAppPhone(l.phone);
       const key = norm ? `p:${norm.last10}` : `lead:${l.id}`;
       const empName = l.employee
@@ -719,6 +779,22 @@ export class WhatsappContactsService {
         continue;
       }
       if (!isLeadWon(linkedLead)) continue;
+      if (!isAdmin) {
+        const isCustMine =
+          (myEmpId != null &&
+            ((linkedLead.employeeId != null && Number(linkedLead.employeeId) === myEmpId) ||
+              (linkedLead.employeeId == null &&
+                c.assignedEmployeeId != null &&
+                Number(c.assignedEmployeeId) === myEmpId))) ||
+          (linkedLead.employeeId == null &&
+            c.assignedEmployeeId == null &&
+            userId != null &&
+            linkedLead.createdById != null &&
+            Number(linkedLead.createdById) === userId);
+        if (!isCustMine) continue;
+      }
+      if (c.id != null) eligibleCustomerIds.add(Number(c.id));
+      if (linkedLead.id != null) eligibleLeadIds.add(Number(linkedLead.id));
 
       const norm = this.normalizeWhatsAppPhone(c.phone);
       const key = norm ? `p:${norm.last10}` : `cust:${c.id}`;
@@ -744,6 +820,13 @@ export class WhatsappContactsService {
     }
 
     for (const ct of contacts || []) {
+      if (!isAdmin) {
+        const isContactMine =
+          (userId != null && ct.assignedToId != null && Number(ct.assignedToId) === userId) ||
+          (ct.linkedLeadId != null && eligibleLeadIds.has(Number(ct.linkedLeadId))) ||
+          (ct.linkedCustomerId != null && eligibleCustomerIds.has(Number(ct.linkedCustomerId)));
+        if (!isContactMine) continue;
+      }
       const norm = this.normalizeWhatsAppPhone(ct.normalizedPhone || ct.mobile || ct.phone, ct.countryCode || '+91');
       const key = norm ? `p:${norm.last10}` : `contact:${ct.id}`;
       const isImported = String(ct.source || '').toUpperCase() === 'CSV_IMPORT';
@@ -767,6 +850,16 @@ export class WhatsappContactsService {
     }
 
     for (const conv of conversations || []) {
+      if (!isAdmin) {
+        const ownedByOther =
+          myEmpId != null && conv.assignedEmployeeId != null && Number(conv.assignedEmployeeId) !== myEmpId;
+        if (ownedByOther) continue;
+        const isConvMine =
+          (myEmpId != null && conv.assignedEmployeeId != null && Number(conv.assignedEmployeeId) === myEmpId) ||
+          (conv.linkedLeadId != null && eligibleLeadIds.has(Number(conv.linkedLeadId))) ||
+          (conv.linkedCustomerId != null && eligibleCustomerIds.has(Number(conv.linkedCustomerId)));
+        if (!isConvMine) continue;
+      }
       const norm = this.normalizeWhatsAppPhone(conv.phone);
       const key = norm ? `p:${norm.last10}` : `conv:${conv.id}`;
       const windowOpen = conv.lastCustomerMessageAt

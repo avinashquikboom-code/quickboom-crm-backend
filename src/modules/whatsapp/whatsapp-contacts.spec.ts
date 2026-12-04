@@ -31,6 +31,11 @@ describe('WhatsappContactsService & Inbox Contact Linking', () => {
           if (cond.mobile?.endsWith && String(row.mobile || '').endsWith(cond.mobile.endsWith)) return true;
           if (cond.originLead && row.originLead?.customerId === cond.originLead.customerId) return true;
           if (cond.leads?.some && Array.isArray(row.leads) && row.leads.some((l: any) => l.customerId === cond.leads.some.customerId)) return true;
+          if ('employeeId' in cond && 'createdById' in cond) {
+            return row.employeeId === cond.employeeId && row.createdById === cond.createdById;
+          }
+          if ('employeeId' in cond && row.employeeId === cond.employeeId) return true;
+          if ('createdById' in cond && row.createdById === cond.createdById) return true;
           return false;
         });
         if (!ok) return false;
@@ -390,5 +395,108 @@ describe('WhatsappContactsService & Inbox Contact Linking', () => {
     expect(prisma.__store.contacts.find((c: any) => c.id === c1.id).deletedAt).toBeTruthy();
     expect(prisma.__store.conversations[0].linkedContactId).toBeNull();
     expect(prisma.__store.conversations[0].status).toBe('OPEN');
+  });
+
+  it('scopes listDirectory to employee-owned/imported leads and Won customers while keeping Admin full access', async () => {
+    const prisma = createMockPrisma();
+    const service = new WhatsappContactsService(prisma);
+
+    // Telecaller A (userId: 11, employeeId: 101) leads across stages
+    prisma.__store.leads.push(
+      {
+        id: 301,
+        customerId: 10,
+        employeeId: 101,
+        createdById: 11,
+        firstName: 'New',
+        lastName: 'Lead',
+        phone: '+919800000001',
+        status: 'NEW',
+        stage: { id: 1, name: 'New', key: 'NEW', color: '#3b82f6' },
+        updatedAt: new Date(),
+        deletedAt: null,
+      },
+      {
+        id: 302,
+        customerId: 10,
+        employeeId: null,
+        createdById: 11, // imported by Telecaller A, unassigned
+        firstName: 'Lost',
+        lastName: 'Imported',
+        phone: '+919800000002',
+        status: 'LOST',
+        stage: { id: 6, name: 'Lost', key: 'LOST', color: '#ef4444' },
+        updatedAt: new Date(),
+        deletedAt: null,
+      },
+      {
+        id: 303,
+        customerId: 10,
+        employeeId: 202, // Telecaller B
+        createdById: 22,
+        firstName: 'Other',
+        lastName: 'Lead',
+        phone: '+919800000003',
+        status: 'HOT',
+        stage: { id: 2, name: 'Hot', key: 'HOT', color: '#f97316' },
+        updatedAt: new Date(),
+        deletedAt: null,
+      },
+    );
+
+    // Won customers: one for Telecaller A, one for Telecaller B
+    prisma.__store.customers.push(
+      {
+        id: 601,
+        name: 'Won Customer A',
+        phone: '+919800000004',
+        companyName: 'Won A Co',
+        assignedEmployeeId: 101,
+        originLead: {
+          id: 401,
+          customerId: 10,
+          employeeId: 101,
+          createdById: 11,
+          status: 'WON',
+          deletedAt: null,
+          stage: { id: 12, key: 'WON', name: 'Won' },
+        },
+        updatedAt: new Date(),
+        deletedAt: null,
+      },
+      {
+        id: 602,
+        name: 'Won Customer B',
+        phone: '+919800000005',
+        companyName: 'Won B Co',
+        assignedEmployeeId: 202,
+        originLead: {
+          id: 402,
+          customerId: 10,
+          employeeId: 202,
+          createdById: 22,
+          status: 'WON',
+          deletedAt: null,
+          stage: { id: 12, key: 'WON', name: 'Won' },
+        },
+        updatedAt: new Date(),
+        deletedAt: null,
+      },
+    );
+
+    const telecallerA = { id: 11, userId: 11, employeeId: 101, role: 'TELECALLER' };
+    const dirA = await service.listDirectory(10, { tab: 'ALL' }, telecallerA);
+    const phonesA = dirA.data.map((i: any) => i.phone);
+    expect(phonesA).toContain('+919800000001'); // Telecaller A New lead
+    expect(phonesA).toContain('+919800000002'); // Telecaller A imported Lost lead
+    expect(phonesA).toContain('+919800000004'); // Telecaller A Won customer
+    expect(phonesA).not.toContain('+919800000003'); // Telecaller B lead hidden
+    expect(phonesA).not.toContain('+919800000005'); // Telecaller B Won customer hidden
+
+    const adminUser = { id: 1, userId: 1, role: 'ADMIN' };
+    const dirAdmin = await service.listDirectory(10, { tab: 'ALL' }, adminUser);
+    expect(dirAdmin.data.map((i: any) => i.phone)).toEqual(
+      expect.arrayContaining(['+919800000001', '+919800000002', '+919800000003', '+919800000004', '+919800000005']),
+    );
   });
 });
