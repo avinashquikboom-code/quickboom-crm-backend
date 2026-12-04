@@ -283,6 +283,9 @@ export class WhatsappInboxService {
     query: {
       filter?: string;
       assignedEmployeeId?: string;
+      phoneNumberId?: string;
+      dateFrom?: string;
+      dateTo?: string;
       search?: string;
       page?: number;
       limit?: number;
@@ -299,10 +302,26 @@ export class WhatsappInboxService {
     else if (filter === 'ASSIGNED_TO_ME') where.assignedEmployeeId = myEmpId ?? -1;
     else if (filter === 'UNASSIGNED') where.assignedEmployeeId = null;
     else if (filter === 'OPEN') where.status = WhatsAppConversationStatus.OPEN;
+    else if (filter === 'RESOLVED') where.status = WhatsAppConversationStatus.RESOLVED;
+    else if (filter === 'ARCHIVED') where.status = WhatsAppConversationStatus.ARCHIVED;
     else if (filter === 'CLOSED') where.status = WhatsAppConversationStatus.CLOSED;
 
     if (query.assignedEmployeeId && !isNaN(Number(query.assignedEmployeeId))) {
       where.assignedEmployeeId = Number(query.assignedEmployeeId);
+    }
+
+    if (query.phoneNumberId && query.phoneNumberId.trim()) {
+      where.phoneNumberId = query.phoneNumberId.trim();
+    }
+
+    if (query.dateFrom || query.dateTo) {
+      where.lastMessageAt = {};
+      if (query.dateFrom) where.lastMessageAt.gte = new Date(query.dateFrom);
+      if (query.dateTo) {
+        const to = new Date(query.dateTo);
+        to.setHours(23, 59, 59, 999);
+        where.lastMessageAt.lte = to;
+      }
     }
 
     if (query.search && query.search.trim()) {
@@ -314,54 +333,81 @@ export class WhatsappInboxService {
       ];
     }
 
-    const [items, total, allCount, unreadCount, assignedToMeCount, unassignedCount, openCount, closedCount] =
-      await Promise.all([
-        (this.prisma as any).whatsAppConversation.findMany({
-          where,
-          skip,
-          take: limit,
-          orderBy: [{ lastMessageAt: 'desc' }, { updatedAt: 'desc' }],
-          include: {
-            assignedEmployee: {
-              select: { id: true, firstName: true, lastName: true, email: true },
-            },
-            linkedLead: {
-              select: {
-                id: true,
-                title: true,
-                firstName: true,
-                lastName: true,
-                companyName: true,
-                email: true,
-                phone: true,
-                status: true,
-                assignedTo: { select: { id: true, firstName: true, lastName: true } },
-              },
-            },
-            linkedCustomer: {
-              select: { id: true, name: true, companyName: true, email: true, phone: true },
+    const [
+      items,
+      total,
+      allCount,
+      unreadCount,
+      assignedToMeCount,
+      unassignedCount,
+      openCount,
+      resolvedCount,
+      archivedCount,
+      closedCount,
+    ] = await Promise.all([
+      (this.prisma as any).whatsAppConversation.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: [{ lastMessageAt: 'desc' }, { updatedAt: 'desc' }],
+        include: {
+          assignedEmployee: {
+            select: { id: true, firstName: true, lastName: true, email: true },
+          },
+          linkedLead: {
+            select: {
+              id: true,
+              title: true,
+              firstName: true,
+              lastName: true,
+              companyName: true,
+              email: true,
+              phone: true,
+              status: true,
+              assignedTo: { select: { id: true, firstName: true, lastName: true } },
             },
           },
-        }),
-        (this.prisma as any).whatsAppConversation.count({ where }),
-        (this.prisma as any).whatsAppConversation.count({ where: { customerId: tenantId } }),
-        (this.prisma as any).whatsAppConversation.count({ where: { customerId: tenantId, unreadCount: { gt: 0 } } }),
-        (this.prisma as any).whatsAppConversation.count({
-          where: { customerId: tenantId, assignedEmployeeId: myEmpId ?? -1 },
-        }),
-        (this.prisma as any).whatsAppConversation.count({ where: { customerId: tenantId, assignedEmployeeId: null } }),
-        (this.prisma as any).whatsAppConversation.count({
-          where: { customerId: tenantId, status: WhatsAppConversationStatus.OPEN },
-        }),
-        (this.prisma as any).whatsAppConversation.count({
-          where: { customerId: tenantId, status: WhatsAppConversationStatus.CLOSED },
-        }),
-      ]);
+          linkedCustomer: {
+            select: { id: true, name: true, companyName: true, email: true, phone: true },
+          },
+          messages: {
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            take: 1,
+            select: { direction: true, status: true },
+          },
+        },
+      }),
+      (this.prisma as any).whatsAppConversation.count({ where }),
+      (this.prisma as any).whatsAppConversation.count({ where: { customerId: tenantId } }),
+      (this.prisma as any).whatsAppConversation.count({ where: { customerId: tenantId, unreadCount: { gt: 0 } } }),
+      (this.prisma as any).whatsAppConversation.count({
+        where: { customerId: tenantId, assignedEmployeeId: myEmpId ?? -1 },
+      }),
+      (this.prisma as any).whatsAppConversation.count({ where: { customerId: tenantId, assignedEmployeeId: null } }),
+      (this.prisma as any).whatsAppConversation.count({
+        where: { customerId: tenantId, status: WhatsAppConversationStatus.OPEN },
+      }),
+      (this.prisma as any).whatsAppConversation.count({
+        where: { customerId: tenantId, status: WhatsAppConversationStatus.RESOLVED },
+      }),
+      (this.prisma as any).whatsAppConversation.count({
+        where: { customerId: tenantId, status: WhatsAppConversationStatus.ARCHIVED },
+      }),
+      (this.prisma as any).whatsAppConversation.count({
+        where: { customerId: tenantId, status: WhatsAppConversationStatus.CLOSED },
+      }),
+    ]);
 
-    const data = items.map((c: any) => ({
-      ...c,
-      ...this.computeWindowStatus(c.lastCustomerMessageAt),
-    }));
+    const data = items.map((c: any) => {
+      const latestMsg = Array.isArray(c.messages) ? c.messages[0] : null;
+      const { messages: _omit, ...rest } = c;
+      return {
+        ...rest,
+        lastMessageDirection: latestMsg?.direction || null,
+        lastMessageStatus: latestMsg?.status || null,
+        ...this.computeWindowStatus(c.lastCustomerMessageAt),
+      };
+    });
 
     return {
       data,
@@ -376,6 +422,8 @@ export class WhatsappInboxService {
           assignedToMe: assignedToMeCount,
           unassigned: unassignedCount,
           open: openCount,
+          resolved: resolvedCount,
+          archived: archivedCount,
           closed: closedCount,
         },
       },
@@ -417,6 +465,10 @@ export class WhatsappInboxService {
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
           take: 200,
         },
+        notes: {
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 100,
+        },
       },
     });
 
@@ -428,6 +480,21 @@ export class WhatsappInboxService {
       ...conv,
       ...this.computeWindowStatus(conv.lastCustomerMessageAt),
     };
+  }
+
+  async markUnread(tenantId: number, conversationId: number) {
+    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
+      where: { id: conversationId, customerId: tenantId },
+      select: { id: true, unreadCount: true },
+    });
+    if (!conv) throw new NotFoundException('WhatsApp conversation not found');
+
+    const nextCount = conv.unreadCount > 0 ? conv.unreadCount : 1;
+    await (this.prisma as any).whatsAppConversation.update({
+      where: { id: conv.id },
+      data: { unreadCount: nextCount },
+    });
+    return { success: true, id: conv.id, unreadCount: nextCount };
   }
 
   async markRead(tenantId: number, conversationId: number) {
@@ -751,20 +818,142 @@ export class WhatsappInboxService {
     return updated;
   }
 
-  async updateStatus(tenantId: number, conversationId: number, status: 'OPEN' | 'CLOSED') {
+  async updateStatus(
+    tenantId: number,
+    conversationId: number,
+    status: 'OPEN' | 'RESOLVED' | 'ARCHIVED' | 'CLOSED',
+  ) {
     const conv = await (this.prisma as any).whatsAppConversation.findFirst({
       where: { id: conversationId, customerId: tenantId },
       select: { id: true },
     });
     if (!conv) throw new NotFoundException('WhatsApp conversation not found');
 
+    const mapped =
+      status === 'RESOLVED'
+        ? WhatsAppConversationStatus.RESOLVED
+        : status === 'ARCHIVED'
+        ? WhatsAppConversationStatus.ARCHIVED
+        : status === 'CLOSED'
+        ? WhatsAppConversationStatus.CLOSED
+        : WhatsAppConversationStatus.OPEN;
+
     return (this.prisma as any).whatsAppConversation.update({
       where: { id: conv.id },
       data: {
-        status:
-          status === 'CLOSED'
-            ? WhatsAppConversationStatus.CLOSED
-            : WhatsAppConversationStatus.OPEN,
+        status: mapped,
+        isArchived: mapped === WhatsAppConversationStatus.ARCHIVED,
+        resolvedAt: mapped === WhatsAppConversationStatus.RESOLVED ? new Date() : null,
+      },
+    });
+  }
+
+  async autoAssignConversation(tenantId: number, conversationId: number, user: any) {
+    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
+      where: { id: conversationId, customerId: tenantId },
+      select: { id: true },
+    });
+    if (!conv) throw new NotFoundException('WhatsApp conversation not found');
+
+    const employees = await (this.prisma as any).employee.findMany({
+      where: { customerId: tenantId, isActive: true, deletedAt: null },
+      select: { id: true, firstName: true, lastName: true, email: true },
+      take: 100,
+    });
+    if (!employees.length) {
+      throw new BadRequestException('No active employees available for auto-assignment');
+    }
+
+    const openCounts = await (this.prisma as any).whatsAppConversation.groupBy({
+      by: ['assignedEmployeeId'],
+      where: {
+        customerId: tenantId,
+        status: WhatsAppConversationStatus.OPEN,
+        assignedEmployeeId: { not: null },
+      },
+      _count: { id: true },
+    });
+    const loadMap = new Map<number, number>(
+      (openCounts || []).map((r: any) => [Number(r.assignedEmployeeId), Number(r._count?.id || 0)]),
+    );
+
+    employees.sort((a: any, b: any) => (loadMap.get(a.id) || 0) - (loadMap.get(b.id) || 0));
+    const chosen = employees[0];
+    return this.assignConversation(tenantId, conversationId, chosen.id, user);
+  }
+
+  async addTag(tenantId: number, conversationId: number, rawTag: string) {
+    const cleanTag = String(rawTag || '').trim().slice(0, 40);
+    if (!cleanTag) throw new BadRequestException('Tag cannot be empty');
+
+    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
+      where: { id: conversationId, customerId: tenantId },
+      select: { id: true, tags: true },
+    });
+    if (!conv) throw new NotFoundException('WhatsApp conversation not found');
+
+    const existing: string[] = Array.isArray(conv.tags) ? conv.tags : [];
+    if (existing.some((t) => t.toLowerCase() === cleanTag.toLowerCase())) {
+      return { id: conv.id, tags: existing };
+    }
+
+    const nextTags = [...existing, cleanTag];
+    return (this.prisma as any).whatsAppConversation.update({
+      where: { id: conv.id },
+      data: { tags: nextTags },
+      select: { id: true, tags: true },
+    });
+  }
+
+  async removeTag(tenantId: number, conversationId: number, tag: string) {
+    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
+      where: { id: conversationId, customerId: tenantId },
+      select: { id: true, tags: true },
+    });
+    if (!conv) throw new NotFoundException('WhatsApp conversation not found');
+
+    const existing: string[] = Array.isArray(conv.tags) ? conv.tags : [];
+    const nextTags = existing.filter((t) => t.toLowerCase() !== String(tag || '').trim().toLowerCase());
+    return (this.prisma as any).whatsAppConversation.update({
+      where: { id: conv.id },
+      data: { tags: nextTags },
+      select: { id: true, tags: true },
+    });
+  }
+
+  async listNotes(tenantId: number, conversationId: number) {
+    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
+      where: { id: conversationId, customerId: tenantId },
+      select: { id: true },
+    });
+    if (!conv) throw new NotFoundException('WhatsApp conversation not found');
+
+    return (this.prisma as any).whatsAppConversationNote.findMany({
+      where: { customerId: tenantId, conversationId: conv.id },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+  }
+
+  async addNote(tenantId: number, conversationId: number, user: any, content: string) {
+    const clean = this.sanitizeText(content);
+    if (!clean) throw new BadRequestException('Note content is required');
+
+    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
+      where: { id: conversationId, customerId: tenantId },
+      select: { id: true },
+    });
+    if (!conv) throw new NotFoundException('WhatsApp conversation not found');
+
+    const authorName =
+      `${user?.firstName || ''} ${user?.lastName || ''}`.trim() || user?.email || 'Agent';
+
+    return (this.prisma as any).whatsAppConversationNote.create({
+      data: {
+        customerId: tenantId,
+        conversationId: conv.id,
+        authorUserId: user?.id ? Number(user.id) : null,
+        authorName,
+        content: clean,
       },
     });
   }
@@ -848,8 +1037,8 @@ export class WhatsappInboxService {
   }
 
   async getConnectionStatus(tenantId: number) {
-    const [wabaAccount, creds] = await Promise.all([
-      (this.prisma as any).metaBillingWabaAccount?.findFirst?.({
+    const [wabaAccounts, creds] = await Promise.all([
+      (this.prisma as any).metaBillingWabaAccount?.findMany?.({
         where: {
           customerId: tenantId,
           connection: { deletedAt: null },
@@ -860,31 +1049,59 @@ export class WhatsappInboxService {
           },
         },
         orderBy: { updatedAt: 'desc' },
-      }) ?? null,
+      }) ?? [],
       this.whatsappService.getWhatsAppCredentials({ forceFresh: true }).catch(() => null),
     ]);
 
-    const phoneList: any[] = Array.isArray(wabaAccount?.phoneNumbers)
-      ? wabaAccount.phoneNumbers
-      : [];
-    const matchedPhone =
-      phoneList.find((p) => String(p?.id || '') === String(creds?.phoneNumberId || '')) ||
-      phoneList[0] ||
+    const accounts: Array<{
+      wabaId: string | null;
+      wabaName: string | null;
+      phoneNumberId: string;
+      displayPhoneNumber: string | null;
+      verifiedName: string | null;
+    }> = [];
+
+    for (const waba of wabaAccounts || []) {
+      const phoneList: any[] = Array.isArray(waba.phoneNumbers) ? waba.phoneNumbers : [];
+      for (const p of phoneList) {
+        if (!p?.id) continue;
+        accounts.push({
+          wabaId: waba.wabaId || null,
+          wabaName: waba.wabaName || waba.connection?.businessName || null,
+          phoneNumberId: String(p.id),
+          displayPhoneNumber: p.display_phone_number || null,
+          verifiedName: p.verified_name || waba.wabaName || null,
+        });
+      }
+    }
+
+    if (
+      creds?.phoneNumberId &&
+      !accounts.some((a) => a.phoneNumberId === String(creds.phoneNumberId))
+    ) {
+      accounts.unshift({
+        wabaId: creds.businessAccountId || null,
+        wabaName: null,
+        phoneNumberId: String(creds.phoneNumberId),
+        displayPhoneNumber: creds.config?.displayPhoneNumber || null,
+        verifiedName: null,
+      });
+    }
+
+    const primary =
+      accounts.find((a) => a.phoneNumberId === String(creds?.phoneNumberId || '')) ||
+      accounts[0] ||
       null;
 
-    const phoneNumberId =
-      creds?.phoneNumberId || (matchedPhone?.id ? String(matchedPhone.id) : null);
-    const wabaId =
-      wabaAccount?.wabaId || creds?.businessAccountId || null;
+    const wabaAccount = (wabaAccounts || [])[0] || null;
+    const phoneNumberId = primary?.phoneNumberId || creds?.phoneNumberId || null;
+    const wabaId = primary?.wabaId || wabaAccount?.wabaId || creds?.businessAccountId || null;
     const businessName =
-      matchedPhone?.verified_name ||
-      wabaAccount?.wabaName ||
+      primary?.verifiedName ||
+      primary?.wabaName ||
       wabaAccount?.connection?.businessName ||
       null;
-    const displayPhoneNumber =
-      matchedPhone?.display_phone_number ||
-      creds?.config?.displayPhoneNumber ||
-      null;
+    const displayPhoneNumber = primary?.displayPhoneNumber || null;
     const connected = Boolean(
       (creds?.isEnabled && creds?.apiKey && phoneNumberId) ||
       (wabaAccount?.connection?.status === 'CONNECTED' && phoneNumberId),
@@ -897,6 +1114,7 @@ export class WhatsappInboxService {
       displayPhoneNumber,
       phoneNumberId,
       wabaId,
+      accounts,
     };
   }
 
