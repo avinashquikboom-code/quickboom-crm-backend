@@ -204,7 +204,7 @@ describe('WhatsappInboxService', () => {
 describe('WhatsappInboxController', () => {
   it('routes conversation list requests to the tenant scoped inbox service', async () => {
     const service = { listConversations: jest.fn().mockResolvedValue({ data: [], meta: { total: 0 } }) };
-    const controller = new WhatsappInboxController(service as any, {} as any);
+    const controller = new WhatsappInboxController(service as any, {} as any, {} as any);
     const query = { filter: 'ALL', page: '1', limit: '25' };
     await expect(controller.listConversations('12', { id: 5 }, query)).resolves.toEqual({ data: [], meta: { total: 0 } });
     expect(service.listConversations).toHaveBeenCalledWith(12, { id: 5 }, query);

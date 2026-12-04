@@ -1,0 +1,658 @@
+import {
+  BadRequestException,
+  ConflictException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { ContactType } from '@prisma/client';
+import { PrismaService } from '../../prisma/prisma.service';
+import { parseCsvBuffer } from '../data-capture/csv-import.util';
+
+const SYSTEM_CUSTOMER_EXCLUSIONS = [
+  { name: { startsWith: 'System -' } },
+  { name: { contains: 'QuickBoom System', mode: 'insensitive' } },
+  { customerType: { in: ['SYSTEM', 'INTERNAL', 'SUPER_ADMIN', 'ADMIN'] } },
+];
+
+export interface NormalizedPhoneResult {
+  normalizedPhone: string;
+  displayPhone: string;
+  last10: string;
+}
+
+@Injectable()
+export class WhatsappContactsService {
+  constructor(private readonly prisma: PrismaService) {}
+
+  normalizeWhatsAppPhone(
+    rawPhone?: string | null,
+    countryCode = '+91',
+  ): NormalizedPhoneResult | null {
+    if (!rawPhone) return null;
+    const digits = String(rawPhone).replace(/\D/g, '');
+    if (!digits || digits.length < 8 || digits.length > 15) return null;
+
+    const ccDigits = String(countryCode || '+91').replace(/\D/g, '') || '91';
+    let normalized = digits;
+    if (digits.length === 10) {
+      normalized = `${ccDigits}${digits}`;
+    } else if (digits.length === 11 && digits.startsWith('0')) {
+      normalized = `${ccDigits}${digits.slice(1)}`;
+    }
+    if (normalized.length < 8 || normalized.length > 15) return null;
+
+    const last10 = normalized.length >= 10 ? normalized.slice(-10) : normalized;
+    return {
+      normalizedPhone: normalized,
+      displayPhone: `+${normalized}`,
+      last10,
+    };
+  }
+
+  private splitName(fullName?: string | null): { firstName: string; lastName: string } {
+    const clean = String(fullName || '').trim();
+    if (!clean) return { firstName: 'WhatsApp', lastName: 'Contact' };
+    const parts = clean.split(/\s+/);
+    return {
+      firstName: parts[0] || 'WhatsApp',
+      lastName: parts.slice(1).join(' ') || '',
+    };
+  }
+
+  private async findCrmLinks(tenantId: number, normalized: NormalizedPhoneResult) {
+    const phoneFilters = [
+      { phone: normalized.normalizedPhone },
+      { phone: normalized.displayPhone },
+      { phone: normalized.last10 },
+      { phone: { endsWith: normalized.last10 } },
+    ];
+
+    const [lead, customer] = await Promise.all([
+      (this.prisma as any).lead?.findFirst?.({
+        where: { customerId: tenantId, deletedAt: null, OR: phoneFilters },
+        select: { id: true },
+        orderBy: { updatedAt: 'desc' },
+      }) ?? null,
+      (this.prisma as any).customer?.findFirst?.({
+        where: { deletedAt: null, NOT: SYSTEM_CUSTOMER_EXCLUSIONS, OR: phoneFilters },
+        select: { id: true },
+        orderBy: { updatedAt: 'desc' },
+      }) ?? null,
+    ]);
+
+    return {
+      linkedLeadId: lead?.id ?? null,
+      linkedCustomerId: customer?.id ?? null,
+    };
+  }
+
+  async createContact(
+    tenantId: number,
+    user: any,
+    dto: {
+      name?: string;
+      mobile: string;
+      countryCode?: string;
+      email?: string;
+      companyName?: string;
+      whatsappOptIn?: boolean;
+      tags?: string[];
+      notes?: string;
+      updateExisting?: boolean;
+    },
+  ) {
+    const norm = this.normalizeWhatsAppPhone(dto.mobile, dto.countryCode || '+91');
+    if (!norm) {
+      throw new BadRequestException('A valid mobile number (8–15 digits) is required.');
+    }
+
+    const existing = await (this.prisma as any).contact.findFirst({
+      where: {
+        customerId: tenantId,
+        deletedAt: null,
+        OR: [
+          { normalizedPhone: norm.normalizedPhone },
+          { mobile: norm.normalizedPhone },
+          { mobile: norm.displayPhone },
+          { mobile: { endsWith: norm.last10 } },
+          { phone: norm.normalizedPhone },
+          { phone: norm.displayPhone },
+          { phone: { endsWith: norm.last10 } },
+        ],
+      },
+    });
+
+    if (existing && !dto.updateExisting) {
+      throw new ConflictException({
+        message: 'A contact with this mobile number already exists.',
+        duplicate: true,
+        existingContact: existing,
+      });
+    }
+
+    const { firstName, lastName } = this.splitName(dto.name || dto.companyName);
+    const crmLinks = await this.findCrmLinks(tenantId, norm);
+    const cleanTags = Array.isArray(dto.tags)
+      ? [...new Set(dto.tags.map((t) => String(t).trim()).filter(Boolean))]
+      : [];
+
+    if (existing && dto.updateExisting) {
+      return (this.prisma as any).contact.update({
+        where: { id: existing.id },
+        data: {
+          ...(dto.name ? { firstName, lastName } : {}),
+          ...(dto.email !== undefined ? { email: dto.email?.trim() || null } : {}),
+          ...(dto.companyName !== undefined ? { companyName: dto.companyName?.trim() || null } : {}),
+          ...(dto.whatsappOptIn !== undefined ? { whatsappOptIn: Boolean(dto.whatsappOptIn) } : {}),
+          ...(dto.tags !== undefined ? { tags: cleanTags } : {}),
+          ...(dto.notes !== undefined ? { notes: dto.notes?.trim() || null } : {}),
+          countryCode: dto.countryCode || existing.countryCode || '+91',
+          normalizedPhone: norm.normalizedPhone,
+          phone: norm.displayPhone,
+          mobile: norm.displayPhone,
+          linkedLeadId: existing.linkedLeadId ?? crmLinks.linkedLeadId,
+          linkedCustomerId: existing.linkedCustomerId ?? crmLinks.linkedCustomerId,
+        },
+      });
+    }
+
+    return (this.prisma as any).contact.create({
+      data: {
+        customerId: tenantId,
+        type: crmLinks.linkedCustomerId ? ContactType.CUSTOMER : ContactType.PROSPECT,
+        firstName,
+        lastName,
+        email: dto.email?.trim() || null,
+        phone: norm.displayPhone,
+        mobile: norm.displayPhone,
+        countryCode: dto.countryCode || '+91',
+        normalizedPhone: norm.normalizedPhone,
+        companyName: dto.companyName?.trim() || null,
+        whatsappOptIn: dto.whatsappOptIn !== false,
+        tags: cleanTags,
+        notes: dto.notes?.trim() || null,
+        source: 'WHATSAPP_MANUAL',
+        status: 'ACTIVE',
+        assignedToId: user?.id ? Number(user.id) : null,
+        linkedLeadId: crmLinks.linkedLeadId,
+        linkedCustomerId: crmLinks.linkedCustomerId,
+      },
+    });
+  }
+
+  async updateContact(
+    tenantId: number,
+    id: number,
+    dto: {
+      name?: string;
+      mobile?: string;
+      countryCode?: string;
+      email?: string;
+      companyName?: string;
+      whatsappOptIn?: boolean;
+      tags?: string[];
+      notes?: string;
+    },
+  ) {
+    const existing = await (this.prisma as any).contact.findFirst({
+      where: { id, customerId: tenantId, deletedAt: null },
+    });
+    if (!existing) throw new NotFoundException('Contact not found');
+
+    let phonePatch: Record<string, any> = {};
+    if (dto.mobile) {
+      const norm = this.normalizeWhatsAppPhone(dto.mobile, dto.countryCode || existing.countryCode || '+91');
+      if (!norm) throw new BadRequestException('Invalid mobile number');
+      phonePatch = {
+        phone: norm.displayPhone,
+        mobile: norm.displayPhone,
+        normalizedPhone: norm.normalizedPhone,
+        countryCode: dto.countryCode || existing.countryCode || '+91',
+      };
+    }
+
+    const namePatch = dto.name ? this.splitName(dto.name) : {};
+    const cleanTags = Array.isArray(dto.tags)
+      ? [...new Set(dto.tags.map((t) => String(t).trim()).filter(Boolean))]
+      : undefined;
+
+    return (this.prisma as any).contact.update({
+      where: { id: existing.id },
+      data: {
+        ...namePatch,
+        ...phonePatch,
+        ...(dto.email !== undefined ? { email: dto.email?.trim() || null } : {}),
+        ...(dto.companyName !== undefined ? { companyName: dto.companyName?.trim() || null } : {}),
+        ...(dto.whatsappOptIn !== undefined ? { whatsappOptIn: Boolean(dto.whatsappOptIn) } : {}),
+        ...(cleanTags !== undefined ? { tags: cleanTags } : {}),
+        ...(dto.notes !== undefined ? { notes: dto.notes?.trim() || null } : {}),
+      },
+    });
+  }
+
+  async deleteContact(tenantId: number, id: number) {
+    const existing = await (this.prisma as any).contact.findFirst({
+      where: { id, customerId: tenantId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!existing) throw new NotFoundException('Contact not found');
+
+    await (this.prisma as any).contact.update({
+      where: { id: existing.id },
+      data: { deletedAt: new Date() },
+    });
+    return { success: true, id: existing.id };
+  }
+
+  async previewCsvImport(
+    tenantId: number,
+    buffer: Buffer,
+    customMapping?: Record<string, string>,
+  ) {
+    const { headers, rows } = parseCsvBuffer(buffer);
+    const findHeader = (candidates: string[]) =>
+      headers.find((h) => candidates.includes(h.trim().toLowerCase())) || '';
+
+    const mapping = {
+      name: customMapping?.name || findHeader(['name', 'contact name', 'full name', 'customer name']),
+      mobile: customMapping?.mobile || findHeader(['mobile', 'mobile number', 'phone', 'phone number', 'whatsapp', 'whatsapp number']),
+      countryCode: customMapping?.countryCode || findHeader(['country code', 'country_code', 'code']),
+      email: customMapping?.email || findHeader(['email', 'email address']),
+      companyName: customMapping?.companyName || findHeader(['company', 'company name', 'business name']),
+      tags: customMapping?.tags || findHeader(['tags', 'tag']),
+      whatsappOptIn: customMapping?.whatsappOptIn || findHeader(['opt-in', 'optin', 'whatsapp opt-in', 'whatsapp opt-in status']),
+    };
+
+    const existingContacts = await (this.prisma as any).contact.findMany({
+      where: { customerId: tenantId, deletedAt: null },
+      select: { id: true, normalizedPhone: true, mobile: true, phone: true },
+    });
+    const existingByLast10 = new Map<string, number>();
+    for (const c of existingContacts) {
+      const n = this.normalizeWhatsAppPhone(c.normalizedPhone || c.mobile || c.phone);
+      if (n) existingByLast10.set(n.last10, c.id);
+    }
+
+    const seenInFile = new Set<string>();
+    const previewRows: any[] = [];
+    let validCount = 0;
+    let duplicateCount = 0;
+    let invalidCount = 0;
+
+    for (const row of rows) {
+      const getVal = (headerName: string) => {
+        if (!headerName) return '';
+        const idx = headers.indexOf(headerName);
+        return idx >= 0 ? String(row.values[idx] ?? '').trim() : '';
+      };
+
+      const rawName = getVal(mapping.name);
+      const rawMobile = getVal(mapping.mobile);
+      const rawCc = getVal(mapping.countryCode) || '+91';
+      const rawEmail = getVal(mapping.email);
+      const rawCompany = getVal(mapping.companyName);
+      const rawTags = getVal(mapping.tags);
+      const rawOptIn = getVal(mapping.whatsappOptIn);
+
+      if (row.error) {
+        invalidCount++;
+        previewRows.push({
+          rowNumber: row.rowNumber,
+          status: 'INVALID',
+          error: row.error,
+          data: { name: rawName, mobile: rawMobile, countryCode: rawCc, email: rawEmail, companyName: rawCompany },
+        });
+        continue;
+      }
+
+      const norm = this.normalizeWhatsAppPhone(rawMobile, rawCc);
+      if (!norm) {
+        invalidCount++;
+        previewRows.push({
+          rowNumber: row.rowNumber,
+          status: 'INVALID',
+          error: 'Invalid or missing mobile number',
+          data: { name: rawName, mobile: rawMobile, countryCode: rawCc, email: rawEmail, companyName: rawCompany },
+        });
+        continue;
+      }
+
+      const tags = rawTags
+        ? rawTags.split(/[;|,]/).map((t) => t.trim()).filter(Boolean)
+        : [];
+      const whatsappOptIn = !['false', '0', 'no', 'opted_out'].includes(rawOptIn.toLowerCase());
+
+      const parsedData = {
+        name: rawName || rawCompany || `Contact ${norm.last10}`,
+        mobile: norm.displayPhone,
+        normalizedPhone: norm.normalizedPhone,
+        countryCode: rawCc.startsWith('+') ? rawCc : `+${rawCc.replace(/\D/g, '') || '91'}`,
+        email: rawEmail || null,
+        companyName: rawCompany || null,
+        tags,
+        whatsappOptIn,
+      };
+
+      const isDupExisting = existingByLast10.has(norm.last10);
+      const isDupInFile = seenInFile.has(norm.last10);
+      seenInFile.add(norm.last10);
+
+      if (isDupExisting || isDupInFile) {
+        duplicateCount++;
+        previewRows.push({
+          rowNumber: row.rowNumber,
+          status: 'DUPLICATE',
+          error: isDupInFile ? 'Duplicate in CSV file' : 'Already exists in contacts',
+          existingContactId: existingByLast10.get(norm.last10) || null,
+          data: parsedData,
+        });
+      } else {
+        validCount++;
+        previewRows.push({
+          rowNumber: row.rowNumber,
+          status: 'VALID',
+          data: parsedData,
+        });
+      }
+    }
+
+    return {
+      headers,
+      mapping,
+      totalRows: rows.length,
+      validCount,
+      duplicateCount,
+      invalidCount,
+      rows: previewRows,
+    };
+  }
+
+  async commitCsvImport(
+    tenantId: number,
+    user: any,
+    body: { rows: any[]; duplicateMode?: 'SKIP' | 'UPDATE' },
+  ) {
+    const duplicateMode = body.duplicateMode === 'UPDATE' ? 'UPDATE' : 'SKIP';
+    const rows = Array.isArray(body.rows) ? body.rows : [];
+
+    let imported = 0;
+    let updated = 0;
+    let skipped = 0;
+    let failed = 0;
+    const invalidRows: any[] = [];
+
+    for (const item of rows) {
+      if (item.status === 'INVALID') {
+        failed++;
+        invalidRows.push(item);
+        continue;
+      }
+      if (item.status === 'DUPLICATE' && duplicateMode === 'SKIP') {
+        skipped++;
+        continue;
+      }
+      try {
+        if (item.status === 'DUPLICATE' && duplicateMode === 'UPDATE') {
+          await this.createContact(tenantId, user, {
+            ...item.data,
+            updateExisting: true,
+          });
+          updated++;
+        } else {
+          const created = await this.createContact(tenantId, user, {
+            ...item.data,
+            updateExisting: false,
+          });
+          if (created?.id) {
+            await (this.prisma as any).contact.update({
+              where: { id: created.id },
+              data: { source: 'CSV_IMPORT' },
+            });
+          }
+          imported++;
+        }
+      } catch (err: any) {
+        failed++;
+        invalidRows.push({
+          ...item,
+          status: 'INVALID',
+          error: err?.message || 'Import failed',
+        });
+      }
+    }
+
+    return { imported, updated, skipped, failed, invalidRows };
+  }
+
+  async listDirectory(
+    tenantId: number,
+    query: {
+      tab?: string;
+      search?: string;
+      source?: string;
+      stage?: string;
+      assignedEmployeeId?: string;
+      tag?: string;
+      page?: number;
+      limit?: number;
+    },
+  ) {
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(query.limit) || 25));
+    const tab = String(query.tab || 'ALL').toUpperCase();
+
+    const [contacts, leads, customers, conversations] = await Promise.all([
+      (this.prisma as any).contact.findMany({
+        where: { customerId: tenantId, deletedAt: null },
+        orderBy: { updatedAt: 'desc' },
+        take: 500,
+      }),
+      (this.prisma as any).lead.findMany({
+        where: { customerId: tenantId, deletedAt: null },
+        include: {
+          stage: { select: { id: true, name: true, key: true, color: true } },
+          employee: { select: { id: true, firstName: true, lastName: true } },
+          assignedTo: { select: { id: true, firstName: true, lastName: true } },
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 500,
+      }),
+      (this.prisma as any).customer.findMany({
+        where: { deletedAt: null, NOT: SYSTEM_CUSTOMER_EXCLUSIONS },
+        include: {
+          originLead: { select: { id: true, title: true, status: true, source: true } },
+          assignedEmployeeRel: { select: { id: true, firstName: true, lastName: true } },
+          subscriptions: {
+            where: { deletedAt: null },
+            include: { plan: { select: { id: true, name: true } } },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          },
+        },
+        orderBy: { updatedAt: 'desc' },
+        take: 500,
+      }),
+      (this.prisma as any).whatsAppConversation.findMany({
+        where: { customerId: tenantId },
+        orderBy: { lastMessageAt: 'desc' },
+        take: 500,
+      }),
+    ]);
+
+    const byKey = new Map<string, any>();
+    const upsertEntry = (key: string, patch: Record<string, any>) => {
+      const cur = byKey.get(key) || {
+        key,
+        name: '',
+        phone: '',
+        normalizedPhone: '',
+        email: null,
+        companyName: null,
+        source: null,
+        categories: [] as string[],
+        leadId: null,
+        leadStage: null,
+        customerId: null,
+        customerCode: null,
+        planName: null,
+        contactId: null,
+        conversationId: null,
+        unreadCount: 0,
+        lastMessageAt: null,
+        lastMessagePreview: null,
+        isWindowOpen: false,
+        assignedEmployeeId: null,
+        assignedEmployeeName: null,
+        tags: [] as string[],
+        notes: null,
+        whatsappOptIn: true,
+      };
+      const categories = new Set([...(cur.categories || []), ...(patch.categories || [])]);
+      const tags = new Set([...(cur.tags || []), ...(patch.tags || [])]);
+      byKey.set(key, {
+        ...cur,
+        ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined && v !== null && v !== '')),
+        categories: [...categories],
+        tags: [...tags],
+      });
+    };
+
+    for (const l of leads || []) {
+      const norm = this.normalizeWhatsAppPhone(l.phone);
+      const key = norm ? `p:${norm.last10}` : `lead:${l.id}`;
+      const empName = l.employee
+        ? `${l.employee.firstName || ''} ${l.employee.lastName || ''}`.trim()
+        : l.assignedTo
+        ? `${l.assignedTo.firstName || ''} ${l.assignedTo.lastName || ''}`.trim()
+        : null;
+      upsertEntry(key, {
+        name: l.companyName || `${l.firstName || ''} ${l.lastName || ''}`.trim() || l.title,
+        phone: norm?.displayPhone || l.phone || '',
+        normalizedPhone: norm?.normalizedPhone || '',
+        email: l.email,
+        companyName: l.companyName,
+        source: l.source || 'CRM_LEAD',
+        categories: ['CRM_LEADS'],
+        leadId: l.id,
+        leadStage: l.stage?.name || l.status,
+        assignedEmployeeId: l.employeeId || null,
+        assignedEmployeeName: empName,
+      });
+    }
+
+    for (const c of customers || []) {
+      const norm = this.normalizeWhatsAppPhone(c.phone);
+      const key = norm ? `p:${norm.last10}` : `cust:${c.id}`;
+      const empName = c.assignedEmployeeRel
+        ? `${c.assignedEmployeeRel.firstName || ''} ${c.assignedEmployeeRel.lastName || ''}`.trim()
+        : c.assignedEmployee || null;
+      upsertEntry(key, {
+        name: c.companyName || c.name,
+        phone: norm?.displayPhone || c.phone || '',
+        normalizedPhone: norm?.normalizedPhone || '',
+        email: c.email,
+        companyName: c.companyName || c.name,
+        source: c.source || c.originLead?.source || 'WON_CUSTOMER',
+        categories: ['WON_CUSTOMERS'],
+        customerId: c.id,
+        customerCode: `CUST-${String(c.id).padStart(4, '0')}`,
+        leadId: c.leadId || c.originLead?.id || undefined,
+        planName: c.subscriptions?.[0]?.plan?.name || null,
+        assignedEmployeeId: c.assignedEmployeeId || null,
+        assignedEmployeeName: empName,
+      });
+    }
+
+    for (const ct of contacts || []) {
+      const norm = this.normalizeWhatsAppPhone(ct.normalizedPhone || ct.mobile || ct.phone, ct.countryCode || '+91');
+      const key = norm ? `p:${norm.last10}` : `contact:${ct.id}`;
+      const isImported = ['CSV_IMPORT', 'WHATSAPP_MANUAL'].includes(String(ct.source || '').toUpperCase());
+      upsertEntry(key, {
+        name: ct.companyName || `${ct.firstName || ''} ${ct.lastName || ''}`.trim(),
+        phone: norm?.displayPhone || ct.mobile || ct.phone || '',
+        normalizedPhone: norm?.normalizedPhone || '',
+        email: ct.email,
+        companyName: ct.companyName,
+        source: ct.source || 'CONTACT',
+        categories: isImported ? ['IMPORTED'] : ['CONTACT'],
+        contactId: ct.id,
+        leadId: ct.linkedLeadId || undefined,
+        customerId: ct.linkedCustomerId || undefined,
+        tags: Array.isArray(ct.tags) ? ct.tags : [],
+        notes: ct.notes,
+        whatsappOptIn: ct.whatsappOptIn,
+      });
+    }
+
+    for (const conv of conversations || []) {
+      const norm = this.normalizeWhatsAppPhone(conv.phone);
+      const key = norm ? `p:${norm.last10}` : `conv:${conv.id}`;
+      const windowOpen = conv.lastCustomerMessageAt
+        ? Date.now() - new Date(conv.lastCustomerMessageAt).getTime() <= 24 * 60 * 60 * 1000
+        : false;
+      upsertEntry(key, {
+        name: conv.profileName || undefined,
+        phone: norm?.displayPhone || `+${conv.phone}`,
+        normalizedPhone: norm?.normalizedPhone || conv.phone,
+        categories: ['CONVERSATIONS'],
+        conversationId: conv.id,
+        unreadCount: conv.unreadCount || 0,
+        lastMessageAt: conv.lastMessageAt,
+        lastMessagePreview: conv.lastMessagePreview,
+        isWindowOpen: windowOpen,
+        tags: Array.isArray(conv.tags) ? conv.tags : [],
+        assignedEmployeeId: conv.assignedEmployeeId || undefined,
+        leadId: conv.linkedLeadId || undefined,
+        customerId: conv.linkedCustomerId || undefined,
+      });
+    }
+
+    const allItems = [...byKey.values()];
+    const counts = {
+      all: allItems.length,
+      crmLeads: allItems.filter((i) => i.categories.includes('CRM_LEADS')).length,
+      wonCustomers: allItems.filter((i) => i.categories.includes('WON_CUSTOMERS')).length,
+      imported: allItems.filter((i) => i.categories.includes('IMPORTED')).length,
+      conversations: allItems.filter((i) => i.categories.includes('CONVERSATIONS')).length,
+    };
+
+    let filtered = allItems;
+    if (tab === 'CRM_LEADS') filtered = filtered.filter((i) => i.categories.includes('CRM_LEADS'));
+    else if (tab === 'WON_CUSTOMERS') filtered = filtered.filter((i) => i.categories.includes('WON_CUSTOMERS'));
+    else if (tab === 'IMPORTED') filtered = filtered.filter((i) => i.categories.includes('IMPORTED'));
+    else if (tab === 'CONVERSATIONS') filtered = filtered.filter((i) => i.categories.includes('CONVERSATIONS'));
+
+    if (query.search && query.search.trim()) {
+      const q = query.search.trim().toLowerCase();
+      filtered = filtered.filter(
+        (i) =>
+          String(i.name || '').toLowerCase().includes(q) ||
+          String(i.phone || '').toLowerCase().includes(q) ||
+          String(i.companyName || '').toLowerCase().includes(q) ||
+          String(i.email || '').toLowerCase().includes(q),
+      );
+    }
+    if (query.source && query.source !== 'ALL') {
+      filtered = filtered.filter((i) => String(i.source || '').toUpperCase() === query.source!.toUpperCase());
+    }
+    if (query.stage && query.stage !== 'ALL') {
+      filtered = filtered.filter((i) => String(i.leadStage || '').toUpperCase() === query.stage!.toUpperCase());
+    }
+    if (query.assignedEmployeeId && !isNaN(Number(query.assignedEmployeeId))) {
+      filtered = filtered.filter((i) => Number(i.assignedEmployeeId) === Number(query.assignedEmployeeId));
+    }
+    if (query.tag && query.tag.trim()) {
+      const t = query.tag.trim().toLowerCase();
+      filtered = filtered.filter((i) => (i.tags || []).some((tg: string) => tg.toLowerCase() === t));
+    }
+
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const paged = filtered.slice((page - 1) * limit, page * limit);
+
+    return {
+      data: paged,
+      meta: { total, page, limit, totalPages, counts },
+    };
+  }
+}
