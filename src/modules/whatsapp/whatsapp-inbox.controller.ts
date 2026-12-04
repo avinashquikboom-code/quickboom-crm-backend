@@ -9,6 +9,7 @@ import {
   Patch,
   Post,
   Query,
+  Sse,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -58,6 +59,13 @@ export class WhatsappInboxController {
     @Query() query: any,
   ) {
     return this.inboxService.listConversations(Number(tenantId), user, query);
+  }
+
+  @Sse('events')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
+  @ApiOperation({ summary: 'Real-time SSE stream for tenant WhatsApp inbox events' })
+  streamEvents(@CurrentCustomer() tenantId: string) {
+    return this.inboxService.subscribeToTenantEvents(Number(tenantId));
   }
 
   @Post('conversations')
