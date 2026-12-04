@@ -735,6 +735,7 @@ export class WhatsappInboxService {
               companyName: true,
               email: true,
               phone: true,
+              logo: true,
               assignedEmployeeId: true,
               originLead: { select: { employeeId: true } },
             },
@@ -774,6 +775,7 @@ export class WhatsappInboxService {
       const { messages: _omit, ...rest } = c;
       return {
         ...rest,
+        profilePictureUrl: this.resolveContactAvatarUrl(c),
         lastMessageId: latestMsg?.id || null,
         lastMessageDirection: latestMsg?.direction || null,
         lastMessageStatus: latestMsg?.status || null,
@@ -831,6 +833,7 @@ export class WhatsappInboxService {
             companyName: true,
             email: true,
             phone: true,
+            logo: true,
             assignedTeam: { select: { id: true, name: true } },
           },
         },
@@ -896,6 +899,7 @@ export class WhatsappInboxService {
 
     return {
       ...conv,
+      profilePictureUrl: this.resolveContactAvatarUrl(conv),
       messages: Array.isArray(conv.messages)
         ? conv.messages.map((m: any) => this.enrichMessageForClient(m))
         : [],
@@ -904,6 +908,28 @@ export class WhatsappInboxService {
       hasCustomerMessage: Boolean(conv.lastCustomerMessageAt),
       ...this.computeWindowStatus(conv.lastCustomerMessageAt),
     };
+  }
+
+  /**
+   * Meta WhatsApp Cloud API (graph.facebook.com) does not expose an endpoint or
+   * webhook field for external contacts' personal profile pictures. We surface
+   * verified CRM customer avatars/logos when linked and return null otherwise.
+   */
+  private resolveContactAvatarUrl(conv: any): string | null {
+    const raw =
+      conv?.profilePictureUrl ||
+      conv?.linkedCustomer?.logo ||
+      null;
+    if (!raw || typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (
+      trimmed.startsWith('https://') ||
+      trimmed.startsWith('http://') ||
+      trimmed.startsWith('/')
+    ) {
+      return trimmed;
+    }
+    return null;
   }
 
   async markUnread(tenantId: number, conversationId: number, user?: any) {
