@@ -995,6 +995,58 @@ export class WhatsappService {
     }
   }
 
+  /**
+   * Securely retrieves WhatsApp media metadata and downloads the binary using
+   * server-side Meta credentials without exposing tokens to clients.
+   */
+  async downloadMetaMedia(mediaId: string): Promise<{
+    buffer?: Buffer;
+    mimeType?: string;
+    fileSize?: number;
+    expired?: boolean;
+    error?: string;
+  }> {
+    if (!mediaId) return { error: 'Missing media ID' };
+    const creds = await this.getWhatsAppCredentials({ forceFresh: true });
+    if (!creds.isEnabled || !creds.apiKey) {
+      return { error: 'WhatsApp credentials are not configured or disabled.' };
+    }
+
+    const apiVersion = String(creds.config?.apiVersion || 'v25.0').trim();
+    const metaUrl = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(mediaId)}`;
+
+    try {
+      const metaRes = await axios.get(metaUrl, {
+        headers: { Authorization: `Bearer ${creds.apiKey}` },
+        timeout: 15000,
+      });
+      const downloadUrl = metaRes?.data?.url;
+      const mimeType = metaRes?.data?.mime_type;
+      const fileSize = metaRes?.data?.file_size ? Number(metaRes.data.file_size) : undefined;
+      if (!downloadUrl) {
+        return { expired: true, error: 'Meta did not return a media download URL.' };
+      }
+
+      const binRes = await axios.get(downloadUrl, {
+        headers: { Authorization: `Bearer ${creds.apiKey}` },
+        responseType: 'arraybuffer',
+        maxContentLength: 25 * 1024 * 1024,
+        timeout: 30000,
+      });
+      return {
+        buffer: Buffer.from(binRes.data),
+        mimeType: mimeType || binRes.headers?.['content-type'] || 'application/octet-stream',
+        fileSize,
+      };
+    } catch (err: any) {
+      const status = err?.response?.status;
+      const fbMsg = err?.response?.data?.error?.message || err?.message || 'Failed to download Meta media';
+      const isExpired = status === 404 || status === 410 || /expired|not found|does not exist/i.test(String(fbMsg));
+      this.logger.warn(`[WHATSAPP_MEDIA_DOWNLOAD] mediaId=${mediaId} status=${status || 'ERR'} msg="${fbMsg}"`);
+      return { expired: isExpired, error: fbMsg };
+    }
+  }
+
   async resolveCustomerPhone(customerId: number): Promise<{ phone: string | null; customerName: string }> {
     try {
       const customer = await this.prisma.customer.findUnique({

@@ -248,6 +248,83 @@ describe('WhatsappInboxService', () => {
     expect(tenant1Events[0].lastMessagePreview).toBe('Hello real-time');
     expect(tenant2Events).toHaveLength(0);
   });
+
+  it('persists incoming media to S3, recovers historical media from Meta, and enforces tenant isolation', async () => {
+    const { prisma, whatsappService, messages } = makeService();
+    const s3Store = new Map<string, Buffer>();
+    const mockS3 = {
+      uploadPrivatePdf: jest.fn(async (buf: Buffer, key: string) => {
+        s3Store.set(key, buf);
+        return { key };
+      }),
+      readPrivateObject: jest.fn(async (key: string) => {
+        const b = s3Store.get(key);
+        if (!b) throw new Error('Not found');
+        return b;
+      }),
+      getPresignedUrl: jest.fn(async (key: string) => `https://s3.example/${key}`),
+    };
+    whatsappService.downloadMetaMedia = jest.fn(async (mediaId: string) => {
+      if (mediaId === 'expired_media_1') return { expired: true, error: 'Expired' };
+      return {
+        buffer: Buffer.from(`bytes-${mediaId}`),
+        mimeType: mediaId === 'hist_pdf_1' ? 'application/pdf' : 'image/jpeg',
+        fileSize: 128,
+      };
+    });
+
+    const service = new WhatsappInboxService(prisma, whatsappService, mockS3 as any);
+
+    // 1. Incoming image webhook -> downloads & persists s3key:... with caption
+    const incoming = await service.recordIncomingWebhookMessage({
+      customerId: 1,
+      messageId: 'wamid.img.1',
+      from: '919876543210',
+      type: 'image',
+      textContent: '[IMAGE]',
+      timestamp: '1700000200',
+      rawMessage: { image: { id: 'meta_img_1', mime_type: 'image/jpeg', caption: 'Product photo' } },
+    });
+
+    expect(incoming.message.mediaUrl).toMatch(/^s3key:whatsapp-inbox\/1\//);
+    expect(incoming.message.body).toBe('Product photo');
+    expect(incoming.message.hasMedia).toBe(true);
+    expect(incoming.message.mediaAccessUrl).toBe(`/whatsapp/inbox/messages/${incoming.message.id}/media`);
+
+    const served = await service.getMessageMedia(1, incoming.message.id);
+    expect(served.buffer.toString()).toBe('bytes-meta_img_1');
+    expect(served.mimeType).toBe('image/jpeg');
+
+    // Tenant 2 cannot access Tenant 1 media
+    await expect(service.getMessageMedia(2, incoming.message.id)).rejects.toThrow(NotFoundException);
+
+    // 2. Historical message without mediaUrl -> recovers from rawPayload.document.id and backfills mediaUrl
+    messages.set(900, {
+      id: 900,
+      customerId: 1,
+      conversationId: 1,
+      type: 'document',
+      mediaUrl: null,
+      mediaMimeType: 'application/pdf',
+      fileName: 'Invoice_Dec.pdf',
+      rawPayload: { document: { id: 'hist_pdf_1', filename: 'Invoice_Dec.pdf', mime_type: 'application/pdf' } },
+    });
+    const recovered = await service.getMessageMedia(1, 900);
+    expect(recovered.buffer.toString()).toBe('bytes-hist_pdf_1');
+    expect(recovered.fileName).toBe('Invoice_Dec.pdf');
+    expect(messages.get(900).mediaUrl).toMatch(/^s3key:whatsapp-inbox\/1\/rec-900-/);
+
+    // 3. Expired Meta media -> throws NotFoundException
+    messages.set(901, {
+      id: 901,
+      customerId: 1,
+      conversationId: 1,
+      type: 'image',
+      mediaUrl: null,
+      rawPayload: { image: { id: 'expired_media_1', mime_type: 'image/jpeg' } },
+    });
+    await expect(service.getMessageMedia(1, 901)).rejects.toThrow(NotFoundException);
+  });
 });
 
 describe('WhatsappInboxController', () => {
