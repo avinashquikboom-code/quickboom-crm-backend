@@ -5877,13 +5877,58 @@ export class LeadService {
       });
       employeeId = employee?.id ?? null;
     }
-    return this.leadRepository.rescheduleFollowUp(
+    const updated = await this.leadRepository.rescheduleFollowUp(
       customerId,
       leadId,
       Number(userId),
       employeeId,
       dto,
     );
+    try {
+      const recipientId = Number(
+        (updated as any)?.assignedToId ?? (updated as any)?.employee?.userId,
+      );
+      if (
+        Number.isInteger(recipientId) &&
+        recipientId > 0 &&
+        recipientId !== Number(userId)
+      ) {
+        const notificationService = this.getNotificationService();
+        if (notificationService) {
+          const leadName =
+            `${(updated as any)?.firstName || ""} ${(updated as any)?.lastName || ""}`.trim() ||
+            (updated as any)?.companyName ||
+            (updated as any)?.title ||
+            `Lead #${leadId}`;
+          const nextDate = (updated as any)?.nextFollowUpDate
+            ? new Date((updated as any).nextFollowUpDate)
+                .toISOString()
+                .slice(0, 10)
+            : dto.nextFollowUpDate || "";
+          const nextTime =
+            (updated as any)?.nextFollowUpTime || dto.nextFollowUpTime || "";
+          await notificationService.sendPushNotification({
+            userId: recipientId,
+            customerId: Number(customerId),
+            title: "Follow-up Rescheduled",
+            body: `Follow-up for ${leadName} has been rescheduled to ${nextDate}${nextTime ? ` at ${nextTime}` : ""}.`,
+            type: "FOLLOW_UP_RESCHEDULED",
+            data: {
+              type: "FOLLOW_UP_RESCHEDULED",
+              leadId: String(leadId),
+              nextFollowUpDate: nextDate,
+              nextFollowUpTime: nextTime,
+              route: `/leads/${leadId}`,
+            },
+          });
+        }
+      }
+    } catch (error: any) {
+      this.logger.warn(
+        `[FOLLOW_UP_RESCHEDULED_NOTIFICATION] leadId=${leadId} failed: ${error?.message}`,
+      );
+    }
+    return updated;
   }
 
   private async runStageAutomationsAfterTransition(
