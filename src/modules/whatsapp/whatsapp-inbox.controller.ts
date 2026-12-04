@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseIntPipe,
@@ -88,6 +89,16 @@ export class WhatsappInboxController {
     return this.inboxService.markRead(Number(tenantId), id);
   }
 
+  @Patch('conversations/:id/unread')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
+  @ApiOperation({ summary: 'Mark conversation as unread' })
+  markUnread(
+    @CurrentCustomer() tenantId: string,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.inboxService.markUnread(Number(tenantId), id);
+  }
+
   @Post('conversations/:id/messages')
   @RequirePermissions({ module: 'WHATSAPP', action: 'SEND' })
   @ApiOperation({ summary: 'Send a text, template, or media message in a conversation' })
@@ -128,18 +139,73 @@ export class WhatsappInboxController {
     );
   }
 
+  @Post('conversations/:id/auto-assign')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
+  @ApiOperation({ summary: 'Auto-assign conversation to the least-loaded active employee' })
+  autoAssignConversation(
+    @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.inboxService.autoAssignConversation(Number(tenantId), id, user);
+  }
+
   @Patch('conversations/:id/status')
   @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
-  @ApiOperation({ summary: 'Open or close a WhatsApp conversation' })
+  @ApiOperation({ summary: 'Update conversation status (OPEN, RESOLVED, ARCHIVED, CLOSED)' })
   updateStatus(
     @CurrentCustomer() tenantId: string,
     @Param('id', ParseIntPipe) id: number,
-    @Body() body: { status: 'OPEN' | 'CLOSED' },
+    @Body() body: { status: 'OPEN' | 'RESOLVED' | 'ARCHIVED' | 'CLOSED' },
   ) {
-    if (!['OPEN', 'CLOSED'].includes(body?.status)) {
-      throw new BadRequestException('Status must be OPEN or CLOSED');
+    if (!['OPEN', 'RESOLVED', 'ARCHIVED', 'CLOSED'].includes(body?.status)) {
+      throw new BadRequestException('Status must be OPEN, RESOLVED, ARCHIVED, or CLOSED');
     }
     return this.inboxService.updateStatus(Number(tenantId), id, body.status);
+  }
+
+  @Post('conversations/:id/tags')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
+  @ApiOperation({ summary: 'Add a tag to a WhatsApp conversation' })
+  addTag(
+    @CurrentCustomer() tenantId: string,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { tag: string },
+  ) {
+    return this.inboxService.addTag(Number(tenantId), id, body?.tag);
+  }
+
+  @Delete('conversations/:id/tags/:tag')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
+  @ApiOperation({ summary: 'Remove a tag from a WhatsApp conversation' })
+  removeTag(
+    @CurrentCustomer() tenantId: string,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('tag') tag: string,
+  ) {
+    return this.inboxService.removeTag(Number(tenantId), id, tag);
+  }
+
+  @Get('conversations/:id/notes')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
+  @ApiOperation({ summary: 'List internal notes for a WhatsApp conversation' })
+  listNotes(
+    @CurrentCustomer() tenantId: string,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.inboxService.listNotes(Number(tenantId), id);
+  }
+
+  @Post('conversations/:id/notes')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'SEND' })
+  @ApiOperation({ summary: 'Add an internal note to a WhatsApp conversation (never sent to customer)' })
+  addNote(
+    @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { content: string },
+  ) {
+    return this.inboxService.addNote(Number(tenantId), id, user, body?.content);
   }
 
   @Patch('conversations/:id/link')
