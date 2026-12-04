@@ -163,7 +163,7 @@ export class WhatsappInboxController {
   }
 
   @Patch('conversations/:id/assign')
-  @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
+  @RequirePermissions({ module: 'WHATSAPP', action: 'ASSIGN' })
   @ApiOperation({ summary: 'Assign or reassign a WhatsApp conversation to an employee' })
   assignConversation(
     @CurrentCustomer() tenantId: string,
@@ -180,7 +180,7 @@ export class WhatsappInboxController {
   }
 
   @Post('conversations/:id/auto-assign')
-  @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
+  @RequirePermissions({ module: 'WHATSAPP', action: 'ASSIGN' })
   @ApiOperation({ summary: 'Auto-assign conversation to the least-loaded active employee' })
   autoAssignConversation(
     @CurrentCustomer() tenantId: string,
@@ -191,7 +191,7 @@ export class WhatsappInboxController {
   }
 
   @Patch('conversations/:id/status')
-  @RequirePermissions({ module: 'WHATSAPP', action: 'SEND' })
+  @RequirePermissions({ module: 'WHATSAPP', action: 'RESOLVE' })
   @ApiOperation({ summary: 'Update conversation status (OPEN or CLOSED)' })
   updateStatus(
     @CurrentCustomer() tenantId: string,
@@ -352,7 +352,7 @@ export class WhatsappInboxController {
   }
 
   @Get('templates/approved')
-  @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
+  @RequirePermissions({ module: 'WHATSAPP', action: 'TEMPLATE_VIEW' })
   @ApiOperation({ summary: 'List approved WhatsApp templates for inbox replies' })
   listApprovedTemplates(
     @CurrentCustomer() tenantId: string,
@@ -370,7 +370,7 @@ export class WhatsappInboxController {
   }
 
   @Post('media')
-  @RequirePermissions({ module: 'WHATSAPP', action: 'SEND' })
+  @RequirePermissions({ module: 'WHATSAPP', action: 'MEDIA_UPLOAD' })
   @UseInterceptors(
     FileInterceptor('file', {
       limits: { fileSize: 25 * 1024 * 1024 }, // 25 MB limit

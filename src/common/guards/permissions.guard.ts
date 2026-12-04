@@ -90,14 +90,6 @@ export class PermissionsGuard implements CanActivate {
         return true;
       }
 
-      // Allow CRM Telecallers with LEADS access to use WhatsApp Inbox (strictly scoped by lead ownership in WhatsappInboxService)
-      if (rMod === 'WHATSAPP' && rAct === 'VIEW' && uMod === 'LEADS' && ['VIEW', 'READ', 'EDIT', 'CREATE', 'MANAGE', 'ALL'].includes(uAct)) {
-        return true;
-      }
-      if (rMod === 'WHATSAPP' && rAct === 'SEND' && uMod === 'LEADS' && ['EDIT', 'CREATE', 'CHANGE_STAGE', 'MANAGE', 'ALL', 'VIEW'].includes(uAct)) {
-        return true;
-      }
-
       const modMatches =
         uMod === rMod ||
         uMod === rMod.replace(/_/g, '') ||
