@@ -821,6 +821,13 @@ export class WhatsappContactsService {
         planName: c.subscriptions?.[0]?.plan?.name || null,
         assignedEmployeeId: c.assignedEmployeeId || null,
         assignedEmployeeName: empName,
+        profilePictureUrl:
+          typeof c.logo === 'string' &&
+          (c.logo.trim().startsWith('https://') ||
+            c.logo.trim().startsWith('http://') ||
+            c.logo.trim().startsWith('/'))
+            ? c.logo.trim()
+            : null,
       });
     }
 
