@@ -460,9 +460,37 @@ export class WhatsappContactsService {
         take: 500,
       }),
       (this.prisma as any).customer.findMany({
-        where: { deletedAt: null, NOT: SYSTEM_CUSTOMER_EXCLUSIONS },
+        where: {
+          deletedAt: null,
+          NOT: SYSTEM_CUSTOMER_EXCLUSIONS,
+          OR: [
+            { originLead: { customerId: tenantId, deletedAt: null } },
+            { leads: { some: { customerId: tenantId, deletedAt: null } } },
+          ],
+        },
         include: {
-          originLead: { select: { id: true, title: true, status: true, source: true } },
+          originLead: {
+            select: {
+              id: true,
+              customerId: true,
+              title: true,
+              status: true,
+              source: true,
+              deletedAt: true,
+              stage: { select: { id: true, name: true, key: true } },
+            },
+          },
+          leads: {
+            where: { customerId: tenantId, deletedAt: null },
+            select: {
+              id: true,
+              customerId: true,
+              status: true,
+              source: true,
+              stage: { select: { id: true, name: true, key: true } },
+            },
+            take: 5,
+          },
           assignedEmployeeRel: { select: { id: true, firstName: true, lastName: true } },
           subscriptions: {
             where: { deletedAt: null },
@@ -507,7 +535,7 @@ export class WhatsappContactsService {
         assignedEmployeeName: null,
         tags: [] as string[],
         notes: null,
-        whatsappOptIn: true,
+        whatsappOptIn: false,
       };
       const categories = new Set([...(cur.categories || []), ...(patch.categories || [])]);
       const tags = new Set([...(cur.tags || []), ...(patch.tags || [])]);
@@ -542,7 +570,30 @@ export class WhatsappContactsService {
       });
     }
 
+    const isLeadWon = (lead: any): boolean => {
+      if (!lead || lead.deletedAt) return false;
+      const key = String(lead.stage?.key || '').trim().toUpperCase();
+      const name = String(lead.stage?.name || '').trim().toLowerCase();
+      const status = String(lead.status || '').trim().toUpperCase();
+      if (key === 'WON' || name === 'won') return true;
+      if (status === 'WON' || status === 'CONVERTED') {
+        if (lead.stage && key && key !== 'WON' && name !== 'won') return false;
+        return true;
+      }
+      return false;
+    };
+
     for (const c of customers || []) {
+      const origin = c.originLead && !c.originLead.deletedAt ? c.originLead : null;
+      const linkedLead =
+        origin ||
+        (Array.isArray(c.leads) ? c.leads.find((ld: any) => ld && !ld.deletedAt) : null);
+      if (!linkedLead) continue;
+      if (linkedLead.customerId !== undefined && Number(linkedLead.customerId) !== tenantId) {
+        continue;
+      }
+      if (!isLeadWon(linkedLead)) continue;
+
       const norm = this.normalizeWhatsAppPhone(c.phone);
       const key = norm ? `p:${norm.last10}` : `cust:${c.id}`;
       const empName = c.assignedEmployeeRel
@@ -554,11 +605,12 @@ export class WhatsappContactsService {
         normalizedPhone: norm?.normalizedPhone || '',
         email: c.email,
         companyName: c.companyName || c.name,
-        source: c.source || c.originLead?.source || 'WON_CUSTOMER',
+        source: c.source || linkedLead.source || 'WON_CUSTOMER',
         categories: ['WON_CUSTOMERS'],
         customerId: c.id,
         customerCode: `CUST-${String(c.id).padStart(4, '0')}`,
-        leadId: c.leadId || c.originLead?.id || undefined,
+        leadId: c.leadId || linkedLead.id || undefined,
+        leadStage: linkedLead.stage?.name || linkedLead.status || 'Won',
         planName: c.subscriptions?.[0]?.plan?.name || null,
         assignedEmployeeId: c.assignedEmployeeId || null,
         assignedEmployeeName: empName,
@@ -568,7 +620,7 @@ export class WhatsappContactsService {
     for (const ct of contacts || []) {
       const norm = this.normalizeWhatsAppPhone(ct.normalizedPhone || ct.mobile || ct.phone, ct.countryCode || '+91');
       const key = norm ? `p:${norm.last10}` : `contact:${ct.id}`;
-      const isImported = ['CSV_IMPORT', 'WHATSAPP_MANUAL'].includes(String(ct.source || '').toUpperCase());
+      const isImported = String(ct.source || '').toUpperCase() === 'CSV_IMPORT';
       upsertEntry(key, {
         name: ct.companyName || `${ct.firstName || ''} ${ct.lastName || ''}`.trim(),
         phone: norm?.displayPhone || ct.mobile || ct.phone || '',
