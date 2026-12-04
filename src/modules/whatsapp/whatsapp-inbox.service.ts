@@ -302,9 +302,9 @@ export class WhatsappInboxService {
     else if (filter === 'ASSIGNED_TO_ME') where.assignedEmployeeId = myEmpId ?? -1;
     else if (filter === 'UNASSIGNED') where.assignedEmployeeId = null;
     else if (filter === 'OPEN') where.status = WhatsAppConversationStatus.OPEN;
-    else if (filter === 'RESOLVED') where.status = WhatsAppConversationStatus.RESOLVED;
-    else if (filter === 'ARCHIVED') where.status = WhatsAppConversationStatus.ARCHIVED;
-    else if (filter === 'CLOSED') where.status = WhatsAppConversationStatus.CLOSED;
+    else if (filter === 'CLOSED' || filter === 'RESOLVED' || filter === 'ARCHIVED') {
+      where.status = WhatsAppConversationStatus.CLOSED;
+    }
 
     if (query.assignedEmployeeId && !isNaN(Number(query.assignedEmployeeId))) {
       where.assignedEmployeeId = Number(query.assignedEmployeeId);
@@ -465,10 +465,6 @@ export class WhatsappInboxService {
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
           take: 200,
         },
-        notes: {
-          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
-          take: 100,
-        },
       },
     });
 
@@ -476,8 +472,22 @@ export class WhatsappInboxService {
       throw new NotFoundException('WhatsApp conversation not found');
     }
 
+    let notes: any[] = [];
+    try {
+      if ((this.prisma as any).whatsAppConversationNote?.findMany) {
+        notes = await (this.prisma as any).whatsAppConversationNote.findMany({
+          where: { customerId: tenantId, conversationId: conv.id },
+          orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+          take: 100,
+        });
+      }
+    } catch {
+      notes = [];
+    }
+
     return {
       ...conv,
+      notes,
       ...this.computeWindowStatus(conv.lastCustomerMessageAt),
     };
   }
@@ -821,7 +831,7 @@ export class WhatsappInboxService {
   async updateStatus(
     tenantId: number,
     conversationId: number,
-    status: 'OPEN' | 'RESOLVED' | 'ARCHIVED' | 'CLOSED',
+    status: 'OPEN' | 'CLOSED' | 'RESOLVED' | 'ARCHIVED',
   ) {
     const conv = await (this.prisma as any).whatsAppConversation.findFirst({
       where: { id: conversationId, customerId: tenantId },
@@ -829,21 +839,18 @@ export class WhatsappInboxService {
     });
     if (!conv) throw new NotFoundException('WhatsApp conversation not found');
 
+    const normalized = String(status || '').toUpperCase();
     const mapped =
-      status === 'RESOLVED'
-        ? WhatsAppConversationStatus.RESOLVED
-        : status === 'ARCHIVED'
-        ? WhatsAppConversationStatus.ARCHIVED
-        : status === 'CLOSED'
-        ? WhatsAppConversationStatus.CLOSED
-        : WhatsAppConversationStatus.OPEN;
+      normalized === 'OPEN'
+        ? WhatsAppConversationStatus.OPEN
+        : WhatsAppConversationStatus.CLOSED;
 
     return (this.prisma as any).whatsAppConversation.update({
       where: { id: conv.id },
       data: {
         status: mapped,
-        isArchived: mapped === WhatsAppConversationStatus.ARCHIVED,
-        resolvedAt: mapped === WhatsAppConversationStatus.RESOLVED ? new Date() : null,
+        isArchived: normalized === 'ARCHIVED',
+        resolvedAt: mapped === WhatsAppConversationStatus.CLOSED ? new Date() : null,
       },
     });
   }
