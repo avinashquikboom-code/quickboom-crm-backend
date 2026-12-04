@@ -199,6 +199,29 @@ describe('WhatsappInboxService', () => {
     await expect(service.getConversationDetail(1, 1)).rejects.toThrow(NotFoundException);
     await expect(service.assignConversation(1, 1, 7, { id: 9 })).rejects.toThrow(NotFoundException);
   });
+
+  it('computes OPEN, CLOSED, and NEVER_CONTACTED window states and blocks business-initiated templates without opt-in', async () => {
+    const { service, conversations } = makeService();
+    expect(service.computeWindowStatus(null).windowState).toBe('NEVER_CONTACTED');
+    expect(service.computeWindowStatus(new Date(Date.now() - 25 * 60 * 60 * 1000)).windowState).toBe('CLOSED');
+    const open = service.computeWindowStatus(new Date(Date.now() - 2 * 60 * 60 * 1000));
+    expect(open.windowState).toBe('OPEN');
+    expect(open.isWindowOpen).toBe(true);
+    expect(open.remainingMs).toBeGreaterThan(0);
+
+    conversations.set(5, {
+      id: 5,
+      customerId: 1,
+      phone: '919876543210',
+      status: WhatsAppConversationStatus.OPEN,
+      lastCustomerMessageAt: null,
+      linkedContact: { id: 44, whatsappOptIn: false },
+    });
+
+    await expect(
+      service.sendMessage(1, 5, { id: 9 }, { type: 'template', templateId: 11 }),
+    ).rejects.toThrow(BadRequestException);
+  });
 });
 
 describe('WhatsappInboxController', () => {

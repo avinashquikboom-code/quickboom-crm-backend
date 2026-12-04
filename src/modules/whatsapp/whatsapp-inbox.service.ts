@@ -46,17 +46,44 @@ export class WhatsappInboxService {
 
   computeWindowStatus(lastCustomerMessageAt?: Date | string | null) {
     if (!lastCustomerMessageAt) {
-      return { isWindowOpen: false, windowExpiresAt: null };
+      return {
+        isWindowOpen: false,
+        windowExpiresAt: null,
+        windowState: 'NEVER_CONTACTED' as const,
+        remainingMs: 0,
+      };
     }
     const last = new Date(lastCustomerMessageAt);
     if (isNaN(last.getTime())) {
-      return { isWindowOpen: false, windowExpiresAt: null };
+      return {
+        isWindowOpen: false,
+        windowExpiresAt: null,
+        windowState: 'NEVER_CONTACTED' as const,
+        remainingMs: 0,
+      };
     }
-    const expiresAt = new Date(last.getTime() + SERVICE_WINDOW_MS);
+    const expiresAtMs = last.getTime() + SERVICE_WINDOW_MS;
+    const remainingMs = Math.max(0, expiresAtMs - Date.now());
+    const isWindowOpen = remainingMs > 0;
     return {
-      isWindowOpen: Date.now() <= expiresAt.getTime(),
-      windowExpiresAt: expiresAt.toISOString(),
+      isWindowOpen,
+      windowExpiresAt: new Date(expiresAtMs).toISOString(),
+      windowState: isWindowOpen ? ('OPEN' as const) : ('CLOSED' as const),
+      remainingMs,
     };
+  }
+
+  private parseMetaTimestamp(timestamp?: string | number | null): Date {
+    if (timestamp === undefined || timestamp === null || timestamp === '') {
+      return new Date();
+    }
+    const num = Number(timestamp);
+    if (!Number.isFinite(num) || num <= 0) {
+      const parsed = new Date(String(timestamp));
+      return isNaN(parsed.getTime()) ? new Date() : parsed;
+    }
+    const ms = num < 1e12 ? num * 1000 : num;
+    return new Date(ms);
   }
 
   private async resolveEmployeeId(tenantId: number, user: any): Promise<number | null> {
@@ -162,7 +189,7 @@ export class WhatsappInboxService {
     }
 
     const normalizedPhone = this.normalizePhone(from) || from;
-    const msgDate = new Date(Number(timestamp) * 1000 || Date.now());
+    const msgDate = this.parseMetaTimestamp(timestamp);
     const cleanBody = this.sanitizeText(textContent) || `[${String(type || 'message').toUpperCase()}]`;
     const preview = cleanBody.slice(0, 140);
 
@@ -175,9 +202,38 @@ export class WhatsappInboxService {
       crmMatch = await this.matchCrmByPhone(customerId, normalizedPhone);
     }
 
+    let matchedContactId: number | null = null;
+    try {
+      const last10 = this.last10Digits(normalizedPhone);
+      if ((this.prisma as any).contact?.findFirst && last10) {
+        const contact = await (this.prisma as any).contact.findFirst({
+          where: {
+            customerId,
+            deletedAt: null,
+            OR: [
+              { normalizedPhone },
+              { phone: `+${normalizedPhone}` },
+              { phone: { endsWith: last10 } },
+            ],
+          },
+          select: { id: true },
+        });
+        matchedContactId = contact?.id ?? null;
+      }
+    } catch {
+      matchedContactId = null;
+    }
+
     const existingConv = await (this.prisma as any).whatsAppConversation.findUnique({
       where: { customerId_phone: { customerId, phone: normalizedPhone } },
     });
+
+    const isNewerCustomerMsg =
+      !existingConv?.lastCustomerMessageAt ||
+      msgDate.getTime() > new Date(existingConv.lastCustomerMessageAt).getTime();
+    const isNewerAnyMsg =
+      !existingConv?.lastMessageAt ||
+      msgDate.getTime() > new Date(existingConv.lastMessageAt).getTime();
 
     const conv = existingConv
       ? await (this.prisma as any).whatsAppConversation.update({
@@ -185,11 +241,11 @@ export class WhatsappInboxService {
           data: {
             status: WhatsAppConversationStatus.OPEN,
             unreadCount: { increment: 1 },
-            lastMessageAt: msgDate,
-            lastMessagePreview: preview,
-            lastCustomerMessageAt: msgDate,
+            ...(isNewerAnyMsg ? { lastMessageAt: msgDate, lastMessagePreview: preview } : {}),
+            ...(isNewerCustomerMsg ? { lastCustomerMessageAt: msgDate } : {}),
             ...(contactName ? { profileName: contactName } : {}),
             ...(phoneNumberId ? { phoneNumberId } : {}),
+            ...(!existingConv.linkedContactId && matchedContactId ? { linkedContactId: matchedContactId } : {}),
             ...(!existingConv.linkedLeadId && crmMatch.linkedLeadId ? { linkedLeadId: crmMatch.linkedLeadId } : {}),
             ...(!existingConv.linkedCustomerId && crmMatch.linkedCustomerId
               ? { linkedCustomerId: crmMatch.linkedCustomerId }
@@ -210,6 +266,7 @@ export class WhatsappInboxService {
             lastMessageAt: msgDate,
             lastMessagePreview: preview,
             lastCustomerMessageAt: msgDate,
+            linkedContactId: matchedContactId,
             linkedLeadId: crmMatch.linkedLeadId,
             linkedCustomerId: crmMatch.linkedCustomerId,
             assignedEmployeeId: crmMatch.assignedEmployeeId,
@@ -461,6 +518,17 @@ export class WhatsappInboxService {
             assignedTeam: { select: { id: true, name: true } },
           },
         },
+        linkedContact: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            companyName: true,
+            email: true,
+            phone: true,
+            whatsappOptIn: true,
+          },
+        },
         messages: {
           orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
           take: 200,
@@ -485,9 +553,36 @@ export class WhatsappInboxService {
       notes = [];
     }
 
+    let optInStatus: boolean | null =
+      conv.linkedContact?.whatsappOptIn !== undefined ? Boolean(conv.linkedContact.whatsappOptIn) : null;
+    if (optInStatus === null && (this.prisma as any).contact?.findFirst && conv.phone) {
+      try {
+        const last10 = this.last10Digits(conv.phone);
+        const contact = await (this.prisma as any).contact.findFirst({
+          where: {
+            customerId: tenantId,
+            deletedAt: null,
+            OR: [
+              { normalizedPhone: this.normalizePhone(conv.phone) },
+              { phone: `+${this.normalizePhone(conv.phone)}` },
+              ...(last10 ? [{ phone: { endsWith: last10 } }] : []),
+            ],
+          },
+          select: { whatsappOptIn: true },
+        });
+        if (contact && contact.whatsappOptIn !== undefined) {
+          optInStatus = Boolean(contact.whatsappOptIn);
+        }
+      } catch {
+        // ignore if mock doesn't implement contact
+      }
+    }
+
     return {
       ...conv,
       notes,
+      whatsappOptIn: optInStatus,
+      hasCustomerMessage: Boolean(conv.lastCustomerMessageAt),
       ...this.computeWindowStatus(conv.lastCustomerMessageAt),
     };
   }
@@ -642,6 +737,9 @@ export class WhatsappInboxService {
       templateName?: string;
       templateLanguage?: string;
       templateParameters?: string[];
+      headerParameters?: string[];
+      headerMediaUrl?: string;
+      buttonParameters?: Array<{ index: number; subType?: string; value: string }>;
       mediaUrl?: string;
       mediaMimeType?: string;
       fileName?: string;
@@ -649,6 +747,9 @@ export class WhatsappInboxService {
   ) {
     const conv = await (this.prisma as any).whatsAppConversation.findFirst({
       where: { id: conversationId, customerId: tenantId },
+      include: {
+        linkedContact: { select: { id: true, whatsappOptIn: true } },
+      },
     });
     if (!conv) throw new NotFoundException('WhatsApp conversation not found');
 
@@ -659,6 +760,39 @@ export class WhatsappInboxService {
       throw new BadRequestException(
         'The 24-hour customer service window is closed. Please send an approved WhatsApp template.',
       );
+    }
+
+    // Business-initiated template outside an open 24h customer window requires recorded WhatsApp opt-in
+    if (msgType === 'template' && !isWindowOpen) {
+      let optIn: boolean | null =
+        conv.linkedContact?.whatsappOptIn !== undefined ? Boolean(conv.linkedContact.whatsappOptIn) : null;
+      if (optIn === null && (this.prisma as any).contact?.findFirst && conv.phone) {
+        try {
+          const last10 = this.last10Digits(conv.phone);
+          const matchedContact = await (this.prisma as any).contact.findFirst({
+            where: {
+              customerId: tenantId,
+              deletedAt: null,
+              OR: [
+                { normalizedPhone: this.normalizePhone(conv.phone) },
+                { phone: `+${this.normalizePhone(conv.phone)}` },
+                ...(last10 ? [{ phone: { endsWith: last10 } }] : []),
+              ],
+            },
+            select: { id: true, whatsappOptIn: true },
+          });
+          if (matchedContact && matchedContact.whatsappOptIn !== undefined) {
+            optIn = Boolean(matchedContact.whatsappOptIn);
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (optIn === false) {
+        throw new BadRequestException(
+          'WhatsApp opt-in is not recorded for this contact. Enable WhatsApp opt-in before sending business-initiated template messages.',
+        );
+      }
     }
 
     let cleanText = this.sanitizeText(dto.text);
@@ -680,6 +814,28 @@ export class WhatsappInboxService {
           `Template "${approvedTemplate.name}" is ${approvedTemplate.status}. Only APPROVED templates can be sent.`,
         );
       }
+
+      // Enforce WABA separation when conversation is bound to a specific phoneNumberId
+      if (
+        approvedTemplate.wabaId &&
+        conv.phoneNumberId &&
+        (this.prisma as any).metaBillingWabaAccount?.findFirst
+      ) {
+        try {
+          const acc = await (this.prisma as any).metaBillingWabaAccount.findFirst({
+            where: { customerId: tenantId, phoneNumberId: conv.phoneNumberId },
+            select: { wabaId: true },
+          });
+          if (acc?.wabaId && acc.wabaId !== approvedTemplate.wabaId) {
+            throw new BadRequestException(
+              `Template "${approvedTemplate.name}" belongs to WABA ${approvedTemplate.wabaId}, which does not match this conversation's WhatsApp number.`,
+            );
+          }
+        } catch (err) {
+          if (err instanceof BadRequestException) throw err;
+        }
+      }
+
       let renderedBody = this.sanitizeText(approvedTemplate.body);
       if (Array.isArray(dto.templateParameters) && dto.templateParameters.length > 0) {
         dto.templateParameters.forEach((val: any, idx: number) => {
@@ -714,7 +870,11 @@ export class WhatsappInboxService {
       },
     });
 
-    const dispatchResult = await this.dispatchMessageToMeta(conv.phone, msgRecord, dto);
+    const dispatchResult = await this.dispatchMessageToMeta(conv.phone, msgRecord, {
+      ...dto,
+      approvedTemplate,
+      phoneNumberId: conv.phoneNumberId || undefined,
+    });
     const now = new Date();
 
     const updatedMsg = await (this.prisma as any).whatsAppMessage.update({
@@ -817,11 +977,63 @@ export class WhatsappInboxService {
     });
   }
 
+  private buildTemplateComponents(dto: any): Record<string, any>[] | undefined {
+    const components: Record<string, any>[] = [];
+    const tpl = dto?.approvedTemplate;
+    const headerType = String(tpl?.headerType || '').toUpperCase();
+
+    if (['IMAGE', 'DOCUMENT', 'VIDEO'].includes(headerType) && dto?.headerMediaUrl) {
+      const mediaKey = headerType.toLowerCase();
+      components.push({
+        type: 'header',
+        parameters: [
+          {
+            type: mediaKey,
+            [mediaKey]: { link: String(dto.headerMediaUrl).trim() },
+          },
+        ],
+      });
+    } else if (Array.isArray(dto?.headerParameters) && dto.headerParameters.length > 0) {
+      components.push({
+        type: 'header',
+        parameters: dto.headerParameters.map((v: any) => ({
+          type: 'text',
+          text: String(v ?? ''),
+        })),
+      });
+    }
+
+    if (Array.isArray(dto?.templateParameters) && dto.templateParameters.length > 0) {
+      components.push({
+        type: 'body',
+        parameters: dto.templateParameters.map((v: any) => ({
+          type: 'text',
+          text: String(v ?? ''),
+        })),
+      });
+    }
+
+    if (Array.isArray(dto?.buttonParameters) && dto.buttonParameters.length > 0) {
+      for (const btn of dto.buttonParameters) {
+        components.push({
+          type: 'button',
+          sub_type: String(btn.subType || 'url').toLowerCase(),
+          index: String(btn.index ?? 0),
+          parameters: [{ type: 'text', text: String(btn.value ?? '') }],
+        });
+      }
+    }
+
+    return components.length > 0 ? components : undefined;
+  }
+
   private async dispatchMessageToMeta(phone: string, msg: any, dto: any): Promise<any> {
     if (msg.type === 'template') {
       const params = Array.isArray(dto.templateParameters)
         ? dto.templateParameters.map((v: any) => ({ type: 'text' as const, text: String(v ?? '') }))
         : [];
+      const components = this.buildTemplateComponents(dto);
+      const tpl = dto?.approvedTemplate;
       return this.whatsappService.sendTemplate(
         phone,
         msg.templateName,
@@ -831,6 +1043,18 @@ export class WhatsappInboxService {
         undefined,
         msg.customerId,
         msg.sentByUserId || undefined,
+        tpl
+          ? {
+              templateId: tpl.id,
+              providerTemplateId: tpl.metaTemplateId || undefined,
+              templateStatus: tpl.status,
+              wabaId: tpl.wabaId || undefined,
+              isApproved: String(tpl.status || '').toUpperCase() === 'APPROVED',
+              components,
+            }
+          : components
+          ? { components }
+          : undefined,
       );
     }
     if (['image', 'document', 'audio', 'video'].includes(msg.type)) {
@@ -1084,13 +1308,31 @@ export class WhatsappInboxService {
     });
   }
 
-  async listApprovedTemplates(tenantId: number) {
+  async listApprovedTemplates(tenantId: number, wabaId?: string, phoneNumberId?: string) {
+    let resolvedWabaId = wabaId?.trim() || undefined;
+    if (!resolvedWabaId && phoneNumberId && (this.prisma as any).metaBillingWabaAccount?.findFirst) {
+      try {
+        const acc = await (this.prisma as any).metaBillingWabaAccount.findFirst({
+          where: { customerId: tenantId, phoneNumberId: phoneNumberId.trim() },
+          select: { wabaId: true },
+        });
+        resolvedWabaId = acc?.wabaId || undefined;
+      } catch {
+        // ignore
+      }
+    }
+
+    const where: any = {
+      deletedAt: null,
+      status: 'APPROVED',
+      AND: [
+        { OR: [{ customerId: tenantId }, { customerId: null, isSystem: true }] },
+        ...(resolvedWabaId ? [{ OR: [{ wabaId: resolvedWabaId }, { wabaId: null }] }] : []),
+      ],
+    };
+
     return (this.prisma as any).metaTemplate.findMany({
-      where: {
-        deletedAt: null,
-        status: 'APPROVED',
-        OR: [{ customerId: tenantId }, { customerId: null, isSystem: true }],
-      },
+      where,
       orderBy: [{ name: 'asc' }],
       select: {
         id: true,
@@ -1098,6 +1340,8 @@ export class WhatsappInboxService {
         templateName: true,
         language: true,
         category: true,
+        wabaId: true,
+        metaTemplateId: true,
         body: true,
         headerType: true,
         headerContent: true,
