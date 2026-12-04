@@ -5,6 +5,7 @@ import {
   DeleteObjectCommand,
   ListObjectsV2Command,
   GetObjectCommand,
+  HeadObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import * as crypto from 'crypto';
@@ -349,17 +350,16 @@ export class S3Service {
     if (!keyOrUrl || typeof keyOrUrl !== 'string') return null;
     const trimmed = keyOrUrl.trim();
     if (!trimmed) return null;
+    if (trimmed.startsWith('s3key:')) {
+      return trimmed.slice('s3key:'.length);
+    }
 
     if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
       try {
         const url = new URL(trimmed);
         const pathname = url.pathname.replace(/^\/+/, '');
-        // Matches all known S3 folder conventions:
-        // marketing/banners, marketing/trending, marketing/social-media,
-        // marketing/videos, marketing/thumbnails, notifications/offers,
-        // ai-posters, ai-studio
         const match = pathname.match(
-          /((?:leads(?:\/\d+){1,2}|marketing\/(?:banners|trending|social-media|videos|thumbnails)|notifications\/offers|ai-posters(?:\/\d+)?|ai-studio(?:\/[^\/?]+)?)\/[^\/?]+)/i,
+          /((?:whatsapp-inbox(?:\/\d+)?|meta-templates(?:\/\d+)?|leads(?:\/\d+){1,2}|marketing\/(?:banners|trending|social-media|videos|thumbnails)|notifications\/offers|ai-posters(?:\/\d+)?|ai-studio(?:\/[^\/?]+)?)\/[^\/?]+)/i,
         );
         if (match) {
           return match[1];
@@ -523,23 +523,50 @@ export class S3Service {
     key: string,
     contentType = 'application/pdf',
   ): Promise<{ key: string }> {
-    if (!buffer?.length) throw new BadRequestException('PDF buffer is required');
+    if (!buffer?.length) throw new BadRequestException('File buffer is required');
     const { client, bucket } = await this.resolveS3Client(true);
-    await client.send(new PutObjectCommand({
-      Bucket: bucket,
-      Key: key,
-      Body: buffer,
-      ContentType: contentType,
-      ServerSideEncryption: 'AES256',
-    }));
-    return { key };
+    try {
+      await client.send(new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: buffer,
+        ContentType: contentType,
+        ServerSideEncryption: 'AES256',
+      }));
+      return { key };
+    } catch (err: any) {
+      this.logger.error(`[S3_UPLOAD_FAIL] bucket=${bucket} key=${key} code=${err?.Code || err?.name || 'ERR'} msg="${err?.message}"`);
+      throw err;
+    }
+  }
+
+  async headPrivateObject(key: string): Promise<{ exists: boolean; contentLength?: number; contentType?: string; errorCode?: string }> {
+    try {
+      const { client, bucket } = await this.resolveS3Client();
+      const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }));
+      return {
+        exists: true,
+        contentLength: head.ContentLength,
+        contentType: head.ContentType,
+      };
+    } catch (err: any) {
+      const code = err?.name || err?.Code || (err?.$metadata?.httpStatusCode === 404 ? 'NoSuchKey' : 'S3Error');
+      this.logger.warn(`[S3_HEAD_FAIL] key=${key} code=${code} msg="${err?.message}"`);
+      return { exists: false, errorCode: code };
+    }
   }
 
   async readPrivateObject(key: string): Promise<Buffer> {
     const { client, bucket } = await this.resolveS3Client();
-    const response = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
-    const bytes = await response.Body?.transformToByteArray();
-    if (!bytes) throw new BadRequestException('Stored PDF is empty');
-    return Buffer.from(bytes);
+    try {
+      const response = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }));
+      const bytes = await response.Body?.transformToByteArray();
+      if (!bytes) throw new BadRequestException('Stored object is empty');
+      return Buffer.from(bytes);
+    } catch (err: any) {
+      const code = err?.name || err?.Code || '';
+      this.logger.warn(`[S3_READ_FAIL] bucket=${bucket} key=${key} code=${code || 'ERR'} msg="${err?.message}"`);
+      throw err;
+    }
   }
 }

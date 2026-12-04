@@ -394,6 +394,17 @@ export class WhatsappInboxController {
     return this.inboxService.uploadInboxMediaFile(Number(tenantId), file, mediaType);
   }
 
+  @Get('messages/:id/media-url')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
+  @ApiOperation({ summary: 'Generate fresh short-lived presigned S3 URL for a WhatsApp message attachment' })
+  getMessageMediaUrl(
+    @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.inboxService.getMessageMediaUrl(Number(tenantId), id, user);
+  }
+
   @Get('messages/:id/media')
   @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
   @ApiOperation({ summary: 'Stream authenticated WhatsApp message media attachment' })
