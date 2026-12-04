@@ -375,7 +375,8 @@ describe('WhatsappInboxService', () => {
   });
 
   it('extracts S3 keys from legacy S3 URLs, generates presigned URLs, and classifies NoSuchKey vs AccessDenied', async () => {
-    const { prisma, whatsappService, messages } = makeService();
+    const { prisma, whatsappService, conversations, messages } = makeService();
+    conversations.set(1, { id: 1, customerId: 1, phone: '919876543210' });
     const s3Store = new Map<string, Buffer>([
       ['whatsapp-inbox/1/legacy.png', Buffer.from('legacy-png-bytes')],
     ]);
