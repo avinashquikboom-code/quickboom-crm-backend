@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Inject,
   Injectable,
   Logger,
@@ -19,6 +20,7 @@ import {
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { S3Service } from '../s3/s3.service';
+import { NotificationService } from '../notification/notification.service';
 import { WhatsappService } from './whatsapp.service';
 
 const SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -28,9 +30,24 @@ export class WhatsappInboxService {
   private readonly logger = new Logger(WhatsappInboxService.name);
   private readonly inboxEvents$ = new Subject<{ tenantId: number; data: Record<string, any> }>();
 
-  subscribeToTenantEvents(tenantId: number): Observable<MessageEvent> {
+  subscribeToTenantEvents(tenantId: number, user?: any): Observable<MessageEvent> {
+    const isAdmin = this.isInboxAdmin(user);
+    const userEmpId = user?.employee?.id ?? user?.employeeId ?? null;
+    const userId = this.resolveUserId(user);
     return this.inboxEvents$.pipe(
-      filter((evt) => evt.tenantId === tenantId),
+      filter((evt) => {
+        if (evt.tenantId !== tenantId) return false;
+        if (isAdmin) return true;
+        const allowedEmps: number[] = Array.isArray(evt.data?.allowedEmployeeIds)
+          ? evt.data.allowedEmployeeIds
+          : [];
+        const allowedUsers: number[] = Array.isArray(evt.data?.allowedUserIds)
+          ? evt.data.allowedUserIds
+          : [];
+        if (userEmpId && allowedEmps.includes(Number(userEmpId))) return true;
+        if (userId && allowedUsers.includes(userId)) return true;
+        return false;
+      }),
       map((evt) => ({ data: evt.data }) as MessageEvent),
     );
   }
@@ -44,7 +61,118 @@ export class WhatsappInboxService {
     @Inject(forwardRef(() => WhatsappService))
     private readonly whatsappService: WhatsappService,
     @Optional() private readonly s3Service?: S3Service,
+    @Optional() private readonly notificationService?: NotificationService,
   ) {}
+
+  isInboxAdmin(user?: any): boolean {
+    if (!user) return true; // internal / system context
+    if (user?.isSuperAdmin === true) return true;
+    const role = String(user?.role || '').toUpperCase();
+    const roleType = String(user?.roleType || '').toUpperCase();
+    const roles: string[] = Array.isArray(user?.roles)
+      ? user.roles.map((r: any) => String(r).toUpperCase())
+      : [];
+    const adminRoles = new Set(['SUPER_ADMIN', 'SUPER ADMINISTRATOR', 'ADMIN', 'COMPANY_ADMIN', 'MANAGER']);
+    return adminRoles.has(role) || adminRoles.has(roleType) || roles.some((r) => adminRoles.has(r));
+  }
+
+  private resolveUserId(user?: any): number | null {
+    const raw = user?.id ?? user?.userId ?? user?.sub;
+    const n = Number(raw);
+    return Number.isInteger(n) && n > 0 ? n : null;
+  }
+
+  private canEmployeeAccessConversation(conv: any, myEmpId: number | null, userId: number | null): boolean {
+    if (!conv) return false;
+    if (!myEmpId && !userId) return false;
+
+    if (conv.linkedLead) {
+      if (conv.linkedLead.employeeId != null) {
+        return myEmpId !== null && Number(conv.linkedLead.employeeId) === myEmpId;
+      }
+      if (conv.linkedLead.createdById != null && userId !== null) {
+        return Number(conv.linkedLead.createdById) === userId;
+      }
+      return false;
+    }
+
+    if (conv.linkedCustomer) {
+      if (conv.linkedCustomer.originLead?.employeeId != null) {
+        return myEmpId !== null && Number(conv.linkedCustomer.originLead.employeeId) === myEmpId;
+      }
+      if (conv.linkedCustomer.assignedEmployeeId != null) {
+        return myEmpId !== null && Number(conv.linkedCustomer.assignedEmployeeId) === myEmpId;
+      }
+      return myEmpId !== null && conv.assignedEmployeeId != null && Number(conv.assignedEmployeeId) === myEmpId;
+    }
+
+    return myEmpId !== null && conv.assignedEmployeeId != null && Number(conv.assignedEmployeeId) === myEmpId;
+  }
+
+  private buildEmployeeAccessWhere(myEmpId: number | null, userId: number | null) {
+    if (!myEmpId && !userId) {
+      return { id: -1 };
+    }
+    const leadFilter: any[] = [];
+    if (myEmpId) leadFilter.push({ employeeId: myEmpId });
+    if (userId) leadFilter.push({ AND: [{ employeeId: null }, { createdById: userId }] });
+
+    const orClauses: any[] = [
+      {
+        linkedLeadId: { not: null },
+        linkedLead: { OR: leadFilter },
+      },
+      {
+        linkedCustomerId: { not: null },
+        linkedLeadId: null,
+        linkedCustomer: {
+          OR: [
+            ...(myEmpId ? [{ originLead: { employeeId: myEmpId } }] : []),
+            ...(myEmpId ? [{ AND: [{ originLead: null }, { assignedEmployeeId: myEmpId }] }] : []),
+          ],
+        },
+      },
+      ...(myEmpId
+        ? [
+            {
+              linkedLeadId: null,
+              linkedCustomerId: null,
+              assignedEmployeeId: myEmpId,
+            },
+          ]
+        : []),
+    ];
+
+    return { OR: orClauses };
+  }
+
+  async assertConversationAccess(tenantId: number, conversationId: number, user?: any) {
+    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
+      where: { id: conversationId, customerId: tenantId },
+      include: {
+        linkedLead: { select: { id: true, employeeId: true, createdById: true } },
+        linkedCustomer: {
+          select: {
+            id: true,
+            assignedEmployeeId: true,
+            originLead: { select: { employeeId: true } },
+          },
+        },
+        linkedContact: { select: { id: true, whatsappOptIn: true } },
+      },
+    });
+    if (!conv) {
+      throw new NotFoundException('WhatsApp conversation not found');
+    }
+    if (!this.isInboxAdmin(user)) {
+      const myEmpId = await this.resolveEmployeeId(tenantId, user);
+      const userId = this.resolveUserId(user);
+      if (!this.canEmployeeAccessConversation(conv, myEmpId, userId)) {
+        throw new ForbiddenException('You do not have permission to access this WhatsApp conversation.');
+      }
+    }
+    return conv;
+  }
 
   normalizePhone(phone?: string | null): string {
     if (!phone) return '';
@@ -348,6 +476,10 @@ export class WhatsappInboxService {
     });
 
     const enrichedMsg = this.enrichMessageForClient(msg);
+    const allowedEmpIds = [conv.assignedEmployeeId, crmMatch.assignedEmployeeId]
+      .filter((v) => v != null)
+      .map((v) => Number(v));
+
     this.emitInboxEvent(customerId, {
       type: 'INCOMING_MESSAGE',
       conversationId: conv.id,
@@ -360,8 +492,34 @@ export class WhatsappInboxService {
       lastMessagePreview: conv.lastMessagePreview,
       unreadCount: conv.unreadCount,
       direction: 'INBOUND',
+      allowedEmployeeIds: allowedEmpIds,
       message: enrichedMsg,
     });
+
+    // Notify only the authorized assigned employee via push notification
+    if (conv.assignedEmployeeId && this.notificationService && (this.prisma as any).employee?.findFirst) {
+      try {
+        const emp = await (this.prisma as any).employee.findFirst({
+          where: { id: Number(conv.assignedEmployeeId), customerId },
+          select: { userId: true },
+        });
+        if (emp?.userId) {
+          const senderLabel = conv.profileName || contactName || `+${conv.phone}`;
+          await this.notificationService.sendGeneralNotification(
+            Number(emp.userId),
+            `WhatsApp: ${senderLabel}`,
+            conv.lastMessagePreview || 'New incoming WhatsApp message',
+            {
+              type: 'WHATSAPP_MESSAGE',
+              conversationId: String(conv.id),
+              route: '/employee/whatsapp-inbox',
+            },
+          );
+        }
+      } catch (err: any) {
+        this.logger.warn(`[WHATSAPP_PUSH_NOTIFY] ${err?.message}`);
+      }
+    }
 
     return { conversation: conv, message: enrichedMsg };
   }
@@ -433,19 +591,26 @@ export class WhatsappInboxService {
     const page = Math.max(1, Number(query.page) || 1);
     const limit = Math.min(100, Math.max(1, Number(query.limit) || 25));
     const skip = (page - 1) * limit;
+    const isAdmin = this.isInboxAdmin(user);
     const myEmpId = await this.resolveEmployeeId(tenantId, user);
+    const userId = this.resolveUserId(user);
     const filter = String(query.filter || 'ALL').toUpperCase();
 
-    const where: any = { customerId: tenantId };
+    const baseScope: any = { customerId: tenantId };
+    if (!isAdmin) {
+      baseScope.AND = [this.buildEmployeeAccessWhere(myEmpId, userId)];
+    }
+
+    const where: any = { ...baseScope };
     if (filter === 'UNREAD') where.unreadCount = { gt: 0 };
     else if (filter === 'ASSIGNED_TO_ME') where.assignedEmployeeId = myEmpId ?? -1;
-    else if (filter === 'UNASSIGNED') where.assignedEmployeeId = null;
+    else if (filter === 'UNASSIGNED') where.assignedEmployeeId = isAdmin ? null : -1;
     else if (filter === 'OPEN') where.status = WhatsAppConversationStatus.OPEN;
     else if (filter === 'CLOSED' || filter === 'RESOLVED' || filter === 'ARCHIVED') {
       where.status = WhatsAppConversationStatus.CLOSED;
     }
 
-    if (query.assignedEmployeeId && !isNaN(Number(query.assignedEmployeeId))) {
+    if (isAdmin && query.assignedEmployeeId && !isNaN(Number(query.assignedEmployeeId))) {
       where.assignedEmployeeId = Number(query.assignedEmployeeId);
     }
 
@@ -465,11 +630,12 @@ export class WhatsappInboxService {
 
     if (query.search && query.search.trim()) {
       const s = query.search.trim();
-      where.OR = [
+      const searchOr = [
         { profileName: { contains: s, mode: 'insensitive' } },
         { phone: { contains: s, mode: 'insensitive' } },
         { lastMessagePreview: { contains: s, mode: 'insensitive' } },
       ];
+      where.AND = [...(where.AND || []), { OR: searchOr }];
     }
 
     const [
@@ -503,11 +669,21 @@ export class WhatsappInboxService {
               email: true,
               phone: true,
               status: true,
+              employeeId: true,
+              createdById: true,
               assignedTo: { select: { id: true, firstName: true, lastName: true } },
             },
           },
           linkedCustomer: {
-            select: { id: true, name: true, companyName: true, email: true, phone: true },
+            select: {
+              id: true,
+              name: true,
+              companyName: true,
+              email: true,
+              phone: true,
+              assignedEmployeeId: true,
+              originLead: { select: { employeeId: true } },
+            },
           },
           messages: {
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
@@ -517,23 +693,25 @@ export class WhatsappInboxService {
         },
       }),
       (this.prisma as any).whatsAppConversation.count({ where }),
-      (this.prisma as any).whatsAppConversation.count({ where: { customerId: tenantId } }),
-      (this.prisma as any).whatsAppConversation.count({ where: { customerId: tenantId, unreadCount: { gt: 0 } } }),
+      (this.prisma as any).whatsAppConversation.count({ where: { ...baseScope } }),
+      (this.prisma as any).whatsAppConversation.count({ where: { ...baseScope, unreadCount: { gt: 0 } } }),
       (this.prisma as any).whatsAppConversation.count({
-        where: { customerId: tenantId, assignedEmployeeId: myEmpId ?? -1 },
+        where: { ...baseScope, assignedEmployeeId: myEmpId ?? -1 },
       }),
-      (this.prisma as any).whatsAppConversation.count({ where: { customerId: tenantId, assignedEmployeeId: null } }),
+      isAdmin
+        ? (this.prisma as any).whatsAppConversation.count({ where: { ...baseScope, assignedEmployeeId: null } })
+        : Promise.resolve(0),
       (this.prisma as any).whatsAppConversation.count({
-        where: { customerId: tenantId, status: WhatsAppConversationStatus.OPEN },
-      }),
-      (this.prisma as any).whatsAppConversation.count({
-        where: { customerId: tenantId, status: WhatsAppConversationStatus.RESOLVED },
-      }),
-      (this.prisma as any).whatsAppConversation.count({
-        where: { customerId: tenantId, status: WhatsAppConversationStatus.ARCHIVED },
+        where: { ...baseScope, status: WhatsAppConversationStatus.OPEN },
       }),
       (this.prisma as any).whatsAppConversation.count({
-        where: { customerId: tenantId, status: WhatsAppConversationStatus.CLOSED },
+        where: { ...baseScope, status: WhatsAppConversationStatus.RESOLVED },
+      }),
+      (this.prisma as any).whatsAppConversation.count({
+        where: { ...baseScope, status: WhatsAppConversationStatus.ARCHIVED },
+      }),
+      (this.prisma as any).whatsAppConversation.count({
+        where: { ...baseScope, status: WhatsAppConversationStatus.CLOSED },
       }),
     ]);
 
@@ -570,7 +748,8 @@ export class WhatsappInboxService {
     };
   }
 
-  async getConversationDetail(tenantId: number, conversationId: number) {
+  async getConversationDetail(tenantId: number, conversationId: number, user?: any) {
+    await this.assertConversationAccess(tenantId, conversationId, user);
     const conv = await (this.prisma as any).whatsAppConversation.findFirst({
       where: { id: conversationId, customerId: tenantId },
       include: {
@@ -673,12 +852,8 @@ export class WhatsappInboxService {
     };
   }
 
-  async markUnread(tenantId: number, conversationId: number) {
-    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
-      where: { id: conversationId, customerId: tenantId },
-      select: { id: true, unreadCount: true },
-    });
-    if (!conv) throw new NotFoundException('WhatsApp conversation not found');
+  async markUnread(tenantId: number, conversationId: number, user?: any) {
+    const conv = await this.assertConversationAccess(tenantId, conversationId, user);
 
     const nextCount = conv.unreadCount > 0 ? conv.unreadCount : 1;
     await (this.prisma as any).whatsAppConversation.update({
@@ -688,12 +863,8 @@ export class WhatsappInboxService {
     return { success: true, id: conv.id, unreadCount: nextCount };
   }
 
-  async markRead(tenantId: number, conversationId: number) {
-    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
-      where: { id: conversationId, customerId: tenantId },
-      select: { id: true },
-    });
-    if (!conv) throw new NotFoundException('WhatsApp conversation not found');
+  async markRead(tenantId: number, conversationId: number, user?: any) {
+    const conv = await this.assertConversationAccess(tenantId, conversationId, user);
 
     await (this.prisma as any).whatsAppConversation.update({
       where: { id: conv.id },
@@ -772,11 +943,22 @@ export class WhatsappInboxService {
 
     const crmMatch = await this.matchCrmByPhone(tenantId, targetPhone);
     const myEmpId = await this.resolveEmployeeId(tenantId, user);
+    const isAdmin = this.isInboxAdmin(user);
+
+    if (!isAdmin) {
+      const effectiveEmpId = crmMatch.assignedEmployeeId;
+      if (effectiveEmpId && myEmpId && Number(effectiveEmpId) !== myEmpId) {
+        throw new ForbiddenException('You do not have permission to start a chat with another employee\'s lead or customer.');
+      }
+    }
 
     const existing = await (this.prisma as any).whatsAppConversation.findUnique({
       where: { customerId_phone: { customerId: tenantId, phone: targetPhone } },
     });
     if (existing) {
+      if (!isAdmin) {
+        await this.assertConversationAccess(tenantId, existing.id, user);
+      }
       const patchData: any = {};
       if (!existing.linkedContactId && linkedContactId) patchData.linkedContactId = linkedContactId;
       if (!existing.linkedLeadId && (linkedLeadId ?? crmMatch.linkedLeadId)) {
@@ -793,7 +975,7 @@ export class WhatsappInboxService {
           data: patchData,
         });
       }
-      return this.getConversationDetail(tenantId, existing.id);
+      return this.getConversationDetail(tenantId, existing.id, user);
     }
 
     const created = await (this.prisma as any).whatsAppConversation.create({
@@ -809,7 +991,7 @@ export class WhatsappInboxService {
         assignedEmployeeId: crmMatch.assignedEmployeeId ?? myEmpId,
       },
     });
-    return this.getConversationDetail(tenantId, created.id);
+    return this.getConversationDetail(tenantId, created.id, user);
   }
 
   async sendMessage(
@@ -831,13 +1013,7 @@ export class WhatsappInboxService {
       fileName?: string;
     },
   ) {
-    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
-      where: { id: conversationId, customerId: tenantId },
-      include: {
-        linkedContact: { select: { id: true, whatsappOptIn: true } },
-      },
-    });
-    if (!conv) throw new NotFoundException('WhatsApp conversation not found');
+    const conv = await this.assertConversationAccess(tenantId, conversationId, user);
 
     const msgType = String(dto.type || 'text').toLowerCase();
     const { isWindowOpen } = this.computeWindowStatus(conv.lastCustomerMessageAt);
@@ -1169,10 +1345,13 @@ export class WhatsappInboxService {
   }
 
   async assignConversation(tenantId: number, conversationId: number, employeeId: number | null, user: any) {
-    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
-      where: { id: conversationId, customerId: tenantId },
-    });
-    if (!conv) throw new NotFoundException('WhatsApp conversation not found');
+    const conv = await this.assertConversationAccess(tenantId, conversationId, user);
+    if (!this.isInboxAdmin(user)) {
+      const myEmpId = await this.resolveEmployeeId(tenantId, user);
+      if (employeeId !== myEmpId) {
+        throw new ForbiddenException('Only managers or admins can reassign conversations to other employees.');
+      }
+    }
 
     if (employeeId !== null) {
       const emp = await (this.prisma as any).employee.findFirst({
@@ -1668,7 +1847,7 @@ export class WhatsappInboxService {
     };
   }
 
-  async getMessageMedia(tenantId: number, messageId: number): Promise<{
+  async getMessageMedia(tenantId: number, messageId: number, user?: any): Promise<{
     buffer: Buffer;
     mimeType: string;
     fileName: string;
@@ -1678,6 +1857,9 @@ export class WhatsappInboxService {
     });
     if (!msg) {
       throw new NotFoundException('Message not found');
+    }
+    if (user && msg.conversationId) {
+      await this.assertConversationAccess(tenantId, msg.conversationId, user);
     }
 
     const rawMeta = this.extractRawMediaMeta(msg);

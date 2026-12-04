@@ -326,7 +326,7 @@ describe('WhatsappContactsService & Inbox Contact Linking', () => {
       mobile: '9845001122',
     });
 
-    const conv = await inboxService.startConversation(10, { userId: 1 }, {
+    const conv = await inboxService.startConversation(10, { userId: 1, role: 'ADMIN' }, {
       contactId: contact.id,
       phoneNumberId: '100200300',
     });
