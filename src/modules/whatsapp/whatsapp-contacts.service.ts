@@ -168,7 +168,7 @@ export class WhatsappContactsService {
         countryCode: dto.countryCode || '+91',
         normalizedPhone: norm.normalizedPhone,
         companyName: dto.companyName?.trim() || null,
-        whatsappOptIn: dto.whatsappOptIn !== false,
+        whatsappOptIn: Boolean(dto.whatsappOptIn),
         tags: cleanTags,
         notes: dto.notes?.trim() || null,
         source: 'WHATSAPP_MANUAL',
@@ -320,7 +320,9 @@ export class WhatsappContactsService {
       const tags = rawTags
         ? rawTags.split(/[;|,]/).map((t) => t.trim()).filter(Boolean)
         : [];
-      const whatsappOptIn = !['false', '0', 'no', 'opted_out'].includes(rawOptIn.toLowerCase());
+      const whatsappOptIn = ['true', '1', 'yes', 'opted_in', 'opted-in', 'y'].includes(
+        rawOptIn.toLowerCase(),
+      );
 
       const parsedData = {
         name: rawName || rawCompany || `Contact ${norm.last10}`,

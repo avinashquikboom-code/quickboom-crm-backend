@@ -303,8 +303,12 @@ export class WhatsappInboxController {
   @Get('templates/approved')
   @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
   @ApiOperation({ summary: 'List approved WhatsApp templates for inbox replies' })
-  listApprovedTemplates(@CurrentCustomer() tenantId: string) {
-    return this.inboxService.listApprovedTemplates(Number(tenantId));
+  listApprovedTemplates(
+    @CurrentCustomer() tenantId: string,
+    @Query('wabaId') wabaId?: string,
+    @Query('phoneNumberId') phoneNumberId?: string,
+  ) {
+    return this.inboxService.listApprovedTemplates(Number(tenantId), wabaId, phoneNumberId);
   }
 
   @Get('crm/search')
