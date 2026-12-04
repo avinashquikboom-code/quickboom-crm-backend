@@ -23,6 +23,8 @@ describe('WhatsappContactsService & Inbox Contact Linking', () => {
           if (cond.mobile && typeof cond.mobile === 'string' && row.mobile === cond.mobile) return true;
           if (cond.phone?.endsWith && String(row.phone || '').endsWith(cond.phone.endsWith)) return true;
           if (cond.mobile?.endsWith && String(row.mobile || '').endsWith(cond.mobile.endsWith)) return true;
+          if (cond.originLead && row.originLead?.customerId === cond.originLead.customerId) return true;
+          if (cond.leads?.some && Array.isArray(row.leads) && row.leads.some((l: any) => l.customerId === cond.leads.some.customerId)) return true;
           return false;
         });
         if (!ok) return false;
@@ -230,27 +232,78 @@ describe('WhatsappContactsService & Inbox Contact Linking', () => {
       },
     );
 
-    prisma.__store.customers.push({
-      id: 501,
-      name: 'Vikram Mehta',
-      phone: '+919811112222',
-      email: 'vikram@won.com',
-      companyName: 'Mehta Retail',
-      planType: 'PRO',
-      status: 'ACTIVE',
-      updatedAt: new Date(),
-      deletedAt: null,
-    });
+    prisma.__store.customers.push(
+      {
+        id: 501,
+        name: 'Vikram Mehta',
+        phone: '+919811112222',
+        email: 'vikram@won.com',
+        companyName: 'Mehta Retail',
+        planType: 'PRO',
+        status: 'ACTIVE',
+        originLead: {
+          id: 201,
+          customerId: 10,
+          status: 'WON',
+          source: 'WEBSITE',
+          deletedAt: null,
+          stage: { id: 12, key: 'WON', name: 'Won' },
+        },
+        updatedAt: new Date(),
+        deletedAt: null,
+      },
+      {
+        id: 502,
+        name: 'Non Won Customer',
+        phone: '+919833334444',
+        email: 'nonwon@test.com',
+        companyName: 'Non Won Co',
+        planType: 'PRO',
+        status: 'ACTIVE',
+        originLead: {
+          id: 202,
+          customerId: 10,
+          status: 'FOLLOW_UP',
+          source: 'WEBSITE',
+          deletedAt: null,
+          stage: { id: 5, key: 'FOLLOW_UP', name: 'Follow Up' },
+        },
+        updatedAt: new Date(),
+        deletedAt: null,
+      },
+      {
+        id: 503,
+        name: 'Other Tenant Won',
+        phone: '+919855556666',
+        email: 'otherwon@test.com',
+        companyName: 'Other Won Co',
+        planType: 'PRO',
+        status: 'ACTIVE',
+        originLead: {
+          id: 203,
+          customerId: 99,
+          status: 'WON',
+          source: 'WEBSITE',
+          deletedAt: null,
+          stage: { id: 12, key: 'WON', name: 'Won' },
+        },
+        updatedAt: new Date(),
+        deletedAt: null,
+      },
+    );
 
     const allDir = await service.listDirectory(10, { tab: 'ALL' });
     expect(allDir.data.some((i: any) => i.phone === '+919822223333' && i.name === 'Acme Pvt Ltd')).toBe(true);
     expect(allDir.data.some((i: any) => i.phone === '+919811112222' && i.name === 'Mehta Retail')).toBe(true);
-    // Tenant isolation: tenant 99 lead must NOT appear for tenant 10
+    // Non-Won customer and other-tenant records must NOT appear
+    expect(allDir.data.some((i: any) => i.phone === '+919833334444')).toBe(false);
+    expect(allDir.data.some((i: any) => i.phone === '+919855556666')).toBe(false);
     expect(allDir.data.some((i: any) => i.phone === '+919999999999')).toBe(false);
 
     const wonDir = await service.listDirectory(10, { tab: 'WON_CUSTOMERS' });
     expect(wonDir.data).toHaveLength(1);
     expect(wonDir.data[0].phone).toBe('+919811112222');
+    expect(wonDir.data[0].leadId).toBe(201);
 
     const searchDir = await service.listDirectory(10, { tab: 'ALL', search: '9822223333' });
     expect(searchDir.data).toHaveLength(1);
