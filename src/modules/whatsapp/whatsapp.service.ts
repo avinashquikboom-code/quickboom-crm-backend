@@ -1083,10 +1083,31 @@ export class WhatsappService {
         maxContentLength: 25 * 1024 * 1024,
         timeout: 30000,
       });
+      const buffer = Buffer.from(binRes.data);
+      const resolvedMime = String(mimeType || binRes.headers?.['content-type'] || 'application/octet-stream')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+
+      if (!buffer.length) {
+        return { error: 'Downloaded media file was empty.' };
+      }
+      const headAscii = buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
+      if (
+        resolvedMime === 'text/html' ||
+        resolvedMime === 'application/json' ||
+        headAscii.startsWith('<!doctype') ||
+        headAscii.startsWith('<html') ||
+        headAscii.startsWith('{"error"')
+      ) {
+        this.logger.warn(`[WHATSAPP_MEDIA_INVALID] mediaId=${mediaId} mime=${resolvedMime}`);
+        return { error: `Meta returned invalid media payload (${resolvedMime})` };
+      }
+
       return {
-        buffer: Buffer.from(binRes.data),
-        mimeType: mimeType || binRes.headers?.['content-type'] || 'application/octet-stream',
-        fileSize,
+        buffer,
+        mimeType: resolvedMime,
+        fileSize: fileSize || buffer.length,
       };
     } catch (err: any) {
       const status = err?.response?.status;
