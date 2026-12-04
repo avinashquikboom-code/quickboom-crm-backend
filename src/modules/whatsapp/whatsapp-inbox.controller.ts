@@ -9,11 +9,13 @@ import {
   Patch,
   Post,
   Query,
+  Res,
   Sse,
   UploadedFile,
   UseGuards,
   UseInterceptors,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { FileInterceptor } from '@nestjs/platform-express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -28,15 +30,29 @@ import { WhatsappContactsService } from './whatsapp-contacts.service';
 
 const ALLOWED_MEDIA_MIMES: Record<string, 'image' | 'document' | 'audio' | 'video'> = {
   'image/jpeg': 'image',
+  'image/jpg': 'image',
   'image/png': 'image',
   'image/webp': 'image',
   'application/pdf': 'document',
   'application/msword': 'document',
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'document',
+  'application/vnd.ms-excel': 'document',
+  'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'document',
+  'application/vnd.ms-powerpoint': 'document',
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'document',
+  'text/plain': 'document',
+  'text/csv': 'document',
+  'application/csv': 'document',
   'audio/mpeg': 'audio',
+  'audio/mp3': 'audio',
+  'audio/aac': 'audio',
   'audio/ogg': 'audio',
+  'audio/amr': 'audio',
   'audio/mp4': 'audio',
+  'audio/opus': 'audio',
   'video/mp4': 'video',
+  'video/3gpp': 'video',
+  'video/quicktime': 'video',
 };
 
 @ApiTags('WhatsApp Inbox')
@@ -342,7 +358,7 @@ export class WhatsappInboxController {
   @RequirePermissions({ module: 'WHATSAPP', action: 'SEND' })
   @UseInterceptors(
     FileInterceptor('file', {
-      limits: { fileSize: 16 * 1024 * 1024 }, // 16 MB limit
+      limits: { fileSize: 25 * 1024 * 1024 }, // 25 MB limit
     }),
   )
   @ApiOperation({ summary: 'Upload validated WhatsApp media attachment (image/document/audio/video)' })
@@ -353,24 +369,35 @@ export class WhatsappInboxController {
     if (!file) {
       throw new BadRequestException('File is required');
     }
-    const mediaType = ALLOWED_MEDIA_MIMES[file.mimetype];
+    const cleanMime = String(file.mimetype || '').split(';')[0].trim().toLowerCase();
+    const mediaType = ALLOWED_MEDIA_MIMES[cleanMime];
     if (!mediaType) {
       throw new BadRequestException(
-        `Unsupported file type (${file.mimetype}). Allowed: JPEG, PNG, WebP, PDF, DOC/DOCX, MP3, OGG, MP4.`,
+        `Unsupported file type (${file.mimetype}). Allowed: JPEG, PNG, WebP, PDF, DOC/DOCX, XLS/XLSX, PPT/PPTX, TXT, CSV, MP3, AAC, OGG, AMR, MP4.`,
       );
     }
-    const uploaded: any =
-      mediaType === 'image'
-        ? await this.mediaService.uploadImage(file, Number(tenantId))
-        : mediaType === 'video'
-        ? await this.mediaService.uploadVideo(file, Number(tenantId))
-        : await this.mediaService.uploadDocument(file, Number(tenantId));
-    return {
-      url: uploaded?.previewUrl || uploaded?.url || uploaded?.reference,
-      reference: uploaded?.reference,
-      mimeType: file.mimetype,
-      fileName: file.originalname,
-      type: mediaType,
-    };
+    return this.inboxService.uploadInboxMediaFile(Number(tenantId), file, mediaType);
+  }
+
+  @Get('messages/:id/media')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
+  @ApiOperation({ summary: 'Stream authenticated WhatsApp message media attachment' })
+  async getMessageMedia(
+    @CurrentCustomer() tenantId: string,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('download') download: string,
+    @Res() res: Response,
+  ) {
+    const { buffer, mimeType, fileName } = await this.inboxService.getMessageMedia(Number(tenantId), id);
+    const safeFileName = String(fileName || 'attachment').replace(/["\r\n]/g, '_');
+    const isDownload = download === '1' || download === 'true';
+    res.setHeader('Content-Type', mimeType || 'application/octet-stream');
+    res.setHeader(
+      'Content-Disposition',
+      `${isDownload ? 'attachment' : 'inline'}; filename="${safeFileName}"`,
+    );
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Content-Length', String(buffer.length));
+    res.send(buffer);
   }
 }

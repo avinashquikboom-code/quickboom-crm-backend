@@ -5,8 +5,11 @@ import {
   Logger,
   MessageEvent,
   NotFoundException,
+  Optional,
   forwardRef,
 } from '@nestjs/common';
+import { randomBytes } from 'crypto';
+import axios from 'axios';
 import { Observable, Subject } from 'rxjs';
 import { filter, map } from 'rxjs/operators';
 import {
@@ -15,6 +18,7 @@ import {
   WhatsAppMessageDirection,
 } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { S3Service } from '../s3/s3.service';
 import { WhatsappService } from './whatsapp.service';
 
 const SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -39,6 +43,7 @@ export class WhatsappInboxService {
     private readonly prisma: PrismaService,
     @Inject(forwardRef(() => WhatsappService))
     private readonly whatsappService: WhatsappService,
+    @Optional() private readonly s3Service?: S3Service,
   ) {}
 
   normalizePhone(phone?: string | null): string {
@@ -288,17 +293,53 @@ export class WhatsappInboxService {
           },
         });
 
-    const mediaInfo = rawMessage?.[type] || {};
+    const normalizedMsgType = type === 'voice' ? 'audio' : (type || 'text');
+    const mediaInfo =
+      rawMessage?.[type] ||
+      rawMessage?.[normalizedMsgType] ||
+      rawMessage?.image ||
+      rawMessage?.document ||
+      rawMessage?.video ||
+      rawMessage?.audio ||
+      rawMessage?.voice ||
+      rawMessage?.sticker ||
+      {};
+    const isMediaType = ['image', 'document', 'video', 'audio', 'sticker'].includes(normalizedMsgType);
+
+    let storedMediaUrl: string | null = null;
+    let storedMimeType: string | null = mediaInfo?.mime_type || null;
+    let storedFileName: string | null = mediaInfo?.filename || null;
+
+    if (isMediaType && mediaInfo?.id && this.s3Service) {
+      try {
+        const downloaded = await this.whatsappService.downloadMetaMedia(String(mediaInfo.id));
+        if (downloaded?.buffer?.length) {
+          const mime = downloaded.mimeType || storedMimeType || 'application/octet-stream';
+          const ext = this.extensionForMime(mime, storedFileName);
+          const safeName = (storedFileName || `${normalizedMsgType}-${Date.now()}.${ext}`).replace(/[^a-zA-Z0-9._-]/g, '_');
+          const key = `whatsapp-inbox/${customerId}/in-${Date.now()}-${randomBytes(6).toString('hex')}-${safeName}`;
+          await this.s3Service.uploadPrivatePdf(downloaded.buffer, key, mime);
+          storedMediaUrl = `s3key:${key}`;
+          storedMimeType = mime;
+          storedFileName = storedFileName || safeName;
+        }
+      } catch (err: any) {
+        this.logger.warn(`[WHATSAPP_INBOX_MEDIA] Failed to persist incoming media ${mediaInfo.id}: ${err?.message}`);
+      }
+    }
+
+    const captionText = isMediaType ? this.sanitizeText(mediaInfo?.caption || '') : cleanBody;
     const msg = await (this.prisma as any).whatsAppMessage.create({
       data: {
         customerId,
         conversationId: conv.id,
         waMessageId: messageId,
         direction: WhatsAppMessageDirection.INBOUND,
-        type: type || 'text',
-        body: cleanBody,
-        mediaMimeType: mediaInfo?.mime_type || null,
-        fileName: mediaInfo?.filename || null,
+        type: normalizedMsgType,
+        body: isMediaType ? (captionText || null) : cleanBody,
+        mediaUrl: storedMediaUrl,
+        mediaMimeType: storedMimeType,
+        fileName: storedFileName,
         status: WhatsAppMessageDeliveryStatus.DELIVERED,
         sentAt: msgDate,
         deliveredAt: msgDate,
@@ -306,6 +347,7 @@ export class WhatsappInboxService {
       },
     });
 
+    const enrichedMsg = this.enrichMessageForClient(msg);
     this.emitInboxEvent(customerId, {
       type: 'INCOMING_MESSAGE',
       conversationId: conv.id,
@@ -318,10 +360,10 @@ export class WhatsappInboxService {
       lastMessagePreview: conv.lastMessagePreview,
       unreadCount: conv.unreadCount,
       direction: 'INBOUND',
-      message: msg,
+      message: enrichedMsg,
     });
 
-    return { conversation: conv, message: msg };
+    return { conversation: conv, message: enrichedMsg };
   }
 
   /**
@@ -621,6 +663,9 @@ export class WhatsappInboxService {
 
     return {
       ...conv,
+      messages: Array.isArray(conv.messages)
+        ? conv.messages.map((m: any) => this.enrichMessageForClient(m))
+        : [],
       notes,
       whatsappOptIn: optInStatus,
       hasCustomerMessage: Boolean(conv.lastCustomerMessageAt),
@@ -1099,10 +1144,15 @@ export class WhatsappInboxService {
       );
     }
     if (['image', 'document', 'audio', 'video'].includes(msg.type)) {
+      let resolvedMediaUrl = msg.mediaUrl;
+      if (typeof resolvedMediaUrl === 'string' && resolvedMediaUrl.startsWith('s3key:') && this.s3Service) {
+        const key = resolvedMediaUrl.slice('s3key:'.length);
+        resolvedMediaUrl = (await this.s3Service.getPresignedUrl(key, 3600)) || resolvedMediaUrl;
+      }
       return this.whatsappService.sendInboxMediaMessage({
         to: phone,
         type: msg.type,
-        mediaUrl: msg.mediaUrl,
+        mediaUrl: resolvedMediaUrl,
         caption: dto.text ? this.sanitizeText(dto.text) : undefined,
         fileName: msg.fileName || undefined,
         customerId: msg.customerId,
@@ -1518,5 +1568,185 @@ export class WhatsappInboxService {
       }),
     ]);
     return { leads, customers };
+  }
+
+  private extensionForMime(mimeType?: string | null, fallbackName?: string | null): string {
+    const extMap: Record<string, string> = {
+      'image/jpeg': 'jpg',
+      'image/jpg': 'jpg',
+      'image/png': 'png',
+      'image/webp': 'webp',
+      'application/pdf': 'pdf',
+      'application/msword': 'doc',
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document': 'docx',
+      'application/vnd.ms-excel': 'xls',
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet': 'xlsx',
+      'application/vnd.ms-powerpoint': 'ppt',
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation': 'pptx',
+      'text/plain': 'txt',
+      'text/csv': 'csv',
+      'application/csv': 'csv',
+      'video/mp4': 'mp4',
+      'video/3gpp': '3gp',
+      'video/quicktime': 'mov',
+      'audio/mpeg': 'mp3',
+      'audio/mp3': 'mp3',
+      'audio/aac': 'aac',
+      'audio/ogg': 'ogg',
+      'audio/amr': 'amr',
+      'audio/mp4': 'm4a',
+      'audio/opus': 'opus',
+    };
+    const cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+    if (extMap[cleanMime]) return extMap[cleanMime];
+    if (fallbackName && fallbackName.includes('.')) {
+      return fallbackName.split('.').pop()!.toLowerCase();
+    }
+    return 'bin';
+  }
+
+  private extractRawMediaMeta(msg: any): { mediaId?: string; mimeType?: string; fileName?: string; isVoiceNote: boolean; fileSize?: number } {
+    const raw = msg?.rawPayload || {};
+    const t = String(msg?.type || '').toLowerCase();
+    const node = raw?.[t] || raw?.image || raw?.document || raw?.video || raw?.audio || raw?.voice || raw?.sticker || {};
+    return {
+      mediaId: node?.id ? String(node.id) : undefined,
+      mimeType: node?.mime_type || msg?.mediaMimeType || undefined,
+      fileName: node?.filename || msg?.fileName || undefined,
+      isVoiceNote: Boolean(raw?.audio?.voice || raw?.voice || t === 'voice'),
+      fileSize: node?.file_size ? Number(node.file_size) : undefined,
+    };
+  }
+
+  enrichMessageForClient(msg: any) {
+    if (!msg) return msg;
+    const rawMeta = this.extractRawMediaMeta(msg);
+    const hasMedia = Boolean(
+      msg.mediaUrl ||
+        rawMeta.mediaId ||
+        ['image', 'document', 'video', 'audio', 'voice', 'sticker'].includes(String(msg.type || '').toLowerCase()),
+    );
+    return {
+      ...msg,
+      hasMedia,
+      isVoiceNote: rawMeta.isVoiceNote,
+      fileSize: rawMeta.fileSize || null,
+      mediaAccessUrl: hasMedia ? `/whatsapp/inbox/messages/${msg.id}/media` : null,
+    };
+  }
+
+  async uploadInboxMediaFile(
+    tenantId: number,
+    file: Express.Multer.File,
+    mediaType: 'image' | 'document' | 'audio' | 'video',
+  ) {
+    if (!file?.buffer?.length) {
+      throw new BadRequestException('Empty file uploaded');
+    }
+    if (!this.s3Service) {
+      throw new BadRequestException('Media storage service is unavailable');
+    }
+    const maxBytes = mediaType === 'image' ? 5 * 1024 * 1024 : mediaType === 'document' ? 25 * 1024 * 1024 : 16 * 1024 * 1024;
+    if (file.buffer.length > maxBytes) {
+      throw new BadRequestException(`File exceeds WhatsApp ${Math.round(maxBytes / (1024 * 1024))} MB limit`);
+    }
+
+    const safeName = (file.originalname || `upload.${this.extensionForMime(file.mimetype)}`).replace(/[^a-zA-Z0-9._-]/g, '_');
+    const key = `whatsapp-inbox/${tenantId}/out-${Date.now()}-${randomBytes(6).toString('hex')}-${safeName}`;
+    await this.s3Service.uploadPrivatePdf(file.buffer, key, file.mimetype);
+    const reference = `s3key:${key}`;
+    const previewUrl = await this.s3Service.getPresignedUrl(key, 3600);
+
+    return {
+      type: mediaType,
+      reference,
+      url: reference,
+      previewUrl: previewUrl || reference,
+      fileName: file.originalname || safeName,
+      mimeType: file.mimetype,
+      size: file.buffer.length,
+    };
+  }
+
+  async getMessageMedia(tenantId: number, messageId: number): Promise<{
+    buffer: Buffer;
+    mimeType: string;
+    fileName: string;
+  }> {
+    const msg = await (this.prisma as any).whatsAppMessage.findFirst({
+      where: { id: messageId, customerId: tenantId },
+    });
+    if (!msg) {
+      throw new NotFoundException('Message not found');
+    }
+
+    const rawMeta = this.extractRawMediaMeta(msg);
+    let mimeType = msg.mediaMimeType || rawMeta.mimeType || 'application/octet-stream';
+    let fileName = msg.fileName || rawMeta.fileName || `${msg.type || 'attachment'}-${msg.id}.${this.extensionForMime(mimeType)}`;
+
+    // 1. Try stored S3 reference
+    if (typeof msg.mediaUrl === 'string' && msg.mediaUrl.startsWith('s3key:') && this.s3Service) {
+      try {
+        const key = msg.mediaUrl.slice('s3key:'.length);
+        const buffer = await this.s3Service.readPrivateObject(key);
+        if (buffer?.length) {
+          return { buffer, mimeType, fileName };
+        }
+      } catch (err: any) {
+        this.logger.warn(`[WHATSAPP_MEDIA_S3_READ] msg=${msg.id} failed: ${err?.message}`);
+      }
+    }
+
+    // 2. Try direct HTTPS URL if stored
+    if (typeof msg.mediaUrl === 'string' && /^https?:\/\//i.test(msg.mediaUrl)) {
+      try {
+        const res = await axios.get(msg.mediaUrl, {
+          responseType: 'arraybuffer',
+          maxContentLength: 25 * 1024 * 1024,
+          timeout: 20000,
+        });
+        const buffer = Buffer.from(res.data);
+        if (buffer.length) {
+          return {
+            buffer,
+            mimeType: res.headers?.['content-type'] || mimeType,
+            fileName,
+          };
+        }
+      } catch {
+        // Fall through to Meta media ID recovery if URL expired
+      }
+    }
+
+    // 3. Historical / missed media recovery from Meta Cloud API using rawPayload media ID
+    if (rawMeta.mediaId) {
+      const downloaded = await this.whatsappService.downloadMetaMedia(rawMeta.mediaId);
+      if (downloaded?.buffer?.length) {
+        mimeType = downloaded.mimeType || mimeType;
+        fileName = msg.fileName || rawMeta.fileName || `${msg.type || 'attachment'}-${msg.id}.${this.extensionForMime(mimeType)}`;
+        if (this.s3Service) {
+          try {
+            const key = `whatsapp-inbox/${tenantId}/rec-${msg.id}-${randomBytes(4).toString('hex')}-${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+            await this.s3Service.uploadPrivatePdf(downloaded.buffer, key, mimeType);
+            await (this.prisma as any).whatsAppMessage.update({
+              where: { id: msg.id },
+              data: {
+                mediaUrl: `s3key:${key}`,
+                mediaMimeType: mimeType,
+                fileName,
+              },
+            });
+          } catch (err: any) {
+            this.logger.warn(`[WHATSAPP_MEDIA_BACKFILL] msg=${msg.id} failed: ${err?.message}`);
+          }
+        }
+        return { buffer: downloaded.buffer, mimeType, fileName };
+      }
+      if (downloaded?.expired) {
+        throw new NotFoundException('WhatsApp media has expired on Meta servers and is no longer available.');
+      }
+    }
+
+    throw new NotFoundException('Media attachment not found or unavailable.');
   }
 }
