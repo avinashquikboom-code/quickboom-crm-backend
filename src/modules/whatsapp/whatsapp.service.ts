@@ -924,12 +924,15 @@ export class WhatsappService {
   async sendInboxMediaMessage(params: {
     to: string;
     type: 'image' | 'document' | 'audio' | 'video';
-    mediaUrl: string;
+    mediaUrl?: string;
+    buffer?: Buffer;
+    mimeType?: string;
     caption?: string;
     fileName?: string;
+    phoneNumberId?: string;
     customerId?: number;
     userId?: number;
-  }): Promise<WhatsAppSendResult> {
+  }): Promise<WhatsAppSendResult & { mediaId?: string }> {
     const normalizedTo = this.normalizePhoneNumber(params.to);
     if (!normalizedTo) {
       return {
@@ -941,7 +944,8 @@ export class WhatsappService {
     }
 
     const creds = await this.getWhatsAppCredentials({ forceFresh: true });
-    if (!creds.isEnabled || !creds.apiKey || !creds.phoneNumberId) {
+    const phoneId = (params.phoneNumberId || creds.phoneNumberId || '').trim();
+    if (!creds.isEnabled || !creds.apiKey || !phoneId) {
       return {
         success: false,
         provider: 'WHATSAPP',
@@ -951,8 +955,53 @@ export class WhatsappService {
     }
 
     const apiVersion = String(creds.config?.apiVersion || 'v25.0').trim();
-    const endpoint = `https://graph.facebook.com/${apiVersion}/${creds.phoneNumberId}/messages`;
-    const mediaPayload: Record<string, any> = { link: params.mediaUrl };
+    let uploadedMediaId: string | undefined;
+
+    // Step 1: Prefer uploading binary directly to Meta's /{phoneNumberId}/media endpoint
+    if (params.buffer?.length) {
+      try {
+        const form = new FormData();
+        const mime = params.mimeType || 'application/octet-stream';
+        const blob = new Blob([new Uint8Array(params.buffer)], { type: mime });
+        form.append('messaging_product', 'whatsapp');
+        form.append('type', mime);
+        form.append('file', blob, params.fileName || `upload.${mime.split('/')[1] || 'bin'}`);
+
+        const uploadRes = await fetch(
+          `https://graph.facebook.com/${apiVersion}/${phoneId}/media`,
+          {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${creds.apiKey}` },
+            body: form,
+          },
+        );
+        const uploadJson: any = await uploadRes.json().catch(() => ({}));
+        if (!uploadRes.ok || !uploadJson?.id) {
+          const errMsg = uploadJson?.error?.message || `Meta media upload failed (${uploadRes.status})`;
+          this.logger.warn(`[WHATSAPP_MEDIA_UPLOAD] phoneId=${phoneId} status=${uploadRes.status} msg="${errMsg}"`);
+          return {
+            success: false,
+            provider: 'WHATSAPP',
+            errorCode: uploadJson?.error?.code ? String(uploadJson.error.code) : 'MEDIA_UPLOAD_FAILED',
+            message: errMsg,
+          };
+        }
+        uploadedMediaId = String(uploadJson.id);
+      } catch (uploadErr: any) {
+        this.logger.warn(`[WHATSAPP_MEDIA_UPLOAD_ERR] ${uploadErr?.message}`);
+        return {
+          success: false,
+          provider: 'WHATSAPP',
+          errorCode: 'MEDIA_UPLOAD_FAILED',
+          message: uploadErr?.message || 'Failed to upload media to WhatsApp',
+        };
+      }
+    }
+
+    const endpoint = `https://graph.facebook.com/${apiVersion}/${phoneId}/messages`;
+    const mediaPayload: Record<string, any> = uploadedMediaId
+      ? { id: uploadedMediaId }
+      : { link: params.mediaUrl };
     if (params.caption && (params.type === 'image' || params.type === 'document' || params.type === 'video')) {
       mediaPayload.caption = params.caption;
     }
@@ -982,6 +1031,7 @@ export class WhatsappService {
         success: true,
         provider: 'WHATSAPP',
         messageId: response?.data?.messages?.[0]?.id,
+        mediaId: uploadedMediaId,
       };
     } catch (err: any) {
       const fbError = err?.response?.data?.error;

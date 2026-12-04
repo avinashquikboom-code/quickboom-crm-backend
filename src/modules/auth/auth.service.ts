@@ -3386,6 +3386,12 @@ export class AuthService {
         if (!permissionsMap.has('FOLLOW_UP:CREATE')) {
           permissionsMap.set('FOLLOW_UP:CREATE', { module: 'FOLLOW_UP', action: 'CREATE' });
         }
+        for (const waAct of ['VIEW', 'SEND', 'MEDIA_UPLOAD', 'RESOLVE', 'TEMPLATE_VIEW']) {
+          const waKey = `WHATSAPP:${waAct}`;
+          if (!permissionsMap.has(waKey)) {
+            permissionsMap.set(waKey, { module: 'WHATSAPP', action: waAct });
+          }
+        }
       }
     }
 

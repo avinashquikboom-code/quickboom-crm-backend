@@ -373,6 +373,79 @@ describe('WhatsappInboxService', () => {
     // Super Admin retains access
     await expect(service.getConversationDetail(1, 51, superAdmin)).resolves.toMatchObject({ id: 51 });
   });
+
+  it('extracts S3 keys from legacy S3 URLs, generates presigned URLs, and classifies NoSuchKey vs AccessDenied', async () => {
+    const { prisma, whatsappService, conversations, messages } = makeService();
+    conversations.set(1, { id: 1, customerId: 1, phone: '919876543210' });
+    const s3Store = new Map<string, Buffer>([
+      ['whatsapp-inbox/1/legacy.png', Buffer.from('legacy-png-bytes')],
+    ]);
+    const mockS3 = {
+      extractKey: jest.fn((url: string) =>
+        url.startsWith('s3key:') ? url.slice(6) : 'whatsapp-inbox/1/legacy.png',
+      ),
+      headPrivateObject: jest.fn(async (key: string) => ({
+        exists: s3Store.has(key),
+        contentLength: s3Store.get(key)?.length,
+      })),
+      readPrivateObject: jest.fn(async (key: string) => {
+        if (key === 'whatsapp-inbox/1/denied.pdf') {
+          const err: any = new Error('Access Denied');
+          err.name = 'AccessDenied';
+          throw err;
+        }
+        const b = s3Store.get(key);
+        if (!b) {
+          const err: any = new Error('NoSuchKey');
+          err.name = 'NoSuchKey';
+          throw err;
+        }
+        return b;
+      }),
+      getPresignedUrl: jest.fn(async (key: string, exp = 900) => `https://signed.s3/${key}?exp=${exp}`),
+    };
+
+    const service = new WhatsappInboxService(prisma, whatsappService, mockS3 as any);
+    const admin = { id: 1, role: 'ADMIN' };
+
+    messages.set(950, {
+      id: 950,
+      customerId: 1,
+      conversationId: 1,
+      type: 'image',
+      mediaUrl: 'https://quikboom-bucket.s3.ap-south-1.amazonaws.com/whatsapp-inbox/1/legacy.png?X-Amz-Signature=old',
+      mediaMimeType: 'image/png',
+      fileName: 'legacy.png',
+    });
+
+    const servedLegacy = await service.getMessageMedia(1, 950, admin);
+    expect(servedLegacy.buffer.toString()).toBe('legacy-png-bytes');
+    expect(messages.get(950).mediaUrl).toBe('s3key:whatsapp-inbox/1/legacy.png');
+
+    const urlRes = await service.getMessageMediaUrl(1, 950, admin);
+    expect(urlRes.url).toBe('https://signed.s3/whatsapp-inbox/1/legacy.png?exp=900');
+    expect(urlRes.expiresIn).toBe(900);
+
+    messages.set(951, {
+      id: 951,
+      customerId: 1,
+      conversationId: 1,
+      type: 'document',
+      mediaUrl: 's3key:whatsapp-inbox/1/missing.pdf',
+      mediaMimeType: 'application/pdf',
+    });
+    await expect(service.getMessageMedia(1, 951, admin)).rejects.toThrow('no longer exists in S3 storage');
+
+    messages.set(952, {
+      id: 952,
+      customerId: 1,
+      conversationId: 1,
+      type: 'document',
+      mediaUrl: 's3key:whatsapp-inbox/1/denied.pdf',
+      mediaMimeType: 'application/pdf',
+    });
+    await expect(service.getMessageMedia(1, 952, admin)).rejects.toThrow('Storage access denied');
+  });
 });
 
 describe('WhatsappInboxController', () => {

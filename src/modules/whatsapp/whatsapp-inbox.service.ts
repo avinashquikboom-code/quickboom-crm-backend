@@ -1321,17 +1321,34 @@ export class WhatsappInboxService {
       );
     }
     if (['image', 'document', 'audio', 'video'].includes(msg.type)) {
+      let mediaBuffer: Buffer | undefined;
       let resolvedMediaUrl = msg.mediaUrl;
-      if (typeof resolvedMediaUrl === 'string' && resolvedMediaUrl.startsWith('s3key:') && this.s3Service) {
-        const key = resolvedMediaUrl.slice('s3key:'.length);
-        resolvedMediaUrl = (await this.s3Service.getPresignedUrl(key, 3600)) || resolvedMediaUrl;
+      if (typeof msg.mediaUrl === 'string' && this.s3Service) {
+        const s3Key = msg.mediaUrl.startsWith('s3key:')
+          ? msg.mediaUrl.slice('s3key:'.length)
+          : msg.mediaUrl.includes('amazonaws.com')
+          ? this.s3Service.extractKey?.(msg.mediaUrl)
+          : null;
+        if (s3Key) {
+          try {
+            mediaBuffer = await this.s3Service.readPrivateObject(s3Key);
+          } catch (err: any) {
+            this.logger.warn(`[WHATSAPP_OUTBOUND_S3_READ] msg=${msg.id} key=${s3Key} err="${err?.message}"`);
+          }
+          if (!mediaBuffer) {
+            resolvedMediaUrl = (await this.s3Service.getPresignedUrl(s3Key, 3600)) || resolvedMediaUrl;
+          }
+        }
       }
       return this.whatsappService.sendInboxMediaMessage({
         to: phone,
         type: msg.type,
         mediaUrl: resolvedMediaUrl,
+        buffer: mediaBuffer,
+        mimeType: msg.mediaMimeType || undefined,
         caption: dto.text ? this.sanitizeText(dto.text) : undefined,
         fileName: msg.fileName || undefined,
+        phoneNumberId: dto.phoneNumberId || undefined,
         customerId: msg.customerId,
         userId: msg.sentByUserId || undefined,
       });
@@ -1869,6 +1886,106 @@ export class WhatsappInboxService {
     };
   }
 
+  private resolveS3KeyFromMediaUrl(mediaUrl?: string | null): string | null {
+    if (!mediaUrl || typeof mediaUrl !== 'string') return null;
+    const trimmed = mediaUrl.trim();
+    if (!trimmed) return null;
+    if (trimmed.startsWith('s3key:')) return trimmed.slice('s3key:'.length);
+    if (/^https?:\/\/.*amazonaws\.com\//i.test(trimmed) && this.s3Service?.extractKey) {
+      return this.s3Service.extractKey(trimmed);
+    }
+    return null;
+  }
+
+  private isS3AccessDenied(err: any): boolean {
+    const code = String(err?.name || err?.Code || '').toLowerCase();
+    const status = err?.$metadata?.httpStatusCode;
+    return status === 403 || code.includes('accessdenied');
+  }
+
+  private isS3NoSuchKey(err: any): boolean {
+    const code = String(err?.name || err?.Code || '').toLowerCase();
+    const status = err?.$metadata?.httpStatusCode;
+    return status === 404 || code.includes('nosuchkey') || code.includes('notfound');
+  }
+
+  async getMessageMediaUrl(tenantId: number, messageId: number, user?: any): Promise<{
+    url: string;
+    mimeType: string;
+    fileName: string;
+    fileSize: number | null;
+    expiresIn: number;
+  }> {
+    const msg = await (this.prisma as any).whatsAppMessage.findFirst({
+      where: { id: messageId, customerId: tenantId },
+    });
+    if (!msg) throw new NotFoundException('Message not found');
+    if (user && msg.conversationId) {
+      await this.assertConversationAccess(tenantId, msg.conversationId, user);
+    }
+
+    const rawMeta = this.extractRawMediaMeta(msg);
+    const mimeType = msg.mediaMimeType || rawMeta.mimeType || 'application/octet-stream';
+    const fileName =
+      msg.fileName || rawMeta.fileName || `${msg.type || 'attachment'}-${msg.id}.${this.extensionForMime(mimeType)}`;
+
+    let s3Key = this.resolveS3KeyFromMediaUrl(msg.mediaUrl);
+    if (s3Key && this.s3Service) {
+      const head = this.s3Service.headPrivateObject
+        ? await this.s3Service.headPrivateObject(s3Key)
+        : { exists: true, contentLength: undefined, errorCode: undefined };
+      if (head.exists) {
+        const presigned = await this.s3Service.getPresignedUrl(s3Key, 900);
+        if (!presigned) {
+          this.logger.error(`[S3_PRESIGN_FAIL] msg=${msg.id} key=${s3Key}`);
+          throw new BadRequestException('Failed to generate presigned media URL.');
+        }
+        return {
+          url: presigned,
+          mimeType,
+          fileName,
+          fileSize: head.contentLength ?? rawMeta.fileSize ?? null,
+          expiresIn: 900,
+        };
+      }
+      if (head.errorCode && head.errorCode.toLowerCase().includes('accessdenied')) {
+        throw new ForbiddenException('Storage access denied while retrieving attachment.');
+      }
+      s3Key = null; // Fall through to Meta recovery if S3 key missing and mediaId exists
+    }
+
+    // Attempt historical recovery from Meta if missing in S3
+    if (rawMeta.mediaId && this.s3Service) {
+      const downloaded = await this.whatsappService.downloadMetaMedia(rawMeta.mediaId);
+      if (downloaded?.buffer?.length) {
+        const resolvedMime = downloaded.mimeType || mimeType;
+        const resolvedName =
+          msg.fileName || rawMeta.fileName || `${msg.type || 'attachment'}-${msg.id}.${this.extensionForMime(resolvedMime)}`;
+        const key = `whatsapp-inbox/${tenantId}/rec-${msg.id}-${randomBytes(4).toString('hex')}-${resolvedName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+        await this.s3Service.uploadPrivatePdf(downloaded.buffer, key, resolvedMime);
+        await (this.prisma as any).whatsAppMessage.update({
+          where: { id: msg.id },
+          data: { mediaUrl: `s3key:${key}`, mediaMimeType: resolvedMime, fileName: resolvedName },
+        });
+        const presigned = await this.s3Service.getPresignedUrl(key, 900);
+        if (presigned) {
+          return {
+            url: presigned,
+            mimeType: resolvedMime,
+            fileName: resolvedName,
+            fileSize: downloaded.buffer.length,
+            expiresIn: 900,
+          };
+        }
+      }
+      if (downloaded?.expired) {
+        throw new NotFoundException('WhatsApp media has expired on Meta servers and is no longer available.');
+      }
+    }
+
+    throw new NotFoundException('Attachment file no longer exists in S3 storage.');
+  }
+
   async getMessageMedia(tenantId: number, messageId: number, user?: any): Promise<{
     buffer: Buffer;
     mimeType: string;
@@ -1887,22 +2004,35 @@ export class WhatsappInboxService {
     const rawMeta = this.extractRawMediaMeta(msg);
     let mimeType = msg.mediaMimeType || rawMeta.mimeType || 'application/octet-stream';
     let fileName = msg.fileName || rawMeta.fileName || `${msg.type || 'attachment'}-${msg.id}.${this.extensionForMime(mimeType)}`;
+    let s3FailureReason: 'NO_SUCH_KEY' | 'ACCESS_DENIED' | null = null;
 
-    // 1. Try stored S3 reference
-    if (typeof msg.mediaUrl === 'string' && msg.mediaUrl.startsWith('s3key:') && this.s3Service) {
+    // 1. Try stored S3 reference (both s3key:... and legacy S3 URLs)
+    const s3Key = this.resolveS3KeyFromMediaUrl(msg.mediaUrl);
+    if (s3Key && this.s3Service) {
       try {
-        const key = msg.mediaUrl.slice('s3key:'.length);
-        const buffer = await this.s3Service.readPrivateObject(key);
+        const buffer = await this.s3Service.readPrivateObject(s3Key);
         if (buffer?.length) {
+          // Backfill legacy S3 URL to durable s3key:... reference
+          if (typeof msg.mediaUrl === 'string' && !msg.mediaUrl.startsWith('s3key:')) {
+            await (this.prisma as any).whatsAppMessage.update({
+              where: { id: msg.id },
+              data: { mediaUrl: `s3key:${s3Key}` },
+            }).catch(() => {});
+          }
           return { buffer, mimeType, fileName };
         }
       } catch (err: any) {
-        this.logger.warn(`[WHATSAPP_MEDIA_S3_READ] msg=${msg.id} failed: ${err?.message}`);
+        if (this.isS3AccessDenied(err)) {
+          s3FailureReason = 'ACCESS_DENIED';
+        } else if (this.isS3NoSuchKey(err)) {
+          s3FailureReason = 'NO_SUCH_KEY';
+        }
+        this.logger.warn(`[WHATSAPP_MEDIA_S3_READ] msg=${msg.id} key=${s3Key} reason=${s3FailureReason || 'ERR'} msg="${err?.message}"`);
       }
     }
 
-    // 2. Try direct HTTPS URL if stored
-    if (typeof msg.mediaUrl === 'string' && /^https?:\/\//i.test(msg.mediaUrl)) {
+    // 2. Try non-S3 direct HTTPS URL if stored
+    if (!s3Key && typeof msg.mediaUrl === 'string' && /^https?:\/\//i.test(msg.mediaUrl)) {
       try {
         const res = await axios.get(msg.mediaUrl, {
           responseType: 'arraybuffer',
@@ -1917,8 +2047,8 @@ export class WhatsappInboxService {
             fileName,
           };
         }
-      } catch {
-        // Fall through to Meta media ID recovery if URL expired
+      } catch (err: any) {
+        this.logger.warn(`[WHATSAPP_MEDIA_HTTP_READ] msg=${msg.id} err="${err?.message}"`);
       }
     }
 
@@ -1951,6 +2081,12 @@ export class WhatsappInboxService {
       }
     }
 
+    if (s3FailureReason === 'ACCESS_DENIED') {
+      throw new ForbiddenException('Storage access denied while retrieving attachment.');
+    }
+    if (s3FailureReason === 'NO_SUCH_KEY') {
+      throw new NotFoundException('Attachment file no longer exists in S3 storage.');
+    }
     throw new NotFoundException('Media attachment not found or unavailable.');
   }
 }
