@@ -156,6 +156,8 @@ export class WhatsappContactsService {
       });
     }
 
+    const actorUserId = user?.id ?? user?.userId ?? user?.sub ?? null;
+
     return (this.prisma as any).contact.create({
       data: {
         customerId: tenantId,
@@ -173,7 +175,7 @@ export class WhatsappContactsService {
         notes: dto.notes?.trim() || null,
         source: 'WHATSAPP_MANUAL',
         status: 'ACTIVE',
-        assignedToId: user?.id ? Number(user.id) : null,
+        assignedToId: actorUserId != null && !isNaN(Number(actorUserId)) ? Number(actorUserId) : null,
         linkedLeadId: crmLinks.linkedLeadId,
         linkedCustomerId: crmLinks.linkedCustomerId,
       },
@@ -618,6 +620,9 @@ export class WhatsappContactsService {
     const [contacts, leads, customers, conversations] = await Promise.all([
       (this.prisma as any).contact.findMany({
         where: { customerId: tenantId, deletedAt: null },
+        include: {
+          assignedTo: { select: { id: true, firstName: true, lastName: true, email: true } },
+        },
         orderBy: { updatedAt: 'desc' },
         take: 500,
       }),
@@ -830,8 +835,12 @@ export class WhatsappContactsService {
       const norm = this.normalizeWhatsAppPhone(ct.normalizedPhone || ct.mobile || ct.phone, ct.countryCode || '+91');
       const key = norm ? `p:${norm.last10}` : `contact:${ct.id}`;
       const isImported = String(ct.source || '').toUpperCase() === 'CSV_IMPORT';
+      const fullName = `${ct.firstName || ''} ${ct.lastName || ''}`.trim();
+      const addedByName = ct.assignedTo
+        ? `${ct.assignedTo.firstName || ''} ${ct.assignedTo.lastName || ''}`.trim() || ct.assignedTo.email || null
+        : null;
       upsertEntry(key, {
-        name: ct.companyName || `${ct.firstName || ''} ${ct.lastName || ''}`.trim(),
+        name: fullName || ct.companyName || '',
         phone: norm?.displayPhone || ct.mobile || ct.phone || '',
         normalizedPhone: norm?.normalizedPhone || '',
         email: ct.email,
@@ -841,6 +850,7 @@ export class WhatsappContactsService {
         contactId: ct.id,
         countryCode: ct.countryCode || '+91',
         assignedToId: ct.assignedToId || null,
+        addedByName,
         leadId: ct.linkedLeadId || undefined,
         customerId: ct.linkedCustomerId || undefined,
         tags: Array.isArray(ct.tags) ? ct.tags : [],
