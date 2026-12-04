@@ -80,8 +80,8 @@ export class WhatsappInboxController {
   @Sse('events')
   @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
   @ApiOperation({ summary: 'Real-time SSE stream for tenant WhatsApp inbox events' })
-  streamEvents(@CurrentCustomer() tenantId: string) {
-    return this.inboxService.subscribeToTenantEvents(Number(tenantId));
+  streamEvents(@CurrentCustomer() tenantId: string, @CurrentUser() user: any) {
+    return this.inboxService.subscribeToTenantEvents(Number(tenantId), user);
   }
 
   @Post('conversations')
@@ -100,9 +100,10 @@ export class WhatsappInboxController {
   @ApiOperation({ summary: 'Get conversation messages, CRM link, and 24-hour window status' })
   getConversation(
     @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
   ) {
-    return this.inboxService.getConversationDetail(Number(tenantId), id);
+    return this.inboxService.getConversationDetail(Number(tenantId), id, user);
   }
 
   @Patch('conversations/:id/read')
@@ -110,9 +111,10 @@ export class WhatsappInboxController {
   @ApiOperation({ summary: 'Mark conversation as read' })
   markRead(
     @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
   ) {
-    return this.inboxService.markRead(Number(tenantId), id);
+    return this.inboxService.markRead(Number(tenantId), id, user);
   }
 
   @Patch('conversations/:id/unread')
@@ -120,9 +122,10 @@ export class WhatsappInboxController {
   @ApiOperation({ summary: 'Mark conversation as unread' })
   markUnread(
     @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
   ) {
-    return this.inboxService.markUnread(Number(tenantId), id);
+    return this.inboxService.markUnread(Number(tenantId), id, user);
   }
 
   @Post('conversations/:id/messages')
@@ -384,11 +387,12 @@ export class WhatsappInboxController {
   @ApiOperation({ summary: 'Stream authenticated WhatsApp message media attachment' })
   async getMessageMedia(
     @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
     @Query('download') download: string,
     @Res() res: Response,
   ) {
-    const { buffer, mimeType, fileName } = await this.inboxService.getMessageMedia(Number(tenantId), id);
+    const { buffer, mimeType, fileName } = await this.inboxService.getMessageMedia(Number(tenantId), id, user);
     const safeFileName = String(fileName || 'attachment').replace(/["\r\n]/g, '_');
     const isDownload = download === '1' || download === 'true';
     res.setHeader('Content-Type', mimeType || 'application/octet-stream');

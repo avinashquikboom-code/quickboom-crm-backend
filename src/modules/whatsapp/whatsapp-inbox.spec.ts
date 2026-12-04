@@ -133,7 +133,7 @@ describe('WhatsappInboxService', () => {
       textContent: 'Hi',
     });
 
-    const sent = await service.sendMessage(1, conv!.conversation.id, { id: 9, email: 'agent@qb.com' }, {
+    const sent = await service.sendMessage(1, conv!.conversation.id, { id: 9, email: 'agent@qb.com', role: 'ADMIN' }, {
       type: 'text',
       text: 'Welcome!',
     });
@@ -159,7 +159,7 @@ describe('WhatsappInboxService', () => {
 
     // Free-form text outside 24h window -> rejected
     await expect(
-      service.sendMessage(1, 1, { id: 9 }, { type: 'text', text: 'Hello' }),
+      service.sendMessage(1, 1, { id: 9, role: 'ADMIN' }, { type: 'text', text: 'Hello' }),
     ).rejects.toThrow(BadRequestException);
 
     // Unapproved template -> rejected
@@ -171,7 +171,7 @@ describe('WhatsappInboxService', () => {
       body: 'Hi',
     });
     await expect(
-      service.sendMessage(1, 1, { id: 9 }, { type: 'template', templateId: 10 }),
+      service.sendMessage(1, 1, { id: 9, role: 'ADMIN' }, { type: 'template', templateId: 10 }),
     ).rejects.toThrow(BadRequestException);
 
     // Approved template outside 24h window -> allowed
@@ -183,7 +183,7 @@ describe('WhatsappInboxService', () => {
       status: 'APPROVED',
       body: 'Hello from QB Suite',
     });
-    const sentTpl = await service.sendMessage(1, 1, { id: 9 }, { type: 'template', templateId: 11 });
+    const sentTpl = await service.sendMessage(1, 1, { id: 9, role: 'ADMIN' }, { type: 'template', templateId: 11 });
     expect(sentTpl.status).toBe(WhatsAppMessageDeliveryStatus.SENT);
   });
 
@@ -219,7 +219,7 @@ describe('WhatsappInboxService', () => {
     });
 
     await expect(
-      service.sendMessage(1, 5, { id: 9 }, { type: 'template', templateId: 11 }),
+      service.sendMessage(1, 5, { id: 9, role: 'ADMIN' }, { type: 'template', templateId: 11 }),
     ).rejects.toThrow(BadRequestException);
   });
 
@@ -324,6 +324,54 @@ describe('WhatsappInboxService', () => {
       rawPayload: { image: { id: 'expired_media_1', mime_type: 'image/jpeg' } },
     });
     await expect(service.getMessageMedia(1, 901)).rejects.toThrow(NotFoundException);
+  });
+
+  it('enforces Telecaller lead/customer ownership and returns ForbiddenException on unauthorized access', async () => {
+    const { service, conversations } = makeService();
+    const empA = { id: 101, role: 'TELECALLER', employee: { id: 10 } };
+    const empB = { id: 102, role: 'TELECALLER', employee: { id: 20 } };
+    const superAdmin = { id: 1, role: 'SUPER_ADMIN', isSuperAdmin: true };
+
+    conversations.set(50, {
+      id: 50,
+      customerId: 1,
+      phone: '919800000050',
+      status: WhatsAppConversationStatus.OPEN,
+      assignedEmployeeId: 10,
+      linkedLeadId: 500,
+      linkedLead: { id: 500, employeeId: 10, createdById: 101 },
+      linkedCustomer: null,
+      messages: [],
+    });
+
+    conversations.set(51, {
+      id: 51,
+      customerId: 1,
+      phone: '919800000051',
+      status: WhatsAppConversationStatus.OPEN,
+      assignedEmployeeId: 20,
+      linkedCustomerId: 600,
+      linkedCustomer: { id: 600, assignedEmployeeId: 20, originLead: { employeeId: 20 } },
+      linkedLead: null,
+      messages: [],
+    });
+
+    // Employee A can access conversation 50 (their lead)
+    await expect(service.getConversationDetail(1, 50, empA)).resolves.toMatchObject({ id: 50 });
+
+    // Employee A gets ForbiddenException (403) on Employee B's Won customer / conversation 51
+    await expect(service.getConversationDetail(1, 51, empA)).rejects.toThrow('You do not have permission');
+    await expect(service.sendMessage(1, 51, empA, { type: 'text', text: 'Hi' })).rejects.toThrow(
+      'You do not have permission',
+    );
+
+    // Reassign Lead 500 from Employee A (10) to Employee B (20) -> Employee A immediately loses access
+    conversations.get(50).linkedLead.employeeId = 20;
+    await expect(service.getConversationDetail(1, 50, empA)).rejects.toThrow('You do not have permission');
+    await expect(service.getConversationDetail(1, 50, empB)).resolves.toMatchObject({ id: 50 });
+
+    // Super Admin retains access
+    await expect(service.getConversationDetail(1, 51, superAdmin)).resolves.toMatchObject({ id: 51 });
   });
 });
 
