@@ -222,6 +222,32 @@ describe('WhatsappInboxService', () => {
       service.sendMessage(1, 5, { id: 9 }, { type: 'template', templateId: 11 }),
     ).rejects.toThrow(BadRequestException);
   });
+
+  it('emits tenant-scoped real-time SSE events on incoming messages without cross-tenant leakage', async () => {
+    const { service } = makeService();
+    const tenant1Events: any[] = [];
+    const tenant2Events: any[] = [];
+
+    const sub1 = service.subscribeToTenantEvents(1).subscribe((evt) => tenant1Events.push(evt.data));
+    const sub2 = service.subscribeToTenantEvents(2).subscribe((evt) => tenant2Events.push(evt.data));
+
+    await service.recordIncomingWebhookMessage({
+      customerId: 1,
+      messageId: 'wamid.sse.1',
+      from: '919876543210',
+      type: 'text',
+      textContent: 'Hello real-time',
+      timestamp: '1700000100',
+    });
+
+    sub1.unsubscribe();
+    sub2.unsubscribe();
+
+    expect(tenant1Events).toHaveLength(1);
+    expect(tenant1Events[0].type).toBe('INCOMING_MESSAGE');
+    expect(tenant1Events[0].lastMessagePreview).toBe('Hello real-time');
+    expect(tenant2Events).toHaveLength(0);
+  });
 });
 
 describe('WhatsappInboxController', () => {

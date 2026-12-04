@@ -3,9 +3,12 @@ import {
   Inject,
   Injectable,
   Logger,
+  MessageEvent,
   NotFoundException,
   forwardRef,
 } from '@nestjs/common';
+import { Observable, Subject } from 'rxjs';
+import { filter, map } from 'rxjs/operators';
 import {
   WhatsAppConversationStatus,
   WhatsAppMessageDeliveryStatus,
@@ -19,6 +22,18 @@ const SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
 @Injectable()
 export class WhatsappInboxService {
   private readonly logger = new Logger(WhatsappInboxService.name);
+  private readonly inboxEvents$ = new Subject<{ tenantId: number; data: Record<string, any> }>();
+
+  subscribeToTenantEvents(tenantId: number): Observable<MessageEvent> {
+    return this.inboxEvents$.pipe(
+      filter((evt) => evt.tenantId === tenantId),
+      map((evt) => ({ data: evt.data }) as MessageEvent),
+    );
+  }
+
+  private emitInboxEvent(tenantId: number, data: Record<string, any>) {
+    this.inboxEvents$.next({ tenantId, data });
+  }
 
   constructor(
     private readonly prisma: PrismaService,
@@ -291,6 +306,21 @@ export class WhatsappInboxService {
       },
     });
 
+    this.emitInboxEvent(customerId, {
+      type: 'INCOMING_MESSAGE',
+      conversationId: conv.id,
+      messageId: msg.id,
+      waMessageId: msg.waMessageId,
+      phone: conv.phone,
+      phoneNumberId: conv.phoneNumberId || null,
+      profileName: conv.profileName || contactName || null,
+      lastMessageAt: conv.lastMessageAt,
+      lastMessagePreview: conv.lastMessagePreview,
+      unreadCount: conv.unreadCount,
+      direction: 'INBOUND',
+      message: msg,
+    });
+
     return { conversation: conv, message: msg };
   }
 
@@ -322,7 +352,7 @@ export class WhatsappInboxService {
         ? rawStatus.errors[0]
         : null;
 
-    return (this.prisma as any).whatsAppMessage.update({
+    const updated = await (this.prisma as any).whatsAppMessage.update({
       where: { id: msg.id },
       data: {
         status: mappedStatus,
@@ -332,6 +362,16 @@ export class WhatsappInboxService {
         ...(errObj?.message || errObj?.title ? { errorMessage: String(errObj.message || errObj.title) } : {}),
       },
     });
+    if (msg.customerId) {
+      this.emitInboxEvent(msg.customerId, {
+        type: 'MESSAGE_STATUS',
+        conversationId: msg.conversationId,
+        messageId: msg.id,
+        waMessageId: messageId,
+        status: mappedStatus,
+      });
+    }
+    return updated;
   }
 
   async listConversations(
@@ -406,7 +446,7 @@ export class WhatsappInboxService {
         where,
         skip,
         take: limit,
-        orderBy: [{ lastMessageAt: 'desc' }, { updatedAt: 'desc' }],
+        orderBy: [{ lastMessageAt: { sort: 'desc', nulls: 'last' } }, { updatedAt: 'desc' }],
         include: {
           assignedEmployee: {
             select: { id: true, firstName: true, lastName: true, email: true },
@@ -430,7 +470,7 @@ export class WhatsappInboxService {
           messages: {
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
             take: 1,
-            select: { direction: true, status: true },
+            select: { id: true, direction: true, status: true },
           },
         },
       }),
@@ -460,6 +500,7 @@ export class WhatsappInboxService {
       const { messages: _omit, ...rest } = c;
       return {
         ...rest,
+        lastMessageId: latestMsg?.id || null,
         lastMessageDirection: latestMsg?.direction || null,
         lastMessageStatus: latestMsg?.status || null,
         ...this.computeWindowStatus(c.lastCustomerMessageAt),
