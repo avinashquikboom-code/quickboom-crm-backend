@@ -1049,23 +1049,37 @@ export class WhatsappService {
    * Securely retrieves WhatsApp media metadata and downloads the binary using
    * server-side Meta credentials without exposing tokens to clients.
    */
-  async downloadMetaMedia(mediaId: string): Promise<{
+  async downloadMetaMedia(
+    mediaId: string,
+    expectedSha256?: string | null,
+  ): Promise<{
     buffer?: Buffer;
     mimeType?: string;
     fileSize?: number;
+    sha256?: string;
     expired?: boolean;
+    errorReason?:
+      | 'META_MEDIA_EXPIRED'
+      | 'TEMP_URL_EXPIRED'
+      | 'INVALID_ACCESS_TOKEN'
+      | 'MISSING_PERMISSION'
+      | 'INVALID_MEDIA_RESPONSE'
+      | 'DOWNLOAD_FAILED';
     error?: string;
   }> {
-    if (!mediaId) return { error: 'Missing media ID' };
+    if (!mediaId) return { errorReason: 'DOWNLOAD_FAILED', error: 'Missing media ID' };
     const creds = await this.getWhatsAppCredentials({ forceFresh: true });
     if (!creds.isEnabled || !creds.apiKey) {
-      return { error: 'WhatsApp credentials are not configured or disabled.' };
+      return {
+        errorReason: 'INVALID_ACCESS_TOKEN',
+        error: 'WhatsApp credentials are not configured or disabled.',
+      };
     }
 
     const apiVersion = String(creds.config?.apiVersion || 'v25.0').trim();
     const metaUrl = `https://graph.facebook.com/${apiVersion}/${encodeURIComponent(mediaId)}`;
 
-    try {
+    const attemptOnce = async () => {
       const metaRes = await axios.get(metaUrl, {
         headers: { Authorization: `Bearer ${creds.apiKey}` },
         timeout: 15000,
@@ -1074,7 +1088,11 @@ export class WhatsappService {
       const mimeType = metaRes?.data?.mime_type;
       const fileSize = metaRes?.data?.file_size ? Number(metaRes.data.file_size) : undefined;
       if (!downloadUrl) {
-        return { expired: true, error: 'Meta did not return a media download URL.' };
+        return {
+          expired: true,
+          errorReason: 'META_MEDIA_EXPIRED' as const,
+          error: 'Meta did not return a media download URL.',
+        };
       }
 
       const binRes = await axios.get(downloadUrl, {
@@ -1090,7 +1108,7 @@ export class WhatsappService {
         .toLowerCase();
 
       if (!buffer.length) {
-        return { error: 'Downloaded media file was empty.' };
+        return { errorReason: 'INVALID_MEDIA_RESPONSE' as const, error: 'Downloaded media file was empty.' };
       }
       const headAscii = buffer.subarray(0, 64).toString('utf8').trimStart().toLowerCase();
       if (
@@ -1101,21 +1119,60 @@ export class WhatsappService {
         headAscii.startsWith('{"error"')
       ) {
         this.logger.warn(`[WHATSAPP_MEDIA_INVALID] mediaId=${mediaId} mime=${resolvedMime}`);
-        return { error: `Meta returned invalid media payload (${resolvedMime})` };
+        return {
+          errorReason: 'INVALID_MEDIA_RESPONSE' as const,
+          error: `Meta returned invalid media payload (${resolvedMime})`,
+        };
+      }
+
+      const actualSha256 = crypto.createHash('sha256').update(buffer).digest('hex');
+      if (expectedSha256 && actualSha256 !== expectedSha256.toLowerCase()) {
+        this.logger.warn(`[WHATSAPP_MEDIA_SHA256_MISMATCH] mediaId=${mediaId}`);
+        return {
+          errorReason: 'INVALID_MEDIA_RESPONSE' as const,
+          error: 'Downloaded media SHA-256 checksum mismatch',
+        };
       }
 
       return {
         buffer,
         mimeType: resolvedMime,
         fileSize: fileSize || buffer.length,
+        sha256: actualSha256,
       };
-    } catch (err: any) {
-      const status = err?.response?.status;
-      const fbMsg = err?.response?.data?.error?.message || err?.message || 'Failed to download Meta media';
-      const isExpired = status === 404 || status === 410 || /expired|not found|does not exist/i.test(String(fbMsg));
-      this.logger.warn(`[WHATSAPP_MEDIA_DOWNLOAD] mediaId=${mediaId} status=${status || 'ERR'} msg="${fbMsg}"`);
-      return { expired: isExpired, error: fbMsg };
+    };
+
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      try {
+        return await attemptOnce();
+      } catch (err: any) {
+        const status = err?.response?.status;
+        const fbCode = err?.response?.data?.error?.code;
+        const fbMsg = err?.response?.data?.error?.message || err?.message || 'Failed to download Meta media';
+        const isAuth = status === 401 || fbCode === 190;
+        const isPerm = status === 403 || fbCode === 10 || fbCode === 200;
+        const isExpired = status === 404 || status === 410 || /expired|not found|does not exist/i.test(String(fbMsg));
+
+        // If temporary download URL expired on first attempt, retry once with a fresh GET /{MEDIA_ID}
+        if (attempt === 1 && !isAuth && (status === 403 || status === 404 || status === 410)) {
+          this.logger.warn(`[WHATSAPP_MEDIA_RETRY] mediaId=${mediaId} retrying once with fresh Graph URL`);
+          continue;
+        }
+
+        const errorReason = isAuth
+          ? ('INVALID_ACCESS_TOKEN' as const)
+          : isPerm
+          ? ('MISSING_PERMISSION' as const)
+          : isExpired
+          ? ('META_MEDIA_EXPIRED' as const)
+          : ('DOWNLOAD_FAILED' as const);
+
+        this.logger.warn(`[WHATSAPP_MEDIA_DOWNLOAD] mediaId=${mediaId} reason=${errorReason} status=${status || 'ERR'} msg="${fbMsg}"`);
+        return { expired: isExpired, errorReason, error: fbMsg };
+      }
     }
+
+    return { errorReason: 'DOWNLOAD_FAILED', error: 'Failed to download Meta media' };
   }
 
   async resolveCustomerPhone(customerId: number): Promise<{ phone: string | null; customerName: string }> {

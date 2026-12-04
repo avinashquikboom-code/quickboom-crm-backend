@@ -394,11 +394,29 @@ export class WhatsappInboxController {
     return this.inboxService.uploadInboxMediaFile(Number(tenantId), file, mediaType);
   }
 
+  @Get('media/diagnostics')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
+  @ApiOperation({ summary: 'Get WhatsApp media S3 availability and recovery diagnostics' })
+  getMediaDiagnostics(@CurrentCustomer() tenantId: string) {
+    return this.inboxService.getMediaDiagnostics(Number(tenantId));
+  }
+
   @Post('media/repair')
   @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
   @ApiOperation({ summary: 'Recover and backfill historical WhatsApp media attachments into S3' })
   repairHistoricalMedia(@CurrentCustomer() tenantId: string) {
     return this.inboxService.repairHistoricalMedia(Number(tenantId));
+  }
+
+  @Post('messages/:id/media/retry')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
+  @ApiOperation({ summary: 'Retry S3 / Meta media recovery for a single WhatsApp message' })
+  retryMessageMedia(
+    @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.inboxService.retryMessageMedia(Number(tenantId), id, user);
   }
 
   @Get('messages/:id/media-url')

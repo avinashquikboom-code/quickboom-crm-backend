@@ -438,10 +438,30 @@ export class WhatsappInboxService {
     let storedMediaUrl: string | null = null;
     let storedMimeType: string | null = mediaInfo?.mime_type || null;
     let storedFileName: string | null = mediaInfo?.filename || null;
+    let mediaMetaState: Record<string, any> | null = isMediaType
+      ? {
+          mediaId: mediaInfo?.id ? String(mediaInfo.id) : null,
+          waMessageId: messageId,
+          s3Key: null,
+          mimeType: storedMimeType,
+          fileName: storedFileName,
+          fileSize: mediaInfo?.file_size ? Number(mediaInfo.file_size) : null,
+          sha256: mediaInfo?.sha256 || null,
+          attemptCount: 0,
+          lastError: null,
+          lastRetryAt: null,
+          status: 'PENDING',
+        }
+      : null;
 
     if (isMediaType && mediaInfo?.id && this.s3Service) {
+      mediaMetaState!.attemptCount = 1;
+      mediaMetaState!.lastRetryAt = new Date().toISOString();
       try {
-        const downloaded = await this.whatsappService.downloadMetaMedia(String(mediaInfo.id));
+        const downloaded = await this.whatsappService.downloadMetaMedia(
+          String(mediaInfo.id),
+          mediaInfo?.sha256 || null,
+        );
         if (downloaded?.buffer?.length) {
           const mime = downloaded.mimeType || storedMimeType || 'application/octet-stream';
           const ext = this.extensionForMime(mime, storedFileName);
@@ -451,11 +471,44 @@ export class WhatsappInboxService {
           storedMediaUrl = `s3key:${key}`;
           storedMimeType = mime;
           storedFileName = storedFileName || safeName;
+          mediaMetaState = {
+            ...mediaMetaState,
+            s3Key: key,
+            mimeType: mime,
+            fileName: storedFileName,
+            fileSize: downloaded.fileSize || downloaded.buffer.length,
+            sha256: downloaded.sha256 || mediaInfo?.sha256 || null,
+            lastError: null,
+            status: 'AVAILABLE',
+          };
+        } else if (downloaded?.expired) {
+          mediaMetaState = {
+            ...mediaMetaState,
+            lastError: downloaded.error || 'Meta media ID expired',
+            status: 'PERMANENTLY_UNAVAILABLE',
+          };
+        } else {
+          mediaMetaState = {
+            ...mediaMetaState,
+            lastError: downloaded?.error || 'Download failed',
+            status: 'RETRY_PENDING',
+          };
         }
       } catch (err: any) {
+        mediaMetaState = {
+          ...mediaMetaState,
+          lastError: err?.message || 'S3 upload failed',
+          status: 'RETRY_PENDING',
+        };
         this.logger.warn(`[WHATSAPP_INBOX_MEDIA] Failed to persist incoming media ${mediaInfo.id}: ${err?.message}`);
       }
     }
+
+    const enrichedRawPayload = rawMessage
+      ? { ...rawMessage, ...(mediaMetaState ? { __mediaMeta: mediaMetaState } : {}) }
+      : mediaMetaState
+      ? { __mediaMeta: mediaMetaState }
+      : undefined;
 
     const captionText = isMediaType ? this.sanitizeText(mediaInfo?.caption || '') : cleanBody;
     const msg = await (this.prisma as any).whatsAppMessage.create({
@@ -472,7 +525,7 @@ export class WhatsappInboxService {
         status: WhatsAppMessageDeliveryStatus.DELIVERED,
         sentAt: msgDate,
         deliveredAt: msgDate,
-        rawPayload: rawMessage || undefined,
+        rawPayload: enrichedRawPayload,
       },
     });
 
@@ -1834,17 +1887,32 @@ export class WhatsappInboxService {
     return 'bin';
   }
 
-  private extractRawMediaMeta(msg: any): { mediaId?: string; mimeType?: string; fileName?: string; isVoiceNote: boolean; fileSize?: number } {
+  private extractRawMediaMeta(msg: any): {
+    mediaId?: string;
+    mimeType?: string;
+    fileName?: string;
+    isVoiceNote: boolean;
+    fileSize?: number;
+    sha256?: string;
+    mediaStatus?: string;
+    lastError?: string;
+    attemptCount?: number;
+  } {
     const raw = msg?.rawPayload || {};
+    const meta = raw?.__mediaMeta || {};
     const t = String(msg?.type || '').toLowerCase();
     const node = raw?.[t] || raw?.image || raw?.document || raw?.video || raw?.audio || raw?.voice || raw?.sticker || {};
-    const mediaId = node?.id || raw?.id;
+    const mediaId = meta?.mediaId || node?.id || raw?.id;
     return {
       mediaId: mediaId ? String(mediaId) : undefined,
-      mimeType: node?.mime_type || raw?.mime_type || msg?.mediaMimeType || undefined,
-      fileName: node?.filename || raw?.filename || msg?.fileName || undefined,
+      mimeType: meta?.mimeType || node?.mime_type || raw?.mime_type || msg?.mediaMimeType || undefined,
+      fileName: meta?.fileName || node?.filename || raw?.filename || msg?.fileName || undefined,
       isVoiceNote: Boolean(raw?.audio?.voice || raw?.voice || t === 'voice'),
-      fileSize: node?.file_size ? Number(node.file_size) : undefined,
+      fileSize: meta?.fileSize || (node?.file_size ? Number(node.file_size) : undefined),
+      sha256: meta?.sha256 || node?.sha256 || undefined,
+      mediaStatus: meta?.status || (msg?.mediaUrl ? 'AVAILABLE' : undefined),
+      lastError: meta?.lastError || undefined,
+      attemptCount: typeof meta?.attemptCount === 'number' ? meta.attemptCount : undefined,
     };
   }
 
@@ -1861,6 +1929,10 @@ export class WhatsappInboxService {
       hasMedia,
       isVoiceNote: rawMeta.isVoiceNote,
       fileSize: rawMeta.fileSize || null,
+      mediaStatus: hasMedia ? rawMeta.mediaStatus || (msg.mediaUrl ? 'AVAILABLE' : 'PENDING') : null,
+      mediaError: rawMeta.lastError || null,
+      mediaId: rawMeta.mediaId || null,
+      mediaSha256: rawMeta.sha256 || null,
       mediaAccessUrl: hasMedia ? `/whatsapp/inbox/messages/${msg.id}/media` : null,
     };
   }
@@ -2014,6 +2086,9 @@ export class WhatsappInboxService {
     }
 
     const rawMeta = this.extractRawMediaMeta(msg);
+    if (rawMeta.mediaStatus === 'PERMANENTLY_UNAVAILABLE' && !msg.mediaUrl) {
+      throw new NotFoundException('Media unavailable – Meta no longer has this file.');
+    }
     let mimeType = msg.mediaMimeType || rawMeta.mimeType || 'application/octet-stream';
     let fileName = msg.fileName || rawMeta.fileName || `${msg.type || 'attachment'}-${msg.id}.${this.extensionForMime(mimeType)}`;
     let s3FailureReason: 'NO_SUCH_KEY' | 'ACCESS_DENIED' | null = null;
@@ -2066,7 +2141,7 @@ export class WhatsappInboxService {
 
     // 3. Historical / missed media recovery from Meta Cloud API using rawPayload media ID
     if (rawMeta.mediaId) {
-      const downloaded = await this.whatsappService.downloadMetaMedia(rawMeta.mediaId);
+      const downloaded = await this.whatsappService.downloadMetaMedia(rawMeta.mediaId, rawMeta.sha256);
       if (downloaded?.buffer?.length) {
         mimeType = downloaded.mimeType || mimeType;
         fileName = msg.fileName || rawMeta.fileName || `${msg.type || 'attachment'}-${msg.id}.${this.extensionForMime(mimeType)}`;
@@ -2074,12 +2149,29 @@ export class WhatsappInboxService {
           try {
             const key = `whatsapp-inbox/${tenantId}/rec-${msg.id}-${randomBytes(4).toString('hex')}-${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
             await this.s3Service.uploadPrivatePdf(downloaded.buffer, key, mimeType);
+            const prevRaw = (msg.rawPayload && typeof msg.rawPayload === 'object') ? msg.rawPayload : {};
             await (this.prisma as any).whatsAppMessage.update({
               where: { id: msg.id },
               data: {
                 mediaUrl: `s3key:${key}`,
                 mediaMimeType: mimeType,
                 fileName,
+                rawPayload: {
+                  ...prevRaw,
+                  __mediaMeta: {
+                    ...(prevRaw.__mediaMeta || {}),
+                    mediaId: rawMeta.mediaId,
+                    s3Key: key,
+                    mimeType,
+                    fileName,
+                    fileSize: downloaded.fileSize || downloaded.buffer.length,
+                    sha256: downloaded.sha256 || rawMeta.sha256 || null,
+                    attemptCount: (rawMeta.attemptCount || 0) + 1,
+                    lastError: null,
+                    lastRetryAt: new Date().toISOString(),
+                    status: 'AVAILABLE',
+                  },
+                },
               },
             });
           } catch (err: any) {
@@ -2089,7 +2181,24 @@ export class WhatsappInboxService {
         return { buffer: downloaded.buffer, mimeType, fileName };
       }
       if (downloaded?.expired) {
-        throw new NotFoundException('WhatsApp media has expired on Meta servers and is no longer available.');
+        const prevRaw = (msg.rawPayload && typeof msg.rawPayload === 'object') ? msg.rawPayload : {};
+        await (this.prisma as any).whatsAppMessage.update({
+          where: { id: msg.id },
+          data: {
+            rawPayload: {
+              ...prevRaw,
+              __mediaMeta: {
+                ...(prevRaw.__mediaMeta || {}),
+                mediaId: rawMeta.mediaId,
+                attemptCount: (rawMeta.attemptCount || 0) + 1,
+                lastError: downloaded.error || 'Meta media ID expired',
+                lastRetryAt: new Date().toISOString(),
+                status: 'PERMANENTLY_UNAVAILABLE',
+              },
+            },
+          },
+        }).catch(() => {});
+        throw new NotFoundException('Media unavailable – Meta no longer has this file.');
       }
     }
 
@@ -2100,6 +2209,142 @@ export class WhatsappInboxService {
       throw new NotFoundException('Attachment file no longer exists in S3 storage.');
     }
     throw new NotFoundException('Media attachment not found or unavailable.');
+  }
+
+  async retryMessageMedia(tenantId: number, messageId: number, user?: any) {
+    const msg = await (this.prisma as any).whatsAppMessage.findFirst({
+      where: { id: messageId, customerId: tenantId },
+    });
+    if (!msg) throw new NotFoundException('Message not found');
+    if (user && msg.conversationId) {
+      await this.assertConversationAccess(tenantId, msg.conversationId, user);
+    }
+
+    const rawMeta = this.extractRawMediaMeta(msg);
+    if (rawMeta.mediaStatus === 'PERMANENTLY_UNAVAILABLE' && !msg.mediaUrl) {
+      return this.enrichMessageForClient(msg);
+    }
+
+    const s3Key = this.resolveS3KeyFromMediaUrl(msg.mediaUrl);
+    if (s3Key && this.s3Service?.headPrivateObject) {
+      const head = await this.s3Service.headPrivateObject(s3Key);
+      if (head.exists) {
+        const prevRaw = (msg.rawPayload && typeof msg.rawPayload === 'object') ? msg.rawPayload : {};
+        const updated = await (this.prisma as any).whatsAppMessage.update({
+          where: { id: msg.id },
+          data: {
+            mediaUrl: `s3key:${s3Key}`,
+            rawPayload: {
+              ...prevRaw,
+              __mediaMeta: {
+                ...(prevRaw.__mediaMeta || {}),
+                s3Key,
+                status: 'AVAILABLE',
+                lastError: null,
+                lastRetryAt: new Date().toISOString(),
+              },
+            },
+          },
+        });
+        return this.enrichMessageForClient(updated);
+      }
+    }
+
+    if (!rawMeta.mediaId) {
+      throw new NotFoundException('Original WhatsApp media ID is missing; cannot retry.');
+    }
+
+    const downloaded = await this.whatsappService.downloadMetaMedia(rawMeta.mediaId, rawMeta.sha256);
+    const prevRaw = (msg.rawPayload && typeof msg.rawPayload === 'object') ? msg.rawPayload : {};
+    if (downloaded?.buffer?.length && this.s3Service) {
+      const mimeType = downloaded.mimeType || msg.mediaMimeType || 'application/octet-stream';
+      const fileName = msg.fileName || rawMeta.fileName || `${msg.type}-${msg.id}.${this.extensionForMime(mimeType)}`;
+      const key = `whatsapp-inbox/${tenantId}/rec-${msg.id}-${randomBytes(4).toString('hex')}-${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+      await this.s3Service.uploadPrivatePdf(downloaded.buffer, key, mimeType);
+      const updated = await (this.prisma as any).whatsAppMessage.update({
+        where: { id: msg.id },
+        data: {
+          mediaUrl: `s3key:${key}`,
+          mediaMimeType: mimeType,
+          fileName,
+          rawPayload: {
+            ...prevRaw,
+            __mediaMeta: {
+              ...(prevRaw.__mediaMeta || {}),
+              mediaId: rawMeta.mediaId,
+              s3Key: key,
+              mimeType,
+              fileName,
+              fileSize: downloaded.fileSize || downloaded.buffer.length,
+              sha256: downloaded.sha256 || rawMeta.sha256 || null,
+              attemptCount: (rawMeta.attemptCount || 0) + 1,
+              lastError: null,
+              lastRetryAt: new Date().toISOString(),
+              status: 'AVAILABLE',
+            },
+          },
+        },
+      });
+      return this.enrichMessageForClient(updated);
+    }
+
+    const nextStatus = downloaded?.expired ? 'PERMANENTLY_UNAVAILABLE' : 'FAILED';
+    const updated = await (this.prisma as any).whatsAppMessage.update({
+      where: { id: msg.id },
+      data: {
+        rawPayload: {
+          ...prevRaw,
+          __mediaMeta: {
+            ...(prevRaw.__mediaMeta || {}),
+            mediaId: rawMeta.mediaId,
+            attemptCount: (rawMeta.attemptCount || 0) + 1,
+            lastError: downloaded?.error || 'Media retry failed',
+            lastRetryAt: new Date().toISOString(),
+            status: nextStatus,
+          },
+        },
+      },
+    });
+    return this.enrichMessageForClient(updated);
+  }
+
+  async getMediaDiagnostics(tenantId: number) {
+    const mediaTypes = ['image', 'document', 'video', 'audio', 'voice', 'sticker'];
+    const rows = await (this.prisma as any).whatsAppMessage.findMany({
+      where: { customerId: tenantId, type: { in: mediaTypes } },
+      select: { id: true, type: true, mediaUrl: true, rawPayload: true },
+      orderBy: { id: 'desc' },
+      take: 500,
+    });
+
+    let availableInS3 = 0;
+    let recoverableFromMeta = 0;
+    let permanentlyUnavailable = 0;
+    let processingFailures = 0;
+
+    for (const row of rows) {
+      const meta = this.extractRawMediaMeta(row);
+      if (row.mediaUrl && meta.mediaStatus !== 'PERMANENTLY_UNAVAILABLE') {
+        availableInS3++;
+      } else if (meta.mediaStatus === 'PERMANENTLY_UNAVAILABLE') {
+        permanentlyUnavailable++;
+      } else if (meta.mediaStatus === 'FAILED' || meta.mediaStatus === 'RETRY_PENDING') {
+        if (meta.mediaId) recoverableFromMeta++;
+        else processingFailures++;
+      } else if (meta.mediaId) {
+        recoverableFromMeta++;
+      } else {
+        processingFailures++;
+      }
+    }
+
+    return {
+      totalAttachments: rows.length,
+      availableInS3,
+      recoverableFromMeta,
+      permanentlyUnavailable,
+      processingFailures,
+    };
   }
 
   async repairHistoricalMedia(tenantId: number) {

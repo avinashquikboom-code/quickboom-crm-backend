@@ -446,6 +446,71 @@ describe('WhatsappInboxService', () => {
     });
     await expect(service.getMessageMedia(1, 952, admin)).rejects.toThrow('Storage access denied');
   });
+
+  it('tracks PERMANENTLY_UNAVAILABLE status, retries recoverable media, and computes diagnostics', async () => {
+    const { prisma, whatsappService, conversations, messages } = makeService();
+    conversations.set(1, { id: 1, customerId: 1, phone: '919876543210' });
+    const s3Store = new Map<string, Buffer>();
+    const mockS3 = {
+      extractKey: jest.fn((u: string) => u.replace(/^s3key:/, '')),
+      uploadPrivatePdf: jest.fn(async (buf: Buffer, key: string) => {
+        s3Store.set(key, buf);
+        return { key };
+      }),
+      headPrivateObject: jest.fn(async (key: string) => ({ exists: s3Store.has(key) })),
+      readPrivateObject: jest.fn(async (key: string) => s3Store.get(key)!),
+      getPresignedUrl: jest.fn(async (key: string) => `https://signed.s3/${key}`),
+    };
+    whatsappService.downloadMetaMedia = jest.fn(async (mediaId: string) => {
+      if (mediaId === 'expired_forever') {
+        return { expired: true, errorReason: 'META_MEDIA_EXPIRED', error: 'Expired' };
+      }
+      return { buffer: Buffer.from('recovered-bytes'), mimeType: 'image/jpeg', sha256: 'abc' };
+    });
+
+    const service = new WhatsappInboxService(prisma, whatsappService, mockS3 as any);
+    const admin = { id: 1, role: 'ADMIN' };
+
+    messages.set(960, {
+      id: 960,
+      customerId: 1,
+      conversationId: 1,
+      type: 'image',
+      mediaUrl: null,
+      rawPayload: { image: { id: 'expired_forever', mime_type: 'image/jpeg' } },
+    });
+    messages.set(961, {
+      id: 961,
+      customerId: 1,
+      conversationId: 1,
+      type: 'image',
+      mediaUrl: null,
+      rawPayload: { image: { id: 'recoverable_img', mime_type: 'image/jpeg' } },
+    });
+
+    // Expired media -> marks PERMANENTLY_UNAVAILABLE and refuses subsequent Meta calls
+    await expect(service.getMessageMedia(1, 960, admin)).rejects.toThrow('Meta no longer has this file');
+    expect(messages.get(960).rawPayload.__mediaMeta.status).toBe('PERMANENTLY_UNAVAILABLE');
+
+    whatsappService.downloadMetaMedia.mockClear();
+    await expect(service.getMessageMedia(1, 960, admin)).rejects.toThrow('Meta no longer has this file');
+    expect(whatsappService.downloadMetaMedia).not.toHaveBeenCalled();
+
+    // Retry recoverable media -> uploads to S3 and marks AVAILABLE
+    const retried = await service.retryMessageMedia(1, 961, admin);
+    expect(retried.mediaStatus).toBe('AVAILABLE');
+    expect(retried.mediaUrl).toMatch(/^s3key:whatsapp-inbox\/1\/rec-961-/);
+
+    prisma.whatsAppMessage.findMany = jest.fn(async () => [messages.get(960), messages.get(961)]);
+    const diag = await service.getMediaDiagnostics(1);
+    expect(diag).toEqual({
+      totalAttachments: 2,
+      availableInS3: 1,
+      recoverableFromMeta: 0,
+      permanentlyUnavailable: 1,
+      processingFailures: 0,
+    });
+  });
 });
 
 describe('WhatsappInboxController', () => {
