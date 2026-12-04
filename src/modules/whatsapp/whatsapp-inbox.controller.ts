@@ -271,8 +271,8 @@ export class WhatsappInboxController {
   @Get('contacts')
   @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
   @ApiOperation({ summary: 'Unified WhatsApp contact directory (CRM leads, Won customers, saved & CSV contacts)' })
-  listContacts(@CurrentCustomer() tenantId: string, @Query() query: any) {
-    return this.contactsService.listDirectory(Number(tenantId), query);
+  listContacts(@CurrentCustomer() tenantId: string, @CurrentUser() user: any, @Query() query: any) {
+    return this.contactsService.listDirectory(Number(tenantId), query, user);
   }
 
   @Post('contacts')
