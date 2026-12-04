@@ -237,9 +237,10 @@ export class WhatsappInboxService {
   private async resolveEmployeeId(tenantId: number, user: any): Promise<number | null> {
     if (user?.employee?.id) return Number(user.employee.id);
     if (user?.employeeId) return Number(user.employeeId);
-    if (!user?.id || !(this.prisma as any).employee?.findFirst) return null;
+    const uid = this.resolveUserId(user);
+    if (!uid || !(this.prisma as any).employee?.findFirst) return null;
     const emp = await (this.prisma as any).employee.findFirst({
-      where: { userId: Number(user.id), customerId: tenantId },
+      where: { userId: uid, customerId: tenantId },
       select: { id: true },
     });
     return emp?.id ?? null;
@@ -1344,6 +1345,30 @@ export class WhatsappInboxService {
     );
   }
 
+  async deleteConversation(tenantId: number, conversationId: number, user?: any) {
+    const conv = await this.assertConversationAccess(tenantId, conversationId, user);
+    await (this.prisma as any).whatsAppConversation.delete({
+      where: { id: conv.id },
+    });
+    try {
+      if ((this.prisma as any).auditLog?.create) {
+        await (this.prisma as any).auditLog.create({
+          data: {
+            customerId: tenantId,
+            userId: this.resolveUserId(user),
+            action: 'WHATSAPP_CONVERSATION_DELETE',
+            entityType: 'WHATSAPP_CONVERSATION',
+            entityId: String(conv.id),
+            metadata: { phone: conv.phone },
+          },
+        });
+      }
+    } catch {
+      // ignore audit errors
+    }
+    return { success: true, id: conv.id };
+  }
+
   async assignConversation(tenantId: number, conversationId: number, employeeId: number | null, user: any) {
     const conv = await this.assertConversationAccess(tenantId, conversationId, user);
     if (!this.isInboxAdmin(user)) {
@@ -1393,12 +1418,9 @@ export class WhatsappInboxService {
     tenantId: number,
     conversationId: number,
     status: 'OPEN' | 'CLOSED' | 'RESOLVED' | 'ARCHIVED',
+    user?: any,
   ) {
-    const conv = await (this.prisma as any).whatsAppConversation.findFirst({
-      where: { id: conversationId, customerId: tenantId },
-      select: { id: true },
-    });
-    if (!conv) throw new NotFoundException('WhatsApp conversation not found');
+    const conv = await this.assertConversationAccess(tenantId, conversationId, user);
 
     const normalized = String(status || '').toUpperCase();
     const mapped =

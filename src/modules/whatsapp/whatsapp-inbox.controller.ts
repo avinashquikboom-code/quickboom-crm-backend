@@ -106,6 +106,17 @@ export class WhatsappInboxController {
     return this.inboxService.getConversationDetail(Number(tenantId), id, user);
   }
 
+  @Delete('conversations/:id')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
+  @ApiOperation({ summary: 'Delete a WhatsApp conversation without deleting CRM Lead or Customer' })
+  deleteConversation(
+    @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.inboxService.deleteConversation(Number(tenantId), id, user);
+  }
+
   @Patch('conversations/:id/read')
   @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
   @ApiOperation({ summary: 'Mark conversation as read' })
@@ -180,10 +191,11 @@ export class WhatsappInboxController {
   }
 
   @Patch('conversations/:id/status')
-  @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
+  @RequirePermissions({ module: 'WHATSAPP', action: 'SEND' })
   @ApiOperation({ summary: 'Update conversation status (OPEN or CLOSED)' })
   updateStatus(
     @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
     @Body() body: { status: 'OPEN' | 'CLOSED' },
   ) {
@@ -191,7 +203,7 @@ export class WhatsappInboxController {
     if (upper !== 'OPEN' && upper !== 'CLOSED') {
       throw new BadRequestException('Status must be OPEN or CLOSED');
     }
-    return this.inboxService.updateStatus(Number(tenantId), id, upper as 'OPEN' | 'CLOSED');
+    return this.inboxService.updateStatus(Number(tenantId), id, upper as 'OPEN' | 'CLOSED', user);
   }
 
   @Post('conversations/:id/tags')
