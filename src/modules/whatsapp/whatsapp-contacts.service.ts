@@ -180,6 +180,14 @@ export class WhatsappContactsService {
     });
   }
 
+  async getContact(tenantId: number, id: number) {
+    const contact = await (this.prisma as any).contact.findFirst({
+      where: { id, customerId: tenantId, deletedAt: null },
+    });
+    if (!contact) throw new NotFoundException('Contact not found');
+    return contact;
+  }
+
   async updateContact(
     tenantId: number,
     id: number,
@@ -192,7 +200,10 @@ export class WhatsappContactsService {
       whatsappOptIn?: boolean;
       tags?: string[];
       notes?: string;
+      assignedEmployeeId?: number | null;
+      assignedToId?: number | null;
     },
+    user?: any,
   ) {
     const existing = await (this.prisma as any).contact.findFirst({
       where: { id, customerId: tenantId, deletedAt: null },
@@ -203,12 +214,51 @@ export class WhatsappContactsService {
     if (dto.mobile) {
       const norm = this.normalizeWhatsAppPhone(dto.mobile, dto.countryCode || existing.countryCode || '+91');
       if (!norm) throw new BadRequestException('Invalid mobile number');
+
+      const dup = await (this.prisma as any).contact.findFirst({
+        where: {
+          customerId: tenantId,
+          deletedAt: null,
+          id: { not: existing.id },
+          OR: [
+            { normalizedPhone: norm.normalizedPhone },
+            { phone: norm.displayPhone },
+            { mobile: norm.displayPhone },
+            { phone: { endsWith: norm.last10 } },
+          ],
+        },
+        select: { id: true, firstName: true, lastName: true, phone: true },
+      });
+      if (dup) {
+        throw new ConflictException({
+          message: `Another contact already uses ${norm.displayPhone}`,
+          existingContact: dup,
+        });
+      }
+
       phonePatch = {
         phone: norm.displayPhone,
         mobile: norm.displayPhone,
         normalizedPhone: norm.normalizedPhone,
         countryCode: dto.countryCode || existing.countryCode || '+91',
       };
+    } else if (dto.countryCode !== undefined) {
+      phonePatch = { countryCode: dto.countryCode || '+91' };
+    }
+
+    let assignedToPatch: Record<string, any> = {};
+    if (dto.assignedEmployeeId !== undefined) {
+      if (!dto.assignedEmployeeId) {
+        assignedToPatch = { assignedToId: null };
+      } else if ((this.prisma as any).employee?.findFirst) {
+        const emp = await (this.prisma as any).employee.findFirst({
+          where: { id: Number(dto.assignedEmployeeId), customerId: tenantId },
+          select: { id: true, userId: true },
+        });
+        assignedToPatch = { assignedToId: emp?.userId ?? null };
+      }
+    } else if (dto.assignedToId !== undefined) {
+      assignedToPatch = { assignedToId: dto.assignedToId ? Number(dto.assignedToId) : null };
     }
 
     const namePatch = dto.name ? this.splitName(dto.name) : {};
@@ -216,11 +266,12 @@ export class WhatsappContactsService {
       ? [...new Set(dto.tags.map((t) => String(t).trim()).filter(Boolean))]
       : undefined;
 
-    return (this.prisma as any).contact.update({
+    const updated = await (this.prisma as any).contact.update({
       where: { id: existing.id },
       data: {
         ...namePatch,
         ...phonePatch,
+        ...assignedToPatch,
         ...(dto.email !== undefined ? { email: dto.email?.trim() || null } : {}),
         ...(dto.companyName !== undefined ? { companyName: dto.companyName?.trim() || null } : {}),
         ...(dto.whatsappOptIn !== undefined ? { whatsappOptIn: Boolean(dto.whatsappOptIn) } : {}),
@@ -228,12 +279,53 @@ export class WhatsappContactsService {
         ...(dto.notes !== undefined ? { notes: dto.notes?.trim() || null } : {}),
       },
     });
+
+    // Sync display name / tags / assignment on linked WhatsApp conversations without altering CRM Lead/Customer
+    if ((this.prisma as any).whatsAppConversation?.updateMany) {
+      try {
+        const fullName = `${updated.firstName || ''} ${updated.lastName || ''}`.trim() || updated.companyName || undefined;
+        await (this.prisma as any).whatsAppConversation.updateMany({
+          where: { customerId: tenantId, linkedContactId: existing.id },
+          data: {
+            ...(fullName ? { profileName: fullName } : {}),
+            ...(cleanTags !== undefined ? { tags: cleanTags } : {}),
+            ...(dto.assignedEmployeeId !== undefined
+              ? { assignedEmployeeId: dto.assignedEmployeeId ? Number(dto.assignedEmployeeId) : null }
+              : {}),
+          },
+        });
+      } catch {
+        // ignore if mock does not implement updateMany
+      }
+    }
+
+    try {
+      if ((this.prisma as any).auditLog?.create) {
+        await (this.prisma as any).auditLog.create({
+          data: {
+            customerId: tenantId,
+            userId: user?.id ? Number(user.id) : null,
+            action: 'WHATSAPP_CONTACT_UPDATE',
+            entityType: 'CONTACT',
+            entityId: String(existing.id),
+            metadata: {
+              linkedLeadId: existing.linkedLeadId ?? null,
+              linkedCustomerId: existing.linkedCustomerId ?? null,
+            },
+          },
+        });
+      }
+    } catch {
+      // ignore audit errors
+    }
+
+    return updated;
   }
 
-  async deleteContact(tenantId: number, id: number) {
+  async deleteContact(tenantId: number, id: number, user?: any) {
     const existing = await (this.prisma as any).contact.findFirst({
       where: { id, customerId: tenantId, deletedAt: null },
-      select: { id: true },
+      select: { id: true, phone: true, linkedLeadId: true, linkedCustomerId: true },
     });
     if (!existing) throw new NotFoundException('Contact not found');
 
@@ -241,6 +333,40 @@ export class WhatsappContactsService {
       where: { id: existing.id },
       data: { deletedAt: new Date() },
     });
+
+    // Preserve conversation & message history, only unlink the deleted Contact reference
+    if ((this.prisma as any).whatsAppConversation?.updateMany) {
+      try {
+        await (this.prisma as any).whatsAppConversation.updateMany({
+          where: { customerId: tenantId, linkedContactId: existing.id },
+          data: { linkedContactId: null },
+        });
+      } catch {
+        // ignore if mock does not implement updateMany
+      }
+    }
+
+    try {
+      if ((this.prisma as any).auditLog?.create) {
+        await (this.prisma as any).auditLog.create({
+          data: {
+            customerId: tenantId,
+            userId: user?.id ? Number(user.id) : null,
+            action: 'WHATSAPP_CONTACT_DELETE',
+            entityType: 'CONTACT',
+            entityId: String(existing.id),
+            metadata: {
+              phone: existing.phone,
+              preservedLeadId: existing.linkedLeadId ?? null,
+              preservedCustomerId: existing.linkedCustomerId ?? null,
+            },
+          },
+        });
+      }
+    } catch {
+      // ignore audit errors
+    }
+
     return { success: true, id: existing.id };
   }
 
@@ -630,6 +756,8 @@ export class WhatsappContactsService {
         source: ct.source || 'CONTACT',
         categories: isImported ? ['IMPORTED'] : ['CONTACT'],
         contactId: ct.id,
+        countryCode: ct.countryCode || '+91',
+        assignedToId: ct.assignedToId || null,
         leadId: ct.linkedLeadId || undefined,
         customerId: ct.linkedCustomerId || undefined,
         tags: Array.isArray(ct.tags) ? ct.tags : [],

@@ -247,15 +247,26 @@ export class WhatsappInboxController {
     return this.contactsService.createContact(Number(tenantId), user, body);
   }
 
+  @Get('contacts/:id')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
+  @ApiOperation({ summary: 'Get WhatsApp contact details' })
+  getContact(
+    @CurrentCustomer() tenantId: string,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.contactsService.getContact(Number(tenantId), id);
+  }
+
   @Patch('contacts/:id')
   @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
   @ApiOperation({ summary: 'Update a WhatsApp contact' })
   updateContact(
     @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
     @Body() body: any,
   ) {
-    return this.contactsService.updateContact(Number(tenantId), id, body);
+    return this.contactsService.updateContact(Number(tenantId), id, body, user);
   }
 
   @Delete('contacts/:id')
@@ -263,9 +274,10 @@ export class WhatsappInboxController {
   @ApiOperation({ summary: 'Delete a WhatsApp contact' })
   deleteContact(
     @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
   ) {
-    return this.contactsService.deleteContact(Number(tenantId), id);
+    return this.contactsService.deleteContact(Number(tenantId), id, user);
   }
 
   @Post('contacts/import/preview')

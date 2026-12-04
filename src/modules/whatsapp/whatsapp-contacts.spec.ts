@@ -13,7 +13,13 @@ describe('WhatsappContactsService & Inbox Contact Linking', () => {
 
     const matchesWhere = (row: any, where: any = {}) => {
       if (!where) return true;
-      if (where.id !== undefined && row.id !== where.id) return false;
+      if (where.id !== undefined) {
+        if (typeof where.id === 'object' && where.id.not !== undefined) {
+          if (row.id === where.id.not) return false;
+        } else if (row.id !== where.id) {
+          return false;
+        }
+      }
       if (where.customerId !== undefined && row.customerId !== where.customerId) return false;
       if (where.deletedAt === null && row.deletedAt != null) return false;
       if (where.OR && Array.isArray(where.OR)) {
@@ -330,5 +336,59 @@ describe('WhatsappContactsService & Inbox Contact Linking', () => {
     expect(conv.phone).toBe('919845001122');
     expect(conv.phoneNumberId).toBe('100200300');
     expect(conv.messages).toEqual([]);
+  });
+
+  it('updates contact with duplicate phone protection and soft-deletes without removing CRM/conversation records', async () => {
+    const prisma = createMockPrisma();
+    prisma.whatsAppConversation.updateMany = jest.fn(async ({ where, data }: any) => {
+      for (const c of prisma.__store.conversations) {
+        if (c.customerId === where.customerId && c.linkedContactId === where.linkedContactId) {
+          Object.assign(c, data);
+        }
+      }
+      return { count: 1 };
+    });
+
+    const service = new WhatsappContactsService(prisma);
+    const c1 = await service.createContact(10, { userId: 1 }, {
+      name: 'First Contact',
+      mobile: '9870000001',
+      whatsappOptIn: false,
+    });
+    const c2 = await service.createContact(10, { userId: 1 }, {
+      name: 'Second Contact',
+      mobile: '9870000002',
+    });
+
+    // Editing c2 to c1's phone must throw ConflictException
+    await expect(
+      service.updateContact(10, c2.id, { mobile: '9870000001' }),
+    ).rejects.toThrow(ConflictException);
+
+    // Valid edit updates fields cleanly
+    const updated = await service.updateContact(10, c1.id, {
+      name: 'First Edited',
+      companyName: 'Edited Co',
+      whatsappOptIn: true,
+      tags: ['priority'],
+    });
+    expect(updated.firstName).toBe('First');
+    expect(updated.lastName).toBe('Edited');
+    expect(updated.whatsappOptIn).toBe(true);
+    expect(updated.tags).toEqual(['priority']);
+
+    // Link a conversation to c1, then soft-delete c1: conversation remains, linkedContactId unlinked
+    prisma.__store.conversations.push({
+      id: 77,
+      customerId: 10,
+      phone: '919870000001',
+      linkedContactId: c1.id,
+      status: 'OPEN',
+    });
+    const delRes = await service.deleteContact(10, c1.id);
+    expect(delRes.success).toBe(true);
+    expect(prisma.__store.contacts.find((c: any) => c.id === c1.id).deletedAt).toBeTruthy();
+    expect(prisma.__store.conversations[0].linkedContactId).toBeNull();
+    expect(prisma.__store.conversations[0].status).toBe('OPEN');
   });
 });
