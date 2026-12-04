@@ -394,6 +394,13 @@ export class WhatsappInboxController {
     return this.inboxService.uploadInboxMediaFile(Number(tenantId), file, mediaType);
   }
 
+  @Post('media/repair')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
+  @ApiOperation({ summary: 'Recover and backfill historical WhatsApp media attachments into S3' })
+  repairHistoricalMedia(@CurrentCustomer() tenantId: string) {
+    return this.inboxService.repairHistoricalMedia(Number(tenantId));
+  }
+
   @Get('messages/:id/media-url')
   @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
   @ApiOperation({ summary: 'Generate fresh short-lived presigned S3 URL for a WhatsApp message attachment' })

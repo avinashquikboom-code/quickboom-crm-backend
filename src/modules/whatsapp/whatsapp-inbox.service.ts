@@ -1147,6 +1147,17 @@ export class WhatsappInboxService {
             status: WhatsAppMessageDeliveryStatus.SENT,
             waMessageId: dispatchResult.messageId || null,
             sentAt: now,
+            ...(dispatchResult.mediaId
+              ? {
+                  rawPayload: {
+                    [msgType]: {
+                      id: dispatchResult.mediaId,
+                      mime_type: msgRecord.mediaMimeType || undefined,
+                      filename: msgRecord.fileName || undefined,
+                    },
+                  },
+                }
+              : {}),
           }
         : {
             status: WhatsAppMessageDeliveryStatus.FAILED,
@@ -1186,7 +1197,7 @@ export class WhatsappInboxService {
       // ignore audit errors
     }
 
-    return updatedMsg;
+    return this.enrichMessageForClient(updatedMsg);
   }
 
   async retryMessage(tenantId: number, messageId: number, user: any) {
@@ -1827,10 +1838,11 @@ export class WhatsappInboxService {
     const raw = msg?.rawPayload || {};
     const t = String(msg?.type || '').toLowerCase();
     const node = raw?.[t] || raw?.image || raw?.document || raw?.video || raw?.audio || raw?.voice || raw?.sticker || {};
+    const mediaId = node?.id || raw?.id;
     return {
-      mediaId: node?.id ? String(node.id) : undefined,
-      mimeType: node?.mime_type || msg?.mediaMimeType || undefined,
-      fileName: node?.filename || msg?.fileName || undefined,
+      mediaId: mediaId ? String(mediaId) : undefined,
+      mimeType: node?.mime_type || raw?.mime_type || msg?.mediaMimeType || undefined,
+      fileName: node?.filename || raw?.filename || msg?.fileName || undefined,
       isVoiceNote: Boolean(raw?.audio?.voice || raw?.voice || t === 'voice'),
       fileSize: node?.file_size ? Number(node.file_size) : undefined,
     };
@@ -2088,5 +2100,62 @@ export class WhatsappInboxService {
       throw new NotFoundException('Attachment file no longer exists in S3 storage.');
     }
     throw new NotFoundException('Media attachment not found or unavailable.');
+  }
+
+  async repairHistoricalMedia(tenantId: number) {
+    const mediaTypes = ['image', 'document', 'video', 'audio', 'voice', 'sticker'];
+    const candidates = await (this.prisma as any).whatsAppMessage.findMany({
+      where: {
+        customerId: tenantId,
+        type: { in: mediaTypes },
+        OR: [{ mediaUrl: null }, { mediaUrl: { startsWith: 'http' } }],
+      },
+      orderBy: { id: 'desc' },
+      take: 100,
+    });
+
+    let repaired = 0;
+    let expired = 0;
+    let skipped = 0;
+
+    for (const msg of candidates) {
+      const s3Key = this.resolveS3KeyFromMediaUrl(msg.mediaUrl);
+      if (s3Key && this.s3Service?.headPrivateObject) {
+        const head = await this.s3Service.headPrivateObject(s3Key);
+        if (head.exists) {
+          await (this.prisma as any).whatsAppMessage.update({
+            where: { id: msg.id },
+            data: { mediaUrl: `s3key:${s3Key}` },
+          });
+          repaired++;
+          continue;
+        }
+      }
+
+      const rawMeta = this.extractRawMediaMeta(msg);
+      if (!rawMeta.mediaId || !this.s3Service) {
+        skipped++;
+        continue;
+      }
+
+      const downloaded = await this.whatsappService.downloadMetaMedia(rawMeta.mediaId);
+      if (downloaded?.buffer?.length) {
+        const mimeType = downloaded.mimeType || msg.mediaMimeType || 'application/octet-stream';
+        const fileName = msg.fileName || rawMeta.fileName || `${msg.type}-${msg.id}.${this.extensionForMime(mimeType)}`;
+        const key = `whatsapp-inbox/${tenantId}/rec-${msg.id}-${randomBytes(4).toString('hex')}-${fileName.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+        await this.s3Service.uploadPrivatePdf(downloaded.buffer, key, mimeType);
+        await (this.prisma as any).whatsAppMessage.update({
+          where: { id: msg.id },
+          data: { mediaUrl: `s3key:${key}`, mediaMimeType: mimeType, fileName },
+        });
+        repaired++;
+      } else if (downloaded?.expired) {
+        expired++;
+      } else {
+        skipped++;
+      }
+    }
+
+    return { totalChecked: candidates.length, repaired, expired, skipped };
   }
 }
