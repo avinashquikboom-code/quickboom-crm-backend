@@ -1,0 +1,281 @@
+import { ConflictException } from '@nestjs/common';
+import { WhatsappContactsService } from './whatsapp-contacts.service';
+import { WhatsappInboxService } from './whatsapp-inbox.service';
+
+describe('WhatsappContactsService & Inbox Contact Linking', () => {
+  function createMockPrisma() {
+    let contactSeq = 1;
+    let convSeq = 1;
+    const contacts: any[] = [];
+    const leads: any[] = [];
+    const customers: any[] = [];
+    const conversations: any[] = [];
+
+    const matchesWhere = (row: any, where: any = {}) => {
+      if (!where) return true;
+      if (where.id !== undefined && row.id !== where.id) return false;
+      if (where.customerId !== undefined && row.customerId !== where.customerId) return false;
+      if (where.deletedAt === null && row.deletedAt != null) return false;
+      if (where.OR && Array.isArray(where.OR)) {
+        const ok = where.OR.some((cond: any) => {
+          if (cond.normalizedPhone && row.normalizedPhone === cond.normalizedPhone) return true;
+          if (cond.phone && typeof cond.phone === 'string' && row.phone === cond.phone) return true;
+          if (cond.mobile && typeof cond.mobile === 'string' && row.mobile === cond.mobile) return true;
+          if (cond.phone?.endsWith && String(row.phone || '').endsWith(cond.phone.endsWith)) return true;
+          if (cond.mobile?.endsWith && String(row.mobile || '').endsWith(cond.mobile.endsWith)) return true;
+          return false;
+        });
+        if (!ok) return false;
+      }
+      return true;
+    };
+
+    const prisma: any = {
+      contact: {
+        findMany: jest.fn(async ({ where }: any = {}) =>
+          contacts.filter((c) => matchesWhere(c, where)),
+        ),
+        findFirst: jest.fn(async ({ where }: any = {}) =>
+          contacts.find((c) => matchesWhere(c, where)) || null,
+        ),
+        create: jest.fn(async ({ data }: any) => {
+          const rec = {
+            id: contactSeq++,
+            deletedAt: null,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+            ...data,
+          };
+          contacts.push(rec);
+          return rec;
+        }),
+        update: jest.fn(async ({ where, data }: any) => {
+          const idx = contacts.findIndex((c) => c.id === where.id);
+          if (idx === -1) throw new Error('Contact not found');
+          contacts[idx] = { ...contacts[idx], ...data, updatedAt: new Date() };
+          return contacts[idx];
+        }),
+      },
+      lead: {
+        findMany: jest.fn(async ({ where }: any = {}) =>
+          leads.filter((l) => matchesWhere(l, where)),
+        ),
+        findFirst: jest.fn(async ({ where }: any = {}) =>
+          leads.find((l) => matchesWhere(l, where)) || null,
+        ),
+      },
+      customer: {
+        findMany: jest.fn(async ({ where }: any = {}) =>
+          customers.filter((c) => matchesWhere(c, where)),
+        ),
+        findFirst: jest.fn(async ({ where }: any = {}) =>
+          customers.find((c) => matchesWhere(c, where)) || null,
+        ),
+      },
+      whatsAppConversation: {
+        findMany: jest.fn(async ({ where }: any = {}) =>
+          conversations.filter((c) => matchesWhere(c, where)),
+        ),
+        findFirst: jest.fn(async ({ where }: any = {}) =>
+          conversations.find((c) => matchesWhere(c, where)) || null,
+        ),
+        findUnique: jest.fn(async ({ where }: any = {}) => {
+          if (where?.customerId_phone) {
+            return (
+              conversations.find(
+                (c) =>
+                  c.customerId === where.customerId_phone.customerId &&
+                  c.phone === where.customerId_phone.phone,
+              ) || null
+            );
+          }
+          return null;
+        }),
+        create: jest.fn(async ({ data }: any) => {
+          const rec = {
+            id: convSeq++,
+            createdAt: new Date(),
+            updatedAt: new Date(),
+            lastCustomerMessageAt: null,
+            lastMessageAt: null,
+            messages: [],
+            notes: [],
+            ...data,
+          };
+          conversations.push(rec);
+          return rec;
+        }),
+        update: jest.fn(async ({ where, data }: any) => {
+          const idx = conversations.findIndex((c) => c.id === where.id);
+          if (idx === -1) throw new Error('Conversation not found');
+          conversations[idx] = { ...conversations[idx], ...data, updatedAt: new Date() };
+          return conversations[idx];
+        }),
+      },
+      employee: {
+        findFirst: jest.fn(async () => null),
+      },
+      __store: { contacts, leads, customers, conversations },
+    };
+
+    return prisma;
+  }
+
+  it('normalizes phone, prevents duplicate creation, and updates existing contact when confirmed', async () => {
+    const prisma = createMockPrisma();
+    const service = new WhatsappContactsService(prisma);
+
+    const created = await service.createContact(10, { userId: 1 }, {
+      name: 'Rohan Sharma',
+      mobile: '9876543210',
+      countryCode: '+91',
+      email: 'rohan@example.com',
+      companyName: 'Sharma Traders',
+      whatsappOptIn: true,
+      tags: ['vip'],
+    });
+
+    expect(created.normalizedPhone).toBe('919876543210');
+    expect(created.phone).toBe('+919876543210');
+
+    await expect(
+      service.createContact(10, { userId: 1 }, {
+        name: 'Rohan Duplicate',
+        mobile: '+91 98765-43210',
+      }),
+    ).rejects.toThrow(ConflictException);
+
+    const updated = await service.createContact(10, { userId: 1 }, {
+      name: 'Rohan Updated',
+      mobile: '9876543210',
+      companyName: 'Sharma Enterprises',
+      updateExisting: true,
+    });
+
+    expect(updated.id).toBe(created.id);
+    expect(updated.firstName).toBe('Rohan');
+    expect(updated.lastName).toBe('Updated');
+    expect(updated.companyName).toBe('Sharma Enterprises');
+    expect(prisma.__store.contacts).toHaveLength(1);
+  });
+
+  it('previews and commits 100-row CSV import with duplicate skip/update and invalid row detection', async () => {
+    const prisma = createMockPrisma();
+    const service = new WhatsappContactsService(prisma);
+
+    await service.createContact(10, { userId: 1 }, {
+      name: 'Existing User',
+      mobile: '9800000001',
+    });
+
+    const lines = ['Name,Mobile Number,Country Code,Email,Company Name,Tags,WhatsApp Opt-in Status'];
+    for (let i = 1; i <= 98; i++) {
+      const phone = `981000${String(i).padStart(4, '0')}`;
+      lines.push(`User ${i},${phone},+91,user${i}@test.com,Company ${i},lead;bulk,true`);
+    }
+    lines.push('Existing Dup,9800000001,+91,dup@test.com,Dup Co,vip,true');
+    lines.push('Bad Phone,123,+91,bad@test.com,Bad Co,,true');
+
+    const preview = await service.previewCsvImport(10, Buffer.from(lines.join('\n'), 'utf8'));
+    expect(preview.totalRows).toBe(100);
+    expect(preview.validCount).toBe(98);
+    expect(preview.duplicateCount).toBe(1);
+    expect(preview.invalidCount).toBe(1);
+
+    const commitSkip = await service.commitCsvImport(10, { userId: 1 }, {
+      rows: preview.rows,
+      duplicateMode: 'SKIP',
+    });
+    expect(commitSkip.imported).toBe(98);
+    expect(commitSkip.skipped).toBe(1);
+    expect(commitSkip.failed).toBe(1);
+    expect(commitSkip.invalidRows).toHaveLength(1);
+    expect(prisma.__store.contacts).toHaveLength(99);
+  });
+
+  it('unifies CRM leads and Won customers with unmasked mobile numbers, supports search, and enforces tenant isolation', async () => {
+    const prisma = createMockPrisma();
+    const service = new WhatsappContactsService(prisma);
+
+    prisma.__store.leads.push(
+      {
+        id: 101,
+        customerId: 10,
+        firstName: 'Asha',
+        lastName: 'Patel',
+        phone: '+919822223333',
+        email: 'asha@acme.com',
+        companyName: 'Acme Pvt Ltd',
+        source: 'DATA_CAPTURE',
+        stage: { id: 1, name: 'Hot', key: 'HOT', color: '#ef4444' },
+        assignedTo: { id: 5, firstName: 'Neha', lastName: 'K' },
+        employee: null,
+        updatedAt: new Date(),
+        deletedAt: null,
+      },
+      {
+        id: 102,
+        customerId: 99, // different tenant
+        firstName: 'Other',
+        lastName: 'Tenant',
+        phone: '+919999999999',
+        email: 'other@tenant.com',
+        companyName: 'Other Co',
+        source: 'MANUAL',
+        stage: null,
+        assignedTo: null,
+        employee: null,
+        updatedAt: new Date(),
+        deletedAt: null,
+      },
+    );
+
+    prisma.__store.customers.push({
+      id: 501,
+      name: 'Vikram Mehta',
+      phone: '+919811112222',
+      email: 'vikram@won.com',
+      companyName: 'Mehta Retail',
+      planType: 'PRO',
+      status: 'ACTIVE',
+      updatedAt: new Date(),
+      deletedAt: null,
+    });
+
+    const allDir = await service.listDirectory(10, { tab: 'ALL' });
+    expect(allDir.data.some((i: any) => i.phone === '+919822223333' && i.name === 'Acme Pvt Ltd')).toBe(true);
+    expect(allDir.data.some((i: any) => i.phone === '+919811112222' && i.name === 'Mehta Retail')).toBe(true);
+    // Tenant isolation: tenant 99 lead must NOT appear for tenant 10
+    expect(allDir.data.some((i: any) => i.phone === '+919999999999')).toBe(false);
+
+    const wonDir = await service.listDirectory(10, { tab: 'WON_CUSTOMERS' });
+    expect(wonDir.data).toHaveLength(1);
+    expect(wonDir.data[0].phone).toBe('+919811112222');
+
+    const searchDir = await service.listDirectory(10, { tab: 'ALL', search: '9822223333' });
+    expect(searchDir.data).toHaveLength(1);
+    expect(searchDir.data[0].leadId).toBe(101);
+  });
+
+  it('initializes an OPEN WhatsApp conversation from a saved contact without fake messages', async () => {
+    const prisma = createMockPrisma();
+    const contactsService = new WhatsappContactsService(prisma);
+    const inboxService = new WhatsappInboxService(prisma, { get: () => '' } as any);
+
+    const contact = await contactsService.createContact(10, { userId: 1 }, {
+      name: 'Priya Nair',
+      mobile: '9845001122',
+    });
+
+    const conv = await inboxService.startConversation(10, { userId: 1 }, {
+      contactId: contact.id,
+      phoneNumberId: '100200300',
+    });
+
+    expect(conv.status).toBe('OPEN');
+    expect(conv.linkedContactId).toBe(contact.id);
+    expect(conv.phone).toBe('919845001122');
+    expect(conv.phoneNumberId).toBe('100200300');
+    expect(conv.messages).toEqual([]);
+  });
+});

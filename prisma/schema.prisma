@@ -753,6 +753,12 @@ model Contact {
   source          String?                @default("DIRECT")
   status          String?                @default("ACTIVE")
   website         String?
+  countryCode     String?                @default("+91")
+  normalizedPhone String?
+  companyName     String?
+  whatsappOptIn   Boolean                @default(true)
+  linkedLeadId    Int?
+  linkedCustomerId Int?
   communications  CommunicationHistory[]
   assignedTo      User?                  @relation("AssignedContacts", fields: [assignedToId], references: [id])
   company         Company?               @relation(fields: [companyId], references: [id])
@@ -761,8 +767,10 @@ model Contact {
   invoices        Invoice[]
   quotations      Quotation[]
   visits          Visit[]
+  whatsappConversations WhatsAppConversation[]
 
   @@index([customerId])
+  @@index([customerId, normalizedPhone])
   @@index([companyId])
   @@index([deletedAt])
 }
@@ -5481,6 +5489,7 @@ model WhatsAppConversation {
   assignedEmployeeId    Int?
   linkedCustomerId      Int?
   linkedLeadId          Int?
+  linkedContactId       Int?
   createdAt             DateTime                   @default(now())
   updatedAt             DateTime                   @updatedAt
 
@@ -5488,6 +5497,7 @@ model WhatsAppConversation {
   assignedEmployee Employee?                  @relation(fields: [assignedEmployeeId], references: [id], onDelete: SetNull)
   linkedCustomer   Customer?                  @relation("LinkedCustomerWhatsAppConversations", fields: [linkedCustomerId], references: [id], onDelete: SetNull)
   linkedLead       Lead?                      @relation(fields: [linkedLeadId], references: [id], onDelete: SetNull)
+  linkedContact    Contact?                   @relation(fields: [linkedContactId], references: [id], onDelete: SetNull)
   messages         WhatsAppMessage[]
   notes            WhatsAppConversationNote[]
 

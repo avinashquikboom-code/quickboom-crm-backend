@@ -521,10 +521,59 @@ export class WhatsappInboxService {
     return { success: true, id: conv.id, unreadCount: 0 };
   }
 
-  async startConversation(tenantId: number, user: any, body: { phone?: string; leadId?: number; profileName?: string }) {
+  async startConversation(
+    tenantId: number,
+    user: any,
+    body: {
+      phone?: string;
+      leadId?: number;
+      contactId?: number;
+      customerId?: number;
+      profileName?: string;
+      phoneNumberId?: string;
+    },
+  ) {
     let targetPhone = this.normalizePhone(body.phone);
     let linkedLeadId = body.leadId ? Number(body.leadId) : null;
+    let linkedContactId = body.contactId ? Number(body.contactId) : null;
+    let linkedCustomerId = body.customerId ? Number(body.customerId) : null;
     let profileName = body.profileName?.trim() || null;
+    const phoneNumberId = body.phoneNumberId?.trim() || null;
+
+    if (linkedContactId) {
+      const contact = await (this.prisma as any).contact.findFirst({
+        where: { id: linkedContactId, customerId: tenantId },
+        select: {
+          id: true,
+          phone: true,
+          normalizedPhone: true,
+          firstName: true,
+          lastName: true,
+          companyName: true,
+          linkedLeadId: true,
+          linkedCustomerId: true,
+        },
+      });
+      if (!contact) throw new NotFoundException('Contact not found');
+      if (!targetPhone) targetPhone = this.normalizePhone(contact.normalizedPhone || contact.phone);
+      if (!linkedLeadId && contact.linkedLeadId) linkedLeadId = contact.linkedLeadId;
+      if (!linkedCustomerId && contact.linkedCustomerId) linkedCustomerId = contact.linkedCustomerId;
+      profileName =
+        profileName ||
+        `${contact.firstName || ''} ${contact.lastName || ''}`.trim() ||
+        contact.companyName ||
+        null;
+    }
+
+    if (linkedCustomerId && !targetPhone) {
+      const cust = await (this.prisma as any).customer.findFirst({
+        where: { id: linkedCustomerId, deletedAt: null },
+        select: { id: true, phone: true, name: true, companyName: true },
+      });
+      if (!cust) throw new NotFoundException('Customer not found');
+      targetPhone = this.normalizePhone(cust.phone);
+      profileName = profileName || cust.name || cust.companyName || null;
+    }
 
     if (linkedLeadId && !targetPhone) {
       const lead = await (this.prisma as any).lead.findFirst({
@@ -547,6 +596,22 @@ export class WhatsappInboxService {
       where: { customerId_phone: { customerId: tenantId, phone: targetPhone } },
     });
     if (existing) {
+      const patchData: any = {};
+      if (!existing.linkedContactId && linkedContactId) patchData.linkedContactId = linkedContactId;
+      if (!existing.linkedLeadId && (linkedLeadId ?? crmMatch.linkedLeadId)) {
+        patchData.linkedLeadId = linkedLeadId ?? crmMatch.linkedLeadId;
+      }
+      if (!existing.linkedCustomerId && (linkedCustomerId ?? crmMatch.linkedCustomerId)) {
+        patchData.linkedCustomerId = linkedCustomerId ?? crmMatch.linkedCustomerId;
+      }
+      if (!existing.phoneNumberId && phoneNumberId) patchData.phoneNumberId = phoneNumberId;
+      if (!existing.profileName && profileName) patchData.profileName = profileName;
+      if (Object.keys(patchData).length > 0) {
+        await (this.prisma as any).whatsAppConversation.update({
+          where: { id: existing.id },
+          data: patchData,
+        });
+      }
       return this.getConversationDetail(tenantId, existing.id);
     }
 
@@ -555,9 +620,11 @@ export class WhatsappInboxService {
         customerId: tenantId,
         phone: targetPhone,
         profileName,
+        phoneNumberId,
         status: WhatsAppConversationStatus.OPEN,
+        linkedContactId,
         linkedLeadId: linkedLeadId ?? crmMatch.linkedLeadId,
-        linkedCustomerId: crmMatch.linkedCustomerId,
+        linkedCustomerId: linkedCustomerId ?? crmMatch.linkedCustomerId,
         assignedEmployeeId: crmMatch.assignedEmployeeId ?? myEmpId,
       },
     });

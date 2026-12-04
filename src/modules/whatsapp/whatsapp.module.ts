@@ -7,11 +7,12 @@ import { WhatsappService } from './whatsapp.service';
 import { WhatsappWebhookController } from './whatsapp-webhook.controller';
 import { WhatsappInboxController } from './whatsapp-inbox.controller';
 import { WhatsappInboxService } from './whatsapp-inbox.service';
+import { WhatsappContactsService } from './whatsapp-contacts.service';
 
 @Module({
   imports: [PrismaModule, IntegrationSettingsModule, S3Module],
   controllers: [WhatsappWebhookController, WhatsappInboxController],
-  providers: [WhatsappService, WhatsappInboxService, MetaTemplateMediaService],
-  exports: [WhatsappService, WhatsappInboxService],
+  providers: [WhatsappService, WhatsappInboxService, WhatsappContactsService, MetaTemplateMediaService],
+  exports: [WhatsappService, WhatsappInboxService, WhatsappContactsService],
 })
 export class WhatsappModule {}

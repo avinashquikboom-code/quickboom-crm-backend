@@ -23,6 +23,7 @@ import { CurrentCustomer } from '../../common/decorators/current-customer.decora
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { MetaTemplateMediaService } from '../meta-template/meta-template-media.service';
 import { WhatsappInboxService } from './whatsapp-inbox.service';
+import { WhatsappContactsService } from './whatsapp-contacts.service';
 
 const ALLOWED_MEDIA_MIMES: Record<string, 'image' | 'document' | 'audio' | 'video'> = {
   'image/jpeg': 'image',
@@ -44,6 +45,7 @@ const ALLOWED_MEDIA_MIMES: Record<string, 'image' | 'document' | 'audio' | 'vide
 export class WhatsappInboxController {
   constructor(
     private readonly inboxService: WhatsappInboxService,
+    private readonly contactsService: WhatsappContactsService,
     private readonly mediaService: MetaTemplateMediaService,
   ) {}
 
@@ -225,6 +227,77 @@ export class WhatsappInboxController {
   @ApiOperation({ summary: 'Get connected WhatsApp Business number & WABA status (no secrets exposed)' })
   getConnection(@CurrentCustomer() tenantId: string) {
     return this.inboxService.getConnectionStatus(Number(tenantId));
+  }
+
+  @Get('contacts')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'VIEW' })
+  @ApiOperation({ summary: 'Unified WhatsApp contact directory (CRM leads, Won customers, saved & CSV contacts)' })
+  listContacts(@CurrentCustomer() tenantId: string, @Query() query: any) {
+    return this.contactsService.listDirectory(Number(tenantId), query);
+  }
+
+  @Post('contacts')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'SEND' })
+  @ApiOperation({ summary: 'Add or update a WhatsApp contact' })
+  createContact(
+    @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
+    @Body() body: any,
+  ) {
+    return this.contactsService.createContact(Number(tenantId), user, body);
+  }
+
+  @Patch('contacts/:id')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
+  @ApiOperation({ summary: 'Update a WhatsApp contact' })
+  updateContact(
+    @CurrentCustomer() tenantId: string,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: any,
+  ) {
+    return this.contactsService.updateContact(Number(tenantId), id, body);
+  }
+
+  @Delete('contacts/:id')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
+  @ApiOperation({ summary: 'Delete a WhatsApp contact' })
+  deleteContact(
+    @CurrentCustomer() tenantId: string,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.contactsService.deleteContact(Number(tenantId), id);
+  }
+
+  @Post('contacts/import/preview')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'SEND' })
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 5 * 1024 * 1024 } }))
+  @ApiOperation({ summary: 'Parse and validate CSV contacts before import' })
+  previewCsvImport(
+    @CurrentCustomer() tenantId: string,
+    @UploadedFile() file: Express.Multer.File,
+    @Body('mapping') rawMapping?: string,
+  ) {
+    if (!file) throw new BadRequestException('CSV file is required');
+    let mapping: Record<string, string> | undefined;
+    if (rawMapping) {
+      try {
+        mapping = JSON.parse(rawMapping);
+      } catch {
+        mapping = undefined;
+      }
+    }
+    return this.contactsService.previewCsvImport(Number(tenantId), file.buffer, mapping);
+  }
+
+  @Post('contacts/import/commit')
+  @RequirePermissions({ module: 'WHATSAPP', action: 'SEND' })
+  @ApiOperation({ summary: 'Commit validated CSV contacts into the database' })
+  commitCsvImport(
+    @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
+    @Body() body: { rows: any[]; duplicateMode?: 'SKIP' | 'UPDATE' },
+  ) {
+    return this.contactsService.commitCsvImport(Number(tenantId), user, body);
   }
 
   @Get('templates/approved')
