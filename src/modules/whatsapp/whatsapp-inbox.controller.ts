@@ -152,16 +152,17 @@ export class WhatsappInboxController {
 
   @Patch('conversations/:id/status')
   @RequirePermissions({ module: 'WHATSAPP', action: 'MANAGE' })
-  @ApiOperation({ summary: 'Update conversation status (OPEN, RESOLVED, ARCHIVED, CLOSED)' })
+  @ApiOperation({ summary: 'Update conversation status (OPEN or CLOSED)' })
   updateStatus(
     @CurrentCustomer() tenantId: string,
     @Param('id', ParseIntPipe) id: number,
-    @Body() body: { status: 'OPEN' | 'RESOLVED' | 'ARCHIVED' | 'CLOSED' },
+    @Body() body: { status: 'OPEN' | 'CLOSED' },
   ) {
-    if (!['OPEN', 'RESOLVED', 'ARCHIVED', 'CLOSED'].includes(body?.status)) {
-      throw new BadRequestException('Status must be OPEN, RESOLVED, ARCHIVED, or CLOSED');
+    const upper = String(body?.status || '').toUpperCase();
+    if (upper !== 'OPEN' && upper !== 'CLOSED') {
+      throw new BadRequestException('Status must be OPEN or CLOSED');
     }
-    return this.inboxService.updateStatus(Number(tenantId), id, body.status);
+    return this.inboxService.updateStatus(Number(tenantId), id, upper as 'OPEN' | 'CLOSED');
   }
 
   @Post('conversations/:id/tags')
