@@ -2196,6 +2196,21 @@ export class LeadService {
     }
   }
 
+  /**
+   * Sign one lead image reference. Only S3 objects need a presigned URL: app-relative API paths
+   * such as the public Google Places photo proxy (/api/v1/data-capture/photo?ref=...) are not S3
+   * keys, and signing them produced an S3 link to a non-existent object, so the image never loaded.
+   */
+  private async signLeadMediaRef(ref: string, fallback = ref): Promise<string> {
+    const value = String(ref || "").trim();
+    if (!value) return fallback;
+    if (value.startsWith("/") && !value.startsWith("/uploads/")) return value;
+    const signed = await this.s3Service!.getPresignedUrl(value, 3600).catch(
+      () => fallback,
+    );
+    return signed || fallback;
+  }
+
   private async resolveLeadMediaUrls<T = any>(lead: T): Promise<T> {
     if (!lead || typeof lead !== "object" || !this.s3Service?.getPresignedUrl) {
       return lead;
@@ -2205,18 +2220,12 @@ export class LeadService {
       target.images = await Promise.all(
         target.images.map(async (img: any) => {
           if (typeof img === "string") {
-            const signed = await this.s3Service!.getPresignedUrl(
-              img,
-              3600,
-            ).catch(() => img);
-            return signed || img;
+            return this.signLeadMediaRef(img);
           }
           if (img && typeof img === "object") {
             const ref = img.key || img.url;
             const signed = ref
-              ? await this.s3Service!.getPresignedUrl(ref, 3600).catch(
-                  () => img.url,
-                )
+              ? await this.signLeadMediaRef(ref, img.url)
               : img.url;
             return { ...img, url: signed || img.url };
           }
@@ -2225,10 +2234,7 @@ export class LeadService {
       );
     }
     if (target.imageUrl && typeof target.imageUrl === "string") {
-      const signedMain = await this.s3Service
-        .getPresignedUrl(target.imageUrl, 3600)
-        .catch(() => target.imageUrl);
-      if (signedMain) target.imageUrl = signedMain;
+      target.imageUrl = await this.signLeadMediaRef(target.imageUrl);
     } else if (Array.isArray(target.images) && target.images.length > 0) {
       const first = target.images[0];
       target.imageUrl =
@@ -8795,9 +8801,10 @@ Sent by ${senderOrgName} via CRM.
     );
 
     if (image && this.s3Service?.getPresignedUrl) {
-      const signed = await this.s3Service
-        .getPresignedUrl(image.key || image.url, 3600)
-        .catch(() => image.url);
+      const signed = await this.signLeadMediaRef(
+        image.key || image.url,
+        image.url,
+      );
       if (signed) (image as any).url = signed;
     }
 
@@ -8812,10 +8819,7 @@ Sent by ${senderOrgName} via CRM.
     if (Array.isArray(images) && this.s3Service?.getPresignedUrl) {
       return Promise.all(
         images.map(async (img: any) => {
-          const signed = await this.s3Service!.getPresignedUrl(
-            img.key || img.url,
-            3600,
-          ).catch(() => img.url);
+          const signed = await this.signLeadMediaRef(img.key || img.url, img.url);
           return { ...img, url: signed || img.url };
         }),
       );

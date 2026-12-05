@@ -72,6 +72,18 @@ export class DataCaptureController {
     return this.dataCaptureService.listPlaces(customerId, query, user);
   }
 
+  @Post('backfill-google-place-details')
+  @RequirePermissions({ module: 'DATA_CAPTURE', action: 'EDIT' })
+  @ApiOperation({ summary: 'Enrich missing Google Places category and location fields on existing records' })
+  async backfillGooglePlaceDetails(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Body() body?: { limit?: number; dryRun?: boolean },
+  ) {
+    const dryRun = body?.dryRun === true || String(body?.dryRun).toLowerCase() === 'true';
+    return this.dataCaptureService.backfillGooglePlaceDetails(customerId, user, body?.limit, dryRun);
+  }
+
   /**
    * GET & POST /api/v1/data-capture/usage
    * Retrieves extraction quota and Google Places API consumption metrics
