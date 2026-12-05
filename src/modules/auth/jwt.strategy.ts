@@ -516,11 +516,11 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         }
         // Baseline follow-up rights for CRM designations (BPO/Telecaller/Sales/Manager).
         // Employee-level DENY overrides are applied after this block and still win.
-        if (!permissionsMap.has('FOLLOW_UP:VIEW')) {
-          permissionsMap.set('FOLLOW_UP:VIEW', { module: 'FOLLOW_UP', action: 'VIEW' });
-        }
-        if (!permissionsMap.has('FOLLOW_UP:CREATE')) {
-          permissionsMap.set('FOLLOW_UP:CREATE', { module: 'FOLLOW_UP', action: 'CREATE' });
+        for (const fuAct of ['VIEW', 'CREATE', 'EDIT', 'CALL', 'COMPLETE']) {
+          const fuKey = `FOLLOW_UP:${fuAct}`;
+          if (!permissionsMap.has(fuKey)) {
+            permissionsMap.set(fuKey, { module: 'FOLLOW_UP', action: fuAct });
+          }
         }
         for (const waAct of ['VIEW', 'SEND', 'MEDIA_UPLOAD', 'RESOLVE', 'TEMPLATE_VIEW']) {
           const waKey = `WHATSAPP:${waAct}`;
