@@ -189,11 +189,21 @@ export class CustomerController {
   @ApiQuery({ name: 'dateTo', required: false })
   @ApiQuery({ name: 'status', required: false })
   async getMetrics(
+    @CurrentUser() user: any,
     @Query('dateFrom') dateFrom?: string,
     @Query('dateTo') dateTo?: string,
     @Query('status') status?: string,
   ) {
-    return this.customerService.getMetrics({ dateFrom, dateTo, status });
+    return this.customerService.getMetrics({ dateFrom, dateTo, status }, user);
+  }
+
+  @Post('backfill-won-leads')
+  @ApiOperation({ summary: 'Audit and backfill missing Customer records for existing WON leads' })
+  async backfillWonLeads(
+    @CurrentUser() user: any,
+    @Body() body?: { dryRun?: boolean; tenantId?: number },
+  ) {
+    return this.customerService.backfillWonLeads(user, body);
   }
 
   @Get(['resource-consumption', 'usage', 'admin/customers/usage', 'admin/customer/usage'])

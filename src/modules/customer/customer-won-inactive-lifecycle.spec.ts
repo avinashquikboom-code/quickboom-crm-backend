@@ -135,4 +135,146 @@ describe('Customer WON Lifecycle: Inactive Until Valid Plan Purchase', () => {
     expect(metricsRes.summary.activeCustomers).toBe(1);
     expect(metricsRes.summary.completedCustomers).toBe(3);
   });
+
+  it('includes manually created customers alongside multiple WON leads and skips deleted-customer WON leads', async () => {
+    const now = new Date();
+    const manualCustomer = {
+      id: 201,
+      name: 'Manual Client',
+      companyName: 'Manual Client Co',
+      source: 'DIRECT',
+      isActive: true,
+      leadId: null,
+      createdAt: now,
+      updatedAt: now,
+      subscriptions: [],
+      works: [],
+      tasks: [],
+      originLead: null,
+      leads: [],
+      users: [],
+      commissions: [],
+      _count: { users: 1, leads: 0, deals: 0, contacts: 0, tasks: 0 },
+    };
+    const wonLeads = [
+      {
+        id: 801,
+        companyName: 'Won Alpha',
+        firstName: 'Alpha',
+        lastName: 'User',
+        status: 'WON',
+        stage: { id: 1, key: 'WON', name: 'Won' },
+        convertedCustomer: null,
+        createdAt: now,
+        updatedAt: now,
+        reminders: [],
+      },
+      {
+        id: 802,
+        companyName: 'Won Beta',
+        firstName: 'Beta',
+        lastName: 'User',
+        status: 'WON',
+        stage: { id: 1, key: 'WON', name: 'Won' },
+        convertedCustomer: null,
+        createdAt: now,
+        updatedAt: now,
+        reminders: [],
+      },
+      {
+        id: 803,
+        companyName: 'Deleted Customer Lead',
+        status: 'WON',
+        stage: { id: 1, key: 'WON', name: 'Won' },
+        convertedCustomer: { id: 999, deletedAt: new Date() },
+        createdAt: now,
+        updatedAt: now,
+        reminders: [],
+      },
+    ];
+
+    const service = await makeService([manualCustomer], wonLeads);
+    const listRes = await service.findAll({ wonOnly: true, status: 'ALL' }, superAdmin);
+    const names = listRes.items.map((i) => i.companyName);
+    expect(names).toContain('Manual Client Co');
+    expect(names).toContain('Won Alpha');
+    expect(names).toContain('Won Beta');
+    expect(names).not.toContain('Deleted Customer Lead');
+    expect(listRes.meta.counts.all).toBe(3);
+  });
+
+  it('backfillWonLeads creates missing customers, skips deleted ones, and flags ambiguous matches for review', async () => {
+    const createdCustomers: any[] = [];
+    const prisma: any = {
+      lead: {
+        findMany: jest.fn(async () => [
+          {
+            id: 901,
+            customerId: 1,
+            companyName: 'Fresh Won Co',
+            firstName: 'Fresh',
+            lastName: 'Lead',
+            email: 'fresh@won.com',
+            phone: '+919811110001',
+            status: 'WON',
+            stage: { id: 1, key: 'WON', name: 'Won' },
+            employeeId: 11,
+            employee: { id: 11, firstName: 'Amit', lastName: 'Patel', department: { name: 'Sales' } },
+            convertedCustomer: null,
+          },
+          {
+            id: 902,
+            customerId: 1,
+            companyName: 'Deleted Won Co',
+            status: 'WON',
+            stage: { id: 1, key: 'WON', name: 'Won' },
+            convertedCustomer: { id: 55, deletedAt: new Date() },
+          },
+          {
+            id: 903,
+            customerId: 1,
+            companyName: 'Ambiguous Co',
+            email: 'dup@won.com',
+            status: 'WON',
+            stage: { id: 1, key: 'WON', name: 'Won' },
+            convertedCustomer: null,
+          },
+        ]),
+      },
+      customer: {
+        findFirst: jest.fn(async () => null),
+        findMany: jest.fn(async ({ where }: any) => {
+          if (where?.OR?.some((o: any) => o.email?.equals === 'dup@won.com')) {
+            return [{ id: 701, email: 'dup@won.com' }, { id: 702, email: 'dup@won.com' }];
+          }
+          return [];
+        }),
+        create: jest.fn(async ({ data }: any) => {
+          const rec = { id: 800 + createdCustomers.length, ...data };
+          createdCustomers.push(rec);
+          return rec;
+        }),
+        update: jest.fn(),
+      },
+    };
+    const moduleRef = await Test.createTestingModule({
+      providers: [
+        CustomerService,
+        { provide: PrismaService, useValue: prisma },
+        { provide: ScheduleService, useValue: {} },
+        { provide: QBIdGenerator, useValue: { generateQbId: (id: number) => `QB-${id}` } },
+        { provide: WorkService, useValue: {} },
+      ],
+    }).compile();
+    const service = moduleRef.get(CustomerService);
+
+    const summary = await service.backfillWonLeads(superAdmin);
+    expect(summary.totalWonLeads).toBe(3);
+    expect(summary.createdCount).toBe(1);
+    expect(summary.skippedDeletedCount).toBe(1);
+    expect(summary.duplicatesForReview).toHaveLength(1);
+    expect(summary.duplicatesForReview[0].leadId).toBe(903);
+    expect(createdCustomers[0].leadId).toBe(901);
+    expect(createdCustomers[0].assignedEmployeeId).toBe(11);
+  });
 });
