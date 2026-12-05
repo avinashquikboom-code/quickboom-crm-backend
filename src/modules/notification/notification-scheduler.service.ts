@@ -130,6 +130,7 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
         where: {
           status: SubscriptionStatus.ACTIVE,
           deletedAt: null,
+          customer: { deletedAt: null, isActive: true },
           endDate: { gte: start, lte: end },
         },
         include: {

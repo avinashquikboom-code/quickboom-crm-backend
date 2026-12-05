@@ -50,7 +50,7 @@ export class CompanyService {
     const numCustomerId = Number(customerId);
     const hasExplicitCustomer = !isNaN(numCustomerId) && numCustomerId > 0;
 
-    const baseWhere: any = { deletedAt: null };
+    const baseWhere: any = { deletedAt: null, customer: { deletedAt: null, isActive: true } };
     if (isSuperAdmin) {
       if (hasExplicitCustomer) {
         baseWhere.customerId = numCustomerId;
@@ -108,7 +108,7 @@ export class CompanyService {
     const normPhone = (dto.phone || '').replace(/\D/g, '');
     const cleanEmail = (dto.email || '').toLowerCase().trim();
 
-    const where: any = { deletedAt: null };
+    const where: any = { deletedAt: null, customer: { deletedAt: null, isActive: true } };
     if (!isNaN(numCustomerId) && numCustomerId > 0) {
       where.customerId = numCustomerId;
     }
@@ -220,7 +220,7 @@ export class CompanyService {
       throw new NotFoundException(`Company record #${id} not found`);
     }
 
-    const where: any = { id: numId, deletedAt: null };
+    const where: any = { id: numId, deletedAt: null, customer: { deletedAt: null, isActive: true } };
     if (!isNaN(numCustomerId) && numCustomerId > 0) {
       where.customerId = numCustomerId;
     }

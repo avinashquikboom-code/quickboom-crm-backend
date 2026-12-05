@@ -1268,6 +1268,7 @@ export class LeadRepository {
 
     const where: any = {
       deletedAt: null,
+      customer: { deletedAt: null, isActive: true },
     };
 
     if (!isSuperAdmin) {
@@ -1673,7 +1674,6 @@ export class LeadRepository {
     if (options.followUps) {
       // Follow-up calendars are live operational views; archived/inactive customers
       // remain in the database for history but must not contribute calendar entries.
-      where.customer = { deletedAt: null, isActive: true };
       andConditions.push({
         OR: [
           { nextFollowUpDate: { not: null } },

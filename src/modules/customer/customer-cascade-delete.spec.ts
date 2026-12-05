@@ -14,7 +14,10 @@ describe('Customer archive lifecycle', () => {
   const tx = {
     customer: { update: jest.fn(async ({ data }) => Object.assign(customer, data)) },
     customerSubscription: {
-      findMany: jest.fn().mockResolvedValue([{ id: 1 }, { id: 2 }]),
+      findMany: jest.fn().mockResolvedValue([
+        { id: 1, status: SubscriptionStatus.ACTIVE, endDate: new Date(Date.now() + 86400000), deletedAt: null },
+        { id: 2, status: SubscriptionStatus.ACTIVE, endDate: new Date(Date.now() + 86400000), deletedAt: null },
+      ]),
       updateMany,
     },
     work: {
@@ -30,6 +33,17 @@ describe('Customer archive lifecycle', () => {
       findMany: jest.fn().mockResolvedValue([{ id: 31 }]),
       updateMany,
     },
+    leadReminder: { findMany: jest.fn().mockResolvedValue([]), updateMany },
+    lead: { updateMany },
+    visit: { findMany: jest.fn().mockResolvedValue([]), updateMany },
+    influencerBooking: { findMany: jest.fn().mockResolvedValue([]), updateMany },
+    contact: { updateMany },
+    whatsAppConversation: { updateMany },
+    notification: { updateMany },
+    sendDetailsDelivery: { findMany: jest.fn().mockResolvedValue([]), updateMany },
+    leadStageWhatsAppDelivery: { findMany: jest.fn().mockResolvedValue([]), updateMany },
+    leadStageEmailDelivery: { findMany: jest.fn().mockResolvedValue([]), updateMany },
+    auditLog: { create: jest.fn().mockResolvedValue({ id: 99 }) },
   };
   const prisma = {
     customer: { findUnique: jest.fn(async () => customer) },
@@ -52,7 +66,7 @@ describe('Customer archive lifecycle', () => {
   });
 
   it('archives customer, cancels its active schedule rows, and preserves payment history', async () => {
-    const response = await service.remove(101, { id: 1, role: 'SUPER_ADMIN' });
+    const response = await service.remove(101, { id: 1, role: 'SUPER_ADMIN' }, 'Duplicate customer record');
 
     expect(response.deletionStatus).toBe('ARCHIVED');
     expect(response.affectedSubscriptionIds).toEqual([1, 2]);
@@ -62,8 +76,11 @@ describe('Customer archive lifecycle', () => {
     expect(customer.isActive).toBe(false);
     expect(customer.deletedAt).toBeInstanceOf(Date);
     expect(tx.customerSubscription.updateMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { id: { in: [1, 2] }, deletedAt: null },
+      where: { id: 1, deletedAt: null },
       data: expect.objectContaining({ status: SubscriptionStatus.CANCELED }),
+    }));
+    expect((tx as any).auditLog.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ action: 'DELETE', entityId: '101', details: expect.objectContaining({ reason: 'Duplicate customer record' }) }),
     }));
     expect(tx.work.updateMany).toHaveBeenCalledWith(expect.objectContaining({
       data: { status: WorkStatus.CANCELLED },

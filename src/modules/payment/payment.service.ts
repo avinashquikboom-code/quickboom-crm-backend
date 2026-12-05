@@ -113,8 +113,8 @@ export class PaymentService {
       throw new ForbiddenException('User does not belong to any customer organization');
     }
 
-    const customer = await this.prisma.customer.findUnique({
-      where: { id: customerId, deletedAt: null },
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null, isActive: true },
     });
     if (!customer) {
       throw new NotFoundException('Customer organization not found');
@@ -313,6 +313,12 @@ export class PaymentService {
     if (!customerId || isNaN(customerId)) {
       throw new ForbiddenException('User does not belong to any customer organization');
     }
+
+    const activeCustomer = await this.prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null, isActive: true },
+      select: { id: true },
+    });
+    if (!activeCustomer) throw new NotFoundException('Active customer organization not found');
 
     this.logger.log(`[PLAN_API_DEBUG]\nendpoint: /payments/razorpay/verify\ncustomerId: ${customerId}\nplanId: ${dto.planId}\nproposalId: ${dto.proposalId ?? 'NONE'}`);
 
@@ -1089,6 +1095,7 @@ export class PaymentService {
     const orderNumber = `#QB-WH-${Date.now().toString(36).toUpperCase()}`;
     const transactionId = `TXN-${paymentId}`;
 
+    let activationSkippedForArchivedCustomer = false;
     await this.prisma.$transaction(async (tx) => {
       // Idempotency: skip if payment already processed
       const existing = await tx.paymentHistory.findFirst({
@@ -1096,6 +1103,34 @@ export class PaymentService {
       });
       if (existing) {
         this.logger.log(`[WEBHOOK_IDEMPOTENT] Payment ${paymentId} already processed. Skipping duplicate activation.`);
+        return;
+      }
+
+      const activeCustomer = await tx.customer.findFirst({
+        where: { id: customerId, deletedAt: null, isActive: true },
+        select: { id: true },
+      });
+      if (!activeCustomer) {
+        // A successful provider payment is still financial history, but a delayed
+        // webhook must never reactivate a customer that has since been archived.
+        await tx.paymentHistory.create({
+          data: {
+            customerId,
+            planId: plan.id,
+            planName: plan.name,
+            orderNumber,
+            orderId,
+            paymentId,
+            billingCycle: cycle as any,
+            amount: basePrice,
+            taxAmount: tax,
+            totalAmount: total,
+            status: 'SUCCESS',
+            paymentMethod: PaymentMethod.RAZORPAY,
+            transactionId,
+          },
+        });
+        activationSkippedForArchivedCustomer = true;
         return;
       }
 
@@ -1164,6 +1199,11 @@ export class PaymentService {
 
       await tx.paymentHistory.update({ where: { id: payment.id }, data: { subscriptionId: sub.id } });
     });
+
+    if (activationSkippedForArchivedCustomer) {
+      this.logger.warn(`[WEBHOOK_ARCHIVED_CUSTOMER] Preserved payment ${paymentId} without subscription activation for customerId=${customerId}`);
+      return;
+    }
 
     this.logger.log(`[TRUSTED_ACTIVATION_DONE] customerId=${customerId} planId=${planId} paymentId=${paymentId}`);
     this.logger.log(`[PAYMENT] Payment verified`);
@@ -1860,6 +1900,12 @@ export class PaymentService {
     if (!customerId || isNaN(customerId)) {
       throw new ForbiddenException('User does not belong to any customer organization');
     }
+
+    const activeCustomer = await this.prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null, isActive: true },
+      select: { id: true },
+    });
+    if (!activeCustomer) throw new NotFoundException('Active customer organization not found');
 
     const expectedBundleId = process.env.APPLE_IAP_BUNDLE_ID || 'com.qbsuite.qbCustomer';
     let verifiedTxId = String(dto.transactionId || '').trim();

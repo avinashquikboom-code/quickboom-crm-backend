@@ -2408,8 +2408,8 @@ export class CustomerService {
     this.logger.log(
       `[GET_CUSTOMER_DETAILS] Fetching details for customerId=${numericId}`,
     );
-    const customer = await this.prisma.customer.findUnique({
-      where: { id: numericId },
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: numericId, deletedAt: null },
       include: {
         assignedTeam: {
           include: {
@@ -2815,7 +2815,7 @@ export class CustomerService {
   async getCustomerActivities(customerId: number | string) {
     const numericId = this.parseCustomerId(customerId);
     const logs = await this.prisma.auditLog.findMany({
-      where: { customerId: numericId },
+      where: { customerId: numericId, customer: { deletedAt: null, isActive: true } },
       orderBy: { createdAt: 'desc' },
       take: 50,
       include: { user: { select: { firstName: true, lastName: true, email: true } } },
@@ -2829,7 +2829,7 @@ export class CustomerService {
   async getCustomerTasks(customerId: number | string) {
     const numericId = this.parseCustomerId(customerId);
     const tasks = await this.prisma.task.findMany({
-      where: { customerId: numericId, deletedAt: null },
+      where: { customerId: numericId, deletedAt: null, customer: { deletedAt: null, isActive: true } },
       orderBy: { createdAt: 'desc' },
       take: 50,
       include: {
@@ -2844,6 +2844,11 @@ export class CustomerService {
    */
   async getCustomerVisits(customerId: number | string) {
     const numericId = this.parseCustomerId(customerId);
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: numericId, deletedAt: null, isActive: true },
+      select: { id: true },
+    });
+    if (!customer) return [];
     const visits = await this.prisma.visit.findMany({
       where: { customerId: numericId },
       orderBy: { createdAt: 'desc' },
@@ -2861,7 +2866,7 @@ export class CustomerService {
   async getCustomerDeals(customerId: number | string) {
     const numericId = this.parseCustomerId(customerId);
     const deals = await this.prisma.deal.findMany({
-      where: { customerId: numericId, deletedAt: null },
+      where: { customerId: numericId, deletedAt: null, customer: { deletedAt: null, isActive: true } },
       orderBy: { createdAt: 'desc' },
       take: 50,
       include: {
@@ -3074,6 +3079,9 @@ export class CustomerService {
 
     if (!existing) {
       throw new NotFoundException(`Customer #${id} not found.`);
+    }
+    if (existing.deletedAt) {
+      throw new ConflictException(`Customer #${id} is already archived.`);
     }
 
     let assignedTeamId: number | null | undefined = undefined;
@@ -3574,9 +3582,12 @@ export class CustomerService {
    * Archive a customer while preserving billing, audit, task, and subscription history.
    * Unstarted customer work is cancelled so it cannot reappear in active calendars.
    */
-  async bulkRemove(ids: Array<number | string>, user?: any) {
+  async bulkRemove(ids: Array<number | string>, user?: any, reason?: string) {
     if (!Array.isArray(ids) || ids.length === 0) {
       throw new BadRequestException('At least one customer ID is required.');
+    }
+    if (!isUserSuperAdmin(user)) {
+      throw new ForbiddenException('Only Super Admin can delete customers.');
     }
     const numericIds = Array.from(new Set(ids.map((id) => this.parseCustomerId(id))));
     const isSuperAdmin = isUserSuperAdmin(user);
@@ -3590,12 +3601,19 @@ export class CustomerService {
 
     const results = [];
     for (const customerId of numericIds) {
-      results.push(await this.remove(customerId, user));
+      results.push(await this.remove(customerId, user, reason));
     }
     return { success: true, archivedCount: results.length, results };
   }
 
-  async remove(id: number | string, user?: any) {
+  async remove(id: number | string, user?: any, reason?: string) {
+    if (!isUserSuperAdmin(user)) {
+      throw new ForbiddenException('Only Super Admin can delete customers.');
+    }
+    const deletionReason = String(reason || '').trim();
+    if (!deletionReason) {
+      throw new BadRequestException('A deletion reason is required.');
+    }
     const numericId = this.parseCustomerId(id);
     const existing = await this.prisma.customer.findUnique({
       where: { id: numericId },
@@ -3605,19 +3623,12 @@ export class CustomerService {
       throw new NotFoundException(`Customer #${id} not found.`);
     }
 
-    // Tenant Isolation Check: only Super Admin can delete cross-tenant records
-    if (user && !isUserSuperAdmin(user)) {
-      const callerCustomerId = Number(user.customerId);
-      if (!callerCustomerId || callerCustomerId !== numericId) {
-        throw new ForbiddenException('You do not have permission to delete this customer.');
-      }
-    }
-
+    const wasAlreadyArchived = Boolean(existing.deletedAt);
     const result = await this.prisma.$transaction(async (tx) => {
-      const deletedAt = new Date();
+      const deletedAt = existing.deletedAt || new Date();
       const subscriptions = await tx.customerSubscription.findMany({
         where: { customerId: numericId },
-        select: { id: true },
+        select: { id: true, status: true, endDate: true, deletedAt: true },
       });
       const subscriptionIds = subscriptions.map((subscription) => subscription.id);
       const unstartedWorks = await tx.work.findMany({
@@ -3635,15 +3646,41 @@ export class CustomerService {
         select: { id: true },
       });
       const scheduleIds = pendingSchedules.map((schedule) => schedule.id);
+      const pendingReminders = await tx.leadReminder.findMany({
+        where: { lead: { customerId: numericId }, isCompleted: false },
+        select: { id: true },
+      });
+      const reminderIds = pendingReminders.map((reminder) => reminder.id);
+      const pendingVisits = await tx.visit.findMany({
+        where: { customerId: numericId, status: 'SCHEDULED' },
+        select: { id: true },
+      });
+      const visitIds = pendingVisits.map((visit) => visit.id);
+      const pendingBookings = await tx.influencerBooking.findMany({
+        where: { customerId: numericId, deletedAt: null, bookingStatus: { notIn: ['COMPLETED', 'CANCELLED', 'REJECTED'] } },
+        select: { id: true },
+      });
+      const bookingIds = pendingBookings.map((booking) => booking.id);
+      const [queuedDetails, queuedWhatsApp, queuedEmail] = await Promise.all([
+        tx.sendDetailsDelivery.findMany({ where: { customerId: numericId, overallStatus: 'PENDING' }, select: { id: true } }),
+        tx.leadStageWhatsAppDelivery.findMany({ where: { customerId: numericId, status: { in: ['QUEUED', 'PENDING'] } }, select: { id: true } }),
+        tx.leadStageEmailDelivery.findMany({ where: { customerId: numericId, status: { in: ['QUEUED', 'PENDING'] } }, select: { id: true } }),
+      ]);
+      const queuedDeliveryIds = {
+        details: queuedDetails.map((item) => item.id),
+        whatsapp: queuedWhatsApp.map((item) => item.id),
+        email: queuedEmail.map((item) => item.id),
+      };
 
       const customer = await tx.customer.update({
         where: { id: numericId },
         data: { isActive: false, deletedAt },
       });
-      if (subscriptionIds.length) {
+      for (const subscription of subscriptions) {
+        const expired = subscription.status === SubscriptionStatus.EXPIRED || new Date(subscription.endDate) < deletedAt;
         await tx.customerSubscription.updateMany({
-          where: { id: { in: subscriptionIds }, deletedAt: null },
-          data: { status: SubscriptionStatus.CANCELED, deletedAt },
+          where: { id: subscription.id, deletedAt: null },
+          data: { status: expired ? SubscriptionStatus.EXPIRED : SubscriptionStatus.CANCELED, deletedAt },
         });
       }
       if (workIds.length) {
@@ -3668,7 +3705,86 @@ export class CustomerService {
           data: { status: ScheduleStatus.CANCELLED, deletedAt },
         });
       }
-      return { customer, subscriptionIds, scheduleIds, workIds, taskIds };
+      if (reminderIds.length) {
+        await tx.leadReminder.updateMany({
+          where: { id: { in: reminderIds }, isCompleted: false },
+          data: { isCompleted: true },
+        });
+      }
+      await tx.lead.updateMany({
+        where: { customerId: numericId, deletedAt: null, nextFollowUpDate: { not: null } },
+        data: { nextFollowUpDate: null, nextFollowUpTime: null },
+      });
+      if (visitIds.length) {
+        await tx.visit.updateMany({
+          where: { id: { in: visitIds }, status: 'SCHEDULED' },
+          data: { status: 'CANCELLED' },
+        });
+      }
+      if (bookingIds.length) {
+        await tx.influencerBooking.updateMany({
+          where: { id: { in: bookingIds }, deletedAt: null },
+          data: { bookingStatus: 'CANCELLED', cancelledAt: deletedAt },
+        });
+      }
+      await tx.contact.updateMany({
+        where: { customerId: numericId, deletedAt: null },
+        data: { status: 'INACTIVE', whatsappOptIn: false },
+      });
+      await tx.whatsAppConversation.updateMany({
+        where: { customerId: numericId, isArchived: false },
+        data: { isArchived: true, status: 'ARCHIVED', resolvedAt: deletedAt },
+      });
+      await tx.whatsAppConversation.updateMany({
+        where: { linkedCustomerId: numericId, isArchived: false },
+        data: { linkedCustomerId: null, isArchived: true, status: 'ARCHIVED', resolvedAt: deletedAt },
+      });
+      await tx.notification.updateMany({
+        where: { customerId: numericId, isRead: false },
+        data: { isRead: true },
+      });
+      await tx.sendDetailsDelivery.updateMany({
+        where: { customerId: numericId, overallStatus: 'PENDING' },
+        data: { overallStatus: 'CANCELLED', whatsappStatus: 'CANCELLED', emailStatus: 'CANCELLED', whatsappError: 'Customer archived before delivery', emailError: 'Customer archived before delivery' },
+      });
+      await tx.leadStageWhatsAppDelivery.updateMany({
+        where: { customerId: numericId, status: { in: ['QUEUED', 'PENDING'] } },
+        data: { status: 'CANCELLED', error: 'Customer archived before delivery' },
+      });
+      await tx.leadStageEmailDelivery.updateMany({
+        where: { customerId: numericId, status: { in: ['QUEUED', 'PENDING'] } },
+        data: { status: 'CANCELLED', error: 'Customer archived before delivery' },
+      });
+      await tx.auditLog.create({
+        data: {
+          customerId: numericId,
+          userId: Number(user.id) || undefined,
+          userName: [user.firstName, user.lastName].filter(Boolean).join(' ') || user.name || user.email || 'Super Admin',
+          userRole: 'SUPER_ADMIN',
+          source: 'ADMIN_PANEL',
+          action: wasAlreadyArchived ? 'UPDATE' : 'DELETE',
+          module: 'CUSTOMERS',
+          description: wasAlreadyArchived
+            ? `Operational records for archived customer ${numericId} reconciled by Super Admin. Reason: ${deletionReason}`
+            : `Customer ${numericId} archived by Super Admin. Reason: ${deletionReason}`,
+          entityType: 'Customer',
+          entityId: String(numericId),
+          method: 'DELETE',
+          details: {
+            reason: deletionReason,
+            deletedAt: deletedAt.toISOString(),
+            subscriptionIds,
+            scheduleIds,
+            workIds,
+            taskIds,
+            reminderIds,
+            visitIds,
+            bookingIds,
+            queuedDeliveryIds,
+          },
+        },
+      });
+      return { customer, subscriptionIds, scheduleIds, workIds, taskIds, reminderIds, visitIds, bookingIds, queuedDeliveryIds };
     });
 
     const stillActive = await this.prisma.customer.findUnique({ where: { id: numericId } });
@@ -3683,6 +3799,11 @@ export class CustomerService {
       cancelledScheduleIds: result.scheduleIds,
       cancelledWorkIds: result.workIds,
       cancelledTaskIds: result.taskIds,
+      cancelledReminderIds: result.reminderIds,
+      cancelledVisitIds: result.visitIds,
+      cancelledBookingIds: result.bookingIds,
+      cancelledQueuedDeliveryIds: result.queuedDeliveryIds,
+      deletionReason,
     });
   }
 

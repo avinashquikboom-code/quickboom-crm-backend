@@ -194,7 +194,7 @@ export class SubscriptionService {
     const limit = Math.min(100, Math.max(1, Math.floor(Number(query.limit) || 12)));
     if (!Number.isSafeInteger(page)) throw new BadRequestException('Invalid page.');
     const all = await this.prisma.plan.findMany({
-      include: { _count: { select: { subscriptions: { where: { deletedAt: null, status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL] }, endDate: { gte: new Date() } } } } } },
+      include: { _count: { select: { subscriptions: { where: { deletedAt: null, status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL] }, endDate: { gte: new Date() }, customer: { deletedAt: null, isActive: true } } } } } },
     });
     const normalized = all.map((plan) => ({
       id: plan.id, name: plan.name, code: plan.code, description: plan.description,
@@ -1433,6 +1433,7 @@ export class SubscriptionService {
         status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL] },
         startDate: { lte: now },
         endDate: { gte: now },
+        customer: { deletedAt: null, isActive: true },
       },
     });
     if (activeSubscriptions > 0) {
@@ -1498,7 +1499,7 @@ export class SubscriptionService {
     const limit = Math.min(Math.max(Number(query.limit) || 20, 1), 100);
     const skip = (page - 1) * limit;
 
-    const where: any = { deletedAt: null };
+    const where: any = { deletedAt: null, customer: { deletedAt: null, isActive: true } };
 
     if (query.search && query.search.trim()) {
       const s = query.search.trim();
@@ -1526,16 +1527,16 @@ export class SubscriptionService {
       }),
       this.prisma.customerSubscription.count({ where }),
       this.prisma.customerSubscription.count({
-        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: now } },
+        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: now }, customer: { deletedAt: null, isActive: true } },
       }),
       this.prisma.customerSubscription.count({
-        where: { deletedAt: null, OR: [{ status: SubscriptionStatus.EXPIRED }, { endDate: { lt: now } }] },
+        where: { deletedAt: null, OR: [{ status: SubscriptionStatus.EXPIRED }, { endDate: { lt: now } }], customer: { deletedAt: null, isActive: true } },
       }),
       this.prisma.customerSubscription.count({
-        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: fiveDaysFromNow, lte: tenDaysFromNow } },
+        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: fiveDaysFromNow, lte: tenDaysFromNow }, customer: { deletedAt: null, isActive: true } },
       }),
       this.prisma.customerSubscription.count({
-        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: now, lte: fiveDaysFromNow } },
+        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: now, lte: fiveDaysFromNow }, customer: { deletedAt: null, isActive: true } },
       }),
     ]);
 
@@ -1612,6 +1613,7 @@ export class SubscriptionService {
       where: {
         deletedAt: null,
         status: { in: ['ACTIVE', 'TRIAL'] },
+        customer: { deletedAt: null, isActive: true },
         endDate: {
           gte: new Date(now.getFullYear(), now.getMonth(), now.getDate()),
           lte: targetThreshold,
@@ -1657,6 +1659,7 @@ export class SubscriptionService {
           { status: 'EXPIRED' },
           { endDate: { lt: now } },
         ],
+        customer: { deletedAt: null, isActive: true },
       },
       include: {
         customer: { select: { id: true, name: true, email: true, phone: true, assignedEmployee: true } },
@@ -1698,6 +1701,7 @@ export class SubscriptionService {
       where: {
         deletedAt: null,
         status: { in: ['ACTIVE', 'TRIAL'] },
+        customer: { deletedAt: null, isActive: true },
       },
       include: {
         customer: {
@@ -1990,6 +1994,9 @@ export class SubscriptionService {
     if (!customer) {
       throw new NotFoundException(`Customer #${customerId} not found`);
     }
+    if (customer.deletedAt || !customer.isActive) {
+      throw new BadRequestException('Cannot create or activate a subscription for an archived or inactive customer.');
+    }
 
     const numPlanId = Number(dto.planId);
     const plan = await this.prisma.plan.findUnique({
@@ -2161,11 +2168,14 @@ export class SubscriptionService {
     const numSubId = Number(subscriptionId);
     const oldSub = await this.prisma.customerSubscription.findUnique({
       where: { id: numSubId },
-      include: { plan: true },
+      include: { plan: true, customer: { select: { id: true, isActive: true, deletedAt: true } } },
     });
 
     if (!oldSub) {
       throw new NotFoundException(`Subscription #${subscriptionId} not found`);
+    }
+    if (oldSub.deletedAt || oldSub.customer?.deletedAt || !oldSub.customer?.isActive) {
+      throw new BadRequestException('Cannot change the plan for an archived or inactive customer subscription.');
     }
 
     const numNewPlanId = Number(dto.newPlanId);
@@ -2308,11 +2318,14 @@ export class SubscriptionService {
     const numSubId = Number(subscriptionId);
     const sub = await this.prisma.customerSubscription.findUnique({
       where: { id: numSubId },
-      include: { plan: true },
+      include: { plan: true, customer: { select: { id: true, isActive: true, deletedAt: true } } },
     });
 
     if (!sub) {
       throw new NotFoundException(`Subscription #${subscriptionId} not found`);
+    }
+    if (sub.deletedAt || sub.customer?.deletedAt || !sub.customer?.isActive) {
+      throw new BadRequestException('Cannot renew an archived or inactive customer subscription.');
     }
 
     const cycle =
@@ -2428,11 +2441,14 @@ export class SubscriptionService {
 
     const sub = await this.prisma.customerSubscription.findUnique({
       where: { id: numSubId },
-      include: { plan: true },
+      include: { plan: true, customer: { select: { id: true, isActive: true, deletedAt: true } } },
     });
 
     if (!sub) {
       throw new NotFoundException(`Subscription #${subscriptionId} not found`);
+    }
+    if (sub.deletedAt || sub.customer?.deletedAt || !sub.customer?.isActive) {
+      throw new BadRequestException('Cannot activate a subscription for an archived or inactive customer.');
     }
 
     const now = new Date();
@@ -2914,6 +2930,9 @@ export class SubscriptionService {
 
     if (!payment) {
       throw new NotFoundException(`Offline payment request #${requestIdOrSubId} not found`);
+    }
+    if (payment.customer?.deletedAt || !payment.customer?.isActive) {
+      throw new BadRequestException('Cannot activate a subscription for an archived or inactive customer.');
     }
 
     // ── State Transition Guard ───────────────────────────────────────────────

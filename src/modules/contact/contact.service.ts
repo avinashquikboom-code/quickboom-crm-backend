@@ -50,7 +50,7 @@ export class ContactService {
     // - SUPER_ADMIN with no explicit target => no customerId filter (platform-wide view)
     // - SUPER_ADMIN with explicit target => scoped to that customer
     // - Non-SUPER_ADMIN => strictly scoped to their own customerId
-    const baseWhere: any = { deletedAt: null };
+    const baseWhere: any = { deletedAt: null, customer: { deletedAt: null, isActive: true } };
 
     if (isSuperAdmin) {
       if (hasExplicitCustomer) {
@@ -104,7 +104,7 @@ export class ContactService {
     const cleanEmail = (dto.email || '').toLowerCase().trim();
     const normPhone = (dto.phone || '').replace(/\D/g, '');
 
-    const where: any = { deletedAt: null };
+    const where: any = { deletedAt: null, customer: { deletedAt: null, isActive: true } };
     if (!isNaN(numCustomerId) && numCustomerId > 0) {
       where.customerId = numCustomerId;
     }
@@ -152,7 +152,7 @@ export class ContactService {
     // - SUPER_ADMIN, no explicit customerId => see ALL contacts (no filter)
     // - SUPER_ADMIN, explicit customerId   => scoped to that customer
     // - Normal user                        => strictly scoped to their customerId (never undefined)
-    const where: any = { deletedAt: null };
+    const where: any = { deletedAt: null, customer: { deletedAt: null, isActive: true } };
 
     if (isSuperAdmin) {
       if (hasExplicitCustomer) {
