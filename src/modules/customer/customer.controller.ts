@@ -375,8 +375,14 @@ export class CustomerController {
     return this.customerService.assignTeam(id, targetTeamId, user, dto.reassignPendingTasks);
   }
 
+  @Post('bulk-delete')
+  @ApiOperation({ summary: 'Archive customers and cancel their unstarted schedules' })
+  async bulkRemove(@Body() body: { ids?: Array<number | string> }, @CurrentUser() user: any) {
+    return this.customerService.bulkRemove(body?.ids || [], user);
+  }
+
   @Delete(NUMERIC_CUSTOMER_ID)
-  @ApiOperation({ summary: 'Permanently delete customer and all customer-owned data' })
+  @ApiOperation({ summary: 'Archive customer and cancel unstarted customer schedules' })
   async remove(
     @Param('id') id: string,
     @CurrentUser() user: any,

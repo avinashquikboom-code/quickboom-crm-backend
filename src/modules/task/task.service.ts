@@ -87,7 +87,10 @@ export class TaskService {
 
   async getMetrics(customerId?: number | string) {
     const numCustomerId = Number(customerId);
-    const customerFilter = !isNaN(numCustomerId) && numCustomerId > 0 ? { customerId: numCustomerId } : {};
+    const customerFilter = {
+      customer: { deletedAt: null, isActive: true },
+      ...(!isNaN(numCustomerId) && numCustomerId > 0 ? { customerId: numCustomerId } : {}),
+    };
     const now = new Date();
 
     const [
@@ -273,7 +276,7 @@ export class TaskService {
     const limit = Math.min(Math.max(Number(query.limit) || 20, 1), 100);
     const skip = (page - 1) * limit;
 
-    const where: any = { deletedAt: null };
+    const where: any = { deletedAt: null, customer: { deletedAt: null, isActive: true } };
     if (!isNaN(numCustomerId) && numCustomerId > 0) {
       where.customerId = numCustomerId;
     }
@@ -616,6 +619,7 @@ export class TaskService {
       customerId: employee.customerId,
       employeeId: employee.id,
       deletedAt: null,
+      customer: { deletedAt: null, isActive: true },
     };
 
     if (query.status && query.status !== 'ALL') {
@@ -666,6 +670,7 @@ export class TaskService {
         customerId: employee.customerId,
         employeeId: employee.id,
         deletedAt: null,
+        customer: { deletedAt: null, isActive: true },
       },
       include: {
         department: true,

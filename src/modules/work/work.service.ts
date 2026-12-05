@@ -1150,7 +1150,12 @@ export class WorkService {
     let activeSubForCustomer: any = null;
     if (numCustomerId) {
       activeSubForCustomer = await this.prisma.customerSubscription.findFirst({
-        where: { customerId: numCustomerId, deletedAt: null, status: SubscriptionStatus.ACTIVE },
+        where: {
+          customerId: numCustomerId,
+          deletedAt: null,
+          status: SubscriptionStatus.ACTIVE,
+          customer: { deletedAt: null, isActive: true },
+        },
         orderBy: { createdAt: 'desc' },
         include: { plan: true },
       });
@@ -1742,6 +1747,8 @@ status: ${item.status}`);
       if (allMyTeamIds.length > 0) {
         const customersWithUnassignedWorks = await this.prisma.customer.findMany({
           where: {
+            deletedAt: null,
+            isActive: true,
             assignedTeamId: { in: allMyTeamIds },
             works: {
               some: {
@@ -1940,8 +1947,15 @@ status: ${item.status}`);
       }
     }
 
-    // Subscription lifecycle: hide unstarted work of deleted / cancelled / expired subscriptions.
-    where.AND = [...(Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : []), ELIGIBLE_SUBSCRIPTION_WORK_WHERE];
+    // Keep tenant, customer, and subscription lifecycle checks at the database boundary.
+    const activeTenantCustomerWhere = tenantCustomerId
+      ? { customer: { id: { gt: 0 }, deletedAt: null, isActive: true } }
+      : { customer: { deletedAt: null, isActive: true } };
+    where.AND = [
+      ...(Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : []),
+      activeTenantCustomerWhere,
+      ELIGIBLE_SUBSCRIPTION_WORK_WHERE,
+    ];
 
     const items = await this.prisma.work.findMany({
       where,

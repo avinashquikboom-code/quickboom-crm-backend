@@ -235,7 +235,7 @@ describe('Tasks API End-to-End Authentication & Multi-Role Isolation (20A - 20H)
       const res = await taskService.findAll(undefined, {});
       expect(prisma.task.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: { deletedAt: null },
+          where: { deletedAt: null, customer: { deletedAt: null, isActive: true } },
         }),
       );
       expect(res.data).toHaveLength(2);
