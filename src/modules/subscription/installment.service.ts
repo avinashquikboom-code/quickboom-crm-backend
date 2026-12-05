@@ -9,6 +9,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationService } from '../notification/notification.service';
 import { ScheduleService } from '../schedule/schedule.service';
+import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-notifications.service';
 import {
   InstallmentStatus,
   SubscriptionStatus,
@@ -90,6 +91,8 @@ export class InstallmentService {
     private readonly prisma: PrismaService,
     @Optional() private readonly notificationService?: NotificationService,
     @Optional() private readonly scheduleService?: ScheduleService,
+    @Optional() private readonly workService?: import('../work/work.service').WorkService,
+    @Optional() private readonly planPurchaseNotificationsService?: PlanPurchaseNotificationsService,
   ) {}
 
   /**
@@ -979,15 +982,23 @@ export class InstallmentService {
       `[PLAN_PURCHASE]\ncustomerId: ${numCustomerId}\nplanId: ${plan.id}\npurchaseDate: ${now.toISOString().split('T')[0]}\npaymentStatus: PARTIALLY_PAID\nsubscriptionId: ${newSubResult.newSub.id}`,
     );
 
-    // Trigger Plan Purchase Calendar Email & Notification
+    // Generate all real schedule records before creating the calendar PDF.
     try {
       if (this.scheduleService) {
         await this.scheduleService.generateSchedulesForSubscription(newSubResult.newSub.id);
-        await this.scheduleService.sendPlanPurchaseCalendarScheduleEmail({
+      }
+      if (this.workService) await this.workService.generatePlanSchedules(numCustomerId, newSubResult.newSub.id);
+      if (this.planPurchaseNotificationsService) {
+        await this.planPurchaseNotificationsService.dispatchAllForPurchase({
           customerId: numCustomerId,
           subscriptionId: newSubResult.newSub.id,
-          planId: plan.id,
-          paymentId: newSubResult.payment.paymentId,
+          paymentId: newSubResult.payment.id,
+          transactionId: newSubResult.payment.transactionId || newSubResult.payment.paymentId,
+          orderId: newSubResult.payment.orderNumber || newSubResult.payment.orderId,
+          paymentMode: 'ONLINE',
+          amountPaid: Number(newSubResult.payment.totalAmount || newSubResult.payment.amount || 0),
+          totalAmount: Number(newSubResult.payment.totalAmount || newSubResult.payment.amount || 0),
+          isFullyPaid: false,
         });
       }
     } catch (schedErr: any) {

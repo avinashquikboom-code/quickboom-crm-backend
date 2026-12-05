@@ -53,7 +53,7 @@ describe('Lead-converted customer: calendar task assignment', () => {
 
   beforeEach(async () => {
     prisma = {
-      customerSubscription: { findUnique: jest.fn(), findFirst: jest.fn() },
+      customerSubscription: { findUnique: jest.fn(), findFirst: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
       planEntitlement: {
         findFirst: jest.fn().mockResolvedValue(null),
         create: jest.fn().mockImplementation(({ data }) => Promise.resolve({ id: 900 + Math.floor(Math.random() * 1000), ...data })),
@@ -71,6 +71,7 @@ describe('Lead-converted customer: calendar task assignment', () => {
       },
       team: { findUnique: jest.fn().mockResolvedValue(TEAM) },
       $transaction: jest.fn(async (cb) => cb(prisma)),
+      $executeRaw: jest.fn().mockResolvedValue(0),
     };
 
     const module: TestingModule = await Test.createTestingModule({

@@ -1,6 +1,7 @@
 import { Injectable, BadRequestException, NotFoundException, Logger, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ScheduleService } from '../schedule/schedule.service';
+import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-notifications.service';
 import { WorkService } from '../work/work.service';
 import { NotificationService } from '../notification/notification.service';
 import {
@@ -26,6 +27,7 @@ export class CustomPlanService {
     private readonly workService: WorkService,
     private readonly integrationSettingsService: IntegrationSettingsService,
     @Optional() private readonly notificationService?: NotificationService,
+    @Optional() private readonly planPurchaseNotificationsService?: PlanPurchaseNotificationsService,
   ) {}
 
   /**
@@ -669,14 +671,8 @@ export class CustomPlanService {
     // 7. Auto-generate Work deliverable schedules across subscription period avoiding Sundays
     try {
       this.logger.log(`[CUSTOM_PLAN] Generating schedules for customer ID: ${numCustomerId}`);
-      await this.workService.generatePlanSchedules(numCustomerId, result.subscription.id);
       await this.scheduleService.generateSchedulesForSubscription(result.subscription.id);
-      await this.scheduleService.sendPlanPurchaseCalendarScheduleEmail({
-        customerId: numCustomerId,
-        subscriptionId: result.subscription.id,
-        planId: (result.subscription as any).planId || 1,
-        paymentId: rzpPaymentId,
-      });
+      await this.workService.generatePlanSchedules(numCustomerId, result.subscription.id);
     } catch (err: any) {
       this.logger.error(`Failed to auto-generate schedules for custom plan: ${err?.message}`, err?.stack);
     }
@@ -694,6 +690,28 @@ export class CustomPlanService {
       }
     } catch (notifErr: any) {
       this.logger.warn(`Non-fatal: Custom plan notification warning: ${notifErr?.message}`);
+    }
+
+    try {
+      const payment = await this.prisma.paymentHistory.findFirst({
+        where: { customerId: numCustomerId, status: 'SUCCESS', ...(rzpPaymentId ? { paymentId: String(rzpPaymentId) } : {}) },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (payment && this.planPurchaseNotificationsService) {
+        await this.planPurchaseNotificationsService.dispatchAllForPurchase({
+          customerId: numCustomerId,
+          subscriptionId: result.subscription.id,
+          paymentId: payment.id,
+          transactionId: payment.transactionId || payment.paymentId || undefined,
+          orderId: payment.orderNumber || payment.orderId || undefined,
+          paymentMode: 'ONLINE',
+          amountPaid: Number(payment.totalAmount || payment.amount || 0),
+          totalAmount: Number(payment.totalAmount || payment.amount || 0),
+          isFullyPaid: true,
+        });
+      }
+    } catch (error: any) {
+      this.logger.warn(`Non-fatal: Custom plan purchase communications warning: ${error?.message}`);
     }
 
     return result;
