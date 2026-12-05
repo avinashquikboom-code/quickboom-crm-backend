@@ -13,10 +13,12 @@ import {
   Headers,
   ForbiddenException,
   Logger,
+  Optional,
 } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger';
 import { SubscriptionService } from './subscription.service';
 import { PlanAccessService } from './plan-access.service';
+import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-notifications.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CustomerGuard } from '../../common/guards/customer.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -37,6 +39,8 @@ export class SubscriptionController {
     private readonly subscriptionService: SubscriptionService,
     private readonly planAccessService: PlanAccessService,
     private readonly installmentService: InstallmentService,
+    @Optional()
+    private readonly planPurchaseNotificationsService?: PlanPurchaseNotificationsService,
   ) {}
 
   // ==========================================
@@ -1018,6 +1022,54 @@ export class SubscriptionController {
     @CurrentUser() user: any,
   ) {
     return this.subscriptionService.deleteOfflinePaymentRequest(id, user);
+  }
+
+  @Get('admin/subscriptions/notifications/history')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'List recent plan purchase WhatsApp & Email notification history' })
+  async listPlanPurchaseNotificationHistory(
+    @Query('customerId') customerId?: string,
+    @Query('limit') limit?: string,
+  ) {
+    const data =
+      await this.planPurchaseNotificationsService?.listRecentNotificationHistory(
+        customerId ? Number(customerId) : undefined,
+        limit ? Math.min(200, Math.max(1, Number(limit))) : 50,
+      );
+    return { data: data || [] };
+  }
+
+  @Get('admin/subscriptions/:id/notifications')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Get plan purchase notification history for a subscription' })
+  async getSubscriptionNotifications(
+    @Param('id') id: string,
+    @Query('customerId') customerId?: string,
+  ) {
+    const data =
+      await this.planPurchaseNotificationsService?.getNotificationHistory(
+        Number(id),
+        customerId ? Number(customerId) : undefined,
+      );
+    return { data: data || [] };
+  }
+
+  @Post('admin/subscriptions/:id/notifications/:notificationId/retry')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Retry a failed or skipped plan purchase notification' })
+  async retrySubscriptionNotification(
+    @Param('id') id: string,
+    @Param('notificationId') notificationId: string,
+    @Query('customerId') customerId?: string,
+  ) {
+    return this.planPurchaseNotificationsService?.retryNotification(
+      Number(id),
+      Number(notificationId),
+      customerId ? Number(customerId) : undefined,
+    );
   }
 }
 

@@ -25,6 +25,7 @@ import { EmailTemplateService, renderEmailTemplate } from '../email/email-templa
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { InvoiceService } from '../invoice/invoice.service';
 import { CommissionService } from '../commission/commission.service';
+import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-notifications.service';
 import { extractDeliverableQuotas } from '../../common/utils/plan-deliverable.util';
 import {
   calculatePlanExpiry,
@@ -52,6 +53,7 @@ export class SubscriptionService {
     @Optional() private whatsappService?: WhatsappService,
     @Optional() private invoiceService?: InvoiceService,
     @Optional() private commissionService?: CommissionService,
+    @Optional() private planPurchaseNotificationsService?: PlanPurchaseNotificationsService,
   ) {}
 
   static calculateExpiryDate(startDate: Date, cycle: SubscriptionBillingCycle, durationMonths?: number): Date {
@@ -3219,6 +3221,26 @@ export class SubscriptionService {
       this.logger.warn(
         `[NOTIFICATION] Failed to create plan purchase notification: ${notifErr?.message}`,
       );
+    }
+
+    // Trigger Plan Purchase Confirmation & Calendar Schedule PDF (WhatsApp + Email)
+    if (this.planPurchaseNotificationsService) {
+      this.planPurchaseNotificationsService
+        .dispatchAllForPurchase({
+          customerId: sub.customerId,
+          subscriptionId: sub.id,
+          paymentId: payment.id,
+          transactionId: payment.transactionId || receiptNo,
+          orderId: payment.orderNumber || payment.orderId || String(payment.id),
+          receiptNumber: receiptNo,
+          paymentMode: 'OFFLINE',
+          amountPaid: Number(payment.totalAmount || fullTotalAmount),
+          totalAmount: fullTotalAmount,
+          isFullyPaid,
+        })
+        .catch((err) =>
+          this.logger.warn(`Non-fatal: Offline plan purchase notifications warning: ${err?.message}`),
+        );
     }
 
     // Trigger Payment Success & Invoice PDF communications (Email + WhatsApp)

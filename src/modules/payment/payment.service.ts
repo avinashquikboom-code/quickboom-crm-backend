@@ -36,6 +36,7 @@ import { EmailTemplateService, renderEmailTemplate } from '../email/email-templa
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { InvoiceService } from '../invoice/invoice.service';
 import { CommissionService } from '../commission/commission.service';
+import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-notifications.service';
 
 @Injectable()
 export class PaymentService {
@@ -52,6 +53,7 @@ export class PaymentService {
     @Optional() private readonly whatsappService?: WhatsappService,
     @Optional() private readonly invoiceService?: InvoiceService,
     @Optional() private readonly commissionService?: CommissionService,
+    @Optional() private readonly planPurchaseNotificationsService?: PlanPurchaseNotificationsService,
   ) {}
 
   /**
@@ -878,6 +880,24 @@ export class PaymentService {
       );
     }
 
+    // Trigger Plan Purchase Confirmation & Calendar Schedule PDF (WhatsApp + Email)
+    if (this.planPurchaseNotificationsService) {
+      this.planPurchaseNotificationsService
+        .dispatchAllForPurchase({
+          customerId,
+          subscriptionId: result.subscription.id,
+          paymentId: dto.razorpay_payment_id,
+          transactionId: dto.razorpay_payment_id,
+          orderId: dto.razorpay_order_id,
+          paymentMode: 'ONLINE',
+          amountPaid: chargedTotal,
+          isFullyPaid: result.isFullyPaid,
+        })
+        .catch((err) =>
+          this.logger.warn(`Non-fatal: Plan purchase notifications warning: ${err?.message}`),
+        );
+    }
+
     // Trigger Payment Success & Invoice PDF communications (Email + WhatsApp)
     try {
       await this.sendPaymentAndInvoiceCommunications({
@@ -1206,6 +1226,22 @@ export class PaymentService {
             paymentMethod: 'Razorpay / Webhook',
             invoiceNo: null,
           }).catch((err) => this.logger.warn(`Non-fatal: Webhook payment communication notice: ${err?.message}`));
+
+          if (this.planPurchaseNotificationsService) {
+            this.planPurchaseNotificationsService
+              .dispatchAllForPurchase({
+                customerId,
+                subscriptionId: activeSub.id,
+                paymentId,
+                transactionId: paymentId,
+                orderId,
+                paymentMode: 'ONLINE',
+                amountPaid: total,
+              })
+              .catch((err) =>
+                this.logger.warn(`Non-fatal: Webhook plan purchase notifications warning: ${err?.message}`),
+              );
+          }
         }
       }
     } catch (notifErr: any) {

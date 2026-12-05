@@ -142,3 +142,179 @@ export async function generateCalendarAppointmentPdfBuffer(
     }
   });
 }
+
+export interface CustomerCalendarScheduleActivity {
+  date: string;
+  startTime: string;
+  endTime: string;
+  activityName: string;
+  workDescription: string;
+  assignedEmployee: string;
+  status: string;
+  instructions?: string;
+}
+
+export interface CustomerWorkCalendarPdfData {
+  customerName: string;
+  customerPhone: string;
+  customerEmail: string;
+  subscriptionId: number | string;
+  companyName: string;
+  planName: string;
+  purchaseDate: string;
+  planStartDate: string;
+  planEndDate: string;
+  workStartDate: string;
+  timezone?: string;
+  activities: CustomerCalendarScheduleActivity[];
+}
+
+export async function generateCustomerWorkCalendarPdfBuffer(
+  data: CustomerWorkCalendarPdfData,
+): Promise<Buffer> {
+  if (!Array.isArray(data.activities) || data.activities.length === 0) {
+    throw new Error('Cannot generate Customer Calendar PDF without scheduled activities.');
+  }
+  return new Promise<Buffer>((resolve, reject) => {
+    try {
+      const doc = new PDFDocument({ margin: 36, size: 'A4', bufferPages: true });
+      const chunks: Buffer[] = [];
+
+      doc.on('data', (chunk) => chunks.push(chunk));
+      doc.on('end', () => resolve(Buffer.concat(chunks)));
+      doc.on('error', (err) => reject(err));
+
+      const fontPaths = resolveFontPaths();
+      let regularFont = 'Helvetica';
+      let boldFont = 'Helvetica-Bold';
+      if (fontPaths) {
+        doc.registerFont('CalWorkFont', fontPaths.regular);
+        doc.registerFont('CalWorkFont-Bold', fontPaths.bold);
+        regularFont = 'CalWorkFont';
+        boldFont = 'CalWorkFont-Bold';
+      }
+
+      const greenPrimary = '#16A34A';
+      const greenDark = '#14532D';
+      const greenSoft = '#F0FDF4';
+      const borderCol = '#BBF7D0';
+      const slateBorder = '#E2E8F0';
+      const darkText = '#0F172A';
+      const mutedText = '#64748B';
+
+      // Header
+      const { textStartX } = drawPdfHeaderLogo(doc, { x: 36, y: 36, maxWidth: 38, maxHeight: 38 });
+      doc.fillColor(greenPrimary).fontSize(18).font(boldFont).text('QB Suite CRM', textStartX, 36);
+      doc.fillColor(mutedText).fontSize(8.5).font(regularFont)
+        .text(data.companyName || 'QuickBoom CRM', textStartX, 57)
+        .text(`Timezone: ${data.timezone || 'Asia/Kolkata'}`, textStartX, 69);
+
+      doc.fillColor(greenDark).fontSize(14).font(boldFont)
+        .text('WORK CALENDAR SCHEDULE', 300, 36, { width: 259, align: 'right' });
+      doc.fillColor(greenPrimary).fontSize(9.5).font(boldFont)
+        .text(`Subscription #${data.subscriptionId}`, 300, 55, { width: 259, align: 'right' });
+      doc.fillColor(mutedText).fontSize(8.5).font(regularFont)
+        .text(`Generated: ${data.purchaseDate}`, 300, 69, { width: 259, align: 'right' });
+
+      doc.moveTo(36, 90).lineTo(559, 90).strokeColor(borderCol).lineWidth(1.2).stroke();
+
+      // Customer & Plan Info Cards
+      const infoTop = 102;
+      doc.rect(36, infoTop, 254, 108).fillAndStroke(greenSoft, borderCol);
+      doc.fillColor(greenDark).fontSize(9).font(boldFont).text('CUSTOMER INFORMATION', 48, infoTop + 10);
+      doc.fillColor(darkText).fontSize(9).font(boldFont).text(data.customerName || 'Customer', 48, infoTop + 26, { width: 230 });
+      doc.fillColor(mutedText).fontSize(8.5).font(regularFont)
+        .text(`Phone: ${data.customerPhone || 'N/A'}`, 48, infoTop + 44, { width: 230 })
+        .text(`Email: ${data.customerEmail || 'N/A'}`, 48, infoTop + 58, { width: 230 })
+        .text(`Subscription ID: #${data.subscriptionId}`, 48, infoTop + 72, { width: 230 });
+
+      doc.rect(305, infoTop, 254, 108).fillAndStroke('#FFFFFF', slateBorder);
+      doc.fillColor(greenDark).fontSize(9).font(boldFont).text('PLAN INFORMATION', 317, infoTop + 10);
+      doc.fillColor(darkText).fontSize(9).font(boldFont).text(data.planName || 'Subscription Plan', 317, infoTop + 26, { width: 230 });
+      doc.fillColor(mutedText).fontSize(8.5).font(regularFont)
+        .text(`Purchase Date: ${data.purchaseDate}`, 317, infoTop + 44, { width: 230 })
+        .text(`Validity: ${data.planStartDate} to ${data.planEndDate}`, 317, infoTop + 58, { width: 230 })
+        .text(`Work Start Date: ${data.workStartDate}`, 317, infoTop + 72, { width: 230 });
+
+      // Calendar Schedule Table
+      let y = 226;
+      doc.fillColor(greenDark).fontSize(11).font(boldFont)
+        .text(`SCHEDULED ACTIVITIES (${data.activities.length})`, 36, y);
+      y += 18;
+
+      const drawTableHeader = (topY: number) => {
+        doc.rect(36, topY, 523, 22).fillAndStroke(greenPrimary, greenPrimary);
+        doc.fillColor('#FFFFFF').fontSize(8).font(boldFont);
+        doc.text('Date & Time', 42, topY + 7, { width: 92 });
+        doc.text('Activity / Task', 138, topY + 7, { width: 120 });
+        doc.text('Description & Instructions', 262, topY + 7, { width: 145 });
+        doc.text('Assigned To', 411, topY + 7, { width: 82 });
+        doc.text('Status', 497, topY + 7, { width: 58 });
+        return topY + 22;
+      };
+
+      y = drawTableHeader(y);
+
+      for (let i = 0; i < data.activities.length; i++) {
+        const act = data.activities[i];
+        const descText = [act.workDescription, act.instructions ? `Note: ${act.instructions}` : '']
+          .filter(Boolean)
+          .join('\n');
+        const rowHeight = Math.max(
+          34,
+          Math.min(
+            84,
+            Math.max(
+              doc.heightOfString(`${act.date}\n${act.startTime} - ${act.endTime}`, { width: 92 }),
+              doc.heightOfString(act.activityName || 'Activity', { width: 120 }),
+              doc.heightOfString(descText || '—', { width: 145 }),
+            ) + 12,
+          ),
+        );
+
+        if (y + rowHeight > 775) {
+          doc.addPage();
+          y = 36;
+          y = drawTableHeader(y);
+        }
+
+        const rowBg = i % 2 === 0 ? '#FFFFFF' : greenSoft;
+        doc.rect(36, y, 523, rowHeight).fillAndStroke(rowBg, slateBorder);
+
+        doc.fillColor(darkText).fontSize(8).font(boldFont)
+          .text(act.date, 42, y + 6, { width: 92 });
+        doc.fillColor(mutedText).fontSize(7.5).font(regularFont)
+          .text(`${act.startTime} - ${act.endTime}`, 42, y + 17, { width: 92 });
+
+        doc.fillColor(darkText).fontSize(8).font(boldFont)
+          .text(act.activityName || 'Scheduled Activity', 138, y + 6, { width: 120 });
+
+        doc.fillColor(mutedText).fontSize(7.5).font(regularFont)
+          .text(descText || '—', 262, y + 6, { width: 145 });
+
+        doc.fillColor(darkText).fontSize(8).font(regularFont)
+          .text(act.assignedEmployee || 'Assigned Team', 411, y + 6, { width: 82 });
+
+        doc.fillColor(greenDark).fontSize(7.5).font(boldFont)
+          .text(String(act.status || 'PLANNED').toUpperCase(), 497, y + 6, { width: 58 });
+
+        y += rowHeight;
+      }
+
+      const range = doc.bufferedPageRange();
+      for (let p = 0; p < range.count; p++) {
+        doc.switchToPage(p);
+        doc.fillColor(mutedText).fontSize(7.5).font(regularFont).text(
+          `${data.companyName || 'QB Suite CRM'} • Subscription #${data.subscriptionId} • Page ${p + 1} of ${range.count}`,
+          36,
+          800,
+          { width: 523, align: 'center' },
+        );
+      }
+
+      doc.end();
+    } catch (err) {
+      reject(err);
+    }
+  });
+}
