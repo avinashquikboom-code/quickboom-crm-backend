@@ -198,7 +198,8 @@ export class AccountDeletionService {
       summary: {
         total: Object.values(counts).reduce((a, b) => a + b, 0),
         pending: sum('PENDING'),
-        approved: sum('APPROVED') + sum('PROCESSING'),
+        approved: sum('APPROVED'),
+        processing: sum('PROCESSING'),
         rejected: sum('REJECTED'),
         completed: sum('COMPLETED'),
         failed: sum('FAILED'),
