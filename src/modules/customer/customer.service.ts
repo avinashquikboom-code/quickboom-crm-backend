@@ -3921,6 +3921,13 @@ export class CustomerService {
       await tx.userDeviceToken?.deleteMany?.({
         where: { user: { customerId: numericId } },
       });
+      // Employees of this workspace are linked through Employee.customerId (User.customerId can
+      // drift). Revoke their tokens/sessions/devices too. Their User rows are NOT deactivated:
+      // the auth guard blocks them while the workspace is deleted and Restore re-enables them.
+      const employeeUsers = { user: { employee: { is: { customerId: numericId } } } };
+      await tx.refreshToken?.updateMany?.({ where: { ...employeeUsers, isRevoked: false }, data: { isRevoked: true } });
+      await tx.session?.deleteMany?.({ where: employeeUsers });
+      await tx.userDeviceToken?.deleteMany?.({ where: employeeUsers });
 
       // 3. Deactivate active/trial subscriptions (do not delete historical subscription records)
       await tx.customerSubscription?.updateMany?.({

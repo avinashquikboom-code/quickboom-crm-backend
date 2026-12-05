@@ -65,7 +65,7 @@ export class AccountDeletionService {
     }
     const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
     if (!customer || customer.isDeleted || customer.deletedAt || customer.permanentlyDeletedAt) {
-      throw new ForbiddenException({ statusCode: 403, message: 'Your account is no longer active.', code: 'CUSTOMER_ACCOUNT_DELETED' });
+      throw new ForbiddenException({ statusCode: 403, message: 'Your account has been deleted or deactivated. Please contact the administrator for assistance.', code: 'CUSTOMER_ACCOUNT_DELETED' });
     }
     const open = await this.prisma.customerDeletionRequest.findFirst({
       where: { customerId, status: { in: OPEN_STATUSES as any } },

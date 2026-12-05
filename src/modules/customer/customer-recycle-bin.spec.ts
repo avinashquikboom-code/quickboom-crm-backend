@@ -51,6 +51,7 @@ describe('Customer Recycle Bin, Soft Delete, Restore, Permanent Delete & Auth Pr
     },
     refreshToken: {
       updateMany: jest.fn(async ({ where, data }) => {
+        if (where.user?.employee) return { count: 0 }; // employee-linked users: none in this fixture
         let count = 0;
         refreshTokens = refreshTokens.map((t) => {
           const user = users.find((u) => u.id === t.userId);
@@ -286,7 +287,7 @@ describe('Customer Recycle Bin, Soft Delete, Restore, Permanent Delete & Auth Pr
         expect.objectContaining({
           statusCode: 403,
           code: 'CUSTOMER_ACCOUNT_DELETED',
-          message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+          message: 'Your account has been deleted or deactivated. Please contact the administrator for assistance.',
         }),
       );
     }
