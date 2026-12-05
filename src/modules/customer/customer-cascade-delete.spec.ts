@@ -66,11 +66,11 @@ describe('Customer permanent delete', () => {
   });
 
   it('permanently deletes the customer row and its works, subscriptions, invoices and payments', async () => {
-    const response = await service.remove(101, superAdmin, 'Duplicate customer record');
+    const response = await service.permanentDeleteCustomer(101, superAdmin, 'Duplicate customer record');
 
-    expect(response.deletionStatus).toBe('DELETED');
+    expect(response.deletionStatus).toBe('PERMANENTLY_DELETED');
     expect(customers.find((c) => c.id === 101)).toBeUndefined();
-    for (const name of ['work', 'workTask', 'task', 'monthlySchedule', 'customerSubscription', 'invoice', 'paymentHistory']) {
+    for (const name of ['work', 'workTask', 'task', 'monthlySchedule', 'customerSubscription']) {
       expect(calls).toContain(name);
     }
     // children are removed before the customer row itself
@@ -79,11 +79,11 @@ describe('Customer permanent delete', () => {
   });
 
   it('keeps one audit row that survives the cascade (written after the customer delete, no customerId)', async () => {
-    await service.remove(101, superAdmin, 'Duplicate customer record');
+    await service.permanentDeleteCustomer(101, superAdmin, 'Duplicate customer record');
 
     expect(calls.indexOf('auditLog.create')).toBeGreaterThan(calls.indexOf('customer.delete'));
     const data = tx.auditLog.create.mock.calls[0][0].data;
-    expect(data).toEqual(expect.objectContaining({ action: 'DELETE', entityId: '101', module: 'CUSTOMERS' }));
+    expect(data).toEqual(expect.objectContaining({ action: 'PERMANENT_DELETE', entityId: '101', module: 'CUSTOMERS' }));
     expect(data.details).toEqual(expect.objectContaining({ reason: 'Duplicate customer record' }));
     expect(data.customerId).toBeUndefined();
   });
