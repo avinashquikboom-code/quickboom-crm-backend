@@ -4270,7 +4270,7 @@ export class CustomerService {
       await tx.task?.deleteMany?.({ where: { customerId: numericId } });
       await tx.visit?.deleteMany?.({ where: { customerId: numericId } });
       await tx.notification?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.whatsappConversation?.updateMany?.({
+      await tx.whatsAppConversation?.updateMany?.({
         where: { linkedCustomerId: numericId },
         data: { linkedCustomerId: null },
       });
