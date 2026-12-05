@@ -145,6 +145,9 @@ export async function generateCalendarAppointmentPdfBuffer(
 
 export interface CustomerCalendarScheduleActivity {
   date: string;
+  isoDate?: string;
+  dayOfWeek?: string;
+  monthLabel?: string;
   startTime: string;
   endTime: string;
   activityName: string;
@@ -156,6 +159,7 @@ export interface CustomerCalendarScheduleActivity {
 
 export interface CustomerWorkCalendarPdfData {
   customerName: string;
+  businessName?: string;
   customerPhone: string;
   customerEmail: string;
   subscriptionId: number | string;
@@ -165,8 +169,36 @@ export interface CustomerWorkCalendarPdfData {
   planStartDate: string;
   planEndDate: string;
   workStartDate: string;
+  generatedDate?: string;
   timezone?: string;
+  summary?: {
+    total: number;
+    completed: number;
+    pending: number;
+    assigned: number;
+    cancelled: number;
+    remaining: number;
+    completionPct: number;
+    firstScheduledDate: string;
+    lastScheduledDate: string;
+    nextScheduledActivity: string;
+  };
   activities: CustomerCalendarScheduleActivity[];
+}
+
+function statusCategory(raw: string): 'COMPLETED' | 'CANCELLED' | 'ASSIGNED' | 'PENDING' {
+  const s = String(raw || '').toUpperCase();
+  if (s.includes('COMPLET') || s.includes('DONE') || s === 'APPROV' || s === 'APPROVED') return 'COMPLETED';
+  if (s.includes('CANCEL') || s.includes('SKIP')) return 'CANCELLED';
+  if (s.includes('ASSIGN') || s.includes('PROGRESS') || s.includes('SHOOT') || s.includes('REVIEW')) return 'ASSIGNED';
+  return 'PENDING';
+}
+
+function statusColorHex(cat: 'COMPLETED' | 'CANCELLED' | 'ASSIGNED' | 'PENDING'): string {
+  if (cat === 'COMPLETED') return '#16A34A';
+  if (cat === 'ASSIGNED') return '#D97706';
+  if (cat === 'CANCELLED') return '#64748B';
+  return '#2563EB';
 }
 
 export async function generateCustomerWorkCalendarPdfBuffer(
@@ -202,6 +234,46 @@ export async function generateCustomerWorkCalendarPdfBuffer(
       const darkText = '#0F172A';
       const mutedText = '#64748B';
 
+      const computedSummary = data.summary || (() => {
+        let completed = 0;
+        let pending = 0;
+        let assigned = 0;
+        let cancelled = 0;
+        for (const a of data.activities) {
+          const cat = statusCategory(a.status);
+          if (cat === 'COMPLETED') completed++;
+          else if (cat === 'CANCELLED') cancelled++;
+          else if (cat === 'ASSIGNED') assigned++;
+          else pending++;
+        }
+        const activeTotal = Math.max(0, data.activities.length - cancelled);
+        const remaining = Math.max(0, activeTotal - completed);
+        const completionPct = activeTotal > 0 ? Math.round((completed / activeTotal) * 100) : 0;
+        const nextAct = data.activities.find((a) => {
+          const cat = statusCategory(a.status);
+          return cat === 'PENDING' || cat === 'ASSIGNED';
+        });
+        return {
+          total: activeTotal,
+          completed,
+          pending,
+          assigned,
+          cancelled,
+          remaining,
+          completionPct,
+          firstScheduledDate: data.activities[0]?.date || 'N/A',
+          lastScheduledDate: data.activities[data.activities.length - 1]?.date || 'N/A',
+          nextScheduledActivity: nextAct ? `${nextAct.activityName} (${nextAct.date})` : 'All completed',
+        };
+      })();
+
+      const generatedStr = data.generatedDate || new Date().toLocaleDateString('en-IN', {
+        timeZone: data.timezone || 'Asia/Kolkata',
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+      });
+
       // Header
       const { textStartX } = drawPdfHeaderLogo(doc, { x: 36, y: 36, maxWidth: 38, maxHeight: 38 });
       doc.fillColor(greenPrimary).fontSize(18).font(boldFont).text('QB Suite CRM', textStartX, 36);
@@ -210,64 +282,184 @@ export async function generateCustomerWorkCalendarPdfBuffer(
         .text(`Timezone: ${data.timezone || 'Asia/Kolkata'}`, textStartX, 69);
 
       doc.fillColor(greenDark).fontSize(14).font(boldFont)
-        .text('WORK CALENDAR SCHEDULE', 300, 36, { width: 259, align: 'right' });
+        .text('CUSTOMER WORK CALENDAR', 280, 36, { width: 279, align: 'right' });
       doc.fillColor(greenPrimary).fontSize(9.5).font(boldFont)
-        .text(`Subscription #${data.subscriptionId}`, 300, 55, { width: 259, align: 'right' });
+        .text(`Subscription #${data.subscriptionId}`, 280, 55, { width: 279, align: 'right' });
       doc.fillColor(mutedText).fontSize(8.5).font(regularFont)
-        .text(`Generated: ${data.purchaseDate}`, 300, 69, { width: 259, align: 'right' });
+        .text(`Generated: ${generatedStr}`, 280, 69, { width: 279, align: 'right' });
 
       doc.moveTo(36, 90).lineTo(559, 90).strokeColor(borderCol).lineWidth(1.2).stroke();
 
       // Customer & Plan Info Cards
-      const infoTop = 102;
-      doc.rect(36, infoTop, 254, 108).fillAndStroke(greenSoft, borderCol);
+      const infoTop = 100;
+      doc.rect(36, infoTop, 254, 114).fillAndStroke(greenSoft, borderCol);
       doc.fillColor(greenDark).fontSize(9).font(boldFont).text('CUSTOMER INFORMATION', 48, infoTop + 10);
-      doc.fillColor(darkText).fontSize(9).font(boldFont).text(data.customerName || 'Customer', 48, infoTop + 26, { width: 230 });
-      doc.fillColor(mutedText).fontSize(8.5).font(regularFont)
-        .text(`Phone: ${data.customerPhone || 'N/A'}`, 48, infoTop + 44, { width: 230 })
-        .text(`Email: ${data.customerEmail || 'N/A'}`, 48, infoTop + 58, { width: 230 })
-        .text(`Subscription ID: #${data.subscriptionId}`, 48, infoTop + 72, { width: 230 });
+      doc.fillColor(darkText).fontSize(9.5).font(boldFont)
+        .text(data.customerName || 'Customer', 48, infoTop + 26, { width: 230 });
+      doc.fillColor(mutedText).fontSize(8.2).font(regularFont)
+        .text(`Business: ${data.businessName || data.customerName || 'N/A'}`, 48, infoTop + 42, { width: 230 })
+        .text(`Phone: ${data.customerPhone || 'N/A'}`, 48, infoTop + 56, { width: 230 })
+        .text(`Email: ${data.customerEmail || 'N/A'}`, 48, infoTop + 70, { width: 230 })
+        .text(`Subscription ID: #${data.subscriptionId}`, 48, infoTop + 84, { width: 230 });
 
-      doc.rect(305, infoTop, 254, 108).fillAndStroke('#FFFFFF', slateBorder);
-      doc.fillColor(greenDark).fontSize(9).font(boldFont).text('PLAN INFORMATION', 317, infoTop + 10);
-      doc.fillColor(darkText).fontSize(9).font(boldFont).text(data.planName || 'Subscription Plan', 317, infoTop + 26, { width: 230 });
-      doc.fillColor(mutedText).fontSize(8.5).font(regularFont)
-        .text(`Purchase Date: ${data.purchaseDate}`, 317, infoTop + 44, { width: 230 })
-        .text(`Validity: ${data.planStartDate} to ${data.planEndDate}`, 317, infoTop + 58, { width: 230 })
-        .text(`Work Start Date: ${data.workStartDate}`, 317, infoTop + 72, { width: 230 });
+      doc.rect(305, infoTop, 254, 114).fillAndStroke('#FFFFFF', slateBorder);
+      doc.fillColor(greenDark).fontSize(9).font(boldFont).text('PLAN & PROGRESS DETAILS', 317, infoTop + 10);
+      doc.fillColor(darkText).fontSize(9.5).font(boldFont)
+        .text(data.planName || 'Subscription Plan', 317, infoTop + 26, { width: 230 });
+      doc.fillColor(mutedText).fontSize(8.2).font(regularFont)
+        .text(`Purchase Date: ${data.purchaseDate}`, 317, infoTop + 42, { width: 230 })
+        .text(`Validity: ${data.planStartDate} to ${data.planEndDate}`, 317, infoTop + 56, { width: 230 })
+        .text(`Work Start Date: ${data.workStartDate}`, 317, infoTop + 70, { width: 230 })
+        .text(
+          `Progress: ${computedSummary.completed}/${computedSummary.total} (${computedSummary.completionPct}%) • Remaining: ${computedSummary.remaining}`,
+          317,
+          infoTop + 84,
+          { width: 230 },
+        );
+
+      // Schedule Summary Bar
+      const sumTop = 224;
+      doc.rect(36, sumTop, 523, 56).fillAndStroke('#F8FAFC', slateBorder);
+      doc.fillColor(greenDark).fontSize(8.5).font(boldFont).text('SCHEDULE SUMMARY', 48, sumTop + 8);
+      doc.fillColor(darkText).fontSize(8).font(regularFont)
+        .text(
+          `Total Active: ${computedSummary.total}   |   Completed: ${computedSummary.completed}   |   Pending: ${computedSummary.pending}   |   Assigned: ${computedSummary.assigned}   |   Cancelled: ${computedSummary.cancelled}`,
+          48,
+          sumTop + 22,
+          { width: 500 },
+        );
+      doc.fillColor(mutedText).fontSize(7.8).font(regularFont)
+        .text(
+          `First: ${computedSummary.firstScheduledDate}   •   Last: ${computedSummary.lastScheduledDate}   •   Next: ${computedSummary.nextScheduledActivity}`,
+          48,
+          sumTop + 37,
+          { width: 500 },
+        );
+
+      // Monthly Calendar Overview (based on first activity ISO date or current month)
+      let y = 292;
+      const firstIso = data.activities.find((a) => a.isoDate)?.isoDate;
+      const gridBaseDate = firstIso ? new Date(firstIso) : new Date();
+      if (!Number.isNaN(gridBaseDate.getTime())) {
+        const calYear = gridBaseDate.getUTCFullYear();
+        const calMonth = gridBaseDate.getUTCMonth();
+        const monthTitle = new Date(Date.UTC(calYear, calMonth, 1)).toLocaleDateString('en-IN', {
+          month: 'long',
+          year: 'numeric',
+          timeZone: 'UTC',
+        });
+
+        const dayStatusMap = new Map<number, 'COMPLETED' | 'CANCELLED' | 'ASSIGNED' | 'PENDING'>();
+        for (const act of data.activities) {
+          if (!act.isoDate) continue;
+          const d = new Date(act.isoDate);
+          if (!Number.isNaN(d.getTime()) && d.getUTCFullYear() === calYear && d.getUTCMonth() === calMonth) {
+            const cat = statusCategory(act.status);
+            const cur = dayStatusMap.get(d.getUTCDate());
+            if (!cur || cat === 'COMPLETED' || (cat === 'ASSIGNED' && cur === 'PENDING')) {
+              dayStatusMap.set(d.getUTCDate(), cat);
+            }
+          }
+        }
+
+        doc.fillColor(greenDark).fontSize(9.5).font(boldFont)
+          .text(`MONTHLY OVERVIEW — ${monthTitle.toUpperCase()}`, 36, y);
+        // Legend on right
+        doc.fontSize(7.5).font(regularFont);
+        doc.fillColor('#16A34A').text('● Completed', 310, y + 1);
+        doc.fillColor('#2563EB').text('● Pending', 378, y + 1);
+        doc.fillColor('#D97706').text('● Assigned', 435, y + 1);
+        doc.fillColor('#64748B').text('● Cancelled', 495, y + 1);
+        y += 14;
+
+        const daysInMonth = new Date(Date.UTC(calYear, calMonth + 1, 0)).getUTCDate();
+        const firstDow = new Date(Date.UTC(calYear, calMonth, 1)).getUTCDay(); // 0=Sun
+        const cellW = 523 / 7;
+        const cellH = 18;
+        const weekdays = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+        for (let c = 0; c < 7; c++) {
+          doc.rect(36 + c * cellW, y, cellW, 15).fillAndStroke(greenSoft, borderCol);
+          doc.fillColor(greenDark).fontSize(7.5).font(boldFont)
+            .text(weekdays[c], 36 + c * cellW, y + 4, { width: cellW, align: 'center' });
+        }
+        y += 15;
+
+        let col = firstDow;
+        let rowY = y;
+        for (let c = 0; c < firstDow; c++) {
+          doc.rect(36 + c * cellW, rowY, cellW, cellH).fillAndStroke('#F8FAFC', slateBorder);
+        }
+        for (let day = 1; day <= daysInMonth; day++) {
+          const x = 36 + col * cellW;
+          const st = dayStatusMap.get(day);
+          doc.rect(x, rowY, cellW, cellH).fillAndStroke('#FFFFFF', slateBorder);
+          doc.fillColor(st ? statusColorHex(st) : darkText)
+            .fontSize(7.5)
+            .font(st ? boldFont : regularFont)
+            .text(st ? `${day} •` : String(day), x, rowY + 5, { width: cellW, align: 'center' });
+          col++;
+          if (col === 7 && day < daysInMonth) {
+            col = 0;
+            rowY += cellH;
+          }
+        }
+        while (col > 0 && col < 7) {
+          doc.rect(36 + col * cellW, rowY, cellW, cellH).fillAndStroke('#F8FAFC', slateBorder);
+          col++;
+        }
+        y = rowY + cellH + 14;
+      }
 
       // Calendar Schedule Table
-      let y = 226;
-      doc.fillColor(greenDark).fontSize(11).font(boldFont)
-        .text(`SCHEDULED ACTIVITIES (${data.activities.length})`, 36, y);
-      y += 18;
+      if (y > 680) {
+        doc.addPage();
+        y = 36;
+      }
+      doc.fillColor(greenDark).fontSize(10.5).font(boldFont)
+        .text(`COMPLETE SCHEDULE (${data.activities.length} ACTIVITIES)`, 36, y);
+      y += 16;
 
       const drawTableHeader = (topY: number) => {
         doc.rect(36, topY, 523, 22).fillAndStroke(greenPrimary, greenPrimary);
-        doc.fillColor('#FFFFFF').fontSize(8).font(boldFont);
-        doc.text('Date & Time', 42, topY + 7, { width: 92 });
-        doc.text('Activity / Task', 138, topY + 7, { width: 120 });
-        doc.text('Description & Instructions', 262, topY + 7, { width: 145 });
-        doc.text('Assigned To', 411, topY + 7, { width: 82 });
-        doc.text('Status', 497, topY + 7, { width: 58 });
+        doc.fillColor('#FFFFFF').fontSize(7.8).font(boldFont);
+        doc.text('Date & Day', 42, topY + 7, { width: 88 });
+        doc.text('Time', 132, topY + 7, { width: 66 });
+        doc.text('Activity / Task', 200, topY + 7, { width: 108 });
+        doc.text('Description & Notes', 310, topY + 7, { width: 120 });
+        doc.text('Assigned To', 432, topY + 7, { width: 70 });
+        doc.text('Status', 504, topY + 7, { width: 52 });
         return topY + 22;
       };
 
       y = drawTableHeader(y);
 
+      let lastMonthLabel = '';
       for (let i = 0; i < data.activities.length; i++) {
         const act = data.activities[i];
+        if (act.monthLabel && act.monthLabel !== lastMonthLabel) {
+          lastMonthLabel = act.monthLabel;
+          if (y + 20 > 775) {
+            doc.addPage();
+            y = 36;
+            y = drawTableHeader(y);
+          }
+          doc.rect(36, y, 523, 18).fillAndStroke(greenSoft, borderCol);
+          doc.fillColor(greenDark).fontSize(8).font(boldFont).text(act.monthLabel, 42, y + 5);
+          y += 18;
+        }
+
         const descText = [act.workDescription, act.instructions ? `Note: ${act.instructions}` : '']
           .filter(Boolean)
           .join('\n');
+        const dateLabel = act.dayOfWeek ? `${act.date}\n${act.dayOfWeek}` : act.date;
         const rowHeight = Math.max(
           34,
           Math.min(
             84,
             Math.max(
-              doc.heightOfString(`${act.date}\n${act.startTime} - ${act.endTime}`, { width: 92 }),
-              doc.heightOfString(act.activityName || 'Activity', { width: 120 }),
-              doc.heightOfString(descText || '—', { width: 145 }),
+              doc.heightOfString(dateLabel, { width: 88 }),
+              doc.heightOfString(act.activityName || 'Activity', { width: 108 }),
+              doc.heightOfString(descText || '—', { width: 120 }),
             ) + 12,
           ),
         );
@@ -278,25 +470,31 @@ export async function generateCustomerWorkCalendarPdfBuffer(
           y = drawTableHeader(y);
         }
 
-        const rowBg = i % 2 === 0 ? '#FFFFFF' : greenSoft;
+        const rowBg = i % 2 === 0 ? '#FFFFFF' : '#F8FAFC';
         doc.rect(36, y, 523, rowHeight).fillAndStroke(rowBg, slateBorder);
 
-        doc.fillColor(darkText).fontSize(8).font(boldFont)
-          .text(act.date, 42, y + 6, { width: 92 });
-        doc.fillColor(mutedText).fontSize(7.5).font(regularFont)
-          .text(`${act.startTime} - ${act.endTime}`, 42, y + 17, { width: 92 });
+        doc.fillColor(darkText).fontSize(7.8).font(boldFont)
+          .text(act.date, 42, y + 6, { width: 88 });
+        if (act.dayOfWeek) {
+          doc.fillColor(mutedText).fontSize(7.2).font(regularFont)
+            .text(act.dayOfWeek, 42, y + 17, { width: 88 });
+        }
 
-        doc.fillColor(darkText).fontSize(8).font(boldFont)
-          .text(act.activityName || 'Scheduled Activity', 138, y + 6, { width: 120 });
+        doc.fillColor(mutedText).fontSize(7.4).font(regularFont)
+          .text(`${act.startTime}\n${act.endTime}`, 132, y + 6, { width: 66 });
 
-        doc.fillColor(mutedText).fontSize(7.5).font(regularFont)
-          .text(descText || '—', 262, y + 6, { width: 145 });
+        doc.fillColor(darkText).fontSize(7.8).font(boldFont)
+          .text(act.activityName || 'Scheduled Activity', 200, y + 6, { width: 108 });
 
-        doc.fillColor(darkText).fontSize(8).font(regularFont)
-          .text(act.assignedEmployee || 'Assigned Team', 411, y + 6, { width: 82 });
+        doc.fillColor(mutedText).fontSize(7.3).font(regularFont)
+          .text(descText || '—', 310, y + 6, { width: 120 });
 
-        doc.fillColor(greenDark).fontSize(7.5).font(boldFont)
-          .text(String(act.status || 'PLANNED').toUpperCase(), 497, y + 6, { width: 58 });
+        doc.fillColor(darkText).fontSize(7.6).font(regularFont)
+          .text(act.assignedEmployee || 'Assigned Team', 432, y + 6, { width: 70 });
+
+        const cat = statusCategory(act.status);
+        doc.fillColor(statusColorHex(cat)).fontSize(7.2).font(boldFont)
+          .text(String(act.status || 'PENDING').toUpperCase(), 504, y + 6, { width: 52 });
 
         y += rowHeight;
       }
