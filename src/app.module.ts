@@ -16,6 +16,7 @@ import { DataCaptureModule } from './modules/data-capture/data-capture.module';
 import { DataManagementModule } from './modules/data-management/data-management.module';
 import { SubscriptionModule } from './modules/subscription/subscription.module';
 import { CustomerModule } from './modules/customer/customer.module';
+import { AccountDeletionModule } from './modules/account-deletion/account-deletion.module';
 import { WorkModule } from './modules/work/work.module';
 import { EmployeeModule } from './modules/employee/employee.module';
 import { TeamModule } from './modules/team/team.module';
@@ -85,6 +86,7 @@ import { AppController } from './app.controller';
     // Register before CustomerModule so /customer/influencers is not captured by GET /customer/:id
     InfluencerModule,
     CustomerModule,
+    AccountDeletionModule,
     SubscriptionModule,
     PaymentModule,
     ScheduleModule,

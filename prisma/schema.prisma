@@ -128,6 +128,7 @@ model Customer {
   couponRedemptions           CouponRedemption[]
   aiGenerations               AiGeneration[]
   socialAccounts              SocialAccount[]
+  deletionRequests            CustomerDeletionRequest[]
   socialPublishes             SocialPublish[]
   masterItems                 MasterItem[]
   emailTemplates              EmailTemplate[]
@@ -397,6 +398,7 @@ model User {
   leadStageWhatsappDeliveries LeadStageWhatsAppDelivery[]
   leadStageEmailDeliveries    LeadStageEmailDelivery[]
   leadPlanProposals           LeadPlanProposal[]
+  accountDeletionRequests     CustomerDeletionRequest[]   @relation("AccountDeletionRequestedBy")
 
   @@index([customerId])
   @@index([email])
@@ -5572,3 +5574,52 @@ model WhatsAppMessage {
 }
 
 
+
+// ─── Customer account deletion workflow ─────────────────────────────────────
+// A customer-owner requests deletion, a Super Admin approves/rejects, and a
+// background worker executes the staged deletion. customerId / requestedByUserId
+// are SetNull so the request (and audit trail) survives the hard delete of a
+// customer that has no financial records. At most ONE open request per customer is
+// enforced by a partial unique index in the migration (Prisma cannot express it):
+//   UNIQUE ("customerId") WHERE status IN ('PENDING','APPROVED','PROCESSING','FAILED')
+enum AccountDeletionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  CANCELLED
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model CustomerDeletionRequest {
+  id                Int                   @id @default(autoincrement())
+  customerId        Int?
+  requestedByUserId Int?
+  reason            String?
+  status            AccountDeletionStatus @default(PENDING)
+  reviewedBy        Int?
+  reviewedByName    String?
+  reviewedAt        DateTime?
+  rejectionReason   String?
+  approvedAt        DateTime?
+  completedAt       DateTime?
+  failureReason     String?
+  currentStage      String?
+  completedStages   Json?
+  stageLog          Json?
+  attemptCount      Int                   @default(0)
+  lockedAt          DateTime?
+  customerSnapshot  Json?
+  impactSnapshot    Json?
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+  customer          Customer?             @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  requestedBy       User?                 @relation("AccountDeletionRequestedBy", fields: [requestedByUserId], references: [id], onDelete: SetNull)
+
+  @@index([customerId])
+  @@index([requestedByUserId])
+  @@index([status, createdAt])
+  @@index([createdAt])
+  @@map("customer_deletion_requests")
+}

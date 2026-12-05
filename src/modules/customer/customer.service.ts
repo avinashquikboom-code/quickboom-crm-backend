@@ -4161,6 +4161,14 @@ export class CustomerService {
     if (!existing.isDeleted && !existing.deletedAt) {
       throw new BadRequestException(`Customer #${id} is not deleted.`);
     }
+    // An approved account-deletion request is mid-flight: restoring would re-enable logins.
+    const pendingDeletion = await this.prisma.customerDeletionRequest?.findFirst?.({
+      where: { customerId: numericId, status: { in: ['APPROVED', 'PROCESSING', 'FAILED'] } },
+      select: { id: true },
+    });
+    if (pendingDeletion) {
+      throw new BadRequestException(`Customer #${id} has an approved account-deletion request (#${pendingDeletion.id}) and cannot be restored.`);
+    }
 
     const actorName =
       [user?.firstName, user?.lastName].filter(Boolean).join(' ') ||
