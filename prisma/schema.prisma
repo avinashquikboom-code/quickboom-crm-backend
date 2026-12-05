@@ -26,6 +26,13 @@ model Customer {
   createdAt                   DateTime                       @default(now())
   updatedAt                   DateTime                       @updatedAt
   deletedAt                   DateTime?
+  isDeleted                   Boolean                        @default(false)
+  deletedById                 Int?
+  deletedByName               String?
+  deletionReason              String?
+  permanentlyDeletedAt        DateTime?
+  permanentlyDeletedById      Int?
+  permanentlyDeletedByName    String?
   pincode                     String?
   companyName                 String?
   alternatePhone              String?

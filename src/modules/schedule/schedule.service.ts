@@ -167,7 +167,10 @@ export class ScheduleService {
     const limit = Math.min(Math.max(Number(query.limit) || 20, 1), 100);
     const skip = (page - 1) * limit;
 
-    const where: any = { deletedAt: null };
+    const where: any = {
+      deletedAt: null,
+      customer: { deletedAt: null, isDeleted: false, isActive: true },
+    };
 
     // Tenant scoping
     if (scopedCustomerId && !isNaN(Number(scopedCustomerId)) && Number(scopedCustomerId) > 0) {
@@ -282,7 +285,10 @@ export class ScheduleService {
       status?: ScheduleStatus;
     } = {},
   ) {
-    const where: any = { deletedAt: null };
+    const where: any = {
+      deletedAt: null,
+      customer: { deletedAt: null, isDeleted: false, isActive: true },
+    };
 
     if (scopedCustomerId && !isNaN(Number(scopedCustomerId)) && Number(scopedCustomerId) > 0) {
       where.customerId = Number(scopedCustomerId);
