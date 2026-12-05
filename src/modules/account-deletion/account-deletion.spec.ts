@@ -1,6 +1,15 @@
 import { BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
 import { AccountDeletionService } from './account-deletion.service';
 import { AccountDeletionWorker } from './account-deletion.worker';
+import { TaskStatus, WorkStatus } from '@prisma/client';
+import { FINISHED_TASK_STATUSES, FINISHED_WORK_STATUSES } from './account-deletion.service';
+
+describe('status filters match the real Prisma enums (regression: prod 500 on TaskStatus APPROVED)', () => {
+  it('only uses valid enum members', () => {
+    FINISHED_TASK_STATUSES.forEach((s) => expect(Object.values(TaskStatus)).toContain(s));
+    FINISHED_WORK_STATUSES.forEach((s) => expect(Object.values(WorkStatus)).toContain(s));
+  });
+});
 
 const owner = { id: 10, customerId: 5, role: 'CUSTOMER_ADMIN', roles: ['CUSTOMER_ADMIN'], email: 'o@x.com', employee: null };
 const employee = { ...owner, id: 11, roles: ['EMPLOYEE'], role: 'EMPLOYEE', employee: { id: 1 } };

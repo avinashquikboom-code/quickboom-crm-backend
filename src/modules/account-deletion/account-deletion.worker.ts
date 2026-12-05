@@ -1,3 +1,4 @@
+import { SubscriptionStatus } from '@prisma/client';
 import { Injectable, Logger, OnModuleDestroy, OnModuleInit } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { CustomerService } from '../customer/customer.service';
@@ -135,7 +136,7 @@ export class AccountDeletionWorker implements OnModuleInit, OnModuleDestroy {
       this.prisma.work.count({ where: { customerId: cid } }),
       this.prisma.task.count({ where: { customerId: cid } }),
       this.prisma.visit.count({ where: { customerId: cid } }),
-      this.prisma.customerSubscription.count({ where: { customerId: cid, status: { in: ['ACTIVE', 'TRIAL', 'PENDING', 'PAST_DUE'] as any } } }),
+      this.prisma.customerSubscription.count({ where: { customerId: cid, status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL, SubscriptionStatus.PENDING, SubscriptionStatus.PAST_DUE] } } }),
       this.prisma.monthlySchedule.count({ where: { customerId: cid } }),
     ]);
     if (users) problems.push(`${users} user account(s) remain`);

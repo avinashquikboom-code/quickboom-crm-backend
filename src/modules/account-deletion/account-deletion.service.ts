@@ -7,7 +7,7 @@ import {
   NotFoundException,
   Optional,
 } from '@nestjs/common';
-import { Prisma, SubscriptionStatus } from '@prisma/client';
+import { Prisma, ScheduleStatus, SubscriptionStatus, TaskStatus, VisitStatus, WorkStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationService } from '../notification/notification.service';
 import { EmailService } from '../email/email.service';
@@ -20,8 +20,11 @@ import {
 } from './dto/account-deletion.dto';
 import { OPEN_STATUSES, RETENTION_POLICY } from './account-deletion.constants';
 
-const OPEN_WORK_STATUSES = ['COMPLETED', 'APPROVED', 'CANCELLED'] as any;
-const CLOSED_TASK_STATUSES = ['COMPLETED', 'CANCELLED', 'APPROVED'] as any;
+// Typed with the Prisma enums (no `as any`) so an invalid status fails at compile time.
+export const FINISHED_WORK_STATUSES: WorkStatus[] = [WorkStatus.COMPLETED, WorkStatus.APPROVED, WorkStatus.CANCELLED];
+export const FINISHED_TASK_STATUSES: TaskStatus[] = [TaskStatus.COMPLETED, TaskStatus.CANCELLED];
+const OPEN_SCHEDULE_STATUSES: ScheduleStatus[] = [ScheduleStatus.PLANNED, ScheduleStatus.IN_PROGRESS, ScheduleStatus.OVERDUE];
+const OPEN_VISIT_STATUSES: VisitStatus[] = [VisitStatus.SCHEDULED, VisitStatus.IN_PROGRESS];
 
 function maskEmail(v?: string | null) {
   if (!v) return null;
@@ -249,11 +252,11 @@ export class AccountDeletionService {
         this.prisma.customerSubscription.findMany({ where: { customerId: cid, deletedAt: null }, include: { plan: { select: { name: true } } }, orderBy: { endDate: 'desc' }, take: 50 }),
         this.prisma.paymentHistory.aggregate({ where: { customerId: cid }, _count: { _all: true }, _sum: { amount: true } }),
         this.prisma.invoice.aggregate({ where: { customerId: cid }, _count: { _all: true }, _sum: { totalAmount: true } }),
-        this.prisma.work.findMany({ where: { customerId: cid, status: { notIn: OPEN_WORK_STATUSES }, assignedToId: { not: null } }, select: { assignedToId: true }, distinct: ['assignedToId'], take: 100 }),
-        this.prisma.monthlySchedule.findMany({ where: { customerId: cid, deletedAt: null, endDate: { gte: now }, status: { in: ['PLANNED', 'IN_PROGRESS', 'OVERDUE'] as any } }, orderBy: { startDate: 'asc' }, take: 50, select: { id: true, title: true, startDate: true, endDate: true, status: true } }),
-        this.prisma.work.findMany({ where: { customerId: cid, status: { notIn: OPEN_WORK_STATUSES } }, orderBy: { scheduledDate: 'asc' }, take: 50, select: { id: true, title: true, scheduledDate: true, status: true, assignedToId: true } }),
-        this.prisma.task.findMany({ where: { customerId: cid, deletedAt: null, status: { notIn: CLOSED_TASK_STATUSES } }, orderBy: { dueDate: 'asc' }, take: 50, select: { id: true, title: true, dueDate: true, status: true } }),
-        this.prisma.visit.findMany({ where: { customerId: cid, status: { in: ['SCHEDULED', 'IN_PROGRESS'] as any } }, orderBy: { date: 'asc' }, take: 50, select: { id: true, date: true, status: true, employeeId: true } }),
+        this.prisma.work.findMany({ where: { customerId: cid, status: { notIn: FINISHED_WORK_STATUSES }, assignedToId: { not: null } }, select: { assignedToId: true }, distinct: ['assignedToId'], take: 100 }),
+        this.prisma.monthlySchedule.findMany({ where: { customerId: cid, deletedAt: null, endDate: { gte: now }, status: { in: OPEN_SCHEDULE_STATUSES } }, orderBy: { startDate: 'asc' }, take: 50, select: { id: true, title: true, startDate: true, endDate: true, status: true } }),
+        this.prisma.work.findMany({ where: { customerId: cid, status: { notIn: FINISHED_WORK_STATUSES } }, orderBy: { scheduledDate: 'asc' }, take: 50, select: { id: true, title: true, scheduledDate: true, status: true, assignedToId: true } }),
+        this.prisma.task.findMany({ where: { customerId: cid, deletedAt: null, status: { notIn: FINISHED_TASK_STATUSES } }, orderBy: { dueDate: 'asc' }, take: 50, select: { id: true, title: true, dueDate: true, status: true } }),
+        this.prisma.visit.findMany({ where: { customerId: cid, status: { in: OPEN_VISIT_STATUSES } }, orderBy: { date: 'asc' }, take: 50, select: { id: true, date: true, status: true, employeeId: true } }),
         this.prisma.notification.count({ where: { customerId: cid } }),
       ]);
       related = {
@@ -346,10 +349,10 @@ export class AccountDeletionService {
     const now = new Date();
     const [activeSubscriptions, openWorks, openTasks, upcomingSchedules, pendingVisits, employees, payments, invoices] = await Promise.all([
       this.prisma.customerSubscription.count({ where: { customerId, deletedAt: null, status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL, SubscriptionStatus.PENDING] } } }),
-      this.prisma.work.count({ where: { customerId, status: { notIn: OPEN_WORK_STATUSES } } }),
-      this.prisma.task.count({ where: { customerId, deletedAt: null, status: { notIn: CLOSED_TASK_STATUSES } } }),
-      this.prisma.monthlySchedule.count({ where: { customerId, deletedAt: null, endDate: { gte: now }, status: { in: ['PLANNED', 'IN_PROGRESS', 'OVERDUE'] as any } } }),
-      this.prisma.visit.count({ where: { customerId, status: { in: ['SCHEDULED', 'IN_PROGRESS'] as any } } }),
+      this.prisma.work.count({ where: { customerId, status: { notIn: FINISHED_WORK_STATUSES } } }),
+      this.prisma.task.count({ where: { customerId, deletedAt: null, status: { notIn: FINISHED_TASK_STATUSES } } }),
+      this.prisma.monthlySchedule.count({ where: { customerId, deletedAt: null, endDate: { gte: now }, status: { in: OPEN_SCHEDULE_STATUSES } } }),
+      this.prisma.visit.count({ where: { customerId, status: { in: OPEN_VISIT_STATUSES } } }),
       this.prisma.employee.count({ where: { customerId } }),
       this.prisma.paymentHistory.count({ where: { customerId } }),
       this.prisma.invoice.count({ where: { customerId } }),
