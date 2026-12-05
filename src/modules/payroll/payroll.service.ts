@@ -1302,14 +1302,16 @@ export class PayrollService {
     const role = String(query?.user?.role || query?.user?.roleType || '').toUpperCase();
     const payrollAdmin = ['SUPER_ADMIN', 'COMPANY_ADMIN', 'TENANT_ADMIN', 'ADMIN'].includes(role);
     if (query?.user && !payrollAdmin) {
+      const authenticatedEmployeeId = Number(query.user.employee?.id || query.user.employeeId);
       const emp = await this.prisma.employee.findFirst({
         where: {
           customerId: numCustomerId,
-          OR: [
-            { userId: Number(query.user.id) || 0 },
-            { email: { equals: query.user.email?.trim().toLowerCase(), mode: 'insensitive' } },
-          ],
+          ...(Number.isInteger(authenticatedEmployeeId) && authenticatedEmployeeId > 0
+            ? { id: authenticatedEmployeeId }
+            : { userId: Number(query.user.id) || 0 }),
+          userId: Number(query.user.id) || 0,
         },
+        select: { id: true },
       });
       if (!emp) {
         return { data: [], items: [], pagination: { page, pageSize: limit, total: 0, totalPages: 1 }, meta: { page, limit, total: 0, totalPages: 1 } };
@@ -1340,7 +1342,11 @@ export class PayrollService {
     const [rawItems, total] = await Promise.all([
       this.prisma.salarySlip.findMany({
         where,
-        orderBy: { generatedAt: 'desc' },
+        orderBy: [
+          { payrollItem: { payroll: { year: 'desc' } } },
+          { payrollItem: { payroll: { month: 'desc' } } },
+          { generatedAt: 'desc' },
+        ],
         skip,
         take: limit,
         include: {
@@ -1406,14 +1412,14 @@ export class PayrollService {
         },
       },
     });
-    if (slip && user && !payrollAdmin && Number(slip.employeeId) !== Number(user.employeeId || user.employee?.id)) {
+    if (slip && user && !payrollAdmin) {
       const emp = await this.prisma.employee.findFirst({
         where: {
           customerId: numCustomerId,
-          OR: [
-            { userId: Number(user.id) || 0 },
-            { email: { equals: user.email?.trim().toLowerCase(), mode: 'insensitive' } },
-          ],
+          ...(Number.isInteger(Number(user.employee?.id || user.employeeId)) && Number(user.employee?.id || user.employeeId) > 0
+            ? { id: Number(user.employee?.id || user.employeeId) }
+            : { userId: Number(user.id) || 0 }),
+          userId: Number(user.id) || 0,
         },
         select: { id: true },
       });
