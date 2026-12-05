@@ -11,7 +11,7 @@ import {
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../../prisma/prisma.service';
-import { Prisma, RoleType, CommissionStatus, SubscriptionStatus, TaskStatus } from '@prisma/client';
+import { Prisma, RoleType, CommissionStatus, ScheduleStatus, SubscriptionStatus, TaskStatus, WorkStatus } from '@prisma/client';
 import {
   AdminSetCustomerPasswordDto,
   CreateCustomerDto,
@@ -3571,12 +3571,31 @@ export class CustomerService {
   }
 
   /**
-   * Permanently delete customer from database (hard-delete).
-   * Irreversibly cascades across all child records and deletes the customer row.
-   * Atomic Prisma transaction with post-commit verification.
-   * Tenant isolation: non-super-admin can only delete their own customer.
+   * Archive a customer while preserving billing, audit, task, and subscription history.
+   * Unstarted customer work is cancelled so it cannot reappear in active calendars.
    */
-  async remove(id: number | string, user?: any, _hardDelete = true) {
+  async bulkRemove(ids: Array<number | string>, user?: any) {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      throw new BadRequestException('At least one customer ID is required.');
+    }
+    const numericIds = Array.from(new Set(ids.map((id) => this.parseCustomerId(id))));
+    const isSuperAdmin = isUserSuperAdmin(user);
+    for (const customerId of numericIds) {
+      const customer = await this.prisma.customer.findUnique({ where: { id: customerId } });
+      if (!customer) throw new NotFoundException(`Customer #${customerId} not found.`);
+      if (user && !isSuperAdmin && Number(user.customerId) !== customerId) {
+        throw new ForbiddenException('You do not have permission to delete this customer.');
+      }
+    }
+
+    const results = [];
+    for (const customerId of numericIds) {
+      results.push(await this.remove(customerId, user));
+    }
+    return { success: true, archivedCount: results.length, results };
+  }
+
+  async remove(id: number | string, user?: any) {
     const numericId = this.parseCustomerId(id);
     const existing = await this.prisma.customer.findUnique({
       where: { id: numericId },
@@ -3594,132 +3613,77 @@ export class CustomerService {
       }
     }
 
-    // PERMANENT CASCADE DELETE
     const result = await this.prisma.$transaction(async (tx) => {
-      // 0. Detach customer self-referencing / assigned employee / team pointers
-      await tx.customer.update({
-        where: { id: numericId },
-        data: { assignedEmployeeId: null, assignedTeamId: null },
+      const deletedAt = new Date();
+      const subscriptions = await tx.customerSubscription.findMany({
+        where: { customerId: numericId },
+        select: { id: true },
       });
+      const subscriptionIds = subscriptions.map((subscription) => subscription.id);
+      const unstartedWorks = await tx.work.findMany({
+        where: { customerId: numericId, status: { in: [WorkStatus.SCHEDULED, WorkStatus.ASSIGNED] } },
+        select: { id: true },
+      });
+      const workIds = unstartedWorks.map((work) => work.id);
+      const pendingTasks = await tx.task.findMany({
+        where: { customerId: numericId, status: { notIn: [TaskStatus.COMPLETED, TaskStatus.CANCELLED] } },
+        select: { id: true },
+      });
+      const taskIds = pendingTasks.map((task) => task.id);
+      const pendingSchedules = await tx.monthlySchedule.findMany({
+        where: { customerId: numericId, status: ScheduleStatus.PLANNED, deletedAt: null },
+        select: { id: true },
+      });
+      const scheduleIds = pendingSchedules.map((schedule) => schedule.id);
 
-      // 1. Delete FK-restricted application records before customer-owned parents
-      if (existing.leadId) {
-        await tx.leadActivityTimeline?.deleteMany?.({ where: { leadId: existing.leadId } });
-        await tx.leadNote?.deleteMany?.({ where: { leadId: existing.leadId } });
-        await tx.leadReminder?.deleteMany?.({ where: { leadId: existing.leadId } });
-        await tx.leadStatusHistory?.deleteMany?.({ where: { leadId: existing.leadId } });
-        await tx.lead?.deleteMany?.({ where: { id: existing.leadId } });
+      const customer = await tx.customer.update({
+        where: { id: numericId },
+        data: { isActive: false, deletedAt },
+      });
+      if (subscriptionIds.length) {
+        await tx.customerSubscription.updateMany({
+          where: { id: { in: subscriptionIds }, deletedAt: null },
+          data: { status: SubscriptionStatus.CANCELED, deletedAt },
+        });
       }
-      await tx.leadActivityTimeline?.deleteMany?.({ where: { lead: { customerId: numericId } } });
-      await tx.leadNote?.deleteMany?.({ where: { lead: { customerId: numericId } } });
-      await tx.leadReminder?.deleteMany?.({ where: { lead: { customerId: numericId } } });
-      await tx.leadStatusHistory?.deleteMany?.({ where: { lead: { customerId: numericId } } });
-      await tx.taskReview?.deleteMany?.({ where: { task: { customerId: numericId } } });
-      await tx.taskProof?.deleteMany?.({ where: { task: { customerId: numericId } } });
-      await tx.taskHistory?.deleteMany?.({ where: { task: { customerId: numericId } } });
-      await tx.ticketComment?.deleteMany?.({ where: { ticket: { customerId: numericId } } });
-      await tx.communicationHistory?.deleteMany?.({ where: { contact: { customerId: numericId } } });
-      await tx.workTask?.deleteMany?.({ where: { work: { customerId: numericId } } });
-      await tx.attendanceBreak?.deleteMany?.({ where: { attendance: { customerId: numericId } } });
-
-      // 2. Billing & Invoices & CRM & Operations
-      await tx.subscriptionInstallment?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.invoiceItem?.deleteMany?.({ where: { invoice: { customerId: numericId } } });
-      await tx.invoice?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.quotationItem?.deleteMany?.({ where: { quotation: { customerId: numericId } } });
-      await tx.quotation?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.visit?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.task?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.deal?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.contact?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.lead?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.company?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.supportTicket?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.work?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.attendance?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.leaveRequest?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.remoteRequest?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.salarySlip?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.payrollItem?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.payroll?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.dataCapturePlace?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.dataCaptureJob?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.influencerBookingPayment?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.influencerBooking?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.influencerReview?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.aiGenerationAsset?.deleteMany?.({ where: { generation: { customerId: numericId } } });
-      await tx.socialPublish?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.socialAccount?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.aiGeneration?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.aiCreditTransaction?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.aiCreditWallet?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.customerMarketingVideoView?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.paymentHistory?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.customPlanOrder?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.monthlySchedule?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.customerSubscription?.deleteMany?.({ where: { customerId: numericId } });
-
-      // 3. Employee child records & HRMS policies
-      await tx.salaryStructure?.deleteMany?.({ where: { employee: { customerId: numericId } } });
-      await tx.employeeClaim?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employeeLoan?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employeeLocation?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employeeLeaveBalance?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.leaveAdjustmentHistory?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employeeModuleOverride?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employeeLeadLimit?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.roleLeadLimit?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.roleWorkPermission?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.workAccessRequest?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.socialMediaHandler?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.marketingVideo?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.marketingBanner?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.trendingContent?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.branchGeofence?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.locationTrackingSetting?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.shiftGuidance?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.shift?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.publicHoliday?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.attendancePolicy?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.claimPolicy?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.leavePolicy?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.salaryPolicy?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.payrollPolicy?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.leadStage?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.pipeline?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.product?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.planEntitlement?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.featureToggle?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.notification?.deleteMany?.({ where: { customerId: numericId } });
-
-      // 4. Invalidate auth sessions & tokens
-      await tx.userRole?.deleteMany?.({ where: { user: { customerId: numericId } } });
-      await tx.userDeviceToken?.deleteMany?.({ where: { user: { customerId: numericId } } });
-      await tx.refreshToken?.deleteMany?.({ where: { user: { customerId: numericId } } });
-      await tx.session?.deleteMany?.({ where: { user: { customerId: numericId } } });
-
-      // 5. Delete employees, teams, designations, departments, roles, users, and customer row
-      await tx.teamMember?.deleteMany?.({ where: { team: { customerId: numericId } } });
-      await tx.team?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.auditLog?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employee?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.designation?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.department?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.role?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.user?.deleteMany?.({ where: { customerId: numericId } });
-      return tx.customer.delete({ where: { id: numericId } });
+      if (workIds.length) {
+        await tx.work.updateMany({
+          where: { id: { in: workIds }, status: { in: [WorkStatus.SCHEDULED, WorkStatus.ASSIGNED] } },
+          data: { status: WorkStatus.CANCELLED },
+        });
+        await tx.workTask.updateMany({
+          where: { workId: { in: workIds }, status: TaskStatus.PENDING },
+          data: { status: TaskStatus.CANCELLED },
+        });
+      }
+      if (taskIds.length) {
+        await tx.task.updateMany({
+          where: { id: { in: taskIds }, status: { notIn: [TaskStatus.COMPLETED, TaskStatus.CANCELLED] } },
+          data: { status: TaskStatus.CANCELLED },
+        });
+      }
+      if (scheduleIds.length) {
+        await tx.monthlySchedule.updateMany({
+          where: { id: { in: scheduleIds }, status: ScheduleStatus.PLANNED, deletedAt: null },
+          data: { status: ScheduleStatus.CANCELLED, deletedAt },
+        });
+      }
+      return { customer, subscriptionIds, scheduleIds, workIds, taskIds };
     });
 
-    // 5. Post-commit verification
-    const stillExists = await this.prisma.customer.findUnique({ where: { id: numericId } });
-    if (stillExists) {
-      throw new InternalServerErrorException(
-        `Permanent deletion verification failed: Customer #${numericId} still exists in database.`,
-      );
+    const stillActive = await this.prisma.customer.findUnique({ where: { id: numericId } });
+    if (!stillActive?.deletedAt || stillActive.isActive) {
+      throw new InternalServerErrorException(`Customer #${numericId} archive verification failed.`);
     }
-
-    this.logger.log(`[CUSTOMER_PERMANENT_DELETE] Customer #${numericId} permanently deleted from database.`);
-    return this.serializeBigInt(result);
+    this.logger.log(`[CUSTOMER_ARCHIVED] customerId=${numericId} subscriptions=${result.subscriptionIds.length} schedules=${result.scheduleIds.length} works=${result.workIds.length} tasks=${result.taskIds.length}`);
+    return this.serializeBigInt({
+      ...result.customer,
+      deletionStatus: 'ARCHIVED',
+      affectedSubscriptionIds: result.subscriptionIds,
+      cancelledScheduleIds: result.scheduleIds,
+      cancelledWorkIds: result.workIds,
+      cancelledTaskIds: result.taskIds,
+    });
   }
 
   /**

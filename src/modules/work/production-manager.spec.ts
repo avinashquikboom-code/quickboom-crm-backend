@@ -18,7 +18,12 @@ describe('Production Manager Functionality & Cross-Role Visibility', () => {
         findFirst: jest.fn(),
         findUnique: jest.fn(),
         update: jest.fn(),
+        findUniqueOrThrow: jest.fn().mockImplementation(async ({ where }) => ({
+          id: where.id,
+          status: WorkStatus.IN_PROGRESS,
+        })),
       },
+      user: { findFirst: jest.fn().mockResolvedValue(null) },
       employee: {
         findUnique: jest.fn(),
         findFirst: jest.fn(),
@@ -35,6 +40,7 @@ describe('Production Manager Functionality & Cross-Role Visibility', () => {
         findMany: jest.fn(),
       },
       $transaction: jest.fn(async (cb) => cb(prisma)),
+      $queryRaw: jest.fn().mockResolvedValue([]),
     };
 
     const module: TestingModule = await Test.createTestingModule({
@@ -121,6 +127,9 @@ describe('Production Manager Functionality & Cross-Role Visibility', () => {
 
       // Notice: For Production Manager, where should NOT restrict to assignedToId == 50!
       expect(queryWhere.OR).toBeUndefined();
+      expect(queryWhere.AND).toEqual(expect.arrayContaining([
+        { customer: { id: { gt: 0 }, deletedAt: null, isActive: true } },
+      ]));
       expect(result.length).toBe(3);
       expect(result.map((w) => w.assignedEmployee)).toEqual(['Employee A', 'Employee B', 'Employee A']);
     });
@@ -271,7 +280,7 @@ describe('Production Manager Functionality & Cross-Role Visibility', () => {
       prisma.work.findFirst.mockResolvedValue(existingWork);
       prisma.work.update.mockResolvedValue({
         ...existingWork,
-        status: WorkStatus.COMPLETED,
+        status: WorkStatus.CUSTOMER_REVIEW,
         notes: 'Editing 80% complete. Final cut revision done.',
         completedAt: new Date(),
       });
@@ -290,12 +299,12 @@ describe('Production Manager Functionality & Cross-Role Visibility', () => {
         expect.objectContaining({
           where: { id: 123 },
           data: expect.objectContaining({
-            status: WorkStatus.COMPLETED,
+            status: WorkStatus.CUSTOMER_REVIEW,
             notes: 'Editing 80% complete. Final cut revision done.',
           }),
         }),
       );
-      expect(updated.status).toBe(WorkStatus.COMPLETED);
+      expect(updated.status).toBe(WorkStatus.CUSTOMER_REVIEW);
     });
   });
 });

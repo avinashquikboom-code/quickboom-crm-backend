@@ -1011,11 +1011,79 @@ export class HrmReportsService implements OnModuleInit, OnModuleDestroy {
         await this.salaryPdf(customerId, employee, year, month, { reason: 'MOBILE_HISTORY_REFRESH' });
       }
     }
-    return this.prisma.hrmEmployeeMonthlyReport.findMany({
+    const reports = await this.prisma.hrmEmployeeMonthlyReport.findMany({
       where: { customerId, employeeId: employee.id, reportType: 'SALARY_SUMMARY', status: 'GENERATED' },
       orderBy: [{ year: 'desc' }, { month: 'desc' }],
       take: 24,
     });
+    const payrollHistory = this.payrollService
+      ? await this.payrollService.getSalarySlips(customerId, {
+          user: { ...user, role: 'EMPLOYEE', employee: { id: employee.id } },
+          page: 1,
+          limit: 100,
+        })
+      : null;
+    const byPeriod = new Map<string, any>();
+    for (const slip of payrollHistory?.data || []) {
+      byPeriod.set(`${slip.year}-${slip.month}`, slip);
+    }
+    // The month-end HRM report is the canonical generated statement when both
+    // formats exist; keep legacy payroll slips for months without a report.
+    for (const report of reports) {
+      const mobileReport = this.presentMobileSalaryReport(report);
+      byPeriod.set(`${mobileReport.year}-${mobileReport.month}`, mobileReport);
+    }
+    return Array.from(byPeriod.values()).sort((left, right) =>
+      Number(right.year || 0) - Number(left.year || 0) || Number(right.month || 0) - Number(left.month || 0),
+    );
+  }
+
+  private presentMobileSalaryReport(report: any) {
+    const summary = report.summary && typeof report.summary === 'object' ? report.summary : {};
+    const period = summary.period || {};
+    const earnings = summary.earnings || {};
+    const deductions = summary.deductions || {};
+    const payment = summary.payment || {};
+    const month = Number(report.month || period.month) || undefined;
+    const year = Number(report.year || period.year) || undefined;
+    const monthName = String(period.monthName || (month ? MONTHS[month - 1] : ''));
+    const isProvisional = Boolean(report.isProvisional ?? summary.isProvisional);
+    const status = isProvisional ? 'PROVISIONAL' : payment.status === 'PAID' ? 'PAID' : 'GENERATED';
+    return {
+      ...report,
+      reportId: report.id,
+      month,
+      year,
+      monthName,
+      payPeriod: period.periodLabel || (monthName && year ? `${monthName} ${year}` : report.fileName),
+      date: report.generatedAt || summary.generatedAt || null,
+      status,
+      isProvisional,
+      payrollStatus: summary.payrollStatus || (isProvisional ? 'PROVISIONAL' : 'GENERATED'),
+      paymentDate: payment.paidOn || null,
+      employeeName: summary.employee?.name || null,
+      employeeCode: summary.employee?.code || null,
+      basicSalary: earnings.basicSalary ?? 0,
+      hra: earnings.hra ?? 0,
+      allowances: earnings.allowances ?? 0,
+      specialAllowance: earnings.specialAllowance ?? 0,
+      bonus: earnings.bonus ?? 0,
+      commission: earnings.commission ?? 0,
+      overtime: earnings.overtime ?? 0,
+      reimbursement: earnings.reimbursement ?? 0,
+      grossSalary: earnings.grossSalary ?? summary.grossSalary ?? 0,
+      pf: deductions.pf ?? 0,
+      esi: deductions.esi ?? 0,
+      professionalTax: deductions.professionalTax ?? 0,
+      tds: deductions.tds ?? 0,
+      loanDeduction: deductions.loanDeduction ?? 0,
+      unpaidLeaveDeduction: deductions.unpaidLeaveDeduction ?? deductions.lopDeduction ?? 0,
+      penaltyDeduction: deductions.penaltyDeduction ?? 0,
+      otherDeductions: deductions.otherDeductions ?? 0,
+      totalDeductions: deductions.totalDeductions ?? summary.totalDeductions ?? 0,
+      netSalary: summary.netPayable ?? summary.netSalary ?? 0,
+      pdfUrl: report.id ? `/hrm/my-reports/${report.id}/pdf` : null,
+    };
   }
 
   async mySalaryReportPdf(user: any, reportId: number) {
