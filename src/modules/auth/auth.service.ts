@@ -901,7 +901,7 @@ export class AuthService {
     ) {
       throw new ForbiddenException({
         statusCode: 403,
-        message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+        message: 'Your account is no longer active. Please contact support.',
         code: 'CUSTOMER_ACCOUNT_DELETED',
         error: 'Forbidden',
       });
@@ -1202,7 +1202,7 @@ export class AuthService {
       ) {
         throw new ForbiddenException({
           statusCode: 403,
-          message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+          message: 'Your account is no longer active. Please contact support.',
           code: 'CUSTOMER_ACCOUNT_DELETED',
           error: 'Forbidden',
         });
@@ -1349,7 +1349,7 @@ export class AuthService {
       ) {
         throw new ForbiddenException({
           statusCode: 403,
-          message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+          message: 'Your account is no longer active. Please contact support.',
           code: 'CUSTOMER_ACCOUNT_DELETED',
           error: 'Forbidden',
         });
@@ -1677,7 +1677,7 @@ export class AuthService {
       }).catch(() => null);
       throw new ForbiddenException({
         statusCode: 403,
-        message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+        message: 'Your account is no longer active. Please contact support.',
         code: 'CUSTOMER_ACCOUNT_DELETED',
         error: 'Forbidden',
       });
@@ -2485,7 +2485,7 @@ export class AuthService {
     ) {
       throw new ForbiddenException({
         statusCode: 403,
-        message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+        message: 'Your account is no longer active. Please contact support.',
         code: 'CUSTOMER_ACCOUNT_DELETED',
         error: 'Forbidden',
       });
@@ -2827,7 +2827,7 @@ export class AuthService {
     ) {
       throw new ForbiddenException({
         statusCode: 403,
-        message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+        message: 'Your account is no longer active. Please contact support.',
         code: 'CUSTOMER_ACCOUNT_DELETED',
         error: 'Forbidden',
       });

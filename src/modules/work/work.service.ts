@@ -1218,7 +1218,7 @@ export class WorkService {
           customerId: numCustomerId,
           deletedAt: null,
           status: SubscriptionStatus.ACTIVE,
-          customer: { deletedAt: null, isActive: true },
+          customer: { deletedAt: null, isDeleted: false, isActive: true },
         },
         orderBy: { createdAt: 'desc' },
         include: { plan: true },
@@ -2014,7 +2014,7 @@ status: ${item.status}`);
     // Keep tenant, customer, and subscription lifecycle checks at the database boundary.
     const activeTenantCustomerWhere = tenantCustomerId
       ? { customer: { id: { gt: 0 }, deletedAt: null, isActive: true } }
-      : { customer: { deletedAt: null, isActive: true } };
+      : { customer: { deletedAt: null, isDeleted: false, isActive: true } };
     where.AND = [
       ...(Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : []),
       activeTenantCustomerWhere,

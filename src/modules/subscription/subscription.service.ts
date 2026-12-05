@@ -194,7 +194,7 @@ export class SubscriptionService {
     const limit = Math.min(100, Math.max(1, Math.floor(Number(query.limit) || 12)));
     if (!Number.isSafeInteger(page)) throw new BadRequestException('Invalid page.');
     const all = await this.prisma.plan.findMany({
-      include: { _count: { select: { subscriptions: { where: { deletedAt: null, status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL] }, endDate: { gte: new Date() }, customer: { deletedAt: null, isActive: true } } } } } },
+      include: { _count: { select: { subscriptions: { where: { deletedAt: null, status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL] }, endDate: { gte: new Date() }, customer: { deletedAt: null, isDeleted: false, isActive: true } } } } } },
     });
     const normalized = all.map((plan) => ({
       id: plan.id, name: plan.name, code: plan.code, description: plan.description,
@@ -1433,7 +1433,7 @@ export class SubscriptionService {
         status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL] },
         startDate: { lte: now },
         endDate: { gte: now },
-        customer: { deletedAt: null, isActive: true },
+        customer: { deletedAt: null, isDeleted: false, isActive: true },
       },
     });
     if (activeSubscriptions > 0) {
@@ -1499,7 +1499,7 @@ export class SubscriptionService {
     const limit = Math.min(Math.max(Number(query.limit) || 20, 1), 100);
     const skip = (page - 1) * limit;
 
-    const where: any = { deletedAt: null, customer: { deletedAt: null, isActive: true } };
+    const where: any = { deletedAt: null, customer: { deletedAt: null, isDeleted: false, isActive: true } };
 
     if (query.search && query.search.trim()) {
       const s = query.search.trim();
@@ -1527,16 +1527,16 @@ export class SubscriptionService {
       }),
       this.prisma.customerSubscription.count({ where }),
       this.prisma.customerSubscription.count({
-        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: now }, customer: { deletedAt: null, isActive: true } },
+        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: now }, customer: { deletedAt: null, isDeleted: false, isActive: true } },
       }),
       this.prisma.customerSubscription.count({
-        where: { deletedAt: null, OR: [{ status: SubscriptionStatus.EXPIRED }, { endDate: { lt: now } }], customer: { deletedAt: null, isActive: true } },
+        where: { deletedAt: null, OR: [{ status: SubscriptionStatus.EXPIRED }, { endDate: { lt: now } }], customer: { deletedAt: null, isDeleted: false, isActive: true } },
       }),
       this.prisma.customerSubscription.count({
-        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: fiveDaysFromNow, lte: tenDaysFromNow }, customer: { deletedAt: null, isActive: true } },
+        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: fiveDaysFromNow, lte: tenDaysFromNow }, customer: { deletedAt: null, isDeleted: false, isActive: true } },
       }),
       this.prisma.customerSubscription.count({
-        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: now, lte: fiveDaysFromNow }, customer: { deletedAt: null, isActive: true } },
+        where: { deletedAt: null, status: SubscriptionStatus.ACTIVE, endDate: { gte: now, lte: fiveDaysFromNow }, customer: { deletedAt: null, isDeleted: false, isActive: true } },
       }),
     ]);
 
@@ -1613,7 +1613,7 @@ export class SubscriptionService {
       where: {
         deletedAt: null,
         status: { in: ['ACTIVE', 'TRIAL'] },
-        customer: { deletedAt: null, isActive: true },
+        customer: { deletedAt: null, isDeleted: false, isActive: true },
         endDate: {
           gte: new Date(now.getFullYear(), now.getMonth(), now.getDate()),
           lte: targetThreshold,
@@ -1659,7 +1659,7 @@ export class SubscriptionService {
           { status: 'EXPIRED' },
           { endDate: { lt: now } },
         ],
-        customer: { deletedAt: null, isActive: true },
+        customer: { deletedAt: null, isDeleted: false, isActive: true },
       },
       include: {
         customer: { select: { id: true, name: true, email: true, phone: true, assignedEmployee: true } },
@@ -1701,7 +1701,7 @@ export class SubscriptionService {
       where: {
         deletedAt: null,
         status: { in: ['ACTIVE', 'TRIAL'] },
-        customer: { deletedAt: null, isActive: true },
+        customer: { deletedAt: null, isDeleted: false, isActive: true },
       },
       include: {
         customer: {

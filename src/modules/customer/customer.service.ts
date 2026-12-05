@@ -3940,16 +3940,32 @@ export class CustomerService {
         where: {
           customerId: numericId,
           deletedAt: null,
-          status: { in: ['PENDING', 'ASSIGNED', 'SCHEDULED'] as any },
+          status: { in: ['PLANNED', 'IN_PROGRESS', 'OVERDUE'] as any },
         },
         data: { status: 'CANCELLED' as any },
       });
+      // Cancel every unfinished work item; completed/approved history is preserved.
       await tx.work?.updateMany?.({
         where: {
           customerId: numericId,
-          status: { in: ['PENDING', 'ASSIGNED', 'TODO', 'IN_PROGRESS'] as any },
+          status: { notIn: ['COMPLETED', 'APPROVED', 'CANCELLED'] as any },
         },
         data: { status: 'CANCELLED' as any },
+      });
+      await tx.task?.updateMany?.({
+        where: {
+          customerId: numericId,
+          deletedAt: null,
+          status: { in: ['PENDING', 'IN_PROGRESS', 'BLOCKED'] as any },
+        },
+        data: { status: 'CANCELLED' as any },
+      });
+      await tx.visit?.updateMany?.({
+        where: { customerId: numericId, status: { in: ['SCHEDULED', 'IN_PROGRESS'] as any } },
+        data: { status: 'CANCELLED' as any },
+      });
+      await tx.notification?.deleteMany?.({
+        where: { customerId: numericId, isRead: false },
       });
       await tx.leadReminder?.updateMany?.({
         where: {
