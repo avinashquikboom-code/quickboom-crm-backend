@@ -7,6 +7,7 @@ import { RoleType } from '@prisma/client';
 import * as jwt from 'jsonwebtoken';
 import * as crypto from 'crypto';
 import { STANDARD_PERMISSIONS, ROLE_PERMISSION_DEFAULTS, fromPermissionKey } from '../../common/constants/rbac.constants';
+import { isUserOfDeletedCustomer } from '../../common/utils/customer-account-state.util';
 import { isAuthorizedSalesTelecaller, isSalesDepartmentEmployee } from '../../common/crm/crm-employee-category';
 import {
   applyPermissionItems,
@@ -164,18 +165,21 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       throw new UnauthorizedException('User account is inactive or no longer exists.');
     }
 
-    const isCustomerDeleted = Boolean(
-      (user.customer &&
-        (user.customer.deletedAt ||
-          (user.customer as any).isDeleted ||
-          (user.customer as any).permanentlyDeletedAt)) ||
-        (user.deletedAt && user.customerId && !user.employee),
-    );
+    // Evaluated on EVERY protected request, so a previously issued access token stops working
+    // the moment the workspace is deleted (or its deletion is approved).
+    const isCustomerDeleted =
+      Boolean(
+        (user.customer &&
+          (user.customer.deletedAt ||
+            (user.customer as any).isDeleted ||
+            (user.customer as any).permanentlyDeletedAt)) ||
+          (user.deletedAt && user.customerId && !user.employee),
+      ) || (await isUserOfDeletedCustomer(this.prisma, user));
     if (isCustomerDeleted) {
       this.logger.warn(`[JWT_STRATEGY] Deleted customer account rejected for user ${userId}`);
       throw new ForbiddenException({
         statusCode: 403,
-        message: 'Your account is no longer active. Please contact support.',
+        message: 'Your account has been deleted or deactivated. Please contact the administrator for assistance.',
         code: 'CUSTOMER_ACCOUNT_DELETED',
         error: 'Forbidden',
       });

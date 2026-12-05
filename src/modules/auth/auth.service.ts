@@ -39,6 +39,7 @@ import { EmailService } from '../email/email.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { NotificationService } from '../notification/notification.service';
 import { PlanScheduleGateway } from '../work/plan-schedule.gateway';
+import { assertCustomerAccountActive, isUserOfDeletedCustomer } from '../../common/utils/customer-account-state.util';
 import {
   ALL_STANDARD_MODULES,
   ROLE_PERMISSION_DEFAULTS,
@@ -901,7 +902,7 @@ export class AuthService {
     ) {
       throw new ForbiddenException({
         statusCode: 403,
-        message: 'Your account is no longer active. Please contact support.',
+        message: 'Your account has been deleted or deactivated. Please contact the administrator for assistance.',
         code: 'CUSTOMER_ACCOUNT_DELETED',
         error: 'Forbidden',
       });
@@ -929,6 +930,9 @@ export class AuthService {
         error: 'Unauthorized',
       });
     }
+
+    // Never issue tokens for a deleted / mid-deletion workspace, whatever the User row says.
+    await assertCustomerAccountActive(this.prisma, user);
 
     if (!user.isActive) {
       // Never auto-reactivate a credential during login. In particular, removed
@@ -1202,7 +1206,7 @@ export class AuthService {
       ) {
         throw new ForbiddenException({
           statusCode: 403,
-          message: 'Your account is no longer active. Please contact support.',
+          message: 'Your account has been deleted or deactivated. Please contact the administrator for assistance.',
           code: 'CUSTOMER_ACCOUNT_DELETED',
           error: 'Forbidden',
         });
@@ -1349,7 +1353,7 @@ export class AuthService {
       ) {
         throw new ForbiddenException({
           statusCode: 403,
-          message: 'Your account is no longer active. Please contact support.',
+          message: 'Your account has been deleted or deactivated. Please contact the administrator for assistance.',
           code: 'CUSTOMER_ACCOUNT_DELETED',
           error: 'Forbidden',
         });
@@ -1657,13 +1661,14 @@ export class AuthService {
       throw new UnauthorizedException('Account is inactive, suspended, or does not exist.');
     }
 
-    const isCustomerDeleted = Boolean(
-      (user.customer &&
-        (user.customer.deletedAt ||
-          (user.customer as any).isDeleted ||
-          (user.customer as any).permanentlyDeletedAt)) ||
-        (user.deletedAt && user.customerId && !user.employee),
-    );
+    const isCustomerDeleted =
+      Boolean(
+        (user.customer &&
+          (user.customer.deletedAt ||
+            (user.customer as any).isDeleted ||
+            (user.customer as any).permanentlyDeletedAt)) ||
+          (user.deletedAt && user.customerId && !user.employee),
+      ) || (await isUserOfDeletedCustomer(this.prisma, user));
     if (isCustomerDeleted) {
       if (existingToken) {
         await this.prisma.refreshToken.update({
@@ -1677,7 +1682,7 @@ export class AuthService {
       }).catch(() => null);
       throw new ForbiddenException({
         statusCode: 403,
-        message: 'Your account is no longer active. Please contact support.',
+        message: 'Your account has been deleted or deactivated. Please contact the administrator for assistance.',
         code: 'CUSTOMER_ACCOUNT_DELETED',
         error: 'Forbidden',
       });
@@ -2481,11 +2486,12 @@ export class AuthService {
         (user.customer.deletedAt ||
           (user.customer as any).isDeleted ||
           (user.customer as any).permanentlyDeletedAt)) ||
-      (user.deletedAt && user.customerId && !user.employee)
+      (user.deletedAt && user.customerId && !user.employee) ||
+      (await isUserOfDeletedCustomer(this.prisma, user))
     ) {
       throw new ForbiddenException({
         statusCode: 403,
-        message: 'Your account is no longer active. Please contact support.',
+        message: 'Your account has been deleted or deactivated. Please contact the administrator for assistance.',
         code: 'CUSTOMER_ACCOUNT_DELETED',
         error: 'Forbidden',
       });
@@ -2823,11 +2829,12 @@ export class AuthService {
         (user.customer.deletedAt ||
           (user.customer as any).isDeleted ||
           (user.customer as any).permanentlyDeletedAt)) ||
-      (user.deletedAt && user.customerId && !user.employee)
+      (user.deletedAt && user.customerId && !user.employee) ||
+      (await isUserOfDeletedCustomer(this.prisma, user))
     ) {
       throw new ForbiddenException({
         statusCode: 403,
-        message: 'Your account is no longer active. Please contact support.',
+        message: 'Your account has been deleted or deactivated. Please contact the administrator for assistance.',
         code: 'CUSTOMER_ACCOUNT_DELETED',
         error: 'Forbidden',
       });
