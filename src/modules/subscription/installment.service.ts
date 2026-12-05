@@ -18,6 +18,7 @@ import {
   InvoiceStatus,
 } from '@prisma/client';
 import { calculateSubscriptionDates } from '../../common/utils/subscription-date.util';
+import { cancelUnstartedWorkForSubscriptions } from '../../common/utils/subscription-work-lifecycle.util';
 
 export const DEFAULT_BUFFER_DAYS = 0;
 
@@ -711,6 +712,14 @@ export class InstallmentService {
     this.logger.log(
       `[INSTALLMENT_PAYMENT] installmentNumber: ${installment.installmentNumber}, amount: ${payAmount}, paymentStatus: SUCCESS`,
     );
+
+    // The subscription may have been expired by an overdue installment, which cancels its unstarted
+    // schedules. Now that it is ACTIVE again, restore any missing plan activities (idempotent).
+    try {
+      if (this.workService) await this.workService.generatePlanSchedules(numCustomerId, installment.subscriptionId);
+    } catch (schedErr: any) {
+      this.logger.warn(`[INSTALLMENT_PAYMENT] Schedule restore notice: ${schedErr?.message}`);
+    }
 
     const summary = await this.getCustomerInstallmentSummary(numCustomerId);
 
@@ -1546,9 +1555,13 @@ renewalStatus: ${summary ? summary.planStatus : (sub ? sub.status : 'NO_SUBSCRIP
           data: { status: InstallmentStatus.OVERDUE },
         });
 
-        await this.prisma.customerSubscription.update({
-          where: { id: inst.subscriptionId },
-          data: { status: SubscriptionStatus.EXPIRED },
+        await this.prisma.$transaction(async (tx) => {
+          await tx.customerSubscription.update({
+            where: { id: inst.subscriptionId },
+            data: { status: SubscriptionStatus.EXPIRED },
+          });
+          // Expired plan: its not-yet-started schedules are cancelled (no rollover).
+          await cancelUnstartedWorkForSubscriptions(tx, [inst.subscriptionId]);
         });
 
         overdueCount++;

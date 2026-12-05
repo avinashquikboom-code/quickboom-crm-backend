@@ -2691,6 +2691,8 @@ assignedEmployee: ${item.assignedEmployee}`);
             assignedToId: assignedEmpId,
             workType: act.workType,
             title: act.title,
+            // Same key as the idempotency check above; enforced by a partial unique index
+            generationKey: act.title.toLowerCase().trim(),
             description: act.description,
             scheduledDate: act.scheduledDate,
             scheduledTime: act.scheduledTime,

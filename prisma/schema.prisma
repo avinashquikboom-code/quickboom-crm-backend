@@ -2458,6 +2458,10 @@ model Work {
   submittedAt    DateTime?
   approvedAt     DateTime?
   completedAt    DateTime?
+  /// Set only for plan-generated activities: the normalized activity title (e.g. "reel #1: shoot").
+  /// A partial unique index (raw SQL migration 20261205120100_work_generation_key_unique) allows one
+  /// non-cancelled row per (subscriptionId, generationKey). Manual and rework items leave it null.
+  generationKey  String?
   createdAt      DateTime              @default(now())
   updatedAt      DateTime              @updatedAt
   assignedTo     Employee?             @relation("AssignedEmployeeWorks", fields: [assignedToId], references: [id])
