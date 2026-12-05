@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { NotFoundException } from '@nestjs/common';
+import { ForbiddenException, NotFoundException } from '@nestjs/common';
 import { PayrollService } from './payroll.service';
 import { SalaryTargetService } from './salary-target.service';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -276,6 +276,51 @@ describe('PayrollService (HRM Payroll)', () => {
       expect(result).toBeDefined();
       expect(prisma.employee.findMany).toHaveBeenCalled();
       expect(prisma.payrollItem.createMany).toHaveBeenCalled();
+    });
+  });
+
+  describe('getSalarySlips employee isolation', () => {
+    it('uses the authenticated employee relation and sorts by payroll period', async () => {
+      prisma.employee.findFirst.mockResolvedValue({ id: 10 });
+      prisma.salarySlip.findMany.mockResolvedValue([]);
+      prisma.salarySlip.count.mockResolvedValue(0);
+
+      await service.getSalarySlips(3, {
+        user: { id: 77, role: 'EMPLOYEE', email: 'shared@example.com', employee: { id: 10 } },
+      });
+
+      expect(prisma.employee.findFirst).toHaveBeenCalledWith({
+        where: { customerId: 3, id: 10, userId: 77 },
+        select: { id: true },
+      });
+      expect(prisma.salarySlip.findMany).toHaveBeenCalledWith(expect.objectContaining({
+        where: { customerId: 3, employeeId: 10 },
+        orderBy: [
+          { payrollItem: { payroll: { year: 'desc' } } },
+          { payrollItem: { payroll: { month: 'desc' } } },
+          { generatedAt: 'desc' },
+        ],
+      }));
+    });
+
+    it('rejects a salary slip owned by another employee even if email matches', async () => {
+      prisma.salarySlip.findFirst.mockResolvedValue({
+        id: 200,
+        customerId: 3,
+        employeeId: 11,
+      });
+      prisma.employee.findFirst.mockResolvedValue({ id: 10 });
+
+      await expect(service.getSalarySlipById(3, 200, {
+        id: 77,
+        role: 'EMPLOYEE',
+        email: 'shared@example.com',
+        employee: { id: 10 },
+      })).rejects.toBeInstanceOf(ForbiddenException);
+      expect(prisma.employee.findFirst).toHaveBeenCalledWith({
+        where: { customerId: 3, id: 10, userId: 77 },
+        select: { id: true },
+      });
     });
   });
 
