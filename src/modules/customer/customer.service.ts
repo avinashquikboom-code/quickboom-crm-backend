@@ -2386,6 +2386,12 @@ export class CustomerService {
    * Helper to validate and convert raw customer ID to positive integer
    */
   private parseCustomerId(id: number | string): number {
+    // Negative IDs / LEAD-xxxx are unconverted lead rows from the customer directory.
+    // Stripping the sign or prefix would silently target a different, real customer.
+    const rawId = typeof id === 'string' ? id.trim() : id;
+    if ((typeof rawId === 'number' && rawId < 0) || (typeof rawId === 'string' && /^(-|lead-)/i.test(rawId))) {
+      throw new BadRequestException('This record is an unconverted lead, not a customer. Manage it from Leads.');
+    }
     let cleanId = id;
     if (typeof id === 'string') {
       const match = id.match(/\d+/);
