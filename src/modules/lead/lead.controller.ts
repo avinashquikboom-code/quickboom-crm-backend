@@ -823,6 +823,33 @@ export class LeadController {
     );
   }
 
+  @Post(":id/follow-ups/reschedule-notifications/:timelineId/retry")
+  @RequirePermissions({ module: "FOLLOW_UP", action: "EDIT" })
+  @ApiOperation({
+    summary: "Retry failed or skipped follow-up reschedule notifications",
+  })
+  async retryFollowUpRescheduleNotification(
+    @CurrentCustomer() customerId: string,
+    @Param("id") id: string,
+    @Param("timelineId") timelineId: string,
+    @CurrentUser("id") userId: string,
+    @Body() body: { channel?: "EMAIL" | "WHATSAPP" | "BOTH" },
+    @CurrentUser() user: any,
+  ) {
+    const channel =
+      body?.channel === "EMAIL" || body?.channel === "WHATSAPP"
+        ? body.channel
+        : "BOTH";
+    return this.leadService.retryFollowUpRescheduleNotification(
+      customerId,
+      id,
+      timelineId,
+      userId,
+      channel,
+      user,
+    );
+  }
+
   @Post(":id/visits")
   @RequirePermissions({ module: "VISITS", action: "CREATE" })
   @ApiOperation({

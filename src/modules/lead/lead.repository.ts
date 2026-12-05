@@ -2612,9 +2612,13 @@ export class LeadRepository {
   private async attachFollowUpContext(leads: any[]) {
     const ids = leads.map((lead) => lead.id).filter((id) => Number(id) > 0);
     if (!ids.length) return;
-    const [events, deals] = await Promise.all([
+    const [events, rescheduleEvents, deals] = await Promise.all([
       this.prisma.leadActivityTimeline.findMany({
         where: { leadId: { in: ids }, action: "FOLLOW_UP_CALL" },
+        orderBy: { createdAt: "desc" },
+      }),
+      this.prisma.leadActivityTimeline.findMany({
+        where: { leadId: { in: ids }, action: "FOLLOW_UP_RESCHEDULED" },
         orderBy: { createdAt: "desc" },
       }),
       this.prisma.deal.findMany({
@@ -2663,11 +2667,36 @@ export class LeadRepository {
         dealByLead.set(deal.leadId, deal);
       dealById.set(deal.id, deal);
     }
+    const rescheduleMap = new Map<number, any[]>();
+    for (const ev of rescheduleEvents || []) {
+      const md =
+        ev?.metadata &&
+        typeof ev.metadata === "object" &&
+        !Array.isArray(ev.metadata)
+          ? (ev.metadata as Record<string, any>)
+          : {};
+      const list = rescheduleMap.get(ev.leadId) || [];
+      if (list.length < 5) {
+        list.push({
+          timelineId: ev.id,
+          createdAt: ev.createdAt,
+          previousDate: md.previousDate || null,
+          previousTime: md.previousTime || null,
+          nextFollowUpDate: md.nextFollowUpDate || null,
+          nextFollowUpTime: md.nextFollowUpTime || null,
+          reason: md.reason || null,
+          emailNotification: md.emailNotification || null,
+          whatsappNotification: md.whatsappNotification || null,
+        });
+      }
+      rescheduleMap.set(ev.leadId, list);
+    }
     for (const lead of leads) {
       const history = historyMap.get(lead.id) || [];
       const person = `${lead.firstName || ""} ${lead.lastName || ""}`.trim();
       lead.followUpHistory = history;
       lead.latestFollowUp = history[0] || null;
+      lead.rescheduleNotifications = rescheduleMap.get(lead.id) || [];
       lead.upcomingFollowUp = lead.nextFollowUpDate
         ? {
             followUpDate: lead.nextFollowUpDate,
@@ -4789,7 +4818,7 @@ export class LeadRepository {
           ...(dto.nextFollowUpTime ? { nextFollowUpTime: time } : {}),
         },
       });
-      await tx.leadActivityTimeline.create({
+      const timeline = await tx.leadActivityTimeline.create({
         data: {
           leadId: numericLeadId,
           action: "FOLLOW_UP_RESCHEDULED",
@@ -4808,7 +4837,12 @@ export class LeadRepository {
           },
         },
       });
-      return this.findOne(tenantId, updated.id);
+      const leadRecord = await this.findOne(tenantId, updated.id);
+      if (leadRecord && typeof leadRecord === "object") {
+        (leadRecord as any).rescheduleTimelineId = timeline?.id ?? null;
+        (leadRecord as any).rescheduleEvent = timeline ?? null;
+      }
+      return leadRecord;
     });
   }
 
