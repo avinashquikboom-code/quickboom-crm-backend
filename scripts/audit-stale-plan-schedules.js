@@ -1,0 +1,147 @@
+/**
+ * Audit (and optionally correct) stale / duplicate plan schedule Work rows for one customer.
+ *
+ * Finds:
+ *   1. Unstarted work (SCHEDULED / ASSIGNED) that belongs to a deleted, CANCELED or EXPIRED
+ *      subscription: these still show on employee calendars.
+ *   2. Duplicate work inside ONE subscription: same title + same scheduled date/time, not cancelled.
+ *      The most progressed row is kept (lowest id on ties); only unstarted extras are cancelled.
+ *      Groups with more than one started row are reported for manual review and left untouched.
+ *
+ * Nothing is deleted. Corrections set Work.status = CANCELLED and pending WorkTask steps to
+ * CANCELLED, in one transaction, with an audit log row. Completed work, payments and
+ * subscriptions are never modified.
+ *
+ * Usage (dry run is the default):
+ *   node scripts/audit-stale-plan-schedules.js --customer "Jai Ambe Kidswear"
+ *   node scripts/audit-stale-plan-schedules.js --customer-id 42 --date 2026-12-05
+ *   node scripts/audit-stale-plan-schedules.js --customer-id 42 --apply
+ */
+
+const { PrismaClient } = require('@prisma/client');
+
+const prisma = new PrismaClient();
+
+const UNSTARTED = ['SCHEDULED', 'ASSIGNED'];
+const INACTIVE_SUB = ['CANCELED', 'EXPIRED'];
+const PROGRESS_RANK = {
+  COMPLETED: 9, APPROVED: 8, CUSTOMER_REVIEW: 7, SUBMITTED: 6, UNDER_REVIEW: 6,
+  REVISION_REQUESTED: 5, PROCESSING: 4, IN_PROGRESS: 4, BLOCKED: 3, ASSIGNED: 1, SCHEDULED: 0,
+};
+
+function arg(name) {
+  const i = process.argv.indexOf(name);
+  return i >= 0 ? process.argv[i + 1] : undefined;
+}
+const APPLY = process.argv.includes('--apply');
+const ymd = (d) => (d ? new Date(d).toISOString().slice(0, 10) : '-');
+
+async function resolveCustomer() {
+  const id = Number(arg('--customer-id'));
+  if (id > 0) return prisma.customer.findUnique({ where: { id }, select: { id: true, name: true, companyName: true } });
+  const q = arg('--customer');
+  if (!q) throw new Error('Pass --customer "<name>" or --customer-id <id>');
+  const matches = await prisma.customer.findMany({
+    where: { OR: [{ name: { contains: q, mode: 'insensitive' } }, { companyName: { contains: q, mode: 'insensitive' } }] },
+    select: { id: true, name: true, companyName: true },
+  });
+  if (matches.length !== 1) {
+    console.log('Customer matches:', matches);
+    throw new Error(`Expected exactly one customer for "${q}", found ${matches.length}. Use --customer-id.`);
+  }
+  return matches[0];
+}
+
+async function main() {
+  const customer = await resolveCustomer();
+  if (!customer) throw new Error('Customer not found');
+  console.log(`\nCustomer: #${customer.id} ${customer.companyName || customer.name}`);
+
+  const subs = await prisma.customerSubscription.findMany({
+    where: { customerId: customer.id },
+    include: { plan: { select: { name: true } } },
+    orderBy: { createdAt: 'asc' },
+  });
+  console.log('\nSubscriptions:');
+  console.table(subs.map((s) => ({
+    id: s.id, plan: s.plan?.name, status: s.status, deletedAt: ymd(s.deletedAt),
+    createdAt: s.createdAt.toISOString(), start: ymd(s.startDate), end: ymd(s.endDate),
+  })));
+  const inactiveSubIds = new Set(subs.filter((s) => s.deletedAt || INACTIVE_SUB.includes(s.status)).map((s) => s.id));
+
+  const works = await prisma.work.findMany({
+    where: { customerId: customer.id },
+    select: { id: true, subscriptionId: true, title: true, scheduledDate: true, scheduledTime: true, status: true, assignedToId: true, createdAt: true },
+    orderBy: { id: 'asc' },
+  });
+
+  const focusDate = arg('--date');
+  if (focusDate) {
+    console.log(`\nWork scheduled on ${focusDate}:`);
+    console.table(works.filter((w) => ymd(w.scheduledDate) === focusDate).map((w) => ({
+      id: w.id, subscriptionId: w.subscriptionId, subInactive: inactiveSubIds.has(w.subscriptionId),
+      title: w.title, time: w.scheduledTime, status: w.status, assignedToId: w.assignedToId, createdAt: w.createdAt.toISOString(),
+    })));
+  }
+
+  // 1. Stale unstarted work of inactive subscriptions
+  const stale = works.filter((w) => w.subscriptionId && inactiveSubIds.has(w.subscriptionId) && UNSTARTED.includes(w.status));
+
+  // 2. Duplicates within one subscription (excluding rows already marked stale)
+  const staleIds = new Set(stale.map((w) => w.id));
+  const groups = new Map();
+  for (const w of works) {
+    if (w.status === 'CANCELLED' || staleIds.has(w.id) || !w.subscriptionId) continue;
+    const key = `${w.subscriptionId}|${w.title.trim().toLowerCase()}|${w.scheduledDate.toISOString()}|${w.scheduledTime || ''}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(w);
+  }
+  const duplicates = [];
+  const manualReview = [];
+  for (const rows of groups.values()) {
+    if (rows.length < 2) continue;
+    const started = rows.filter((r) => !UNSTARTED.includes(r.status));
+    if (started.length > 1) { manualReview.push(rows); continue; }
+    const keep = [...rows].sort((a, b) => (PROGRESS_RANK[b.status] ?? 2) - (PROGRESS_RANK[a.status] ?? 2) || a.id - b.id)[0];
+    for (const r of rows) if (r.id !== keep.id) duplicates.push({ ...r, keptId: keep.id });
+  }
+
+  console.log(`\nStale unstarted work of inactive subscriptions: ${stale.length}`);
+  if (stale.length) console.table(stale.map((w) => ({ id: w.id, subscriptionId: w.subscriptionId, title: w.title, date: ymd(w.scheduledDate), status: w.status })));
+  console.log(`\nDuplicate work inside one subscription: ${duplicates.length}`);
+  if (duplicates.length) console.table(duplicates.map((w) => ({ id: w.id, keptId: w.keptId, subscriptionId: w.subscriptionId, title: w.title, date: ymd(w.scheduledDate), status: w.status })));
+  if (manualReview.length) {
+    console.log(`\nDuplicate groups with several STARTED rows (left untouched, review manually): ${manualReview.length}`);
+    for (const g of manualReview) console.table(g.map((w) => ({ id: w.id, subscriptionId: w.subscriptionId, title: w.title, status: w.status })));
+  }
+
+  const toCancel = [...stale.map((w) => w.id), ...duplicates.map((w) => w.id)];
+  if (!APPLY) {
+    console.log(`\nDRY RUN: ${toCancel.length} work row(s) would be set to CANCELLED. Re-run with --apply to correct.`);
+    return;
+  }
+  if (toCancel.length === 0) { console.log('\nNothing to correct.'); return; }
+
+  await prisma.$transaction(async (tx) => {
+    const res = await tx.work.updateMany({ where: { id: { in: toCancel }, status: { in: UNSTARTED } }, data: { status: 'CANCELLED' } });
+    await tx.workTask.updateMany({ where: { workId: { in: toCancel }, status: 'PENDING' }, data: { status: 'CANCELLED' } });
+    await tx.auditLog.create({
+      data: {
+        action: 'CANCEL_STALE_PLAN_SCHEDULES',
+        module: 'WORKS',
+        customerId: customer.id,
+        details: {
+          staleWorkIds: stale.map((w) => w.id),
+          duplicateWorkIds: duplicates.map((w) => ({ id: w.id, keptId: w.keptId })),
+          cancelledCount: res.count,
+          timestamp: new Date().toISOString(),
+        },
+      },
+    });
+    console.log(`\nAPPLIED: ${res.count} work row(s) set to CANCELLED.`);
+  });
+}
+
+main()
+  .catch((e) => { console.error(e.message || e); process.exitCode = 1; })
+  .finally(() => prisma.$disconnect());

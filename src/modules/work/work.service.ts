@@ -16,9 +16,17 @@ import {
   generateAllPlanWorkflowActivities,
 } from '../../common/utils/plan-deliverable.util';
 import { calculateSubscriptionDates } from '../../common/utils/subscription-date.util';
+import {
+  ELIGIBLE_SUBSCRIPTION_WORK_WHERE,
+  INACTIVE_SUBSCRIPTION_STATUSES,
+  cancelUnstartedWorkForSubscriptions,
+} from '../../common/utils/subscription-work-lifecycle.util';
 import { PlanScheduleGateway } from './plan-schedule.gateway';
 import { WorkPermissionService, normalizeActivityType } from './work-permission.service';
 import { NotificationService } from '../notification/notification.service';
+
+/** Advisory-lock namespace that serializes plan schedule generation per subscription. */
+const PLAN_SCHEDULE_LOCK_NAMESPACE = 72_410;
 
 /** What isSalesOrBpoEmployee() needs to read from an Employee row. */
 const SALES_CHECK_SELECT = {
@@ -1603,6 +1611,8 @@ status: ${item.status}`);
           { teamId: { not: numTeamId } },
           { assignedToId: { notIn: teamPeopleIds } },
         ],
+        // Never hand out leftover work of deleted / cancelled / expired subscriptions
+        AND: [ELIGIBLE_SUBSCRIPTION_WORK_WHERE],
       },
       include: { assignedTo: { select: { id: true, ...SALES_CHECK_SELECT } } },
       orderBy: { id: 'asc' },
@@ -1929,6 +1939,9 @@ status: ${item.status}`);
         where.scheduledDate.lte = new Date(toDate.getTime() + 24 * 60 * 60 * 1000);
       }
     }
+
+    // Subscription lifecycle: hide unstarted work of deleted / cancelled / expired subscriptions.
+    where.AND = [...(Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : []), ELIGIBLE_SUBSCRIPTION_WORK_WHERE];
 
     const items = await this.prisma.work.findMany({
       where,
@@ -2539,6 +2552,33 @@ assignedEmployee: ${item.assignedEmployee}`);
     let totalCreated = 0;
 
     const allGeneratedWorks = await this.prisma.$transaction(async (tx) => {
+      // 0. Serialize generation for this subscription. Payment verify, payment webhook and the
+      //    customer calendar can all trigger generation at the same moment; without this lock each
+      //    transaction passes the idempotency check below before the other commits and both
+      //    insert the full activity set (duplicate "Reel #1: Shoot" cards). The lock is released
+      //    automatically at commit/rollback.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(${PLAN_SCHEDULE_LOCK_NAMESPACE}::int, ${Number(targetSub.id)}::int)`;
+
+      // 0b. A new subscription has its own schedule lifecycle: unstarted work left over from this
+      //     customer's deleted / cancelled / superseded subscriptions must not stay on calendars.
+      const inactiveSubs = await tx.customerSubscription.findMany({
+        where: {
+          customerId: numCustomerId,
+          id: { not: targetSub.id },
+          OR: [{ deletedAt: { not: null } }, { status: { in: INACTIVE_SUBSCRIPTION_STATUSES } }],
+        },
+        select: { id: true },
+      });
+      const staleCancelled = await cancelUnstartedWorkForSubscriptions(
+        tx,
+        inactiveSubs.map((s) => s.id),
+      );
+      if (staleCancelled > 0) {
+        this.logger.log(
+          `[PLAN_SCHEDULE] Cancelled ${staleCancelled} unstarted work item(s) of inactive subscriptions for CUST-${numCustomerId}`,
+        );
+      }
+
       // 1. Sync or provision PlanEntitlements for all quotas
       const entitlementMap = new Map<string, number>();
 
@@ -2693,7 +2733,7 @@ assignedEmployee: ${item.assignedEmployee}`);
       }
 
       return [...existingWorks, ...createdItems];
-    });
+    }, { maxWait: 10000, timeout: 30000 });
 
     return {
       success: true,

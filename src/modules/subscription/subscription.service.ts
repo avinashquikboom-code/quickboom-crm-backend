@@ -27,6 +27,7 @@ import { InvoiceService } from '../invoice/invoice.service';
 import { CommissionService } from '../commission/commission.service';
 import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-notifications.service';
 import { extractDeliverableQuotas } from '../../common/utils/plan-deliverable.util';
+import { cancelUnstartedWorkForSubscriptions } from '../../common/utils/subscription-work-lifecycle.util';
 import {
   calculatePlanExpiry,
   calculateSubscriptionStartDate,
@@ -2563,11 +2564,15 @@ export class SubscriptionService {
       throw new NotFoundException(`Subscription #${subscriptionId} not found`);
     }
 
-    await this.prisma.customerSubscription.update({
-      where: { id: numSubId },
-      data: {
-        status: SubscriptionStatus.CANCELED,
-      },
+    const cancelledWorkCount = await this.prisma.$transaction(async (tx) => {
+      await tx.customerSubscription.update({
+        where: { id: numSubId },
+        data: {
+          status: SubscriptionStatus.CANCELED,
+        },
+      });
+      // Remove this plan's not-yet-started schedules from employee & customer calendars
+      return cancelUnstartedWorkForSubscriptions(tx, [numSubId]);
     });
 
     // Write audit log
@@ -2583,6 +2588,7 @@ export class SubscriptionService {
             planName: sub.plan.name,
             previousStatus: sub.status,
             newStatus: 'CANCELED',
+            cancelledWorkCount,
             timestamp: new Date().toISOString(),
           },
         },
@@ -2628,12 +2634,17 @@ export class SubscriptionService {
       }
     }
 
-    await this.prisma.customerSubscription.update({
-      where: { id: numSubId },
-      data: {
-        deletedAt: new Date(),
-        status: SubscriptionStatus.CANCELED,
-      },
+    const cancelledWorkCount = await this.prisma.$transaction(async (tx) => {
+      await tx.customerSubscription.update({
+        where: { id: numSubId },
+        data: {
+          deletedAt: new Date(),
+          status: SubscriptionStatus.CANCELED,
+        },
+      });
+      // Remove this plan's not-yet-started schedules from employee & customer calendars.
+      // Started / completed work is kept as history.
+      return cancelUnstartedWorkForSubscriptions(tx, [numSubId]);
     });
 
     // Write audit log
@@ -2647,6 +2658,7 @@ export class SubscriptionService {
           details: {
             subscriptionId: sub.id,
             planName: sub.plan?.name,
+            cancelledWorkCount,
             deletedAt: new Date().toISOString(),
           },
         },
@@ -2727,6 +2739,9 @@ export class SubscriptionService {
           updatedAt: now,
         },
       });
+
+      // 1b. Remove these plans' not-yet-started schedules from active calendars
+      await cancelUnstartedWorkForSubscriptions(tx, foundIds);
 
       // 2. Write Audit Logs for deleted items
       for (const s of subscriptions) {
@@ -3145,15 +3160,23 @@ export class SubscriptionService {
     try {
       if (this.scheduleService) {
         await this.scheduleService.generateSchedulesForSubscription(sub.id, { force: true });
-        await this.scheduleService.sendPlanPurchaseCalendarScheduleEmail({
-          customerId: sub.customerId,
-          subscriptionId: sub.id,
-          planId: plan.id,
-          paymentId: payment.id,
-        });
       }
       if (this.workService) {
         await this.workService.generatePlanSchedules(sub.customerId, sub.id);
+      }
+      if (this.planPurchaseNotificationsService) {
+        await this.planPurchaseNotificationsService.dispatchAllForPurchase({
+          customerId: sub.customerId,
+          subscriptionId: sub.id,
+          paymentId: payment.id,
+          transactionId: payment.transactionId || receiptNo,
+          orderId: payment.orderNumber || payment.orderId || String(payment.id),
+          receiptNumber: receiptNo,
+          paymentMode: 'OFFLINE',
+          amountPaid: Number(payment.totalAmount || fullTotalAmount),
+          totalAmount: fullTotalAmount,
+          isFullyPaid,
+        });
       }
     } catch (err: any) {
       this.logger.warn(`[OFFLINE_APPROVE_SCHEDULE_WARN] ${err?.message}`);
@@ -3221,26 +3244,6 @@ export class SubscriptionService {
       this.logger.warn(
         `[NOTIFICATION] Failed to create plan purchase notification: ${notifErr?.message}`,
       );
-    }
-
-    // Trigger Plan Purchase Confirmation & Calendar Schedule PDF (WhatsApp + Email)
-    if (this.planPurchaseNotificationsService) {
-      this.planPurchaseNotificationsService
-        .dispatchAllForPurchase({
-          customerId: sub.customerId,
-          subscriptionId: sub.id,
-          paymentId: payment.id,
-          transactionId: payment.transactionId || receiptNo,
-          orderId: payment.orderNumber || payment.orderId || String(payment.id),
-          receiptNumber: receiptNo,
-          paymentMode: 'OFFLINE',
-          amountPaid: Number(payment.totalAmount || fullTotalAmount),
-          totalAmount: fullTotalAmount,
-          isFullyPaid,
-        })
-        .catch((err) =>
-          this.logger.warn(`Non-fatal: Offline plan purchase notifications warning: ${err?.message}`),
-        );
     }
 
     // Trigger Payment Success & Invoice PDF communications (Email + WhatsApp)

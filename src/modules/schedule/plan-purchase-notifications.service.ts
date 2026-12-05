@@ -18,6 +18,7 @@ export type PlanPurchaseNotificationChannel = 'WHATSAPP' | 'EMAIL';
 
 export type PlanPurchaseNotificationStatus =
   | 'PENDING'
+  | 'PROCESSING'
   | 'SENT'
   | 'DELIVERED'
   | 'FAILED'
@@ -49,6 +50,15 @@ export interface PlanPurchaseNotificationRecord {
   pdfS3Key: string | null;
   pdfFilename: string | null;
   providerMessageId: string | null;
+  providerHttpStatus?: number | null;
+  providerResponse?: any;
+  customerEmail?: string | null;
+  customerMobile?: string | null;
+  pdfMetadata?: { contentType: string; sizeBytes: number } | null;
+  paymentMode?: 'ONLINE' | 'OFFLINE';
+  paymentStatus?: 'FULLY_PAID' | 'PARTIALLY_PAID';
+  amountPaid?: number;
+  totalAmount?: number;
   status: PlanPurchaseNotificationStatus;
   sentAt: string | null;
   deliveredAt: string | null;
@@ -115,10 +125,8 @@ export class PlanPurchaseNotificationsService {
         orderBy: { createdAt: 'desc' },
         take: 100,
       })
-      .catch(() => []);
-    return (
-      rows.find((r: any) => r?.details?.idempotencyKey === idempotencyKey) || null
-    );
+      .catch((err: any) => { this.logger.warn(`[PLAN_PURCHASE_NOTIF_LOG_READ] ${err?.message}`); return []; });
+    return rows.find((r: any) => r?.details?.idempotencyKey === idempotencyKey) || null;
   }
 
   private async upsertNotificationRecord(
@@ -151,6 +159,34 @@ export class PlanPurchaseNotificationsService {
     return record;
   }
 
+  private async markProcessing(
+    key: string,
+    existingRow: any,
+    values: Pick<PlanPurchaseNotificationRecord, 'customerId' | 'subscriptionId' | 'paymentId' | 'notificationType' | 'channel' | 'recipient' | 'templateName' | 'pdfS3Key' | 'pdfFilename'>,
+  ) {
+    const current = existingRow?.details || {};
+    return this.upsertNotificationRecord({
+      ...current,
+      ...values,
+      paymentMode: current.paymentMode,
+      paymentStatus: current.paymentStatus,
+      amountPaid: current.amountPaid,
+      totalAmount: current.totalAmount,
+      idempotencyKey: key,
+      providerMessageId: current.providerMessageId || null,
+      providerHttpStatus: null,
+      providerResponse: null,
+      customerEmail: values.channel === 'EMAIL' ? values.recipient : current.customerEmail || null,
+      customerMobile: values.channel === 'WHATSAPP' ? values.recipient : current.customerMobile || null,
+      pdfMetadata: current.pdfMetadata || (values.pdfS3Key ? { contentType: 'application/pdf', sizeBytes: 0 } : null),
+      status: 'PROCESSING',
+      sentAt: null,
+      deliveredAt: current.deliveredAt || null,
+      errorResponse: null,
+      retryCount: Number(current.retryCount || 0),
+    } as PlanPurchaseNotificationRecord, existingRow);
+  }
+
   async getNotificationHistory(subscriptionId: number, customerId?: number) {
     if (!this.prisma?.auditLog?.findMany) return [];
     const rows = await this.prisma.auditLog
@@ -163,7 +199,7 @@ export class PlanPurchaseNotificationsService {
         orderBy: { createdAt: 'desc' },
         take: 200,
       })
-      .catch(() => []);
+      .catch((err: any) => { this.logger.warn(`[PLAN_PURCHASE_NOTIF_LOG_READ] ${err?.message}`); return []; });
     return rows
       .filter((r: any) => Number(r?.details?.subscriptionId) === Number(subscriptionId))
       .map((r: any) => ({ id: r.id, createdAt: r.createdAt, ...(r.details || {}) }));
@@ -209,12 +245,35 @@ export class PlanPurchaseNotificationsService {
     if (details.status === 'SENT' || details.status === 'DELIVERED') {
       return { id: row.id, ...details, skippedDuplicate: true };
     }
+    if (details.status === 'PROCESSING') {
+      return { id: row.id, ...details, skippedDuplicate: true };
+    }
+    if (details.status !== 'FAILED') {
+      throw new NotFoundException('Only failed notification records can be retried.');
+    }
+    const [subscription, payments] = await Promise.all([
+      this.prisma.customerSubscription.findUnique({ where: { id: Number(subscriptionId) } }),
+      this.prisma.paymentHistory.findMany({
+        where: { subscriptionId: Number(subscriptionId), customerId: Number(details.customerId), status: 'SUCCESS' },
+      }),
+    ]);
+    const verifiedPayment = payments?.find((payment: any) =>
+      Number(payment.id) === Number(details.paymentId) ||
+      String(payment.paymentId || '') === String(details.paymentId || '') ||
+      String(payment.transactionId || '') === String(details.paymentId || ''),
+    ) || payments?.[0];
+    if (!subscription || !verifiedPayment) {
+      throw new NotFoundException('Verified purchase payment was not found for this notification.');
+    }
     return this.dispatchAllForPurchase(
       {
         customerId: details.customerId,
         subscriptionId: details.subscriptionId,
-        paymentId: details.paymentId || undefined,
-        paymentMode: 'ONLINE',
+        paymentId: details.paymentId || verifiedPayment?.id,
+        paymentMode: details.paymentMode || 'ONLINE',
+        amountPaid: details.amountPaid,
+        totalAmount: details.totalAmount,
+        isFullyPaid: details.paymentStatus === 'FULLY_PAID',
       },
       {
         onlyType: details.notificationType,
@@ -253,15 +312,25 @@ export class PlanPurchaseNotificationsService {
       return { records: [] };
     }
 
-    // Ensure payment is actually recorded/successful before dispatching
-    const payments = this.prisma.paymentHistory?.findMany
-      ? await this.prisma.paymentHistory
-          .findMany({
-            where: { subscriptionId, customerId, status: 'SUCCESS' },
-            orderBy: { createdAt: 'desc' },
-          })
-          .catch(() => [])
-      : [];
+    // Never send purchase communications unless a successful payment exists.
+    if (!this.prisma.paymentHistory?.findMany) {
+      this.logger.error('[PLAN_PURCHASE_NOTIF] Payment history is unavailable; refusing to dispatch.');
+      return { records: [] };
+    }
+    let payments: any[];
+    try {
+      payments = await this.prisma.paymentHistory.findMany({
+      where: { subscriptionId, customerId, status: 'SUCCESS' },
+      orderBy: { createdAt: 'desc' },
+      });
+    } catch (error: any) {
+      this.logger.error(`[PLAN_PURCHASE_NOTIF] Payment verification lookup failed subscription=${subscriptionId}: ${error?.message}`);
+      return { records: [] };
+    }
+    if (!payments.length) {
+      this.logger.warn(`[PLAN_PURCHASE_NOTIF] No successful payment for customer=${customerId}, subscription=${subscriptionId}; refusing to dispatch.`);
+      return { records: [] };
+    }
 
     const plan = subscription.plan;
     const planName = plan?.name || 'Subscription Plan';
@@ -316,13 +385,6 @@ export class PlanPurchaseNotificationsService {
     const planStartDateStr = this.formatDate(subscription.startDate);
     const planEndDateStr = this.formatDate(subscription.endDate);
 
-    // Ensure schedules are generated if ScheduleService is available
-    if (this.scheduleService?.generateSchedulesForSubscription) {
-      await this.scheduleService
-        .generateSchedulesForSubscription(subscriptionId)
-        .catch(() => null);
-    }
-
     // Fetch real chronological calendar activities from Work + MonthlySchedule
     const [works, monthlySchedules] = await Promise.all([
       (this.prisma as any).work?.findMany
@@ -332,7 +394,7 @@ export class PlanPurchaseNotificationsService {
               include: { assignedTo: true },
               orderBy: { scheduledDate: 'asc' },
             })
-            .catch(() => [])
+        .catch((err: any) => { throw new Error(`Could not fetch subscription work calendar: ${err?.message || err}`); })
         : Promise.resolve([]),
       this.prisma.monthlySchedule?.findMany
         ? this.prisma.monthlySchedule
@@ -341,7 +403,7 @@ export class PlanPurchaseNotificationsService {
               include: { assignedEmployee: true },
               orderBy: [{ year: 'asc' }, { month: 'asc' }, { startDate: 'asc' }],
             })
-            .catch(() => [])
+            .catch((err: any) => { throw new Error(`Could not fetch subscription monthly schedule: ${err?.message || err}`); })
         : Promise.resolve([]),
     ]);
 
@@ -378,6 +440,9 @@ export class PlanPurchaseNotificationsService {
         });
       }
     }
+
+    // Monthly schedules are real customer schedule records; never fabricate a PDF when
+    // both the work calendar and monthly schedule are empty.
 
     const workStartDateStr =
       activities[0]?.date ||
@@ -430,9 +495,8 @@ export class PlanPurchaseNotificationsService {
           timezone: BUSINESS_TIMEZONE,
           activities,
         });
-        if (this.s3Service?.uploadPrivatePdf) {
-          await this.s3Service.uploadPrivatePdf(pdfBuffer, pdfS3Key, 'application/pdf');
-        }
+        if (!this.s3Service?.uploadPrivatePdf) throw new Error('Private S3 PDF upload service is unavailable.');
+        await this.s3Service.uploadPrivatePdf(pdfBuffer, pdfS3Key, 'application/pdf');
       } catch (err: any) {
         pdfBuffer = null;
         pdfError = err?.message || 'Failed to generate or store Calendar Schedule PDF.';
@@ -470,6 +534,7 @@ export class PlanPurchaseNotificationsService {
           subscriptionId,
           paymentId: params.paymentId ? String(params.paymentId) : null,
           customerPhone,
+          customerEmail,
           phoneValid,
           whatsappOptedOut,
           customerName,
@@ -513,6 +578,7 @@ export class PlanPurchaseNotificationsService {
           subscriptionId,
           paymentId: params.paymentId ? String(params.paymentId) : null,
           customerEmail,
+          customerPhone,
           emailValid,
           customerName,
           planName,
@@ -556,11 +622,13 @@ export class PlanPurchaseNotificationsService {
           subscriptionId,
           paymentId: params.paymentId ? String(params.paymentId) : null,
           customerPhone,
+          customerEmail,
           phoneValid,
           whatsappOptedOut,
           pdfBuffer,
           pdfError,
-          pdfS3Key: pdfBuffer ? pdfS3Key : null,
+          pdfS3Key: pdfBuffer && !pdfError ? pdfS3Key : null,
+          pdfSizeBytes: pdfBuffer?.length || 0,
           pdfFilename,
           customerName,
           companyName,
@@ -597,10 +665,12 @@ export class PlanPurchaseNotificationsService {
           subscriptionId,
           paymentId: params.paymentId ? String(params.paymentId) : null,
           customerEmail,
+          customerPhone,
           emailValid,
           pdfBuffer,
           pdfError,
-          pdfS3Key: pdfBuffer ? pdfS3Key : null,
+          pdfS3Key: pdfBuffer && !pdfError ? pdfS3Key : null,
+          pdfSizeBytes: pdfBuffer?.length || 0,
           pdfFilename,
           customerName,
           companyName,
@@ -641,6 +711,7 @@ export class PlanPurchaseNotificationsService {
     subscriptionId: number;
     paymentId: string | null;
     customerPhone: string;
+    customerEmail: string;
     phoneValid: boolean;
     whatsappOptedOut: boolean;
     customerName: string;
@@ -667,6 +738,8 @@ export class PlanPurchaseNotificationsService {
       notificationType: 'PLAN_PURCHASE_CONFIRMATION',
       channel: 'WHATSAPP',
       recipient: args.customerPhone || null,
+      customerMobile: args.customerPhone || null,
+      customerEmail: args.customerEmail || null,
       templateName: 'customer_plan_purchase_confirmation',
       pdfS3Key: null,
       pdfFilename: null,
@@ -727,6 +800,8 @@ export class PlanPurchaseNotificationsService {
     }
 
     const paymentSummary = `${args.paymentStatusLabel} (${args.paymentModeLabel}) — Paid ₹${args.amountPaid} of ₹${args.totalAmount}${args.remainingBalance > 0 ? `, Balance ₹${args.remainingBalance}` : ''}`;
+    await this.markProcessing(args.key, args.existingRow, base);
+    await this.markProcessing(args.key, args.existingRow, base);
     const parameters = [
       args.customerName,
       args.planName,
@@ -764,11 +839,14 @@ export class PlanPurchaseNotificationsService {
         },
       );
       if (res?.success) {
+        const responseStatus = Number(res.providerStatus || 0);
         return this.upsertNotificationRecord(
           {
             ...base,
             status: 'SENT',
             providerMessageId: res.messageId || null,
+      providerHttpStatus: null,
+            providerResponse: res,
             sentAt: new Date().toISOString(),
           },
           args.existingRow,
@@ -779,6 +857,8 @@ export class PlanPurchaseNotificationsService {
           ...base,
           status: res?.skipped ? 'SKIPPED' : 'FAILED',
           errorResponse: res?.message || res?.reason || 'WhatsApp template send failed.',
+          providerHttpStatus: res?.providerStatus || null,
+          providerResponse: res,
         },
         args.existingRow,
       );
@@ -801,6 +881,7 @@ export class PlanPurchaseNotificationsService {
     subscriptionId: number;
     paymentId: string | null;
     customerEmail: string;
+    customerPhone: string;
     emailValid: boolean;
     customerName: string;
     planName: string;
@@ -827,6 +908,8 @@ export class PlanPurchaseNotificationsService {
       notificationType: 'PLAN_PURCHASE_CONFIRMATION',
       channel: 'EMAIL',
       recipient: args.customerEmail || null,
+      customerEmail: args.customerEmail || null,
+      customerMobile: args.customerPhone || null,
       templateName: 'PLAN_PURCHASE_CONFIRMATION_EMAIL',
       pdfS3Key: null,
       pdfFilename: null,
@@ -887,6 +970,7 @@ export class PlanPurchaseNotificationsService {
     const text = `Dear ${args.customerName}, your purchase of ${args.planName} (Subscription #${args.subscriptionId}) is confirmed. Paid ₹${args.amountPaid} of ₹${args.totalAmount} (${args.paymentStatusLabel}, ${args.paymentModeLabel}). Ref: ${args.txRef}.`;
 
     try {
+      await this.markProcessing(args.key, args.existingRow, base);
       const res = await this.emailService.sendEmail({
         to: args.customerEmail,
         subject,
@@ -904,6 +988,7 @@ export class PlanPurchaseNotificationsService {
           ...base,
           status: 'SENT',
           providerMessageId: res?.messageId || null,
+          providerResponse: { envelope: res?.envelope || null, response: res?.response || null, message: res?.message || null },
           sentAt: new Date().toISOString(),
         },
         args.existingRow,
@@ -927,12 +1012,14 @@ export class PlanPurchaseNotificationsService {
     subscriptionId: number;
     paymentId: string | null;
     customerPhone: string;
+    customerEmail: string;
     phoneValid: boolean;
     whatsappOptedOut: boolean;
     pdfBuffer: Buffer | null;
     pdfError: string | null;
     pdfS3Key: string | null;
     pdfFilename: string;
+    pdfSizeBytes: number;
     customerName: string;
     companyName: string;
     planName: string;
@@ -951,6 +1038,7 @@ export class PlanPurchaseNotificationsService {
       notificationType: 'CALENDAR_SCHEDULE_PDF',
       channel: 'WHATSAPP',
       recipient: args.customerPhone || null,
+      customerMobile: args.customerPhone || null,
       templateName: 'customer_calendar_schedule_pdf',
       pdfS3Key: args.pdfS3Key,
       pdfFilename: args.pdfFilename,
@@ -960,6 +1048,7 @@ export class PlanPurchaseNotificationsService {
       deliveredAt: null,
       errorResponse: null,
       retryCount: args.existingRow ? prevRetry + 1 : 0,
+      pdfMetadata: { contentType: 'application/pdf', sizeBytes: args.pdfSizeBytes },
     };
 
     if (!args.pdfBuffer) {
@@ -1064,6 +1153,7 @@ export class PlanPurchaseNotificationsService {
     ];
 
     try {
+      await this.markProcessing(args.key, args.existingRow, base);
       const res = await this.whatsappService.sendTemplate(
         args.customerPhone,
         'customer_calendar_schedule_pdf',
@@ -1082,11 +1172,14 @@ export class PlanPurchaseNotificationsService {
         },
       );
       if (res?.success) {
+        const responseStatus = Number(res.providerStatus || 0);
         return this.upsertNotificationRecord(
           {
             ...base,
             status: 'SENT',
             providerMessageId: res.messageId || null,
+            providerHttpStatus: res.providerStatus || null,
+            providerResponse: res,
             sentAt: new Date().toISOString(),
           },
           args.existingRow,
@@ -1097,6 +1190,8 @@ export class PlanPurchaseNotificationsService {
           ...base,
           status: res?.skipped ? 'SKIPPED' : 'FAILED',
           errorResponse: res?.message || res?.reason || 'WhatsApp PDF template send failed.',
+          providerHttpStatus: res?.providerStatus || null,
+          providerResponse: res,
         },
         args.existingRow,
       );
@@ -1119,11 +1214,13 @@ export class PlanPurchaseNotificationsService {
     subscriptionId: number;
     paymentId: string | null;
     customerEmail: string;
+    customerPhone: string;
     emailValid: boolean;
     pdfBuffer: Buffer | null;
     pdfError: string | null;
     pdfS3Key: string | null;
     pdfFilename: string;
+    pdfSizeBytes: number;
     customerName: string;
     companyName: string;
     planName: string;
@@ -1144,6 +1241,8 @@ export class PlanPurchaseNotificationsService {
       notificationType: 'CALENDAR_SCHEDULE_PDF',
       channel: 'EMAIL',
       recipient: args.customerEmail || null,
+      customerEmail: args.customerEmail || null,
+      customerMobile: args.customerPhone || null,
       templateName: 'CALENDAR_SCHEDULE_PDF_EMAIL',
       pdfS3Key: args.pdfS3Key,
       pdfFilename: args.pdfFilename,
@@ -1153,6 +1252,7 @@ export class PlanPurchaseNotificationsService {
       deliveredAt: null,
       errorResponse: null,
       retryCount: args.existingRow ? prevRetry + 1 : 0,
+      pdfMetadata: { contentType: 'application/pdf', sizeBytes: args.pdfSizeBytes },
     };
 
     if (!args.pdfBuffer) {
@@ -1208,6 +1308,7 @@ export class PlanPurchaseNotificationsService {
     const text = `Dear ${args.customerName}, your Work Calendar Schedule PDF for ${args.planName} (${args.totalActivities} scheduled activities starting ${args.firstScheduledDateStr}) is attached.`;
 
     try {
+      await this.markProcessing(args.key, args.existingRow, base);
       const res = await this.emailService.sendEmail({
         to: args.customerEmail,
         subject,
@@ -1231,6 +1332,7 @@ export class PlanPurchaseNotificationsService {
           ...base,
           status: 'SENT',
           providerMessageId: res?.messageId || null,
+          providerResponse: { envelope: res?.envelope || null, response: res?.response || null, message: res?.message || null },
           sentAt: new Date().toISOString(),
         },
         args.existingRow,

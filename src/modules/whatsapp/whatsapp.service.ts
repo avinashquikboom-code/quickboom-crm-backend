@@ -2617,6 +2617,35 @@ export class WhatsappService {
     const errorCode = errObj?.code ? String(errObj.code) : undefined;
     const errorMessage = errObj?.message || errObj?.title || undefined;
 
+    // Purchase notification delivery state is tracked independently of inbox messages.
+    try {
+      const logs = await (this.prisma as any).auditLog?.findMany?.({
+        where: { module: 'PLAN_PURCHASE_NOTIFICATIONS', action: 'PLAN_PURCHASE_NOTIFICATION_RECORD' },
+        orderBy: { createdAt: 'desc' },
+        take: 500,
+      }) || [];
+      const timestamp = new Date(Number(rawStatus.timestamp) * 1000 || Date.now()).toISOString();
+      const mapped = status === 'delivered' || status === 'read' ? 'DELIVERED' : status === 'failed' ? 'FAILED' : status === 'sent' ? 'SENT' : null;
+      if (mapped) {
+        for (const log of logs) {
+          const details = (log.details || {}) as Record<string, any>;
+          if (details.providerMessageId !== messageId) continue;
+          await (this.prisma as any).auditLog.update({
+            where: { id: log.id },
+            data: { details: {
+              ...details,
+              status: mapped,
+              ...(mapped === 'DELIVERED' ? { deliveredAt: timestamp } : {}),
+              ...(mapped === 'FAILED' ? { errorResponse: errorMessage || errorCode || 'Meta reported message delivery failure.' } : {}),
+              providerStatusResponse: rawStatus,
+            } },
+          });
+        }
+      }
+    } catch (err: any) {
+      this.logger.warn(`[PLAN_PURCHASE_NOTIF_STATUS_WARN] ${err?.message}`);
+    }
+
     try {
       await this.getInboxService()?.recordWebhookStatusUpdate(messageId, status, rawStatus);
     } catch (err: any) {

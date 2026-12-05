@@ -817,17 +817,9 @@ export class PaymentService {
       };
     });
 
-    // 4. Trigger Automatic Dynamic Schedule Generation & Calendar Email Automation
+    // 4. Generate the full real schedule before any customer calendar PDF is built.
     try {
-      if (this.scheduleService) {
-        await this.scheduleService.generateSchedulesForSubscription(result.subscription.id);
-        await this.scheduleService.sendPlanPurchaseCalendarScheduleEmail({
-          customerId,
-          subscriptionId: result.subscription.id,
-          planId: plan.id,
-          paymentId: dto.razorpay_payment_id,
-        });
-      }
+      await this.scheduleService.generateSchedulesForSubscription(result.subscription.id);
       await this.workService.generatePlanSchedules(customerId, result.subscription.id);
     } catch (schedErr: any) {
       this.logger.warn(`[AUTO_SCHEDULE_WARNING] Schedule generation notice: ${schedErr?.message}`);
@@ -882,7 +874,7 @@ export class PaymentService {
 
     // Trigger Plan Purchase Confirmation & Calendar Schedule PDF (WhatsApp + Email)
     if (this.planPurchaseNotificationsService) {
-      this.planPurchaseNotificationsService
+      await this.planPurchaseNotificationsService
         .dispatchAllForPurchase({
           customerId,
           subscriptionId: result.subscription.id,
@@ -893,9 +885,7 @@ export class PaymentService {
           amountPaid: chargedTotal,
           isFullyPaid: result.isFullyPaid,
         })
-        .catch((err) =>
-          this.logger.warn(`Non-fatal: Plan purchase notifications warning: ${err?.message}`),
-        );
+        .catch((err) => this.logger.warn(`Non-fatal: Plan purchase notifications warning: ${err?.message}`));
     }
 
     // Trigger Payment Success & Invoice PDF communications (Email + WhatsApp)
@@ -1192,15 +1182,7 @@ export class PaymentService {
         });
         if (activeSub) {
           try {
-            if (this.scheduleService) {
-              await this.scheduleService.generateSchedulesForSubscription(activeSub.id);
-              await this.scheduleService.sendPlanPurchaseCalendarScheduleEmail({
-                customerId,
-                subscriptionId: activeSub.id,
-                planId: plan.id,
-                paymentId,
-              });
-            }
+            if (this.scheduleService) await this.scheduleService.generateSchedulesForSubscription(activeSub.id);
             if (this.workService) {
               await this.workService.generatePlanSchedules(customerId, activeSub.id);
             }
@@ -1228,7 +1210,7 @@ export class PaymentService {
           }).catch((err) => this.logger.warn(`Non-fatal: Webhook payment communication notice: ${err?.message}`));
 
           if (this.planPurchaseNotificationsService) {
-            this.planPurchaseNotificationsService
+            await this.planPurchaseNotificationsService
               .dispatchAllForPurchase({
                 customerId,
                 subscriptionId: activeSub.id,
@@ -1238,9 +1220,7 @@ export class PaymentService {
                 paymentMode: 'ONLINE',
                 amountPaid: total,
               })
-              .catch((err) =>
-                this.logger.warn(`Non-fatal: Webhook plan purchase notifications warning: ${err?.message}`),
-              );
+              .catch((err) => this.logger.warn(`Non-fatal: Webhook plan purchase notifications warning: ${err?.message}`));
           }
         }
       }
