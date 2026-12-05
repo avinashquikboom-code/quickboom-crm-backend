@@ -1,4 +1,4 @@
-import { Injectable, UnauthorizedException, Logger } from '@nestjs/common';
+import { Injectable, UnauthorizedException, ForbiddenException, Logger } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
 import { ConfigService } from '@nestjs/config';
@@ -159,13 +159,35 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       },
     });
 
-    if (!user || !user.isActive || user.deletedAt) {
+    if (!user) {
+      this.logger.warn(`[JWT_STRATEGY] User ${userId} is missing`);
+      throw new UnauthorizedException('User account is inactive or no longer exists.');
+    }
+
+    const isCustomerDeleted = Boolean(
+      (user.customer &&
+        (user.customer.deletedAt ||
+          (user.customer as any).isDeleted ||
+          (user.customer as any).permanentlyDeletedAt)) ||
+        (user.deletedAt && user.customerId && !user.employee),
+    );
+    if (isCustomerDeleted) {
+      this.logger.warn(`[JWT_STRATEGY] Deleted customer account rejected for user ${userId}`);
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+        code: 'CUSTOMER_ACCOUNT_DELETED',
+        error: 'Forbidden',
+      });
+    }
+
+    if (!user.isActive || user.deletedAt) {
       this.logger.warn(`[JWT_STRATEGY] User ${userId} is inactive, deleted, or missing`);
       throw new UnauthorizedException('User account is inactive or no longer exists.');
     }
 
-    if (user.customer && (user.customer.isActive === false || user.customer.deletedAt)) {
-      this.logger.warn(`[JWT_STRATEGY] Customer workspace for user ${userId} is inactive or deleted`);
+    if (user.customer && user.customer.isActive === false) {
+      this.logger.warn(`[JWT_STRATEGY] Customer workspace for user ${userId} is inactive`);
       throw new UnauthorizedException({
         statusCode: 401,
         message: 'Customer account is inactive or no longer available.',

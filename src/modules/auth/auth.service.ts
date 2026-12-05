@@ -883,7 +883,31 @@ export class AuthService {
       throw new UnauthorizedException(inactiveEmployeeMessage);
     }
 
-    if (!user || user.deletedAt) {
+    if (!user) {
+      throw new UnauthorizedException({
+        statusCode: 401,
+        message: isEmployeeLogin ? inactiveEmployeeMessage : 'Invalid credentials',
+        code: 'INVALID_CREDENTIALS',
+        error: 'Unauthorized',
+      });
+    }
+
+    if (
+      user.deletedAt &&
+      (user.customer?.deletedAt ||
+        (user.customer as any)?.isDeleted ||
+        (user.customer as any)?.permanentlyDeletedAt ||
+        (['CUSTOMER', 'CUSTOMER_MOBILE', 'CUSTOMER_ADMIN'].includes(upperExpectedRole) && !user.employee))
+    ) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+        code: 'CUSTOMER_ACCOUNT_DELETED',
+        error: 'Forbidden',
+      });
+    }
+
+    if (user.deletedAt) {
       throw new UnauthorizedException({
         statusCode: 401,
         message: isEmployeeLogin ? inactiveEmployeeMessage : 'Invalid credentials',
@@ -1171,7 +1195,19 @@ export class AuthService {
           error: 'Unauthorized',
         });
       }
-      if (!customerRecord.isActive || customerRecord.deletedAt) {
+      if (
+        customerRecord.deletedAt ||
+        (customerRecord as any).isDeleted ||
+        (customerRecord as any).permanentlyDeletedAt
+      ) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+          code: 'CUSTOMER_ACCOUNT_DELETED',
+          error: 'Forbidden',
+        });
+      }
+      if (!customerRecord.isActive) {
         throw new ForbiddenException({
           statusCode: 403,
           message: 'Your customer workspace has been suspended. Please contact support.',
@@ -1305,7 +1341,20 @@ export class AuthService {
         (user.customerId
           ? await this.prisma.customer.findUnique({ where: { id: user.customerId } })
           : null);
-      if (customerRecord && (!customerRecord.isActive || customerRecord.deletedAt)) {
+      if (
+        customerRecord &&
+        (customerRecord.deletedAt ||
+          (customerRecord as any).isDeleted ||
+          (customerRecord as any).permanentlyDeletedAt)
+      ) {
+        throw new ForbiddenException({
+          statusCode: 403,
+          message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+          code: 'CUSTOMER_ACCOUNT_DELETED',
+          error: 'Forbidden',
+        });
+      }
+      if (customerRecord && !customerRecord.isActive) {
         throw new ForbiddenException({
           statusCode: 403,
           message: 'Your customer workspace has been suspended. Please contact support.',
@@ -1604,11 +1653,41 @@ export class AuthService {
         },
       }));
 
-    if (!user || user.deletedAt) {
+    if (!user) {
       throw new UnauthorizedException('Account is inactive, suspended, or does not exist.');
     }
 
-    if (user.customer && (user.customer.isActive === false || user.customer.deletedAt)) {
+    const isCustomerDeleted = Boolean(
+      (user.customer &&
+        (user.customer.deletedAt ||
+          (user.customer as any).isDeleted ||
+          (user.customer as any).permanentlyDeletedAt)) ||
+        (user.deletedAt && user.customerId && !user.employee),
+    );
+    if (isCustomerDeleted) {
+      if (existingToken) {
+        await this.prisma.refreshToken.update({
+          where: { id: existingToken.id },
+          data: { isRevoked: true },
+        }).catch(() => null);
+      }
+      await this.prisma.refreshToken?.updateMany?.({
+        where: { userId: user.id, isRevoked: false },
+        data: { isRevoked: true },
+      }).catch(() => null);
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+        code: 'CUSTOMER_ACCOUNT_DELETED',
+        error: 'Forbidden',
+      });
+    }
+
+    if (user.deletedAt) {
+      throw new UnauthorizedException('Account is inactive, suspended, or does not exist.');
+    }
+
+    if (user.customer && user.customer.isActive === false) {
       if (existingToken) {
         await this.prisma.refreshToken.update({
           where: { id: existingToken.id },
@@ -2376,7 +2455,6 @@ export class AuthService {
           { phone: `91${tenDigit}` },
           { phone: `+91${tenDigit}` },
         ],
-        deletedAt: null,
       },
       include: {
         customer: true,
@@ -2398,10 +2476,36 @@ export class AuthService {
       throw new BadRequestException('No account found matching this mobile number.');
     }
 
+    if (
+      (user.customer &&
+        (user.customer.deletedAt ||
+          (user.customer as any).isDeleted ||
+          (user.customer as any).permanentlyDeletedAt)) ||
+      (user.deletedAt && user.customerId && !user.employee)
+    ) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+        code: 'CUSTOMER_ACCOUNT_DELETED',
+        error: 'Forbidden',
+      });
+    }
+    if (user.deletedAt) {
+      throw new BadRequestException('No account found matching this mobile number.');
+    }
+
     if (!user.isActive) {
       throw new ForbiddenException(user.employee
         ? 'Your employee account is inactive or has been deleted. Please contact your administrator.'
         : 'User account is deactivated. Please contact support.');
+    }
+    if (user.customer && user.customer.isActive === false) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'Your customer workspace has been suspended. Please contact support.',
+        code: 'WORKSPACE_SUSPENDED',
+        error: 'Unauthorized',
+      });
     }
     if (user.employee && (user.employee.userId !== user.id || user.employee.status !== 'ACTIVE' || !user.employee.mobileLoginEnabled)) {
       throw new ForbiddenException('Your employee account is inactive or has been deleted. Please contact your administrator.');
@@ -2693,7 +2797,6 @@ export class AuthService {
     const user = await this.prisma.user.findFirst({
       where: {
         OR: emailLookupVariants.map((e) => ({ email: { equals: e, mode: 'insensitive' as const } })),
-        deletedAt: null,
       },
       include: {
         customer: true,
@@ -2715,10 +2818,36 @@ export class AuthService {
       throw new BadRequestException('No account found matching this email address.');
     }
 
+    if (
+      (user.customer &&
+        (user.customer.deletedAt ||
+          (user.customer as any).isDeleted ||
+          (user.customer as any).permanentlyDeletedAt)) ||
+      (user.deletedAt && user.customerId && !user.employee)
+    ) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'Your account is currently deleted or deactivated. Please contact support for assistance.',
+        code: 'CUSTOMER_ACCOUNT_DELETED',
+        error: 'Forbidden',
+      });
+    }
+    if (user.deletedAt) {
+      throw new BadRequestException('No account found matching this email address.');
+    }
+
     if (!user.isActive) {
       throw new ForbiddenException(user.employee
         ? 'Your employee account is inactive or has been deleted. Please contact your administrator.'
         : 'User account is deactivated. Please contact support.');
+    }
+    if (user.customer && user.customer.isActive === false) {
+      throw new ForbiddenException({
+        statusCode: 403,
+        message: 'Your customer workspace has been suspended. Please contact support.',
+        code: 'WORKSPACE_SUSPENDED',
+        error: 'Unauthorized',
+      });
     }
     if (user.employee && (user.employee.userId !== user.id || user.employee.status !== 'ACTIVE' || !user.employee.mobileLoginEnabled)) {
       throw new ForbiddenException('Your employee account is inactive or has been deleted. Please contact your administrator.');

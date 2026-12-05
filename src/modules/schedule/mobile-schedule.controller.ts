@@ -126,6 +126,7 @@ export class MobileScheduleController {
       deletedAt: null,
       assignedEmployeeId: employee.id,
       customerId: tenantCustomerId,
+      customer: { deletedAt: null, isDeleted: false, isActive: true },
     };
 
     if (status && (status as string) !== 'ALL') {

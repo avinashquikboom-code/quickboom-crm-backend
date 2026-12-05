@@ -354,10 +354,43 @@ export class CustomerController {
     }, user);
   }
 
-  @Get(NUMERIC_CUSTOMER_ID)
+  @Get(['recycle-bin', '/admin/crm/customers/recycle-bin'])
+  @ApiOperation({ summary: 'List soft-deleted customers in the Recycle Bin' })
+  @ApiQuery({ name: 'page', required: false })
+  @ApiQuery({ name: 'limit', required: false })
+  @ApiQuery({ name: 'search', required: false })
+  @ApiQuery({ name: 'fromDate', required: false })
+  @ApiQuery({ name: 'toDate', required: false })
+  async getRecycleBin(
+    @CurrentUser() user: any,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+    @Query('search') search?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
+  ) {
+    return this.customerService.getRecycleBin(
+      {
+        page: page ? Number(page) : undefined,
+        limit: limit ? Number(limit) : undefined,
+        search,
+        fromDate,
+        toDate,
+      },
+      user,
+    );
+  }
+
+  @Get([NUMERIC_CUSTOMER_ID, `/admin/crm/customers/${NUMERIC_CUSTOMER_ID}`])
   @ApiOperation({ summary: 'Get single customer details' })
-  async findOne(@Param('id') id: string, @CurrentUser() user: any) {
-    return this.customerService.findOne(id, user);
+  async findOne(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+    @Query('includeDeleted') includeDeleted?: string,
+  ) {
+    return this.customerService.findOne(id, user, {
+      includeDeleted: includeDeleted === 'true',
+    });
   }
 
   @Get(`${NUMERIC_CUSTOMER_ID}/activities`)
@@ -438,13 +471,32 @@ export class CustomerController {
   }
 
   @Delete(NUMERIC_CUSTOMER_ID)
-  @ApiOperation({ summary: 'Archive customer and cancel unstarted customer schedules' })
+  @ApiOperation({ summary: 'Soft-delete customer (move to Recycle Bin) and cancel unstarted customer schedules' })
   async remove(
     @Param('id') id: string,
     @CurrentUser() user: any,
     @Body() body?: { reason?: string },
   ) {
     return this.customerService.remove(id, user, body?.reason);
+  }
+
+  @Post([`${NUMERIC_CUSTOMER_ID}/restore`, `/admin/crm/customers/${NUMERIC_CUSTOMER_ID}/restore`])
+  @ApiOperation({ summary: 'Restore a soft-deleted customer from the Recycle Bin' })
+  async restoreCustomer(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.restoreCustomer(id, user);
+  }
+
+  @Delete([`${NUMERIC_CUSTOMER_ID}/permanent`, `/admin/crm/customers/${NUMERIC_CUSTOMER_ID}/permanent`])
+  @ApiOperation({ summary: 'Permanently delete a customer while preserving financial and audit retention records' })
+  async permanentDeleteCustomer(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+    @Body() body?: { reason?: string },
+  ) {
+    return this.customerService.permanentDeleteCustomer(id, user, body?.reason);
   }
 
   @Get([`${NUMERIC_CUSTOMER_ID}/reset-summary`, `admin/customers/${NUMERIC_CUSTOMER_ID}/reset-summary`])

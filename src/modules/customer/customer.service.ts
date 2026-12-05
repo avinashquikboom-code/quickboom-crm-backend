@@ -2646,13 +2646,17 @@ export class CustomerService {
   /**
    * Get single customer with complete overview and related CRM entity counts
    */
-  async findOne(id: number | string, user?: any) {
+  async findOne(id: number | string, user?: any, options?: { includeDeleted?: boolean }) {
     const numericId = this.parseCustomerId(id);
+    const includeDeleted =
+      Boolean(options?.includeDeleted) && (isUserSuperAdmin(user) || isUserAdmin(user));
     this.logger.log(
       `[GET_CUSTOMER_DETAILS] Fetching details for customerId=${numericId}`,
     );
     const customer = await this.prisma.customer.findFirst({
-      where: { id: numericId, deletedAt: null },
+      where: includeDeleted
+        ? { id: numericId, permanentlyDeletedAt: null }
+        : { id: numericId, deletedAt: null, isDeleted: false, permanentlyDeletedAt: null },
       include: {
         assignedTeam: {
           include: {
@@ -2746,7 +2750,13 @@ export class CustomerService {
       },
     });
 
-    if (customer && !customer.deletedAt && ((customer as any).originLead || (customer as any).leads?.length) && !customerOriginIsWon(customer)) {
+    if (
+      customer &&
+      !includeDeleted &&
+      !customer.deletedAt &&
+      ((customer as any).originLead || (customer as any).leads?.length) &&
+      !customerOriginIsWon(customer)
+    ) {
       throw new NotFoundException(`Customer #${id} not found.`);
     }
 
@@ -3850,9 +3860,9 @@ export class CustomerService {
   }
 
   /**
-   * PERMANENT delete (Super Admin only, reason required). Removes the customer and all of its
-   * data from the database. The only trace kept is one audit row WITHOUT a customerId (so the
-   * cascade cannot remove it) recording who deleted what and why.
+   * SOFT DELETE (moves customer to Recycle Bin).
+   * Preserves the customer record, financial history, completed work, and audit logs.
+   * Revokes active sessions/refresh tokens and cancels pending schedules/work/subscriptions.
    */
   async remove(id: number | string, user?: any, reason?: string) {
     if (!isUserSuperAdmin(user)) {
@@ -3867,150 +3877,481 @@ export class CustomerService {
       where: { id: numericId },
     });
 
-    if (!existing) {
+    if (!existing || existing.permanentlyDeletedAt) {
+      throw new NotFoundException(`Customer #${id} not found.`);
+    }
+    if (existing.isDeleted || existing.deletedAt) {
+      throw new BadRequestException(`Customer #${id} is already in the Recycle Bin.`);
+    }
+
+    const now = new Date();
+    const actorName =
+      [user?.firstName, user?.lastName].filter(Boolean).join(' ') ||
+      user?.name ||
+      user?.email ||
+      'Super Admin';
+    const actorId = Number(user?.id) || null;
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      // 1. Soft-delete customer record
+      const softDeleted = await tx.customer.update({
+        where: { id: numericId },
+        data: {
+          isDeleted: true,
+          deletedAt: now,
+          isActive: false,
+          deletedById: actorId,
+          deletedByName: actorName,
+          deletionReason,
+        },
+      });
+
+      // 2. Deactivate linked customer user accounts & revoke all active sessions/tokens
+      await tx.user?.updateMany?.({
+        where: { customerId: numericId, deletedAt: null },
+        data: { isActive: false, deletedAt: now },
+      });
+      await tx.refreshToken?.updateMany?.({
+        where: { user: { customerId: numericId }, isRevoked: false },
+        data: { isRevoked: true },
+      });
+      await tx.session?.deleteMany?.({
+        where: { user: { customerId: numericId } },
+      });
+      await tx.userDeviceToken?.deleteMany?.({
+        where: { user: { customerId: numericId } },
+      });
+
+      // 3. Deactivate active/trial subscriptions (do not delete historical subscription records)
+      await tx.customerSubscription?.updateMany?.({
+        where: {
+          customerId: numericId,
+          deletedAt: null,
+          status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL, SubscriptionStatus.PENDING] },
+        },
+        data: {
+          status: SubscriptionStatus.CANCELED,
+          autoRenew: false,
+        },
+      });
+
+      // 4. Cancel unstarted/pending operational schedules, work, and follow-up reminders
+      await tx.monthlySchedule?.updateMany?.({
+        where: {
+          customerId: numericId,
+          deletedAt: null,
+          status: { in: ['PENDING', 'ASSIGNED', 'SCHEDULED'] as any },
+        },
+        data: { status: 'CANCELLED' as any },
+      });
+      await tx.work?.updateMany?.({
+        where: {
+          customerId: numericId,
+          status: { in: ['PENDING', 'ASSIGNED', 'TODO', 'IN_PROGRESS'] as any },
+        },
+        data: { status: 'CANCELLED' as any },
+      });
+      await tx.leadReminder?.updateMany?.({
+        where: {
+          isCompleted: false,
+          OR: [
+            ...(existing.leadId ? [{ leadId: existing.leadId }] : []),
+            { lead: { customerId: numericId } },
+          ],
+        },
+        data: { isCompleted: true },
+      });
+
+      // 5. Audit log
+      await tx.auditLog?.create?.({
+        data: {
+          customerId: numericId,
+          userId: actorId || undefined,
+          userName: actorName,
+          userRole: 'SUPER_ADMIN',
+          source: 'ADMIN_PANEL',
+          action: 'DELETE',
+          module: 'CUSTOMERS',
+          description: `Customer ${numericId} (${existing.name}) soft-deleted and moved to Recycle Bin. Reason: ${deletionReason}`,
+          entityType: 'Customer',
+          entityId: String(numericId),
+          method: 'DELETE',
+          details: {
+            mode: 'SOFT_DELETE',
+            reason: deletionReason,
+            customerName: existing.name,
+            leadId: existing.leadId ?? null,
+          },
+        },
+      });
+
+      return softDeleted;
+    });
+
+    this.logger.log(`[CUSTOMER_SOFT_DELETE] Customer #${numericId} moved to Recycle Bin.`);
+    return this.serializeBigInt({
+      ...updated,
+      deletionStatus: 'SOFT_DELETED',
+      deletionReason,
+    });
+  }
+
+  /**
+   * List soft-deleted customers in the Recycle Bin with search, date filters, and pagination.
+   */
+  async getRecycleBin(
+    query: {
+      page?: number;
+      limit?: number;
+      search?: string;
+      fromDate?: string;
+      toDate?: string;
+    },
+    user?: any,
+  ) {
+    if (!isUserSuperAdmin(user) && !isUserAdmin(user)) {
+      throw new ForbiddenException('Only authorized Admin or Super Admin can view the Customer Recycle Bin.');
+    }
+
+    const page = Math.max(1, Number(query?.page) || 1);
+    const limit = Math.min(100, Math.max(1, Number(query?.limit) || 20));
+    const skip = (page - 1) * limit;
+
+    const where: any = {
+      AND: [
+        {
+          OR: [{ isDeleted: true }, { deletedAt: { not: null } }],
+        },
+        { permanentlyDeletedAt: null },
+      ],
+    };
+
+    // Tenant isolation for non-Super-Admin users
+    if (!isUserSuperAdmin(user) && user?.customerId) {
+      where.AND.push({ id: Number(user.customerId) });
+    }
+
+    if (query?.search && query.search.trim()) {
+      const s = query.search.trim();
+      const numericPart = s.replace(/^QB-CUST-/i, '').trim();
+      const parsedId = /^\d+$/.test(numericPart) ? Number(numericPart) : null;
+      where.AND.push({
+        OR: [
+          { name: { contains: s, mode: 'insensitive' } },
+          { companyName: { contains: s, mode: 'insensitive' } },
+          { phone: { contains: s, mode: 'insensitive' } },
+          { email: { contains: s, mode: 'insensitive' } },
+          ...(parsedId && Number.isInteger(parsedId) ? [{ id: parsedId }] : []),
+        ],
+      });
+    }
+
+    if (query?.fromDate || query?.toDate) {
+      const dateFilter: any = {};
+      if (query.fromDate) {
+        const d = new Date(query.fromDate);
+        if (!Number.isNaN(d.getTime())) dateFilter.gte = d;
+      }
+      if (query.toDate) {
+        const d = new Date(query.toDate);
+        if (!Number.isNaN(d.getTime())) {
+          d.setHours(23, 59, 59, 999);
+          dateFilter.lte = d;
+        }
+      }
+      if (Object.keys(dateFilter).length > 0) {
+        where.AND.push({ deletedAt: dateFilter });
+      }
+    }
+
+    const [rows, total] = await Promise.all([
+      this.prisma.customer.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: [{ deletedAt: 'desc' }, { updatedAt: 'desc' }],
+        include: {
+          assignedEmployeeRel: {
+            select: { id: true, firstName: true, lastName: true, email: true },
+          },
+          assignedTeam: {
+            select: { id: true, name: true },
+          },
+          subscriptions: {
+            where: { deletedAt: null },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            include: { plan: { select: { id: true, name: true, code: true } } },
+          },
+        },
+      }),
+      this.prisma.customer.count({ where }),
+    ]);
+
+    const data = rows.map((c: any) => {
+      const latestSub = c.subscriptions?.[0] || null;
+      const empName = c.assignedEmployeeRel
+        ? [c.assignedEmployeeRel.firstName, c.assignedEmployeeRel.lastName].filter(Boolean).join(' ').trim()
+        : c.assignedEmployee || null;
+      return this.serializeBigInt({
+        id: c.id,
+        customerCode: `QB-CUST-${String(c.id).padStart(4, '0')}`,
+        name: c.name,
+        companyName: c.companyName,
+        phone: c.phone,
+        email: c.email,
+        assignedEmployeeId: c.assignedEmployeeId,
+        assignedEmployeeName: empName,
+        assignedTeamId: c.assignedTeamId,
+        assignedTeamName: c.assignedTeam?.name || null,
+        planName: latestSub?.plan?.name || null,
+        subscriptionStatus: latestSub?.status || null,
+        deletedAt: c.deletedAt,
+        deletedById: c.deletedById,
+        deletedByName: c.deletedByName || null,
+        deletionReason: c.deletionReason || null,
+        isDeleted: Boolean(c.isDeleted || c.deletedAt),
+        isActive: c.isActive,
+      });
+    });
+
+    return {
+      data,
+      total,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(total / limit)),
+    };
+  }
+
+  /**
+   * Restore a soft-deleted customer from the Recycle Bin.
+   * Preserves original Customer ID, payments, invoices, and communication history.
+   * Does NOT automatically reactivate old cancelled subscriptions or recreate old calendar tasks.
+   */
+  async restoreCustomer(id: number | string, user?: any) {
+    if (!isUserSuperAdmin(user)) {
+      throw new ForbiddenException('Only Super Admin can restore deleted customers.');
+    }
+
+    const numericId = this.parseCustomerId(id);
+    const existing = await this.prisma.customer.findUnique({
+      where: { id: numericId },
+    });
+
+    if (!existing || existing.permanentlyDeletedAt) {
+      throw new NotFoundException(`Customer #${id} not found.`);
+    }
+    if (!existing.isDeleted && !existing.deletedAt) {
+      throw new BadRequestException(`Customer #${id} is not deleted.`);
+    }
+
+    const actorName =
+      [user?.firstName, user?.lastName].filter(Boolean).join(' ') ||
+      user?.name ||
+      user?.email ||
+      'Super Admin';
+    const actorId = Number(user?.id) || null;
+
+    const restored = await this.prisma.$transaction(async (tx) => {
+      const updatedCustomer = await tx.customer.update({
+        where: { id: numericId },
+        data: {
+          isDeleted: false,
+          deletedAt: null,
+          isActive: true,
+          deletedById: null,
+          deletedByName: null,
+          deletionReason: null,
+        },
+      });
+
+      // Re-enable login only for verified customer users (following account activation policy)
+      await tx.user?.updateMany?.({
+        where: { customerId: numericId, isVerified: true },
+        data: { deletedAt: null, isActive: true },
+      });
+      await tx.user?.updateMany?.({
+        where: { customerId: numericId, isVerified: false },
+        data: { deletedAt: null, isActive: false },
+      });
+
+      await tx.auditLog?.create?.({
+        data: {
+          customerId: numericId,
+          userId: actorId || undefined,
+          userName: actorName,
+          userRole: 'SUPER_ADMIN',
+          source: 'ADMIN_PANEL',
+          action: 'RESTORE',
+          module: 'CUSTOMERS',
+          description: `Customer ${numericId} (${existing.name}) restored from Recycle Bin by ${actorName}.`,
+          entityType: 'Customer',
+          entityId: String(numericId),
+          method: 'POST',
+          details: {
+            customerName: existing.name,
+            previousDeletionReason: existing.deletionReason || null,
+          },
+        },
+      });
+
+      return updatedCustomer;
+    });
+
+    this.logger.log(`[CUSTOMER_RESTORE] Customer #${numericId} restored from Recycle Bin.`);
+    return this.serializeBigInt({
+      success: true,
+      customer: restored,
+      message: `Customer "${existing.name}" restored successfully.`,
+    });
+  }
+
+  /**
+   * PERMANENT delete (Super Admin only).
+   * Preserves required financial & legal retention records (PaymentHistory, Invoice,
+   * SubscriptionInstallment, Commission, AuditLog). Anonymizes customer PII when financial
+   * records exist, or removes the customer row when no financial records exist.
+   */
+  async permanentDeleteCustomer(id: number | string, user?: any, reason?: string) {
+    if (!isUserSuperAdmin(user)) {
+      throw new ForbiddenException('Only Super Admin can permanently delete customers.');
+    }
+    const deletionReason = String(reason || '').trim();
+    if (!deletionReason) {
+      throw new BadRequestException('A permanent deletion reason is required.');
+    }
+
+    const numericId = this.parseCustomerId(id);
+    const existing = await this.prisma.customer.findUnique({
+      where: { id: numericId },
+    });
+
+    if (!existing || existing.permanentlyDeletedAt) {
       throw new NotFoundException(`Customer #${id} not found.`);
     }
 
-    const result = await this.prisma.$transaction(async (tx) => {
-      // 0. Detach customer self-referencing / assigned employee / team pointers
-      await tx.customer.update({
-        where: { id: numericId },
-        data: { assignedEmployeeId: null, assignedTeamId: null },
-      });
+    const now = new Date();
+    const actorName =
+      [user?.firstName, user?.lastName].filter(Boolean).join(' ') ||
+      user?.name ||
+      user?.email ||
+      'Super Admin';
+    const actorId = Number(user?.id) || null;
 
-      // 1. Delete FK-restricted application records before customer-owned parents
-      if (existing.leadId) {
-        await tx.leadActivityTimeline?.deleteMany?.({ where: { leadId: existing.leadId } });
-        await tx.leadNote?.deleteMany?.({ where: { leadId: existing.leadId } });
-        await tx.leadReminder?.deleteMany?.({ where: { leadId: existing.leadId } });
-        await tx.leadStatusHistory?.deleteMany?.({ where: { leadId: existing.leadId } });
-        await tx.lead?.deleteMany?.({ where: { id: existing.leadId } });
-      }
-      await tx.leadActivityTimeline?.deleteMany?.({ where: { lead: { customerId: numericId } } });
-      await tx.leadNote?.deleteMany?.({ where: { lead: { customerId: numericId } } });
-      await tx.leadReminder?.deleteMany?.({ where: { lead: { customerId: numericId } } });
-      await tx.leadStatusHistory?.deleteMany?.({ where: { lead: { customerId: numericId } } });
-      await tx.taskReview?.deleteMany?.({ where: { task: { customerId: numericId } } });
-      await tx.taskProof?.deleteMany?.({ where: { task: { customerId: numericId } } });
-      await tx.taskHistory?.deleteMany?.({ where: { task: { customerId: numericId } } });
-      await tx.ticketComment?.deleteMany?.({ where: { ticket: { customerId: numericId } } });
-      await tx.communicationHistory?.deleteMany?.({ where: { contact: { customerId: numericId } } });
-      await tx.workTask?.deleteMany?.({ where: { work: { customerId: numericId } } });
-      await tx.attendanceBreak?.deleteMany?.({ where: { attendance: { customerId: numericId } } });
+    const [paymentCount, invoiceCount, installmentCount, commissionCount] = await Promise.all([
+      this.prisma.paymentHistory?.count ? this.prisma.paymentHistory.count({ where: { customerId: numericId } }) : 0,
+      this.prisma.invoice?.count ? this.prisma.invoice.count({ where: { customerId: numericId } }) : 0,
+      this.prisma.subscriptionInstallment?.count ? this.prisma.subscriptionInstallment.count({ where: { customerId: numericId } }) : 0,
+      this.prisma.commission?.count ? this.prisma.commission.count({ where: { customerId: numericId } }) : 0,
+    ]);
 
-      // 2. Billing & Invoices & CRM & Operations
-      await tx.subscriptionInstallment?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.invoiceItem?.deleteMany?.({ where: { invoice: { customerId: numericId } } });
-      await tx.invoice?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.quotationItem?.deleteMany?.({ where: { quotation: { customerId: numericId } } });
-      await tx.quotation?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.visit?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.task?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.deal?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.contact?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.lead?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.company?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.supportTicket?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.work?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.attendance?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.leaveRequest?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.remoteRequest?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.salarySlip?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.payrollItem?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.payroll?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.dataCapturePlace?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.dataCaptureJob?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.influencerBookingPayment?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.influencerBooking?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.influencerReview?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.aiGenerationAsset?.deleteMany?.({ where: { generation: { customerId: numericId } } });
-      await tx.socialPublish?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.socialAccount?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.aiGeneration?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.aiCreditTransaction?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.aiCreditWallet?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.customerMarketingVideoView?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.paymentHistory?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.customPlanOrder?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.monthlySchedule?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.customerSubscription?.deleteMany?.({ where: { customerId: numericId } });
+    const hasFinancialRecords =
+      Number(paymentCount) > 0 ||
+      Number(invoiceCount) > 0 ||
+      Number(installmentCount) > 0 ||
+      Number(commissionCount) > 0;
 
-      // 3. Employee child records & HRMS policies
-      await tx.salaryStructure?.deleteMany?.({ where: { employee: { customerId: numericId } } });
-      await tx.employeeClaim?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employeeLoan?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employeeLocation?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employeeLeaveBalance?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.leaveAdjustmentHistory?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employeeModuleOverride?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employeeLeadLimit?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.roleLeadLimit?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.roleWorkPermission?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.workAccessRequest?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.socialMediaHandler?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.marketingVideo?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.marketingBanner?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.trendingContent?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.branchGeofence?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.locationTrackingSetting?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.shiftGuidance?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.shift?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.publicHoliday?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.attendancePolicy?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.claimPolicy?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.leavePolicy?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.salaryPolicy?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.payrollPolicy?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.leadStage?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.pipeline?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.product?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.planEntitlement?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.featureToggle?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.notification?.deleteMany?.({ where: { customerId: numericId } });
-
-      // 4. Invalidate auth sessions & tokens
+    await this.prisma.$transaction(async (tx) => {
+      // 1. Revoke & delete auth credentials, sessions, and tokens
       await tx.userRole?.deleteMany?.({ where: { user: { customerId: numericId } } });
       await tx.userDeviceToken?.deleteMany?.({ where: { user: { customerId: numericId } } });
       await tx.refreshToken?.deleteMany?.({ where: { user: { customerId: numericId } } });
       await tx.session?.deleteMany?.({ where: { user: { customerId: numericId } } });
-
-      // 5. Delete employees, teams, designations, departments, roles, users, and customer row
-      await tx.teamMember?.deleteMany?.({ where: { team: { customerId: numericId } } });
-      await tx.team?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.auditLog?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.employee?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.designation?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.department?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.role?.deleteMany?.({ where: { customerId: numericId } });
       await tx.user?.deleteMany?.({ where: { customerId: numericId } });
-      await tx.customer.delete({ where: { id: numericId } });
-      await tx.auditLog.create({
+
+      // 2. Clean up non-financial operational & personal records
+      await tx.monthlySchedule?.deleteMany?.({ where: { customerId: numericId } });
+      await tx.workTask?.deleteMany?.({ where: { work: { customerId: numericId } } });
+      await tx.work?.deleteMany?.({ where: { customerId: numericId } });
+      await tx.taskReview?.deleteMany?.({ where: { task: { customerId: numericId } } });
+      await tx.taskProof?.deleteMany?.({ where: { task: { customerId: numericId } } });
+      await tx.taskHistory?.deleteMany?.({ where: { task: { customerId: numericId } } });
+      await tx.task?.deleteMany?.({ where: { customerId: numericId } });
+      await tx.visit?.deleteMany?.({ where: { customerId: numericId } });
+      await tx.notification?.deleteMany?.({ where: { customerId: numericId } });
+      await tx.whatsappConversation?.updateMany?.({
+        where: { linkedCustomerId: numericId },
+        data: { linkedCustomerId: null },
+      });
+
+      if (hasFinancialRecords) {
+        // Preserve financial & audit records intact; anonymize customer PII and mark tombstone
+        await tx.customer.update({
+          where: { id: numericId },
+          data: {
+            name: `Deleted Customer #${numericId}`,
+            companyName: null,
+            email: null,
+            phone: null,
+            alternatePhone: null,
+            address: null,
+            city: null,
+            state: null,
+            country: null,
+            pincode: null,
+            notes: null,
+            logo: null,
+            domain: null,
+            leadId: null,
+            assignedEmployeeId: null,
+            assignedEmployee: null,
+            assignedTeamId: null,
+            isActive: false,
+            isDeleted: true,
+            deletedAt: existing.deletedAt || now,
+            permanentlyDeletedAt: now,
+            permanentlyDeletedById: actorId,
+            permanentlyDeletedByName: actorName,
+            deletionReason,
+          },
+        });
+      } else {
+        // No financial records: detach audit logs first so audit history is never cascade-deleted
+        await tx.auditLog?.updateMany?.({
+          where: { customerId: numericId },
+          data: { customerId: null },
+        });
+        await tx.customerSubscription?.deleteMany?.({ where: { customerId: numericId } });
+        await tx.customer.delete({ where: { id: numericId } });
+      }
+
+      // 3. Always record permanent deletion in AuditLog
+      await tx.auditLog?.create?.({
         data: {
-          userId: Number(user.id) || undefined,
-          userName: [user.firstName, user.lastName].filter(Boolean).join(' ') || user.name || user.email || 'Super Admin',
+          customerId: hasFinancialRecords ? numericId : undefined,
+          userId: actorId || undefined,
+          userName: actorName,
           userRole: 'SUPER_ADMIN',
           source: 'ADMIN_PANEL',
-          action: 'DELETE',
+          action: 'PERMANENT_DELETE',
           module: 'CUSTOMERS',
           description: `Customer ${numericId} (${existing.name}) permanently deleted by Super Admin. Reason: ${deletionReason}`,
           entityType: 'Customer',
           entityId: String(numericId),
           method: 'DELETE',
-          details: { reason: deletionReason, customerName: existing.name, leadId: existing.leadId ?? null },
+          details: {
+            reason: deletionReason,
+            customerName: existing.name,
+            preservedFinancialRecords: hasFinancialRecords,
+            paymentCount,
+            invoiceCount,
+            installmentCount,
+            commissionCount,
+          },
         },
       });
-      return existing;
     });
 
-    const stillExists = await this.prisma.customer.findUnique({ where: { id: numericId } });
-    if (stillExists) {
-      throw new InternalServerErrorException(
-        `Permanent deletion verification failed: Customer #${numericId} still exists in database.`,
-      );
-    }
-
-    this.logger.log(`[CUSTOMER_PERMANENT_DELETE] Customer #${numericId} permanently deleted from database.`);
-    return this.serializeBigInt({ ...result, deletionStatus: 'DELETED', deletionReason });
+    this.logger.log(
+      `[CUSTOMER_PERMANENT_DELETE] Customer #${numericId} permanently deleted (preservedFinancialRecords=${hasFinancialRecords}).`,
+    );
+    return {
+      success: true,
+      deletionStatus: 'PERMANENTLY_DELETED',
+      preservedFinancialRecords: hasFinancialRecords,
+      deletionReason,
+    };
   }
 
   /**
