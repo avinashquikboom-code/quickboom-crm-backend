@@ -560,6 +560,71 @@ export class WorkService {
     return result;
   }
 
+  /** Active customer-side logins (not employees) that should receive notifications about a customer's work. */
+  private async resolveCustomerRecipients(customerId: number): Promise<number[]> {
+    const users = await this.prisma.user.findMany({
+      where: { customerId, isActive: true, deletedAt: null, employee: null },
+      orderBy: { id: 'asc' },
+      select: { id: true },
+    });
+    return users.map((u) => u.id);
+  }
+
+  /**
+   * Push a notification row that is already saved, then record the FCM outcome on that row.
+   * "FCM_ACCEPTED" only means Firebase accepted the message for at least one device token;
+   * it does not prove the device displayed it. Never throws, so a push failure can never roll
+   * back or fail the task action that triggered it.
+   */
+  private async deliverWorkNotification(n: { id: number; userId: number; customerId: number; title: string; message: string; type: string; data: Record<string, any> }) {
+    const tag = `[WORK_PUSH] type=${n.type} notificationId=${n.id} userId=${n.userId} workId=${n.data?.workId}`;
+    if (!this.notificationService) {
+      this.logger.warn(`${tag} status=SERVICE_UNAVAILABLE`);
+      return;
+    }
+    let delivery: any = null;
+    let error: string | null = null;
+    try {
+      const payload: Record<string, string> = {};
+      for (const [k, v] of Object.entries(n.data)) {
+        if (k !== 'type' && v != null && typeof v !== 'object') payload[k] = String(v);
+      }
+      delivery = await this.notificationService.sendPushNotification({
+        existingNotificationId: n.id,
+        userId: n.userId,
+        customerId: n.customerId,
+        title: n.title,
+        body: n.message,
+        type: n.type,
+        data: payload,
+      });
+    } catch (err: any) {
+      error = err?.message || 'push failed';
+    }
+    const status = error ? 'ERROR' : delivery?.status === 'DELIVERED' ? 'FCM_ACCEPTED' : delivery?.status || 'UNKNOWN';
+    this.logger.log(`${tag} status=${status} accepted=${delivery?.fcm?.successCount ?? 0} failed=${delivery?.fcm?.failureCount ?? 0}${error ? ` error=${error}` : ''}`);
+    try {
+      await this.prisma.notification.update({
+        where: { id: n.id },
+        data: {
+          data: {
+            ...n.data,
+            delivery: {
+              status,
+              fcmAccepted: delivery?.fcm?.successCount ?? 0,
+              fcmFailed: delivery?.fcm?.failureCount ?? 0,
+              fcmMessageIds: delivery?.fcm?.messageIds ?? [],
+              error,
+              attemptedAt: new Date().toISOString(),
+            },
+          },
+        },
+      });
+    } catch (err: any) {
+      this.logger.warn(`${tag} could_not_store_delivery_status: ${err?.message}`);
+    }
+  }
+
   /**
    * Update work details, dates, or basic metadata.
    */
@@ -634,7 +699,7 @@ export class WorkService {
       }
     }
 
-    let submissionNotification: { id: number; userId: number; customerId: number; title: string; message: string; workId: number } | undefined;
+    const submissionNotifications: Array<{ id: number; userId: number; customerId: number; title: string; message: string; type: string; data: Record<string, any> }> = [];
     const result = await this.prisma.$transaction(async (tx) => {
       if (employeeId && dto.status === WorkStatus.COMPLETED) {
         await tx.$queryRaw`SELECT id FROM "Work" WHERE id = ${numId} FOR UPDATE`;
@@ -645,23 +710,25 @@ export class WorkService {
         if (current.status !== WorkStatus.IN_PROGRESS && current.status !== WorkStatus.REVISION_REQUESTED) {
           throw new BadRequestException('Start the task before submitting it.');
         }
-        const recipient = await tx.user.findFirst({ where: { customerId: current.customerId, isActive: true, deletedAt: null, employee: null }, orderBy: { id: 'asc' }, select: { id: true } });
+        const recipients = await tx.user.findMany({ where: { customerId: current.customerId, isActive: true, deletedAt: null, employee: null }, orderBy: { id: 'asc' }, select: { id: true } });
         updateData.status = WorkStatus.CUSTOMER_REVIEW;
         updateData.submittedAt = new Date();
         delete updateData.completedAt;
         const work = await tx.work.update({ where: { id: numId }, data: updateData, include: { customer: true, assignedTo: true, editor: true, entitlement: true, tasks: true } });
-        if (!recipient) {
+        if (recipients.length === 0) {
           this.logger.error(`[CUSTOMER_RESOLUTION_FAILED] workId=${current.id} customerId=${current.customerId} no_active_customer_user`);
           return work;
         }
         const submittingEmployee = await tx.employee.findUnique({ where: { id: employeeId }, select: { firstName: true, lastName: true } });
         const employeeName = [submittingEmployee?.firstName, submittingEmployee?.lastName].filter(Boolean).join(' ') || 'your assigned employee';
-        const notification = await tx.notification.create({ data: { customerId: current.customerId, userId: recipient.id,
-          title: current.revisionCount > 0 ? 'Revised Task Submitted' : 'Task Completed – Ready for Review',
-          message: `Your task ${current.title} has been completed by ${employeeName}. Please review the submitted work and approve it or request changes.`,
-          type: 'WORK_SUBMITTED', data: { workId: current.id, submittedAt: work.submittedAt?.toISOString() },
-        } });
-        submissionNotification = { id: notification.id, userId: recipient.id, customerId: current.customerId, title: notification.title, message: notification.message, workId: current.id };
+        const eventKey = `TASK_COMPLETED:${current.id}:${work.submittedAt?.toISOString()}`;
+        const completedTitle = 'Work Completed';
+        const completedMessage = `${employeeName} has completed "${current.title}". Please review the completed work and provide your approval.`;
+        for (const recipient of recipients) {
+          const data = { workId: String(current.id), customerId: String(current.customerId), employeeId: String(employeeId), submittedAt: work.submittedAt?.toISOString(), eventKey };
+          const notification = await tx.notification.create({ data: { customerId: current.customerId, userId: recipient.id, title: completedTitle, message: completedMessage, type: 'TASK_COMPLETED', data } });
+          submissionNotifications.push({ id: notification.id, userId: recipient.id, customerId: current.customerId, title: completedTitle, message: completedMessage, type: 'TASK_COMPLETED', data });
+        }
         return work;
       }
       // Handle quota transition if status changed to COMPLETED or CANCELLED
@@ -697,22 +764,12 @@ export class WorkService {
       });
     });
 
-    if (submissionNotification) {
-      const notification = submissionNotification;
-      this.logger.log(`[TASK_SUBMISSION_SAVED] workId=${notification.workId} customerId=${notification.customerId} userId=${notification.userId} notificationId=${notification.id}`);
-      this.logger.log(`[CUSTOMER_RESOLVED] workId=${notification.workId} customerId=${notification.customerId} userId=${notification.userId}`);
-      this.logger.log(`[NOTIFICATION_CREATED] workId=${notification.workId} notificationId=${notification.id} userId=${notification.userId}`);
-      if (this.notificationService) {
-        try {
-          this.logger.log(`[PUSH_DELIVERY_ATTEMPTED] workId=${notification.workId} notificationId=${notification.id}`);
-          const delivery = await this.notificationService.sendPushNotification({ existingNotificationId: notification.id, userId: notification.userId, customerId: notification.customerId, title: notification.title, body: notification.message, type: 'WORK_SUBMITTED', data: { workId: String(notification.workId) } });
-          if (delivery.delivered) this.logger.log(`[PUSH_DELIVERY_SUCCESS] workId=${notification.workId} notificationId=${notification.id}`);
-          else this.logger.warn(`[PUSH_DELIVERY_FAILED] workId=${notification.workId} notificationId=${notification.id} status=${delivery.status}`);
-        } catch (error: any) {
-          this.logger.error(`[PUSH_DELIVERY_FAILED] workId=${notification.workId} notificationId=${notification.id} error=${error?.message}`);
-        }
-      } else this.logger.warn(`[PUSH_DELIVERY_FAILED] workId=${notification.workId} notificationId=${notification.id} service_unavailable`);
-    } else if (employeeId && dto.status === WorkStatus.COMPLETED && result.status === WorkStatus.CUSTOMER_REVIEW) {
+    // Push only after the transaction has committed; FCM problems never undo the task status.
+    for (const notification of submissionNotifications) {
+      this.logger.log(`[TASK_SUBMISSION_SAVED] workId=${notification.data.workId} customerId=${notification.customerId} userId=${notification.userId} notificationId=${notification.id}`);
+      await this.deliverWorkNotification(notification);
+    }
+    if (submissionNotifications.length === 0 && employeeId && dto.status === WorkStatus.COMPLETED && result.status === WorkStatus.CUSTOMER_REVIEW) {
       this.logger.log(`[TASK_SUBMISSION_SAVED] workId=${result.id} customerId=${result.customerId} notification=not_created_or_existing`);
     }
     this.emitRealtimeScheduleEvent(result.customerId, 'PLAN_SCHEDULE_UPDATED', {
@@ -721,48 +778,40 @@ export class WorkService {
       date: result.scheduledDate ? new Date(result.scheduledDate).toISOString().split('T')[0] : undefined,
     });
 
-    // Notification 4: Employee Starts Work
+    // Notification 4: Employee Starts Work -> customer. Sent once per work (event key), after the status commit.
     if (
       this.notificationService &&
       existing.status !== WorkStatus.IN_PROGRESS &&
       dto.status === WorkStatus.IN_PROGRESS
     ) {
       try {
-        const existingNotifs = await this.prisma.notification.findMany({
-          where: {
-            customerId: result.customerId,
-            type: 'WORK_STARTED',
-          },
-          select: { data: true },
-          take: 50,
-          orderBy: { id: 'desc' },
-        });
-        const alreadyNotified = existingNotifs.some((n: any) => n.data?.workId === String(result.id));
-
-        if (!alreadyNotified) {
-          const employeeName =
-            result.assignedTo
-              ? `${result.assignedTo.firstName || ''} ${result.assignedTo.lastName || ''}`.trim() || 'Assigned Specialist'
-              : 'Our specialist';
-          const workTitle = result.title || 'Work Task';
-
-          await this.notificationService.sendPushNotification({
-            customerId: result.customerId,
-            title: '🚀 Work Started',
-            body: `${employeeName} has started working on ${workTitle}.`,
-            type: 'WORK_STARTED',
-            data: {
-              type: 'WORK',
-              workId: String(result.id),
-              customerId: String(result.customerId),
-              employeeName,
-              workTitle,
-            },
+        const nameOf = (e: any) => [e?.firstName, e?.lastName].filter(Boolean).join(' ').trim();
+        const actingEmployee = employeeId
+          ? await this.prisma.employee.findUnique({ where: { id: employeeId }, select: { firstName: true, lastName: true } })
+          : null;
+        const employeeName = nameOf(actingEmployee) || nameOf(result.assignedTo) || 'your assigned specialist';
+        const workTitle = result.title || 'Work Task';
+        const eventKey = `TASK_STARTED:${result.id}`;
+        const title = 'Work Started';
+        const message = `Your assigned work "${workTitle}" has been started by ${employeeName}.`;
+        const recipientIds = await this.resolveCustomerRecipients(result.customerId);
+        if (recipientIds.length === 0) {
+          this.logger.warn(`[WORK_PUSH] type=TASK_STARTED workId=${result.id} customerId=${result.customerId} status=NO_CUSTOMER_USER`);
+        }
+        for (const userId of recipientIds) {
+          const duplicate = await this.prisma.notification.findFirst({
+            where: { userId, type: 'TASK_STARTED', data: { path: ['eventKey'], equals: eventKey } },
+            select: { id: true },
           });
-          this.logger.log(`Dispatched WORK_STARTED notification to customer #${result.customerId} for work #${result.id}`);
+          if (duplicate) continue;
+          const data = { workId: String(result.id), customerId: String(result.customerId), employeeId: employeeId ? String(employeeId) : '', eventKey };
+          const row = await this.prisma.notification.create({
+            data: { customerId: result.customerId, userId, title, message, type: 'TASK_STARTED', data },
+          });
+          await this.deliverWorkNotification({ id: row.id, userId, customerId: result.customerId, title, message, type: 'TASK_STARTED', data });
         }
       } catch (err: any) {
-        this.logger.warn(`Failed to dispatch WORK_STARTED notification (non-fatal): ${err?.message}`);
+        this.logger.warn(`Failed to dispatch TASK_STARTED notification (non-fatal): ${err?.message}`);
       }
     }
 
@@ -885,6 +934,7 @@ export class WorkService {
       throw new BadRequestException('Only submitted work awaiting customer review can be approved.');
     }
 
+    const approvalNotifications: Array<{ id: number; userId: number; customerId: number; title: string; message: string; type: string; data: Record<string, any> }> = [];
     const result = await this.prisma.$transaction(async (tx) => {
       const claimed = await tx.work.updateMany({ where: { id: numId, status: WorkStatus.CUSTOMER_REVIEW, submittedAt: existing.submittedAt }, data: { status: WorkStatus.COMPLETED } });
       if (claimed.count !== 1) throw new BadRequestException('This submission has already been reviewed or changed.');
@@ -921,23 +971,32 @@ export class WorkService {
         });
       }
 
-      // 4. Fallback in-DB notification if notificationService not available
-      const staffUserIds = [work.assignedTo?.userId, work.editor?.userId].filter(Boolean) as number[];
-      {
-        for (const uid of new Set(staffUserIds)) {
-          const recipient = await tx.user.findUnique({ where: { id: uid }, select: { customerId: true } });
-          if (!recipient?.customerId) continue;
-          await tx.notification.create({
-            data: {
-              customerId: recipient.customerId,
-              userId: uid,
-              title: '✅ Level Approved',
-              message: `Your submitted level for "${work.title}" has been approved by Admin.`,
-              type: 'LEVEL_APPROVED',
-              data: { workId: work.id },
-            },
-          });
-        }
+      // 4. Save the "Task Approved" inbox rows for the employee(s) assigned to THIS work only
+      //    (assignedTo and editor). Same transaction as the approval; the push is sent after commit.
+      const customerName = work.customer?.companyName || work.customer?.name || 'Your customer';
+      const approvedTitle = 'Task Approved';
+      const approvedMessage = `${customerName} has approved your completed task "${work.title}".`;
+      const staff = [
+        { userId: work.assignedTo?.userId, employeeId: work.assignedTo?.id },
+        { userId: work.editor?.userId, employeeId: work.editor?.id },
+      ].filter((x) => x.userId) as Array<{ userId: number; employeeId: number }>;
+      const seenUsers = new Set<number>();
+      for (const member of staff) {
+        if (seenUsers.has(member.userId)) continue;
+        seenUsers.add(member.userId);
+        const recipient = await tx.user.findUnique({ where: { id: member.userId }, select: { customerId: true } });
+        if (!recipient?.customerId) continue;
+        const data = {
+          workId: String(work.id),
+          customerId: String(work.customerId),
+          employeeId: String(member.employeeId),
+          approvedAt: work.approvedAt?.toISOString(),
+          eventKey: `TASK_APPROVED:${work.id}:${work.approvedAt?.toISOString()}`,
+        };
+        const row = await tx.notification.create({
+          data: { customerId: recipient.customerId, userId: member.userId, title: approvedTitle, message: approvedMessage, type: 'TASK_APPROVED', data },
+        });
+        approvalNotifications.push({ id: row.id, userId: member.userId, customerId: recipient.customerId, title: approvedTitle, message: approvedMessage, type: 'TASK_APPROVED', data });
       }
 
       return {
@@ -946,6 +1005,11 @@ export class WorkService {
         work,
       };
     });
+
+    // Push after commit; FCM failure never affects the approval itself.
+    for (const notification of approvalNotifications) {
+      await this.deliverWorkNotification(notification);
+    }
 
     return result;
   }

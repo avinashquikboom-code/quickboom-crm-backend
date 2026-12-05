@@ -23,6 +23,11 @@ import { ScheduleService } from '../schedule/schedule.service';
 import { WorkService } from '../work/work.service';
 import { QBIdGenerator } from '../auth/qb-id.generator';
 import { generatePlanProposalPdfBuffer } from '../../common/utils/plan-proposal-pdf.util';
+import {
+  CustomerCalendarScheduleActivity,
+  generateCustomerWorkCalendarPdfBuffer,
+} from '../../common/utils/calendar-pdf.util';
+import { BUSINESS_TIMEZONE } from '../../common/utils/timezone.util';
 import { loadProposalDocument, proposalDocumentFromRecord } from '../../common/utils/plan-proposal-document.util';
 import { calculatePlanExpiry, calculateSubscriptionStartDate } from '../../common/utils/subscription-date.util';
 import { isUserSuperAdmin, isUserAdmin, isUserAdminOrStaff } from '../../common/utils/role.util';
@@ -5560,5 +5565,197 @@ export class CustomerService {
       });
       throw error;
     }
+  }
+
+  async generateCustomerCalendarSchedulePdf(
+    customerId: number,
+    options?: { month?: number; year?: number },
+  ): Promise<{ buffer: Buffer; filename: string; activityCount: number }> {
+    const numCustomerId = Number(customerId);
+    if (!Number.isInteger(numCustomerId) || numCustomerId <= 0) {
+      throw new BadRequestException('Valid customer ID is required.');
+    }
+
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: numCustomerId, deletedAt: null },
+      include: { assignedEmployeeRel: true },
+    });
+    if (!customer) {
+      throw new NotFoundException('Customer account not found or has been deleted.');
+    }
+
+    const now = new Date();
+    const subscriptions = await this.prisma.customerSubscription.findMany({
+      where: {
+        customerId: numCustomerId,
+        deletedAt: null,
+        status: { notIn: [SubscriptionStatus.CANCELED, SubscriptionStatus.EXPIRED] },
+      },
+      include: { plan: true },
+      orderBy: [{ status: 'asc' }, { endDate: 'desc' }, { id: 'desc' }],
+    });
+
+    const activeSub =
+      subscriptions.find(
+        (s: any) =>
+          s.status === SubscriptionStatus.ACTIVE &&
+          (!s.endDate || new Date(s.endDate).getTime() >= now.getTime()),
+      ) ||
+      subscriptions.find(
+        (s: any) => !s.endDate || new Date(s.endDate).getTime() >= now.getTime(),
+      );
+
+    if (!activeSub) {
+      throw new NotFoundException('No active subscription found for calendar PDF export.');
+    }
+
+    const [works, monthlySchedules] = await Promise.all([
+      (this.prisma as any).work?.findMany
+        ? (this.prisma as any).work.findMany({
+            where: {
+              customerId: numCustomerId,
+              OR: [{ subscriptionId: activeSub.id }, { subscriptionId: null }],
+            },
+            include: { assignedTo: true },
+            orderBy: [{ scheduledDate: 'asc' }, { id: 'asc' }],
+          })
+        : Promise.resolve([]),
+      this.prisma.monthlySchedule?.findMany
+        ? this.prisma.monthlySchedule.findMany({
+            where: {
+              customerId: numCustomerId,
+              subscriptionId: activeSub.id,
+              deletedAt: null,
+            },
+            include: { assignedEmployee: true },
+            orderBy: [{ year: 'asc' }, { month: 'asc' }, { startDate: 'asc' }],
+          })
+        : Promise.resolve([]),
+    ]);
+
+    const formatTzDate = (dt: Date | string | null | undefined) => {
+      if (!dt) return 'N/A';
+      const d = new Date(dt);
+      if (Number.isNaN(d.getTime())) return 'N/A';
+      return d.toLocaleDateString('en-IN', {
+        timeZone: BUSINESS_TIMEZONE,
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+      });
+    };
+
+    const formatDayOfWeek = (dt: Date | string) => {
+      const d = new Date(dt);
+      if (Number.isNaN(d.getTime())) return '';
+      return d.toLocaleDateString('en-IN', { timeZone: BUSINESS_TIMEZONE, weekday: 'long' });
+    };
+
+    const formatMonthLabel = (dt: Date | string) => {
+      const d = new Date(dt);
+      if (Number.isNaN(d.getTime())) return '';
+      return d.toLocaleDateString('en-IN', {
+        timeZone: BUSINESS_TIMEZONE,
+        month: 'long',
+        year: 'numeric',
+      });
+    };
+
+    const defaultEmployee =
+      (customer.assignedEmployeeRel
+        ? `${customer.assignedEmployeeRel.firstName || ''} ${customer.assignedEmployeeRel.lastName || ''}`.trim()
+        : '') ||
+      String(customer.assignedEmployee || '').trim() ||
+      'Assigned Representative';
+
+    const seenWorkIds = new Set<number>();
+    const rawItems: Array<{ sortMs: number; item: CustomerCalendarScheduleActivity }> = [];
+
+    for (const w of works || []) {
+      if (w.id != null && seenWorkIds.has(Number(w.id))) continue;
+      if (w.id != null) seenWorkIds.add(Number(w.id));
+      const d = new Date(w.scheduledDate);
+      if (Number.isNaN(d.getTime())) continue;
+      if (options?.month && d.getUTCMonth() + 1 !== options.month) continue;
+      if (options?.year && d.getUTCFullYear() !== options.year) continue;
+
+      const emp = w.assignedTo
+        ? `${w.assignedTo.firstName || ''} ${w.assignedTo.lastName || ''}`.trim()
+        : defaultEmployee;
+      rawItems.push({
+        sortMs: d.getTime(),
+        item: {
+          date: formatTzDate(d),
+          isoDate: d.toISOString(),
+          dayOfWeek: formatDayOfWeek(d),
+          monthLabel: formatMonthLabel(d),
+          startTime: w.scheduledTime || '10:00 AM',
+          endTime: '11:00 AM',
+          activityName: w.title || String(w.workType || 'Scheduled Work'),
+          workDescription: w.description || w.notes || `${activeSub.plan?.name || 'Plan'} deliverable`,
+          assignedEmployee: emp || defaultEmployee,
+          status: String(w.status || 'SCHEDULED'),
+          instructions: w.notes || undefined,
+        },
+      });
+    }
+
+    if (rawItems.length === 0) {
+      for (const ms of monthlySchedules || []) {
+        const d = new Date(ms.startDate);
+        if (Number.isNaN(d.getTime())) continue;
+        if (options?.month && d.getUTCMonth() + 1 !== options.month) continue;
+        if (options?.year && d.getUTCFullYear() !== options.year) continue;
+        const emp = ms.assignedEmployee
+          ? `${ms.assignedEmployee.firstName || ''} ${ms.assignedEmployee.lastName || ''}`.trim()
+          : defaultEmployee;
+        rawItems.push({
+          sortMs: d.getTime(),
+          item: {
+            date: formatTzDate(d),
+            isoDate: d.toISOString(),
+            dayOfWeek: formatDayOfWeek(d),
+            monthLabel: formatMonthLabel(d),
+            startTime: '10:00 AM',
+            endTime: '11:00 AM',
+            activityName: ms.title || `${activeSub.plan?.name || 'Plan'} Schedule`,
+            workDescription: ms.notes || `${activeSub.plan?.name || 'Subscription'} scheduled milestone`,
+            assignedEmployee: emp || defaultEmployee,
+            status: String(ms.status || 'PLANNED'),
+            instructions: ms.notes || undefined,
+          },
+        });
+      }
+    }
+
+    if (rawItems.length === 0) {
+      throw new NotFoundException('No scheduled calendar activities found for your active subscription.');
+    }
+
+    rawItems.sort((a, b) => a.sortMs - b.sortMs);
+    const activities = rawItems.map((r) => r.item);
+
+    const customerName = String(customer.name || customer.companyName || 'Customer').trim();
+    const businessName = String(customer.companyName || customer.name || 'Customer').trim();
+    const safeName = businessName.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'Customer';
+    const filename = `${safeName}_Work_Calendar_Schedule.pdf`;
+
+    const buffer = await generateCustomerWorkCalendarPdfBuffer({
+      customerName,
+      businessName,
+      customerPhone: customer.phone || 'N/A',
+      customerEmail: customer.email || 'N/A',
+      subscriptionId: activeSub.id,
+      companyName: businessName,
+      planName: activeSub.plan?.name || 'Subscription Plan',
+      purchaseDate: formatTzDate(activeSub.createdAt),
+      planStartDate: formatTzDate(activeSub.startDate),
+      planEndDate: formatTzDate(activeSub.endDate),
+      workStartDate: activities[0]?.date || formatTzDate(activeSub.startDate),
+      timezone: BUSINESS_TIMEZONE,
+      activities,
+    });
+
+    return { buffer, filename, activityCount: activities.length };
   }
 }

@@ -87,6 +87,52 @@ export class CustomerController {
     });
   }
 
+  @Get(['calendar/schedule-pdf', '/customer/calendar/schedule-pdf'])
+  @ApiOperation({ summary: 'Download authenticated customer work calendar schedule as PDF' })
+  @ApiQuery({ name: 'customerId', required: false })
+  @ApiQuery({ name: 'month', required: false })
+  @ApiQuery({ name: 'year', required: false })
+  async downloadCalendarSchedulePdf(
+    @CurrentUser() user: any,
+    @Res() res: any,
+    @Query('customerId') customerId?: string,
+    @Query('month') month?: string,
+    @Query('year') year?: string,
+  ) {
+    const isCustomer =
+      user?.role === 'CUSTOMER' ||
+      (user?.customerId &&
+        !user?.employee &&
+        !user?.roles?.some((r: any) => ['ADMIN', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(r)));
+    const targetCustId = Number(
+      isCustomer ? (user?.customerId || user?.id) : (customerId || user?.customerId || user?.id),
+    );
+    if (!targetCustId || isNaN(targetCustId)) {
+      throw new ForbiddenException('Valid customer context is required.');
+    }
+    if (isCustomer && customerId && Number(customerId) !== targetCustId) {
+      throw new ForbiddenException('You can only download your own calendar schedule.');
+    }
+
+    const { buffer, filename } = await this.customerService.generateCustomerCalendarSchedulePdf(
+      targetCustId,
+      {
+        month: month ? parseInt(month, 10) : undefined,
+        year: year ? parseInt(year, 10) : undefined,
+      },
+    );
+
+    res.set({
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': `attachment; filename="${filename}"`,
+      'Content-Length': buffer.length,
+      'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
+      Pragma: 'no-cache',
+      Expires: '0',
+    });
+    return res.send(buffer);
+  }
+
   @Get(['me', '/customer/me'])
   @ApiOperation({ summary: 'Get profile of current authenticated customer' })
   async getMe(@CurrentUser() user: any) {
