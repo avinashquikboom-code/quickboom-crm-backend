@@ -3645,11 +3645,23 @@ export class LeadService {
         include: { originLead: true },
       });
 
-      // 1b. Check if existing customer matches email or phone
+      if (customer && customer.deletedAt != null) {
+        this.logger.log(
+          `[LEAD_WON_CONVERSION] Linked customer #${customer.id} for lead #${leadId} was deleted; skipping auto-recreation.`,
+        );
+        return {
+          success: false,
+          error: "Linked customer was previously deleted.",
+        };
+      }
+
+      // 1b. Check if an unlinked non-system customer matches email or phone (excluding tenant workspace)
       if (!customer && validLoginEmail) {
         customer = await this.prisma.customer.findFirst({
           where: {
             deletedAt: null,
+            leadId: null,
+            id: { not: Number(updatedLead.customerId) },
             email: { equals: validLoginEmail, mode: "insensitive" },
           },
           include: { originLead: true },
@@ -3660,6 +3672,8 @@ export class LeadService {
         customer = await this.prisma.customer.findFirst({
           where: {
             deletedAt: null,
+            leadId: null,
+            id: { not: Number(updatedLead.customerId) },
             phone: normalizedPhone,
           },
           include: { originLead: true },
@@ -3736,6 +3750,11 @@ export class LeadService {
 
       let isNewCustomer = false;
 
+      const resolvedTeamId: number | null =
+        (updatedLead as any).assignedTeamId ||
+        convertingEmp?.teamId ||
+        null;
+
       // 3. Create or Link Customer
       if (customer) {
         this.logger.log(
@@ -3751,9 +3770,27 @@ export class LeadService {
         if (!customer.phone && normalizedPhone) {
           updateData.phone = normalizedPhone;
         }
+        if (!customer.industry && (updatedLead as any).category) {
+          updateData.industry = (updatedLead as any).category;
+        }
+        if (!customer.domain && updatedLead.website) {
+          updateData.domain = updatedLead.website.replace(/^https?:\/\//, "");
+        }
+        if (!customer.address && updatedLead.address) {
+          updateData.address = updatedLead.address;
+        }
+        if (!customer.city && updatedLead.city) {
+          updateData.city = updatedLead.city;
+        }
+        if (!customer.state && updatedLead.state) {
+          updateData.state = updatedLead.state;
+        }
         if (!customer.assignedEmployeeId && ownerEmpId) {
           updateData.assignedEmployeeId = ownerEmpId;
           updateData.assignedEmployee = ownerEmpName;
+        }
+        if (!(customer as any).assignedTeamId && resolvedTeamId) {
+          updateData.assignedTeamId = resolvedTeamId;
         }
         if (!customer.createdByEmployeeId && createdByEmpId) {
           updateData.createdByEmployeeId = createdByEmpId;
@@ -3787,6 +3824,7 @@ export class LeadService {
             domain: updatedLead.website
               ? updatedLead.website.replace(/^https?:\/\//, "")
               : undefined,
+            industry: (updatedLead as any).category || null,
             email: validLoginEmail,
             phone: normalizedPhone,
             alternatePhone: updatedLead.alternatePhone || null,
@@ -3800,6 +3838,7 @@ export class LeadService {
             leadId,
             assignedEmployeeId: ownerEmpId,
             assignedEmployee: ownerEmpName,
+            assignedTeamId: resolvedTeamId,
             createdByEmployeeId: createdByEmpId,
             department: resolvedDepartment,
             notes: `Converted automatically from Lead #${leadId} upon transition to WON.`,
