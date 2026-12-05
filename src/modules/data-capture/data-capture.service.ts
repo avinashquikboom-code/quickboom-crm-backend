@@ -54,6 +54,7 @@ export class DataCaptureService implements OnModuleInit {
     'places.location',
     'places.primaryType',
     'places.primaryTypeDisplayName',
+    'places.types',
     'places.businessStatus',
     'places.googleMapsUri',
     'places.internationalPhoneNumber',
@@ -1197,7 +1198,8 @@ export class DataCaptureService implements OnModuleInit {
               provider: 'GOOGLE_PLACES',
               googlePlaceId: p.id,
               businessName: normalizedName,
-              category: p.primaryTypeDisplayName?.text || p.primaryType || keyword,
+              category: this.googlePlaceCategory(p),
+              businessTypes: Array.isArray(p.types) ? p.types : [],
               address: p.formattedAddress || 'N/A',
               phone: normalizedPhone || undefined,
               email: undefined,
@@ -1219,6 +1221,9 @@ export class DataCaptureService implements OnModuleInit {
                 state: location.state,
                 country: location.country,
                 pincode: location.pincode,
+                businessTypes: Array.isArray(p.types) ? p.types : [],
+                primaryType: p.primaryType || null,
+                primaryTypeDisplayName: p.primaryTypeDisplayName?.text || null,
                 openingHours: p.regularOpeningHours?.weekdayDescriptions || null,
                 attributions: p.attributions || [],
               },
@@ -1338,6 +1343,7 @@ export class DataCaptureService implements OnModuleInit {
         socialMedia: undefined,
         rawData: {
           ...(place.rawData || {}),
+          businessTypes: Array.isArray(place.businessTypes) ? place.businessTypes : place.rawData?.businessTypes || [],
           ...(place.googlePhotos?.length ? { googlePhotos: place.googlePhotos } : {}),
           socialMediaEnrichmentStatus: place.website ? 'PENDING' : 'NOT_FOUND',
         },
@@ -1926,8 +1932,30 @@ export class DataCaptureService implements OnModuleInit {
     try { return this.normalizeWebsiteUrl(value); } catch { return undefined; }
   }
 
+  private googlePlaceCategory(place: any, fallback?: string): string | undefined {
+    const display = String(place?.primaryTypeDisplayName?.text || '').trim();
+    if (display) return display;
+    const primary = String(place?.primaryType || '').trim();
+    if (primary) return primary.split('_').filter(Boolean).map((part) => part[0].toUpperCase() + part.slice(1)).join(' ');
+    const types = Array.isArray(place?.types) ? place.types : [];
+    const generic = new Set(['establishment', 'point_of_interest', 'premise', 'geocode', 'food', 'store', 'health', 'service']);
+    const candidate = types.map((type: any) => String(type || '').trim()).find((type: string) => type && !generic.has(type.toLowerCase()));
+    if (candidate) return candidate.split('_').filter(Boolean).map((part) => part[0].toUpperCase() + part.slice(1)).join(' ');
+    return String(fallback || '').trim() || undefined;
+  }
+
+  private hasValidCoordinates(location: any): boolean {
+    const lat = Number(location?.latitude);
+    const lng = Number(location?.longitude);
+    return location?.latitude !== null && location?.latitude !== undefined && location?.longitude !== null && location?.longitude !== undefined && Number.isFinite(lat) && Number.isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+  }
+
   private async refreshReferencePlaces(records: any[]) {
-    const stale = records.filter((place) => this.normalizedGooglePlaceId(place.googlePlaceId) && (!place.businessName || place.rawData?.googleReferenceOnly));
+    const stale = records.filter((place) => {
+      if (!this.normalizedGooglePlaceId(place.googlePlaceId)) return false;
+      const raw = place.rawData && typeof place.rawData === 'object' ? place.rawData : {};
+      return !String(place.category || '').trim() || !String(place.address || '').trim() || !this.hasValidCoordinates({ latitude: place.latitude, longitude: place.longitude }) || !String(place.googleMapsUrl || '').trim() || !Array.isArray(raw.businessTypes) || raw.businessTypes.length === 0 || !place.businessName || raw.googleReferenceOnly;
+    });
     if (!stale.length) return records;
     const config = await this.integrationSettingsService.getGoogleMapsConfig().catch(() => null);
     if (!config?.isEnabled || !config.apiKey) {
@@ -1938,46 +1966,153 @@ export class DataCaptureService implements OnModuleInit {
       try {
         const placeId = this.normalizedGooglePlaceId(place.googlePlaceId);
         if (!placeId) return;
-        const response = await axios.get(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`, {
+        const response = await this.googleMapsCall( place.customerId, 'Places API', () => axios.get(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`, {
           headers: {
             'X-Goog-Api-Key': config.apiKey,
-            'X-Goog-FieldMask': 'id,displayName,formattedAddress,addressComponents,location,primaryType,primaryTypeDisplayName,businessStatus,googleMapsUri,internationalPhoneNumber,nationalPhoneNumber,websiteUri,rating,userRatingCount,photos,regularOpeningHours,attributions',
+            'X-Goog-FieldMask': 'id,displayName,formattedAddress,addressComponents,location,primaryType,primaryTypeDisplayName,types,businessStatus,googleMapsUri,internationalPhoneNumber,nationalPhoneNumber,websiteUri,rating,userRatingCount,photos,regularOpeningHours,attributions',
           },
           timeout: 10000,
-        });
+        }));
         const live = response.data;
         const name = ContactExtractor.normalizeCompanyName(live.displayName?.text || '');
-        if (!name) {
-          this.logger.warn(`[Google Places API] Place details returned no business name for capture ${place.id}`);
-          return;
-        }
+        if (!name) this.logger.warn(`[Google Places API] Place details returned no business name for capture ${place.id}`);
         const location = this.addressParts(live.addressComponents || []);
         const photos = this.resolveGooglePhotos(live, config.apiKey).map((photo) => photo.url);
+        const liveCategory = this.googlePlaceCategory(live);
+        const liveTypes = Array.isArray(live.types) ? live.types.filter((type: any) => typeof type === 'string') : [];
+        const mapsUrl = typeof live.googleMapsUri === 'string' && /^https:\/\/(?:www\.)?google\.com\/maps\//i.test(live.googleMapsUri)
+          ? live.googleMapsUri
+          : this.hasValidCoordinates(live.location)
+            ? `https://www.google.com/maps/search/?api=1&query=${live.location.latitude},${live.location.longitude}`
+            : live.formattedAddress ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(live.formattedAddress)}` : undefined;
+        const mergedRaw = {
+          ...(place.rawData && typeof place.rawData === 'object' ? place.rawData : {}),
+          ...location,
+          ...(live.primaryType ? { primaryType: live.primaryType } : {}),
+          ...(live.primaryTypeDisplayName?.text ? { primaryTypeDisplayName: live.primaryTypeDisplayName.text } : {}),
+          ...(liveTypes.length ? { businessTypes: liveTypes } : {}),
+          ...(Array.isArray(live.attributions) ? { attributions: live.attributions } : {}),
+        };
+        const updateData: any = {};
+        if (name && !String(place.businessName || '').trim() && !this.hasUserProvidedField(place, 'businessName')) updateData.businessName = name;
+        if (liveCategory && !String(place.category || '').trim() && !this.hasUserProvidedField(place, 'category')) updateData.category = liveCategory;
+        if (live.formattedAddress && !String(place.address || '').trim() && !this.hasUserProvidedField(place, 'address')) updateData.address = live.formattedAddress;
+        if (live.internationalPhoneNumber || live.nationalPhoneNumber) updateData.phone = place.phone || ContactExtractor.normalizePhoneNumber(live.internationalPhoneNumber || live.nationalPhoneNumber) || undefined;
+        if (live.websiteUri && !place.website) updateData.website = this.providerWebsiteUrl(live.websiteUri);
+        if (this.hasValidCoordinates(live.location)) {
+          if (place.latitude == null) updateData.latitude = live.location.latitude;
+          if (place.longitude == null) updateData.longitude = live.location.longitude;
+        }
+        if (mapsUrl && !String(place.googleMapsUrl || '').trim()) updateData.googleMapsUrl = mapsUrl;
+        if (live.businessStatus && !place.businessStatus) updateData.businessStatus = live.businessStatus;
+        if (liveTypes.length || Object.keys(mergedRaw).length) updateData.rawData = mergedRaw;
+        if (updateData.photos === undefined && photos.length && !(Array.isArray(place.photos) && place.photos.length)) updateData.photos = photos;
+        if (Object.keys(updateData).length && this.prisma.dataCapturePlace?.update) {
+          await this.prisma.dataCapturePlace.update({ where: { id: place.id }, data: updateData });
+          Object.assign(place, updateData);
+        }
         const data = {
           preview: {
-            businessName: name,
-            category: live.primaryTypeDisplayName?.text || live.primaryType || undefined,
-            address: live.formattedAddress || undefined,
+            businessName: name || undefined,
+            category: place.category || liveCategory,
+            businessTypes: liveTypes.length ? liveTypes : mergedRaw.businessTypes || [],
+            address: place.address || live.formattedAddress || undefined,
             phone: ContactExtractor.normalizePhoneNumber(live.internationalPhoneNumber || live.nationalPhoneNumber) || undefined,
             website: this.providerWebsiteUrl(live.websiteUri),
             rating: live.rating ?? undefined,
             reviewCount: live.userRatingCount ?? undefined,
-            latitude: live.location?.latitude ?? undefined,
-            longitude: live.location?.longitude ?? undefined,
-            googleMapsUrl: live.googleMapsUri || undefined,
+            latitude: place.latitude ?? live.location?.latitude ?? undefined,
+            longitude: place.longitude ?? live.location?.longitude ?? undefined,
+            googleMapsUrl: place.googleMapsUrl || mapsUrl,
             businessStatus: live.businessStatus || undefined,
             googlePhotos: photos.length ? this.mergeStoredPhotos([], undefined, undefined, photos).googlePhotos : [],
-            rawData: { ...location, attributions: live.attributions || [] },
+            rawData: mergedRaw,
           },
         };
-        // Return the refreshed result to this request without persisting Google
-        // content in the tenant's saved capture row.
+        // Keep a refreshed preview for this response as well as the safe
+        // missing-field updates persisted above.
         (place as any).__googlePreview = data.preview;
       } catch (error: any) {
         this.logger.warn(`[Google Places API] Place details failed for capture ${place.id} status=${error.response?.status || 'none'} code=${error.code || 'none'}`);
       }
     }));
     return records;
+  }
+
+  async backfillGooglePlaceDetails(customerId: string | number | undefined, user?: any, limit = 100, dryRun = false) {
+    const tenantId = this.requireTenant(customerId || user?.customerId);
+    if (!user || !isUserAdmin(user)) throw new ForbiddenException('Only tenant administrators can enrich existing Google Places records.');
+    const boundedLimit = Math.min(500, Math.max(1, Number(limit) || 100));
+    const records = await this.prisma.dataCapturePlace.findMany({
+      // Include inconsistent legacy source labels when a Place ID exists, and
+      // Google source rows without IDs so they can be reported as unavailable.
+      where: {
+        customerId: tenantId,
+        deletedAt: null,
+        OR: [
+          { googlePlaceId: { not: null } },
+          { source: { contains: 'GOOGLE', mode: 'insensitive' } },
+        ],
+      },
+      orderBy: { id: 'asc' },
+      take: boundedLimit,
+    });
+    const needsEnrichment = records.filter((place: any) => {
+      const raw = place.rawData && typeof place.rawData === 'object' ? place.rawData : {};
+      return !String(place.category || '').trim() || !String(place.address || '').trim() || !this.hasValidCoordinates({ latitude: place.latitude, longitude: place.longitude }) || !String(place.googleMapsUrl || '').trim() || !Array.isArray(raw.businessTypes) || raw.businessTypes.length === 0;
+    });
+    if (dryRun) return { dryRun: true, scanned: records.length, eligible: needsEnrichment.length, updated: 0, unavailable: [] };
+    const config = await this.integrationSettingsService.getGoogleMapsConfig().catch(() => null);
+    if (!config?.isEnabled || !config.apiKey) throw new BadRequestException('Google Maps integration is disabled or API credentials are unavailable.');
+    const unavailable: Array<{ id: number; googlePlaceId: string; reason: string }> = [];
+    let updated = 0;
+    for (const place of needsEnrichment) {
+      const placeId = this.normalizedGooglePlaceId(place.googlePlaceId);
+      if (!placeId) {
+        unavailable.push({ id: place.id, googlePlaceId: String(place.googlePlaceId || ''), reason: 'Missing or invalid Google Place ID.' });
+        continue;
+      }
+      try {
+        const response = await this.googleMapsCall(tenantId, 'Places API', () => axios.get(`https://places.googleapis.com/v1/places/${encodeURIComponent(placeId)}`, {
+          headers: { 'X-Goog-Api-Key': config.apiKey, 'X-Goog-FieldMask': 'id,displayName,formattedAddress,location,primaryType,primaryTypeDisplayName,types,googleMapsUri' },
+          timeout: 10000,
+        }));
+        const live = response.data || {};
+        const category = this.googlePlaceCategory(live);
+        const types = Array.isArray(live.types) ? live.types.filter((type: any) => typeof type === 'string') : [];
+        const mapsUrl = typeof live.googleMapsUri === 'string' && /^https:\/\/(?:www\.)?google\.com\/maps\//i.test(live.googleMapsUri)
+          ? live.googleMapsUri
+          : this.hasValidCoordinates(live.location)
+            ? `https://www.google.com/maps/search/?api=1&query=${live.location.latitude},${live.location.longitude}`
+            : live.formattedAddress ? `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(live.formattedAddress)}` : undefined;
+        const raw = place.rawData && typeof place.rawData === 'object' ? place.rawData as Record<string, any> : {};
+        const data: any = {};
+        if (category && !String(place.category || '').trim() && !this.hasUserProvidedField(place, 'category')) data.category = category;
+        if (live.formattedAddress && !String(place.address || '').trim() && !this.hasUserProvidedField(place, 'address')) data.address = live.formattedAddress;
+        if (this.hasValidCoordinates(live.location)) {
+          if (place.latitude == null) data.latitude = live.location.latitude;
+          if (place.longitude == null) data.longitude = live.location.longitude;
+        }
+        if (mapsUrl && !String(place.googleMapsUrl || '').trim()) data.googleMapsUrl = mapsUrl;
+        const rawData: Record<string, any> = { ...raw };
+        if (live.primaryType) rawData.primaryType = live.primaryType;
+        if (live.primaryTypeDisplayName?.text) rawData.primaryTypeDisplayName = live.primaryTypeDisplayName.text;
+        if (types.length) rawData.businessTypes = types;
+        if (Object.keys(rawData).length && JSON.stringify(rawData) !== JSON.stringify(raw)) data.rawData = rawData;
+        if (live.displayName?.text && !String(place.businessName || '').trim()) data.businessName = ContactExtractor.normalizeCompanyName(live.displayName.text);
+        if (Object.keys(data).length) {
+          await this.prisma.dataCapturePlace.update({ where: { id: place.id }, data });
+          updated++;
+        } else if (!category && !mapsUrl && !live.formattedAddress && !this.hasValidCoordinates(live.location)) {
+          unavailable.push({ id: place.id, googlePlaceId: placeId, reason: 'Google Places returned no category or location details.' });
+        }
+      } catch (error: any) {
+        const reason = `Google Places details unavailable (HTTP ${error.response?.status || 'unknown'}).`;
+        this.logger.warn(`[DATA_CAPTURE_ENRICH] captureId=${place.id} placeId=${placeId} ${reason}`);
+        unavailable.push({ id: place.id, googlePlaceId: placeId, reason });
+      }
+    }
+    return { dryRun: false, scanned: records.length, eligible: needsEnrichment.length, updated, unavailable };
   }
 
   /**
@@ -2129,15 +2264,19 @@ export class DataCaptureService implements OnModuleInit {
           businessName: this.isGoogleReference(p) && !this.hasUserProvidedField(p, 'businessName')
             ? (p.businessName?.trim() || preview.businessName || '')
             : p.businessName,
-          category: this.isGoogleReference(p) && !this.hasUserProvidedField(p, 'category') ? preview.category : (p.category || undefined),
+          category: p.category || preview.category || this.googlePlaceCategory({
+            primaryType: (p.rawData as any)?.primaryType,
+            primaryTypeDisplayName: { text: (p.rawData as any)?.primaryTypeDisplayName },
+            types: (p.rawData as any)?.businessTypes,
+          }),
           address: this.isGoogleReference(p) && !this.hasUserProvidedField(p, 'address') ? preview.address : (p.address || undefined),
           phone: p.phone || preview.phone || undefined,
           email: p.email || preview.email || undefined,
           website: p.website || preview.website || undefined,
           rating: this.isGoogleReference(p) ? preview.rating : (p.rating || undefined),
           reviewCount: this.isGoogleReference(p) ? preview.reviewCount : (p.reviewCount || undefined),
-          latitude: this.isGoogleReference(p) ? preview.latitude : (p.latitude || undefined),
-          longitude: this.isGoogleReference(p) ? preview.longitude : (p.longitude || undefined),
+          latitude: p.latitude ?? preview.latitude ?? undefined,
+          longitude: p.longitude ?? preview.longitude ?? undefined,
           googleMapsUrl: this.isGoogleReference(p) ? preview.googleMapsUrl : (p.googleMapsUrl || undefined),
           businessStatus: p.businessStatus || 'OPERATIONAL',
           source: p.source || 'GOOGLE_PLACES',
@@ -2271,8 +2410,8 @@ export class DataCaptureService implements OnModuleInit {
       website: place.website || preview.website || undefined,
       rating: this.isGoogleReference(place) ? preview.rating : (place.rating || undefined),
       reviewCount: this.isGoogleReference(place) ? preview.reviewCount : (place.reviewCount || undefined),
-      latitude: this.isGoogleReference(place) ? preview.latitude : (place.latitude || undefined),
-      longitude: this.isGoogleReference(place) ? preview.longitude : (place.longitude || undefined),
+      latitude: place.latitude ?? preview.latitude ?? undefined,
+      longitude: place.longitude ?? preview.longitude ?? undefined,
       googleMapsUrl: this.isGoogleReference(place) ? preview.googleMapsUrl : (place.googleMapsUrl || undefined),
       businessStatus: place.businessStatus || 'OPERATIONAL',
       source: place.source || 'GOOGLE_PLACES',
@@ -2404,8 +2543,8 @@ export class DataCaptureService implements OnModuleInit {
       website: place.website || undefined,
       rating: place.rating || undefined,
       reviewCount: place.reviewCount || undefined,
-      latitude: place.latitude || undefined,
-      longitude: place.longitude || undefined,
+      latitude: place.latitude ?? undefined,
+      longitude: place.longitude ?? undefined,
       googleMapsUrl: place.googleMapsUrl || undefined,
       businessStatus: place.businessStatus || 'OPERATIONAL',
       source: place.source || 'MANUAL',
@@ -2562,8 +2701,8 @@ export class DataCaptureService implements OnModuleInit {
       website: updated.website || undefined,
       rating: updated.rating || undefined,
       reviewCount: updated.reviewCount || undefined,
-      latitude: updated.latitude || undefined,
-      longitude: updated.longitude || undefined,
+      latitude: updated.latitude ?? undefined,
+      longitude: updated.longitude ?? undefined,
       googleMapsUrl: updated.googleMapsUrl || undefined,
       businessStatus: updated.businessStatus || 'OPERATIONAL',
       source: updated.source || 'GOOGLE_PLACES',
@@ -3851,8 +3990,8 @@ export class DataCaptureService implements OnModuleInit {
           website: p.website || undefined,
           rating: p.rating || undefined,
           reviewCount: p.reviewCount || undefined,
-          latitude: p.latitude || undefined,
-          longitude: p.longitude || undefined,
+          latitude: p.latitude ?? undefined,
+          longitude: p.longitude ?? undefined,
           googleMapsUrl: p.googleMapsUrl || undefined,
           businessStatus: p.businessStatus || 'OPERATIONAL',
           source: p.source || 'GOOGLE_PLACES',
@@ -3926,8 +4065,8 @@ export class DataCaptureService implements OnModuleInit {
           website: p.website || undefined,
           rating: p.rating || undefined,
           reviewCount: p.reviewCount || undefined,
-          latitude: p.latitude || undefined,
-          longitude: p.longitude || undefined,
+          latitude: p.latitude ?? undefined,
+          longitude: p.longitude ?? undefined,
           googleMapsUrl: p.googleMapsUrl || undefined,
           businessStatus: p.businessStatus || 'OPERATIONAL',
           source: p.source || 'GOOGLE_PLACES',

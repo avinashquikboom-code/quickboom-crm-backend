@@ -211,5 +211,25 @@ describe('Lead Images, Location & Social Media Backend Tests', () => {
     );
     expect(updated.isPrimary).toBe(true);
   });
+
+  it('signs uploaded S3 lead images but leaves the Google Places photo proxy path untouched', async () => {
+    mockS3Service.getPresignedUrl = jest.fn(async (ref: string) => `https://signed.example/${ref}?X-Amz-Signature=x`);
+    const proxy = '/api/v1/data-capture/photo?ref=places%2FChIJabc%2Fphotos%2FAeXyz';
+    const s3Url = 'https://quikboom-marketing-banners.s3.ap-south-1.amazonaws.com/leads/1/100/shop.jpg';
+    const lead = await (leadService as any).resolveLeadMediaUrls({
+      id: 100,
+      imageUrl: proxy,
+      images: [
+        { url: proxy, source: 'GOOGLE_PLACES', isPrimary: true },
+        { url: s3Url, source: 'UPLOAD', isPrimary: false },
+        { url: '/uploads/leads/old.jpg', source: 'UPLOAD', isPrimary: false },
+      ],
+    });
+    expect(lead.imageUrl).toBe(proxy);
+    expect(lead.images[0].url).toBe(proxy);
+    expect(lead.images[1].url).toBe(`https://signed.example/${s3Url}?X-Amz-Signature=x`);
+    expect(lead.images[2].url).toBe('https://signed.example//uploads/leads/old.jpg?X-Amz-Signature=x');
+    expect(mockS3Service.getPresignedUrl).not.toHaveBeenCalledWith(proxy, expect.anything());
+  });
 });
 

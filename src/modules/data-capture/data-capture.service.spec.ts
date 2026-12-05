@@ -236,7 +236,9 @@ describe('DataCaptureService', () => {
     const url = 'https://cdn.example.test/uploads/storefront.webp';
     const record = {
       id: 37, customerId: 1, businessName: 'Storefront',
-      googlePlaceId: 'ChIJtest', photos: [], rawData: {},
+      googlePlaceId: 'ChIJtest', photos: [], rawData: { businessTypes: ['store'] },
+      category: 'Retail Store', address: '10 Main Street', latitude: 0, longitude: 0,
+      googleMapsUrl: 'https://www.google.com/maps/search/?api=1&query=0,0',
     };
     mockPrisma.dataCapturePlace.findFirst.mockResolvedValueOnce(record).mockResolvedValueOnce(record);
     mockPrisma.dataCapturePlace.update.mockImplementationOnce(async ({ data }) => {
@@ -255,7 +257,7 @@ describe('DataCaptureService', () => {
     expect(mockIntegrationSettingsService.getGoogleMapsConfig).not.toHaveBeenCalled();
   });
 
-  it('returns a live Google name as a transient list preview when the persisted capture name is blank', async () => {
+  it('persists missing Google category and location details without replacing existing capture data', async () => {
     const record = {
       id: 42, customerId: 1, googlePlaceId: 'ChIJreference', businessName: '',
       source: 'GOOGLE_PLACES', status: 'CAPTURED', rawData: {}, photos: [],
@@ -270,8 +272,10 @@ describe('DataCaptureService', () => {
     try {
       const response = await service.listPlaces(1, { page: 1, limit: 20 });
       expect(response.data[0]).toMatchObject({ id: 42, businessName: 'Visible Business', address: '10 Main Street' });
-      expect(mockPrisma.dataCapturePlace.update).not.toHaveBeenCalled();
-      expect(record.businessName).toBe('');
+      expect(mockPrisma.dataCapturePlace.update).toHaveBeenCalledWith(expect.objectContaining({
+        where: { id: 42 },
+        data: expect.objectContaining({ businessName: 'Visible Business', address: '10 Main Street' }),
+      }));
     } finally { get.mockRestore(); }
   });
 
@@ -500,9 +504,9 @@ describe('DataCaptureService', () => {
       const persisted = mockPrisma.dataCaptureJob.create.mock.calls[0][0].data.places.create[0];
       expect(persisted).toMatchObject({
         googlePlaceId: expect.any(String),
-        businessName: '',
+        businessName: 'FitPro Gym',
         category: null,
-        address: null,
+        address: '1 Test Road',
         phone: null,
         website: null,
         photos: undefined,

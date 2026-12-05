@@ -11,6 +11,7 @@ export interface CapturedPlace {
   googlePlaceId?: string;
   businessName: string;
   category?: string;
+  businessTypes?: string[];
   address?: string;
   phone?: string;
   email?: string;
