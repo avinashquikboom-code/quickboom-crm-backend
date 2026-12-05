@@ -218,6 +218,9 @@ describe('JwtStrategy.validate regression tests (No Employee.managerId mismatch)
       'LEADS:CREATE',
       'LEADS:EDIT',
       'LEADS:DELETE',
+      'FOLLOW_UP:VIEW',
+      'FOLLOW_UP:CREATE',
+      'FOLLOW_UP:EDIT',
     ]));
     expect(granted).not.toContain('DATA_CAPTURE:DELETE');
     expect(granted).not.toContain('EMPLOYEES:MANAGE');
