@@ -1439,6 +1439,48 @@ export class WhatsappService {
    * If direct URL or media buffer is provided, sends document payload.
    * Falls back gracefully to text message with details if document media is unconfigured.
    */
+  async uploadMediaBuffer(
+    buffer: Buffer,
+    filename: string,
+    mimeType = 'application/pdf',
+  ): Promise<{ success: boolean; mediaId?: string; error?: string; skipped?: boolean }> {
+    if (!buffer?.length) {
+      return { success: false, error: 'Media buffer is empty.' };
+    }
+    const config = await this.integrationSettingsService.getIntegrationConfig('WHATSAPP', { forceFresh: true });
+    if (!config?.isEnabled) {
+      return { success: false, skipped: true, error: 'WhatsApp integration is disabled.' };
+    }
+    const creds = config.credentials || {};
+    const rawApiKey = creds.apiKey || creds.accessToken || creds.access_token || '';
+    const { token: apiKey } = resolveCleanAccessToken(rawApiKey);
+    const phoneNumberId = (creds.phoneNumberId || creds.phone_number_id || '').trim();
+    const apiVersion = (creds.apiVersion || 'v25.0').trim();
+    if (!apiKey || !phoneNumberId) {
+      return { success: false, skipped: true, error: 'WhatsApp credentials are missing.' };
+    }
+    try {
+      const mediaUrl = `https://graph.facebook.com/${apiVersion}/${phoneNumberId}/media`;
+      const formData = new FormData();
+      const blob = new Blob([new Uint8Array(buffer)], { type: mimeType });
+      formData.append('file', blob, filename);
+      formData.append('messaging_product', 'whatsapp');
+      formData.append('type', mimeType);
+
+      const uploadRes = await axios.post(mediaUrl, formData, {
+        headers: { Authorization: `Bearer ${apiKey}` },
+        timeout: 20000,
+      });
+      const mediaId = uploadRes.data?.id;
+      if (!mediaId) {
+        return { success: false, error: 'Meta Graph API did not return a media ID.' };
+      }
+      return { success: true, mediaId };
+    } catch (err: any) {
+      return { success: false, error: this.graphErrorMessage(err) };
+    }
+  }
+
   async sendDocumentMessage(params: {
     to: string;
     pdfBuffer?: Buffer;
