@@ -5928,7 +5928,505 @@ export class LeadService {
         `[FOLLOW_UP_RESCHEDULED_NOTIFICATION] leadId=${leadId} failed: ${error?.message}`,
       );
     }
+
+    const timelineId = Number((updated as any)?.rescheduleTimelineId) || null;
+    const notifResult = await this.dispatchFollowUpRescheduleNotifications(
+      Number(customerId),
+      updated,
+      timelineId,
+      Number(userId),
+      user,
+      { email: true, whatsapp: true },
+    );
+    if (updated && typeof updated === "object" && notifResult) {
+      (updated as any).rescheduleNotificationSummary = notifResult;
+    }
     return updated;
+  }
+
+  async retryFollowUpRescheduleNotification(
+    customerId: number | string,
+    leadId: number | string,
+    timelineId: number | string,
+    userId: number | string,
+    channel: "EMAIL" | "WHATSAPP" | "BOTH",
+    user: any,
+  ) {
+    if (!user) throw new ForbiddenException("Authenticated user is required.");
+    const lead = await this.getLeadById(customerId, leadId, user);
+    const numTimelineId = Number(timelineId);
+    const timeline = await this.prisma.leadActivityTimeline.findFirst({
+      where: {
+        id: numTimelineId,
+        leadId: Number(leadId),
+        action: "FOLLOW_UP_RESCHEDULED",
+      },
+    });
+    if (!timeline) {
+      throw new NotFoundException("Reschedule notification record not found.");
+    }
+    const wantEmail = channel === "EMAIL" || channel === "BOTH";
+    const wantWhatsapp = channel === "WHATSAPP" || channel === "BOTH";
+    return this.dispatchFollowUpRescheduleNotifications(
+      Number(customerId),
+      { ...lead, rescheduleEvent: timeline, rescheduleTimelineId: timeline.id },
+      timeline.id,
+      Number(userId),
+      user,
+      { email: wantEmail, whatsapp: wantWhatsapp },
+    );
+  }
+
+  private escapeRescheduleHtml(value: string): string {
+    return String(value || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  private async dispatchFollowUpRescheduleNotifications(
+    tenantId: number,
+    lead: any,
+    timelineId: number | null,
+    userId: number,
+    user: any,
+    channels: { email: boolean; whatsapp: boolean },
+  ) {
+    if (!lead || (!this.emailService && !this.whatsappService)) {
+      return null;
+    }
+    try {
+      let existingMeta: Record<string, any> =
+        lead?.rescheduleEvent?.metadata &&
+        typeof lead.rescheduleEvent.metadata === "object" &&
+        !Array.isArray(lead.rescheduleEvent.metadata)
+          ? { ...lead.rescheduleEvent.metadata }
+          : {};
+
+      if (
+        timelineId != null &&
+        Object.keys(existingMeta).length === 0 &&
+        this.prisma?.leadActivityTimeline?.findUnique
+      ) {
+        const tl = await this.prisma.leadActivityTimeline
+          .findUnique({ where: { id: timelineId } })
+          .catch(() => null);
+        if (
+          tl?.metadata &&
+          typeof tl.metadata === "object" &&
+          !Array.isArray(tl.metadata)
+        ) {
+          existingMeta = { ...(tl.metadata as Record<string, any>) };
+        }
+      }
+
+      const tenant = this.prisma?.customer?.findUnique
+        ? await this.prisma.customer
+            .findUnique({
+              where: { id: tenantId },
+              select: {
+                name: true,
+                companyName: true,
+                phone: true,
+                email: true,
+              },
+            })
+            .catch(() => null)
+        : null;
+
+      const customerName =
+        `${lead?.firstName || ""} ${lead?.lastName || ""}`.trim() ||
+        String(lead?.companyName || "").trim() ||
+        String(lead?.title || "").trim() ||
+        "Valued Customer";
+      const employeeName =
+        `${lead?.assignedTo?.firstName || ""} ${lead?.assignedTo?.lastName || ""}`.trim() ||
+        `${lead?.employee?.firstName || ""} ${lead?.employee?.lastName || ""}`.trim() ||
+        "Assigned Representative";
+      const companyName =
+        String(tenant?.companyName || tenant?.name || "").trim() ||
+        "QuickBoom CRM";
+      const companyPhone = String(tenant?.phone || "").trim() || "N/A";
+      const companyEmail = String(tenant?.email || "").trim() || "N/A";
+
+      const oldDate = String(existingMeta.previousDate || "N/A");
+      const oldTime = String(existingMeta.previousTime || "N/A");
+      const newDate = String(
+        existingMeta.nextFollowUpDate ||
+          (lead?.nextFollowUpDate
+            ? new Date(lead.nextFollowUpDate).toISOString().slice(0, 10)
+            : "N/A"),
+      );
+      const newTime = String(
+        existingMeta.nextFollowUpTime || lead?.nextFollowUpTime || "N/A",
+      );
+      const rescheduleReason =
+        String(existingMeta.reason || "").trim() || "Schedule updated";
+
+      const nowIso = new Date().toISOString();
+      let emailNotification = existingMeta.emailNotification || null;
+      let whatsappNotification = existingMeta.whatsappNotification || null;
+
+      // 1. Email Channel (independent)
+      if (channels.email) {
+        const alreadySent = ["SENT", "DELIVERED"].includes(
+          String(emailNotification?.status || "").toUpperCase(),
+        );
+        if (!alreadySent) {
+          const prevAttempts = Number(emailNotification?.attempts || 0);
+          const rawEmail = String(lead?.email || "").trim();
+          const emailValid = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail);
+
+          if (!emailValid) {
+            emailNotification = {
+              status: "SKIPPED",
+              recipient: rawEmail || null,
+              templateName: "followup_rescheduled_email",
+              followUpId: timelineId,
+              timestamp: nowIso,
+              failureReason: "Customer email address is missing or invalid.",
+              providerResponse: null,
+              messageId: null,
+              attempts: prevAttempts + 1,
+            };
+          } else if (!this.emailService?.sendEmail) {
+            emailNotification = {
+              status: "SKIPPED",
+              recipient: rawEmail,
+              templateName: "followup_rescheduled_email",
+              followUpId: timelineId,
+              timestamp: nowIso,
+              failureReason: "Email service is not configured.",
+              providerResponse: null,
+              messageId: null,
+              attempts: prevAttempts + 1,
+            };
+          } else {
+            const subject =
+              "Your Follow-up Appointment Has Been Successfully Rescheduled";
+            const textBody = [
+              `Dear ${customerName},`,
+              "",
+              "We would like to inform you that your follow-up appointment has been successfully rescheduled.",
+              "",
+              "Updated Appointment Details:",
+              `- Previous Date: ${oldDate}`,
+              `- Previous Time: ${oldTime}`,
+              `- New Date: ${newDate}`,
+              `- New Time: ${newTime}`,
+              `- Assigned Representative: ${employeeName}`,
+              `- Reschedule Reason: ${rescheduleReason}`,
+              "",
+              "Please make a note of your updated appointment schedule.",
+              "",
+              "If you have any questions or require further assistance, please feel free to contact us.",
+              "",
+              "Thank you for your understanding.",
+              "",
+              "Best regards,",
+              companyName,
+              companyPhone,
+              companyEmail,
+            ].join("\n");
+
+            const e = this.escapeRescheduleHtml;
+            const htmlBody = `
+              <div style="font-family:Arial,sans-serif;color:#111827;line-height:1.6;max-width:600px;margin:0 auto;">
+                <p>Dear ${e(customerName)},</p>
+                <p>We would like to inform you that your follow-up appointment has been successfully rescheduled.</p>
+                <p><strong>Updated Appointment Details:</strong></p>
+                <ul>
+                  <li><strong>Previous Date:</strong> ${e(oldDate)}</li>
+                  <li><strong>Previous Time:</strong> ${e(oldTime)}</li>
+                  <li><strong>New Date:</strong> ${e(newDate)}</li>
+                  <li><strong>New Time:</strong> ${e(newTime)}</li>
+                  <li><strong>Assigned Representative:</strong> ${e(employeeName)}</li>
+                  <li><strong>Reschedule Reason:</strong> ${e(rescheduleReason)}</li>
+                </ul>
+                <p>Please make a note of your updated appointment schedule.</p>
+                <p>If you have any questions or require further assistance, please feel free to contact us.</p>
+                <p>Thank you for your understanding.</p>
+                <p>Best regards,<br/>
+                  <strong>${e(companyName)}</strong><br/>
+                  ${e(companyPhone)}<br/>
+                  ${e(companyEmail)}
+                </p>
+              </div>
+            `.trim();
+
+            try {
+              const mailRes = await this.emailService.sendEmail(
+                {
+                  to: rawEmail,
+                  subject,
+                  html: htmlBody,
+                  text: textBody,
+                  recordType: "lead",
+                  recordId: lead.id,
+                },
+                user,
+              );
+              emailNotification = {
+                status: "SENT",
+                recipient: rawEmail,
+                templateName: "followup_rescheduled_email",
+                followUpId: timelineId,
+                timestamp: new Date().toISOString(),
+                failureReason: null,
+                providerResponse: mailRes?.messageId ? "SENT" : "OK",
+                messageId: mailRes?.messageId || null,
+                attempts: prevAttempts + 1,
+              };
+            } catch (emailErr: any) {
+              emailNotification = {
+                status: "FAILED",
+                recipient: rawEmail,
+                templateName: "followup_rescheduled_email",
+                followUpId: timelineId,
+                timestamp: new Date().toISOString(),
+                failureReason:
+                  emailErr?.message || "Failed to send reschedule email.",
+                providerResponse: null,
+                messageId: null,
+                attempts: prevAttempts + 1,
+              };
+            }
+          }
+        }
+      }
+
+      // 2. WhatsApp Channel (independent)
+      if (channels.whatsapp) {
+        const alreadySent = ["SENT", "DELIVERED"].includes(
+          String(whatsappNotification?.status || "").toUpperCase(),
+        );
+        if (!alreadySent) {
+          const prevAttempts = Number(whatsappNotification?.attempts || 0);
+          const rawPhone = String(lead?.phone || "").trim();
+          const digits = rawPhone.replace(/\D/g, "");
+          const phoneValid = digits.length >= 8 && digits.length <= 15;
+
+          if (!phoneValid) {
+            whatsappNotification = {
+              status: "SKIPPED",
+              recipient: rawPhone || null,
+              templateName: "followup_rescheduled",
+              followUpId: timelineId,
+              timestamp: nowIso,
+              failureReason:
+                "Customer WhatsApp phone number is missing or invalid.",
+              providerResponse: null,
+              messageId: null,
+              attempts: prevAttempts + 1,
+            };
+          } else {
+            let optedOut = false;
+            if (this.prisma?.whatsAppConversation?.findFirst) {
+              const conv = await (this.prisma as any).whatsAppConversation
+                .findFirst({
+                  where: { customerId: tenantId, linkedLeadId: lead.id },
+                  select: { optInStatus: true },
+                })
+                .catch(() => null);
+              if (conv && conv.optInStatus === false) optedOut = true;
+            }
+            if (!optedOut && (this.prisma as any)?.contact?.findFirst) {
+              const ct = await (this.prisma as any).contact
+                .findFirst({
+                  where: {
+                    customerId: tenantId,
+                    linkedLeadId: lead.id,
+                    deletedAt: null,
+                  },
+                  select: { whatsappOptIn: true },
+                })
+                .catch(() => null);
+              if (ct && ct.whatsappOptIn === false) optedOut = true;
+            }
+
+            if (optedOut) {
+              whatsappNotification = {
+                status: "SKIPPED",
+                recipient: rawPhone,
+                templateName: "followup_rescheduled",
+                followUpId: timelineId,
+                timestamp: nowIso,
+                failureReason:
+                  "Customer has opted out of WhatsApp notifications.",
+                providerResponse: null,
+                messageId: null,
+                attempts: prevAttempts + 1,
+              };
+            } else if (!this.whatsappService?.sendTemplate) {
+              whatsappNotification = {
+                status: "SKIPPED",
+                recipient: rawPhone,
+                templateName: "followup_rescheduled",
+                followUpId: timelineId,
+                timestamp: nowIso,
+                failureReason: "WhatsApp service is not configured.",
+                providerResponse: null,
+                messageId: null,
+                attempts: prevAttempts + 1,
+              };
+            } else {
+              const dbTemplate = (this.prisma as any)?.metaTemplate?.findFirst
+                ? await (this.prisma as any).metaTemplate
+                    .findFirst({
+                      where: {
+                        templateName: "followup_rescheduled",
+                        deletedAt: null,
+                        OR: [{ customerId: tenantId }, { customerId: null }],
+                      },
+                      orderBy: { customerId: "desc" },
+                    })
+                    .catch(() => null)
+                : null;
+
+              const tplStatus = String(
+                dbTemplate?.status || "",
+              ).toUpperCase();
+              if (!dbTemplate || tplStatus !== "APPROVED") {
+                whatsappNotification = {
+                  status: "SKIPPED",
+                  recipient: rawPhone,
+                  templateName: "followup_rescheduled",
+                  followUpId: timelineId,
+                  timestamp: nowIso,
+                  failureReason: dbTemplate
+                    ? `WhatsApp template "followup_rescheduled" status is ${dbTemplate.status} (must be APPROVED).`
+                    : 'WhatsApp template "followup_rescheduled" is not configured or not APPROVED in Meta.',
+                  providerResponse: null,
+                  messageId: null,
+                  attempts: prevAttempts + 1,
+                };
+              } else {
+                const parameters = [
+                  customerName,
+                  oldDate,
+                  oldTime,
+                  newDate,
+                  newTime,
+                  employeeName,
+                  rescheduleReason,
+                  companyName,
+                ].map((val) => ({
+                  type: "text" as const,
+                  text: String(val || "N/A").trim() || "N/A",
+                }));
+                const fallbackText =
+                  `Hello Customer, Your follow-up appointment for ${customerName} has been rescheduled from ${oldDate} ${oldTime} to ${newDate} ${newTime}. Assigned Representative: ${employeeName}. Reason: ${rescheduleReason}. Thank you for choosing ${companyName}.`;
+
+                try {
+                  const waRes = await this.whatsappService.sendTemplate(
+                    rawPhone,
+                    "followup_rescheduled",
+                    parameters,
+                    dbTemplate.language || "en",
+                    fallbackText,
+                    "FOLLOW_UP_RESCHEDULED",
+                    tenantId,
+                    userId,
+                    {
+                      templateId: dbTemplate.id,
+                      providerTemplateId: dbTemplate.metaTemplateId,
+                      templateStatus: dbTemplate.status,
+                      isApproved: true,
+                    },
+                  );
+
+                  if (waRes?.success) {
+                    whatsappNotification = {
+                      status: "SENT",
+                      recipient: rawPhone,
+                      templateName: "followup_rescheduled",
+                      followUpId: timelineId,
+                      timestamp: new Date().toISOString(),
+                      failureReason: null,
+                      providerResponse: waRes.message || "SENT",
+                      messageId: waRes.messageId || null,
+                      attempts: prevAttempts + 1,
+                    };
+                  } else if (waRes?.skipped) {
+                    whatsappNotification = {
+                      status: "SKIPPED",
+                      recipient: rawPhone,
+                      templateName: "followup_rescheduled",
+                      followUpId: timelineId,
+                      timestamp: new Date().toISOString(),
+                      failureReason:
+                        waRes.message ||
+                        waRes.reason ||
+                        "WhatsApp notification skipped.",
+                      providerResponse: waRes.reason || null,
+                      messageId: null,
+                      attempts: prevAttempts + 1,
+                    };
+                  } else {
+                    whatsappNotification = {
+                      status: "FAILED",
+                      recipient: rawPhone,
+                      templateName: "followup_rescheduled",
+                      followUpId: timelineId,
+                      timestamp: new Date().toISOString(),
+                      failureReason:
+                        waRes?.message ||
+                        waRes?.details ||
+                        waRes?.reason ||
+                        "WhatsApp template delivery failed.",
+                      providerResponse: waRes?.providerMessage || null,
+                      messageId: null,
+                      attempts: prevAttempts + 1,
+                    };
+                  }
+                } catch (waErr: any) {
+                  whatsappNotification = {
+                    status: "FAILED",
+                    recipient: rawPhone,
+                    templateName: "followup_rescheduled",
+                    followUpId: timelineId,
+                    timestamp: new Date().toISOString(),
+                    failureReason:
+                      waErr?.message || "WhatsApp template delivery failed.",
+                    providerResponse: null,
+                    messageId: null,
+                    attempts: prevAttempts + 1,
+                  };
+                }
+              }
+            }
+          }
+        }
+      }
+
+      if (timelineId != null && this.prisma?.leadActivityTimeline?.update) {
+        await this.prisma.leadActivityTimeline
+          .update({
+            where: { id: timelineId },
+            data: {
+              metadata: {
+                ...existingMeta,
+                emailNotification,
+                whatsappNotification,
+              },
+            },
+          })
+          .catch(() => null);
+      }
+
+      return {
+        timelineId,
+        emailNotification,
+        whatsappNotification,
+      };
+    } catch (err: any) {
+      this.logger.warn(
+        `[FOLLOW_UP_RESCHEDULE_NOTIF_DISPATCH] leadId=${lead?.id} failed: ${err?.message}`,
+      );
+      return null;
+    }
   }
 
   private async runStageAutomationsAfterTransition(
