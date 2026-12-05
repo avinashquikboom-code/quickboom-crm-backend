@@ -12,6 +12,7 @@ import {
   Req,
   Headers,
   ForbiddenException,
+  NotFoundException,
   Logger,
   Optional,
 } from '@nestjs/common';
@@ -632,9 +633,16 @@ export class SubscriptionController {
     }
 
     const numCustomerId = Number(id);
+    const activeCustomer = await this.subscriptionService['prisma'].customer.findFirst({
+      where: { id: numCustomerId, deletedAt: null, isActive: true },
+      select: { id: true },
+    });
+    if (!activeCustomer) {
+      throw new NotFoundException(`Active customer with ID ${numCustomerId} not found`);
+    }
 
     let sub = await this.subscriptionService['prisma'].customerSubscription.findFirst({
-      where: { customerId: numCustomerId, deletedAt: null },
+      where: { customerId: numCustomerId, deletedAt: null, customer: { deletedAt: null, isActive: true } },
       orderBy: { createdAt: 'desc' },
     });
 

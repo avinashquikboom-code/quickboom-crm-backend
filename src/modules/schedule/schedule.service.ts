@@ -35,6 +35,15 @@ export class ScheduleService {
     if (!sub) {
       throw new NotFoundException(`Subscription with ID ${subscriptionId} not found`);
     }
+    if (
+      sub.deletedAt ||
+      sub.status === 'CANCELED' ||
+      sub.status === 'EXPIRED' ||
+      sub.customer?.deletedAt ||
+      !sub.customer?.isActive
+    ) {
+      throw new BadRequestException('Cannot generate schedules for a deleted customer or inactive subscription.');
+    }
 
     const durationMonths = sub.duration || Math.max(
       1,

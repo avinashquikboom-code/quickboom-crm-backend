@@ -2483,6 +2483,21 @@ assignedEmployee: ${item.assignedEmployee}`);
       };
     }
 
+    if (
+      targetSub.deletedAt ||
+      targetSub.status === SubscriptionStatus.CANCELED ||
+      targetSub.status === SubscriptionStatus.EXPIRED ||
+      targetSub.customer?.deletedAt ||
+      !targetSub.customer?.isActive
+    ) {
+      return {
+        success: false,
+        message: 'Cannot generate schedules for a deleted customer or inactive subscription.',
+        createdCount: 0,
+        schedules: [],
+      };
+    }
+
     const now = new Date();
     const isExpired = targetSub.status === SubscriptionStatus.EXPIRED || (targetSub.endDate ? now > new Date(targetSub.endDate) : false);
     if (isExpired && targetSub.status !== SubscriptionStatus.ACTIVE) {

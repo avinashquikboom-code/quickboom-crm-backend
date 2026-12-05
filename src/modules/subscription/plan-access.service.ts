@@ -128,7 +128,7 @@ export class PlanAccessService {
     // 1. Fetch customer subscriptions
     const subStart = Date.now();
     const subs = await this.prisma.customerSubscription.findMany({
-      where: { customerId: numCustomerId, deletedAt: null },
+      where: { customerId: numCustomerId, deletedAt: null, customer: { deletedAt: null, isActive: true } },
       orderBy: { createdAt: 'desc' },
       include: { plan: true },
     });

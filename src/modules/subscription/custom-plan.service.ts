@@ -376,8 +376,8 @@ export class CustomPlanService {
    */
   async createCustomPlanOrder(customerId: number | string, dto: CreateCustomPlanDto) {
     const numCustomerId = Number(customerId);
-    const customer = await this.prisma.customer.findUnique({
-      where: { id: numCustomerId },
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: numCustomerId, deletedAt: null, isActive: true },
     });
 
     if (!customer) {
@@ -481,6 +481,14 @@ export class CustomPlanService {
   ) {
     const numCustomerId = Number(customerId);
     const numOrderId = Number(orderId);
+
+    const activeCustomer = await this.prisma.customer.findFirst({
+      where: { id: numCustomerId, deletedAt: null, isActive: true },
+      select: { id: true },
+    });
+    if (!activeCustomer) {
+      throw new NotFoundException(`Active customer with ID ${customerId} not found`);
+    }
 
     const order = await this.prisma.customPlanOrder.findFirst({
       where: {
