@@ -1755,9 +1755,14 @@ export class SubscriptionService {
 
       // Mark expired subscriptions
       if (daysRemaining < 0 && sub.status !== 'EXPIRED') {
-        await this.prisma.customerSubscription.update({
-          where: { id: sub.id },
-          data: { status: 'EXPIRED' },
+        await this.prisma.$transaction(async (tx) => {
+          await tx.customerSubscription.update({
+            where: { id: sub.id },
+            data: { status: 'EXPIRED' },
+          });
+          // Expired plan: its not-yet-started schedules are cancelled (no rollover).
+          // Started / completed work is kept as history.
+          await cancelUnstartedWorkForSubscriptions(tx, [sub.id]);
         });
         expiredUpdated++;
       }
