@@ -1,5 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
-import { ForbiddenException } from '@nestjs/common';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { ScheduleStatus, SubscriptionStatus, TaskStatus, WorkStatus } from '@prisma/client';
 import { CustomerService } from './customer.service';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -100,4 +100,14 @@ describe('Customer archive lifecycle', () => {
     expect(customer.isActive).toBe(true);
     expect(prisma.$transaction).not.toHaveBeenCalled();
   });
+
+  it.each(['-101', -101, 'LEAD-0101'])(
+    'rejects lead-row id %p instead of archiving the real customer with the same digits',
+    async (leadRowId) => {
+      await expect(service.remove(leadRowId as any, { id: 1, role: 'SUPER_ADMIN' }, 'Duplicate'))
+        .rejects.toThrow(BadRequestException);
+      expect(customer.isActive).toBe(true);
+      expect(prisma.$transaction).not.toHaveBeenCalled();
+    },
+  );
 });
