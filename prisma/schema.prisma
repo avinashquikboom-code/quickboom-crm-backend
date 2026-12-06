@@ -5650,6 +5650,7 @@ model PosProposal {
   notes            String?               @db.Text
   status           String                @default("DRAFT")
   pdfStorageKey    String?
+  extraRecipients  Json?
   idempotencyKey   String?               @unique
   createdById      Int?
   createdAt        DateTime              @default(now())
@@ -5694,11 +5695,14 @@ model PosProposalDelivery {
   proposalId        Int
   channel           String
   recipient         String
+  recipientType     String      @default("PRIMARY")
   providerMessageId String?
   status            String      @default("PENDING")
   errorMessage      String?     @db.Text
   idempotencyKey    String?     @unique
   sentAt            DateTime?
+  deliveredAt       DateTime?
+  readAt            DateTime?
   createdAt         DateTime    @default(now())
   updatedAt         DateTime    @updatedAt
   proposal          PosProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)

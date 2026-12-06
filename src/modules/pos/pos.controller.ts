@@ -5,6 +5,7 @@ import {
   Get,
   Param,
   ParseIntPipe,
+  Patch,
   Post,
   Query,
   Res,
@@ -107,13 +108,33 @@ export class PosController {
   }
 
   @Post('proposals/:id/send')
-  @ApiOperation({ summary: 'Send POS proposal PDF via WhatsApp, Email, or Both' })
+  @ApiOperation({ summary: 'Send POS proposal PDF via WhatsApp, Email, or Both to one or multiple recipients' })
   async sendProposal(
     @Param('id', ParseIntPipe) id: number,
     @Body() body: any,
     @CurrentUser() user: any,
   ) {
     return this.posService.sendProposal(id, body, user);
+  }
+
+  @Post('proposals/:id/retry')
+  @ApiOperation({ summary: 'Retry failed POS proposal recipients without resending successful ones' })
+  async retryFailedRecipients(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.posService.retryFailedRecipients(id, body, user);
+  }
+
+  @Patch('proposals/:id/recipients')
+  @ApiOperation({ summary: 'Save additional WhatsApp/Email recipients for a POS proposal' })
+  async updateRecipients(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.posService.updateRecipients(id, body, user);
   }
 
   @Get('proposals/:id/delivery-status')
