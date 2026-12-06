@@ -27,6 +27,7 @@ import {
   ApiQuery,
 } from "@nestjs/swagger";
 import { LeadService } from "./lead.service";
+import { getStageVariableFieldRegistry } from "../whatsapp/whatsapp-field-registry";
 import { VisitorLeadActionsGuard } from "./visitor-lead-actions.guard";
 import {
   CheckDuplicateDto,
@@ -161,6 +162,15 @@ export class LeadController {
     const shouldInclude =
       includeInactive === undefined ? true : includeInactive === "true";
     return this.leadService.getStages(customerId, shouldInclude, user);
+  }
+
+  @Get("stages/variable-fields")
+  @ApiOperation({
+    summary:
+      "Get registered CRM and POS variable fields for stage WhatsApp and Email template mapping",
+  })
+  getStageVariableFields() {
+    return getStageVariableFieldRegistry();
   }
 
   @Get("stages/:id")
