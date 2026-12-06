@@ -196,7 +196,12 @@ export function buildStageTemplateComponents(
         if (!valid) throw new Error('The approved template requires a valid HTTPS header media URL or WhatsApp media ID.');
       }
       const mediaType = String(definition.format).toLowerCase();
-      components.push({ type: 'header', parameters: [{ type: mediaType, [mediaType]: id ? { id } : { link } }] });
+      const mediaPayload: Record<string, any> = id ? { id } : { link };
+      const docFilename = String(variables.header_filename || variables.headerFilename || '').trim();
+      if (mediaType === 'document' && docFilename) {
+        mediaPayload.filename = docFilename;
+      }
+      components.push({ type: 'header', parameters: [{ type: mediaType, [mediaType]: mediaPayload }] });
     } else if (type === 'BUTTONS') {
       for (const [index, button] of (definition.buttons || []).entries()) {
         const bType = String(button.type || '').toUpperCase();

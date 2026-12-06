@@ -14,6 +14,10 @@ import { resolveCreatedFrom } from "../../common/utils/platform.util";
 import { LeadRepository } from "./lead.repository";
 import { NotificationService } from "../notification/notification.service";
 import {
+  buildPosProposalVariables,
+  mappingUsesPosProposalVariables,
+} from "../pos/pos-template-variables.util";
+import {
   AddLeadImageDto,
   CheckDuplicateDto,
   ConvertLeadDto,
@@ -7958,11 +7962,27 @@ Sent by ${senderOrgName} via CRM.
       nextFollowUpTime: followUpTimeStr,
     };
 
-    variables = applyWhatsappVariableMapping(
-      variables,
+    const stageMapping =
       (configuredStage?.whatsappVariableMapping as Record<string, unknown>) ||
-        null,
-    );
+      null;
+    if (
+      mappingUsesPosProposalVariables(stageMapping) &&
+      typeof (this.prisma as any).posProposal?.findFirst === "function"
+    ) {
+      const latestProposal = await (this.prisma as any).posProposal.findFirst({
+        where: { customerId: Number(customerId) },
+        include: { items: true },
+        orderBy: { createdAt: "desc" },
+      });
+      if (latestProposal) {
+        variables = {
+          ...variables,
+          ...buildPosProposalVariables(latestProposal),
+        };
+      }
+    }
+
+    variables = applyWhatsappVariableMapping(variables, stageMapping);
 
     const templateBodyForValidation =
       metaTemplate?.body || fallbackTemplate?.body || "";

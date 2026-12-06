@@ -14,6 +14,8 @@ import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { S3Service } from '../s3/s3.service';
 import { generatePosProposalPdfBuffer } from '../../common/utils/pos-proposal-pdf.util';
 import { isUserAdmin, isUserAdminOrStaff, isUserSuperAdmin } from '../../common/utils/role.util';
+import { buildPosProposalVariables } from './pos-template-variables.util';
+import { applyWhatsappVariableMapping } from '../lead/lead-stage-automation.util';
 
 const ELIGIBLE_PIPELINE_STATUSES: LeadStatus[] = [
   LeadStatus.DETAILS_SENT,
@@ -1038,7 +1040,15 @@ export class PosService {
 
   async sendProposal(
     id: number,
-    dto: { channels?: any; channel?: string; attemptKey?: string; resend?: boolean },
+    dto: {
+      channels?: any;
+      channel?: string;
+      attemptKey?: string;
+      resend?: boolean;
+      templateId?: number | string;
+      whatsappTemplateId?: number | string;
+      variableMapping?: Record<string, string>;
+    },
     user: any,
   ) {
     this.assertAdminOrStaff(user);
@@ -1090,6 +1100,32 @@ export class PosService {
 
     const waResults: any[] = [];
     const emailResults: any[] = [];
+
+    const selectedTemplateId = Number(dto?.whatsappTemplateId ?? dto?.templateId ?? 0) || null;
+    let uploadedMediaId: string | undefined;
+    let posTemplateVars: Record<string, string> | null = null;
+
+    if (selectedTemplateId && parsed.whatsapp.length > 0 && this.whatsappService) {
+      if (typeof this.whatsappService.uploadMediaBuffer === 'function') {
+        const uploadRes = await this.whatsappService.uploadMediaBuffer(
+          pdfBuffer,
+          filename,
+          'application/pdf',
+        );
+        if (uploadRes?.success && uploadRes?.mediaId) {
+          uploadedMediaId = uploadRes.mediaId;
+        } else if (!uploadRes?.skipped && uploadRes?.error) {
+          this.logger.warn(`[POS_WHATSAPP] Media upload warning for ${proposal.proposalNumber}: ${uploadRes.error}`);
+        }
+      }
+      const basePosVars = buildPosProposalVariables(proposal);
+      const mapped = applyWhatsappVariableMapping(basePosVars, dto?.variableMapping || null);
+      posTemplateVars = {
+        ...mapped,
+        ...(uploadedMediaId ? { header_media_id: uploadedMediaId } : {}),
+        header_filename: filename,
+      };
+    }
 
     // 1. WhatsApp delivery (independent per recipient)
     for (const phone of parsed.whatsapp) {
@@ -1150,13 +1186,25 @@ export class PosService {
       let sentAt: Date | null = null;
 
       try {
-        const docRes = await this.whatsappService.sendDocumentMessage({
-          to: phone,
-          pdfBuffer,
-          filename,
-          caption: messageText,
-          requireDocument: true,
-        });
+        const docRes =
+          selectedTemplateId && posTemplateVars && typeof this.whatsappService.sendLeadStageMessage === 'function'
+            ? await this.whatsappService.sendLeadStageMessage({
+                to: phone,
+                stageKey: 'POS_PROPOSAL',
+                variables: posTemplateVars,
+                stageName: 'POS Proposal',
+                customerId: proposal.customerId ? Number(proposal.customerId) : undefined,
+                userId: user?.id ? Number(user.id) : undefined,
+                metaTemplateId: selectedTemplateId,
+                validateOnMeta: true,
+              })
+            : await this.whatsappService.sendDocumentMessage({
+                to: phone,
+                pdfBuffer,
+                filename,
+                caption: messageText,
+                requireDocument: true,
+              });
         if (docRes?.success && docRes?.messageId) {
           status = 'SENT';
           providerMessageId = docRes.messageId;

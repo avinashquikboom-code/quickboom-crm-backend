@@ -3,6 +3,8 @@ import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { LeadStatus } from '@prisma/client';
 import * as request from 'supertest';
 import { PosService } from './pos.service';
+import { buildPosProposalVariables, mappingUsesPosProposalVariables } from './pos-template-variables.util';
+import { buildStageTemplateComponents } from '../whatsapp/whatsapp.util';
 import { PosController } from './pos.controller';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubscriptionService } from '../subscription/subscription.service';
@@ -108,6 +110,8 @@ describe('PosService', () => {
     };
     whatsappServiceMock = {
       sendDocumentMessage: jest.fn(async () => ({ success: true, messageId: 'wamid-doc-1' })),
+      uploadMediaBuffer: jest.fn(async () => ({ success: true, mediaId: '9988776655' })),
+      sendLeadStageMessage: jest.fn(async () => ({ success: true, messageId: 'wamid-tpl-1' })),
     };
 
     const prisma: any = {
@@ -595,5 +599,99 @@ describe('PosService', () => {
     expect((res.emailRecipients.find((r: any) => r.recipient === 'bad-email') as any)?.errorMessage).toContain('Invalid recipient email');
     expect(res.emailRecipients.find((r: any) => r.recipient === 'accounts@sharmadental.in')?.status).toBe('FAILED');
     expect((res.emailRecipients.find((r: any) => r.recipient === 'accounts@sharmadental.in') as any)?.errorMessage).toContain('Authentication failed');
+  });
+
+  it('resolves POS proposal variables cleanly and uploads PDF as DOCUMENT header when sending via WhatsApp template', async () => {
+    const vars = buildPosProposalVariables({
+      proposalNumber: 'POS-20261206-4255',
+      customerName: 'Aarav Sharma',
+      proposalDate: '2026-12-06T00:00:00.000Z',
+      packageStartDate: '2026-12-07T00:00:00.000Z',
+      packageEndDate: '2027-01-06T00:00:00.000Z',
+      subtotal: 15000,
+      discountAmount: 1500,
+      netTotal: 13500,
+      validUntil: '2026-12-13T00:00:00.000Z',
+      items: [{ planName: 'QB Growth Plan' }, { planName: 'SEO Add-on' }],
+    });
+
+    expect(vars.proposal_number).toBe('POS-20261206-4255');
+    expect(vars.customer_name).toBe('Aarav Sharma');
+    expect(vars.package_name).toBe('QB Growth Plan, SEO Add-on');
+    expect(vars.subtotal).toContain('15,000.00');
+    expect(vars.discount).toContain('1,500.00');
+    expect(vars.net_total).toContain('13,500.00');
+    expect((vars as any).proposal_pdf).toBeUndefined();
+    expect(mappingUsesPosProposalVariables({ '1': 'proposal_number', header_document: 'proposal_pdf' })).toBe(true);
+    expect(mappingUsesPosProposalVariables({ '1': 'leadName' })).toBe(false);
+
+    const components = buildStageTemplateComponents(
+      [
+        { type: 'HEADER', format: 'DOCUMENT' },
+        { type: 'BODY', text: 'Hi {{1}}, proposal {{2}} total {{3}}' },
+      ],
+      {
+        '1': vars.customer_name,
+        '2': vars.proposal_number,
+        '3': vars.net_total,
+        header_media_id: '9988776655',
+        header_filename: 'Proposal-POS-20261206-4255.pdf',
+      },
+    );
+    expect(components[0]).toEqual({
+      type: 'header',
+      parameters: [
+        {
+          type: 'document',
+          document: { id: '9988776655', filename: 'Proposal-POS-20261206-4255.pdf' },
+        },
+      ],
+    });
+
+    const created = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        posDate: '2026-12-06',
+        packageStartDate: '2026-12-07',
+        discountType: 'FIXED',
+        discountValue: 500,
+        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 2999 }],
+      },
+      adminUser,
+    );
+
+    const res = await service.sendProposal(
+      created.id,
+      {
+        channels: { whatsapp: ['+919876543210'] },
+        whatsappTemplateId: 42,
+        variableMapping: {
+          '1': 'customer_name',
+          '2': 'proposal_number',
+          '3': 'net_total',
+          header_document: 'proposal_pdf',
+        },
+        attemptKey: 'wa-tpl-1',
+      },
+      adminUser,
+    );
+
+    expect(whatsappServiceMock.uploadMediaBuffer).toHaveBeenCalledTimes(1);
+    expect(whatsappServiceMock.sendLeadStageMessage).toHaveBeenCalledTimes(1);
+    expect(whatsappServiceMock.sendLeadStageMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: '+919876543210',
+        metaTemplateId: 42,
+        variables: expect.objectContaining({
+          '1': 'Aarav Sharma',
+          '2': created.proposalNumber,
+          header_media_id: '9988776655',
+          header_filename: `Proposal-${created.proposalNumber}.pdf`,
+        }),
+      }),
+    );
+    expect(res.whatsappRecipients[0].status).toBe('SENT');
+    expect((res.whatsappRecipients[0] as any).providerMessageId).toBe('wamid-tpl-1');
   });
 });
