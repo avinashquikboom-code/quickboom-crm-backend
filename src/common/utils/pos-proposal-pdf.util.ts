@@ -56,7 +56,14 @@ export interface PosProposalPdfInput {
   companyAddress?: string | null;
   items: Array<{
     planName: string;
+    planCode?: string | null;
     planType: string;
+    duration?: string | null;
+    description?: string | null;
+    userLimit?: number | null;
+    leadLimit?: number | null;
+    storageQuota?: string | null;
+    features?: string[];
     quantity: number;
     unitPrice: number;
     lineTotal: number;
@@ -317,6 +324,153 @@ export async function generatePosProposalPdfBuffer(
         .font('Helvetica')
         .fontSize(8.5)
         .text(safe(data.notes), MARGIN, y + 18, { width: contentWidth - totalsW - 24 });
+    }
+
+    y += 108;
+
+    // SUBSCRIPTION PLAN DETAILS section
+    const detailedItems = items.filter(
+      (it) =>
+        Boolean(it.description) ||
+        (Array.isArray(it.features) && it.features.length > 0) ||
+        Boolean(it.userLimit) ||
+        Boolean(it.leadLimit) ||
+        Boolean(it.storageQuota) ||
+        Boolean(it.duration),
+    );
+
+    if (detailedItems.length > 0) {
+      if (y + 70 > pageBottom()) {
+        doc.addPage();
+        y = MARGIN;
+      }
+
+      doc
+        .fillColor(BRAND_DARK)
+        .font('Helvetica-Bold')
+        .fontSize(11)
+        .text('SUBSCRIPTION PLAN DETAILS', MARGIN, y);
+      doc
+        .moveTo(MARGIN, y + 16)
+        .lineTo(MARGIN + contentWidth, y + 16)
+        .strokeColor(BRAND_ACCENT)
+        .lineWidth(1.5)
+        .stroke();
+
+      y += 26;
+
+      for (const item of detailedItems) {
+        const features = Array.isArray(item.features) ? item.features : [];
+        const quotaParts = [
+          item.userLimit ? `Users Limit: ${item.userLimit}` : null,
+          item.leadLimit ? `Leads Limit: ${item.leadLimit.toLocaleString('en-IN')}` : null,
+          item.storageQuota ? item.storageQuota : null,
+        ].filter(Boolean) as string[];
+
+        const descText = item.description ? safe(item.description) : '';
+        const descHeight = descText
+          ? doc.heightOfString(descText, { width: contentWidth - 28, fontSize: 8.5 } as any)
+          : 0;
+        const featuresHeight = features.reduce((sum, f) => {
+          return sum + doc.heightOfString(`• ${safe(f)}`, { width: contentWidth - 36 }) + 3;
+        }, 0);
+
+        const cardHeight =
+          44 +
+          (descHeight > 0 ? descHeight + 8 : 0) +
+          (quotaParts.length > 0 ? 18 : 0) +
+          (features.length > 0 ? 18 + featuresHeight : 0) +
+          14;
+
+        if (y + cardHeight > pageBottom()) {
+          doc.addPage();
+          y = MARGIN;
+        }
+
+        doc
+          .roundedRect(MARGIN, y, contentWidth, cardHeight, 8)
+          .fillAndStroke('#FFFFFF', BORDER);
+        doc
+          .rect(MARGIN, y, contentWidth, 28)
+          .fill(SOFT_BG);
+
+        const headingText = item.planCode
+          ? `${safe(item.planName)} (${safe(item.planCode)})`
+          : safe(item.planName);
+        doc
+          .fillColor(BRAND_DARK)
+          .font('Helvetica-Bold')
+          .fontSize(10.5)
+          .text(headingText, MARGIN + 12, y + 8, { width: contentWidth - 210 });
+
+        doc
+          .fillColor(BRAND_ACCENT)
+          .font('Helvetica-Bold')
+          .fontSize(9.5)
+          .text(
+            `${item.quantity} x ${formatInr(item.unitPrice)} = ${formatInr(item.lineTotal)}`,
+            MARGIN + contentWidth - 200,
+            y + 9,
+            { width: 188, align: 'right' },
+          );
+
+        let innerY = y + 34;
+
+        const metaLine = [
+          `Plan Type: ${safe(item.planType || 'MONTHLY')}`,
+          item.duration ? `Duration / Validity: ${safe(item.duration)}` : null,
+        ]
+          .filter(Boolean)
+          .join('   |   ');
+        doc
+          .fillColor(TEXT_MUTED)
+          .font('Helvetica-Bold')
+          .fontSize(8)
+          .text(metaLine, MARGIN + 12, innerY, { width: contentWidth - 24 });
+        innerY += 14;
+
+        if (descText) {
+          doc
+            .fillColor(TEXT_SECONDARY)
+            .font('Helvetica')
+            .fontSize(8.5)
+            .text(descText, MARGIN + 12, innerY, { width: contentWidth - 24 });
+          innerY += descHeight + 8;
+        }
+
+        if (quotaParts.length > 0) {
+          doc
+            .fillColor(BRAND_DARK)
+            .font('Helvetica-Bold')
+            .fontSize(8)
+            .text(`Quotas & Limits: ${quotaParts.join('  •  ')}`, MARGIN + 12, innerY, {
+              width: contentWidth - 24,
+            });
+          innerY += 16;
+        }
+
+        if (features.length > 0) {
+          doc
+            .fillColor(BRAND_DARK)
+            .font('Helvetica-Bold')
+            .fontSize(8.5)
+            .text('Features & Inclusions:', MARGIN + 12, innerY);
+          innerY += 14;
+
+          for (const feat of features) {
+            const line = `• ${safe(feat)}`;
+            const lineH = doc.heightOfString(line, { width: contentWidth - 36 });
+            doc
+              .fillColor(TEXT)
+              .font('Helvetica')
+              .fontSize(8.5)
+              .text(line, MARGIN + 18, innerY, { width: contentWidth - 36 });
+            innerY += lineH + 3;
+          }
+        }
+
+        y += cardHeight + 12;
+      }
     }
 
     // Page numbering footer across all pages

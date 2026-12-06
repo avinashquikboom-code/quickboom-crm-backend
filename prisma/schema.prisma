@@ -5671,15 +5671,16 @@ model PosProposal {
 }
 
 model PosProposalItem {
-  id         Int         @id @default(autoincrement())
-  proposalId Int
-  planId     Int?
-  planName   String
-  planType   String      @default("MONTHLY")
-  quantity   Int         @default(1)
-  unitPrice  Float
-  lineTotal  Float
-  createdAt  DateTime    @default(now())
+  id           Int         @id @default(autoincrement())
+  proposalId   Int
+  planId       Int?
+  planName     String
+  planType     String      @default("MONTHLY")
+  quantity     Int         @default(1)
+  unitPrice    Float
+  lineTotal    Float
+  planSnapshot Json?
+  createdAt    DateTime    @default(now())
   proposal   PosProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
   plan       Plan?       @relation(fields: [planId], references: [id], onDelete: SetNull)
 

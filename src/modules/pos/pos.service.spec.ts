@@ -265,6 +265,15 @@ describe('PosService', () => {
     expect(created.discountAmount).toBe(700);
     expect(created.netTotal).toBe(6300);
     expect(created.linkedCustomerId).toBe(501);
+    expect(created.items[0].planSnapshot).toEqual(
+      expect.objectContaining({
+        code: 'GROWTH',
+        description: 'Monthly growth',
+        duration: '1 Month (Monthly)',
+        userLimit: 10,
+        leadLimit: 1000,
+      }),
+    );
     expect(subscriptionsCreated).toBe(0);
     expect(paymentsCreated).toBe(0);
     expect(auditLogs).toHaveLength(1);
