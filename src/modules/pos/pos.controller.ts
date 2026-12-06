@@ -6,8 +6,10 @@ import {
   ParseIntPipe,
   Post,
   Query,
+  Res,
   UseGuards,
 } from '@nestjs/common';
+import type { Response } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
@@ -74,5 +76,38 @@ export class PosController {
     @CurrentUser() user: any,
   ) {
     return this.posService.getProposalById(id, user);
+  }
+
+  @Get('proposals/:id/pdf')
+  @ApiOperation({ summary: 'Generate and download POS proposal PDF' })
+  async downloadProposalPdf(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+    @Res() res: Response,
+  ) {
+    const { buffer, filename } = await this.posService.generateProposalPdf(id, user);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(buffer);
+  }
+
+  @Post('proposals/:id/send')
+  @ApiOperation({ summary: 'Send POS proposal PDF via WhatsApp, Email, or Both' })
+  async sendProposal(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.posService.sendProposal(id, body, user);
+  }
+
+  @Get('proposals/:id/delivery-status')
+  @ApiOperation({ summary: 'Get WhatsApp and Email delivery status for a POS proposal' })
+  async getDeliveryStatus(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posService.getDeliveryStatus(id, user);
   }
 }

@@ -2652,6 +2652,32 @@ export class WhatsappService {
       this.logger.warn(`[WHATSAPP_INBOX_STATUS_WARN] ${err?.message}`);
     }
 
+    try {
+      const posMapped =
+        status === 'read'
+          ? 'READ'
+          : status === 'delivered'
+            ? 'DELIVERED'
+            : status === 'failed'
+              ? 'FAILED'
+              : status === 'sent'
+                ? 'SENT'
+                : null;
+      if (posMapped && (this.prisma as any).posProposalDelivery?.updateMany) {
+        await (this.prisma as any).posProposalDelivery.updateMany({
+          where: { providerMessageId: messageId, channel: 'WHATSAPP' },
+          data: {
+            status: posMapped,
+            ...(posMapped === 'FAILED'
+              ? { errorMessage: errorMessage || errorCode || 'Meta reported message delivery failure.' }
+              : {}),
+          },
+        });
+      }
+    } catch (err: any) {
+      this.logger.warn(`[POS_PROPOSAL_WEBHOOK_STATUS_WARN] ${err?.message}`);
+    }
+
     // 1. Update LeadActivityTimeline records that track this WhatsApp message
     try {
       const timelines = await this.prisma.leadActivityTimeline.findMany({

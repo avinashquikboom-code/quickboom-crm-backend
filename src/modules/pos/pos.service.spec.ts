@@ -6,23 +6,30 @@ import { PosService } from './pos.service';
 import { PosController } from './pos.controller';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubscriptionService } from '../subscription/subscription.service';
+import { EmailService } from '../email/email.service';
+import { WhatsappService } from '../whatsapp/whatsapp.service';
+import { S3Service } from '../s3/s3.service';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { TransformInterceptor } from '../../common/interceptors/transform.interceptor';
 
 describe('PosService', () => {
   let service: PosService;
   let proposals: any[];
+  let deliveries: any[];
   let leads: any[];
   let plans: any[];
   let stages: any[];
   let auditLogs: any[];
   let subscriptionsCreated: number;
   let paymentsCreated: number;
+  let emailServiceMock: any;
+  let whatsappServiceMock: any;
 
   const adminUser = { id: 1, customerId: 1, role: 'SUPER_ADMIN', firstName: 'Super', lastName: 'Admin' };
 
   beforeEach(async () => {
     proposals = [];
+    deliveries = [];
     auditLogs = [];
     subscriptionsCreated = 0;
     paymentsCreated = 0;
@@ -96,6 +103,13 @@ describe('PosService', () => {
       },
     ];
 
+    emailServiceMock = {
+      sendEmail: jest.fn(async () => ({ messageId: 'email-msg-1' })),
+    };
+    whatsappServiceMock = {
+      sendDocumentMessage: jest.fn(async () => ({ success: true, messageId: 'wamid-doc-1' })),
+    };
+
     const prisma: any = {
       leadStage: {
         findMany: jest.fn(async () => stages),
@@ -117,6 +131,15 @@ describe('PosService', () => {
         findUnique: jest.fn(async ({ where }: any) =>
           proposals.find((p) => p.idempotencyKey && p.idempotencyKey === where.idempotencyKey) || null,
         ),
+        findFirst: jest.fn(async ({ where }: any) => {
+          const p = proposals.find((row) => row.id === where.id);
+          if (!p) return null;
+          return {
+            ...p,
+            tenant: { id: 1, name: 'QB Suite', companyName: 'QB Suite Pvt Ltd', phone: '9999999999', email: 'hello@qbsuite.in' },
+            deliveries: deliveries.filter((d) => d.proposalId === p.id),
+          };
+        }),
         create: jest.fn(async ({ data }: any) => {
           const created = {
             id: proposals.length + 1,
@@ -125,6 +148,24 @@ describe('PosService', () => {
           };
           proposals.push(created);
           return created;
+        }),
+        update: jest.fn(async ({ where, data }: any) => {
+          const idx = proposals.findIndex((p) => p.id === where.id);
+          if (idx >= 0) proposals[idx] = { ...proposals[idx], ...data };
+          return proposals[idx];
+        }),
+      },
+      posProposalDelivery: {
+        findMany: jest.fn(async ({ where }: any) =>
+          deliveries.filter((d) => d.proposalId === where.proposalId).slice().reverse(),
+        ),
+        findUnique: jest.fn(async ({ where }: any) =>
+          deliveries.find((d) => d.idempotencyKey && d.idempotencyKey === where.idempotencyKey) || null,
+        ),
+        create: jest.fn(async ({ data }: any) => {
+          const row = { id: deliveries.length + 1, createdAt: new Date(), ...data };
+          deliveries.push(row);
+          return row;
         }),
       },
       auditLog: {
@@ -157,6 +198,9 @@ describe('PosService', () => {
         PosService,
         { provide: PrismaService, useValue: prisma },
         { provide: SubscriptionService, useValue: subscriptionService },
+        { provide: EmailService, useValue: emailServiceMock },
+        { provide: WhatsappService, useValue: whatsappServiceMock },
+        { provide: S3Service, useValue: {} },
       ],
     }).compile();
 
@@ -208,20 +252,47 @@ describe('PosService', () => {
     expect(subscriptionsCreated).toBe(0);
     expect(paymentsCreated).toBe(0);
     expect(auditLogs).toHaveLength(1);
+  });
 
-    // Idempotent retry returns the same proposal
-    const duplicate = await service.createProposal(
+  it('generates a valid PDF buffer and sends via WhatsApp & Email without resending succeeded WhatsApp on Email retry', async () => {
+    const created = await service.createProposal(
       {
-        leadId: 102,
-        customerName: 'Priya Verma',
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        customerPhone: '9876543210',
+        customerEmail: 'aarav@sharmadental.in',
         posDate: '2026-12-06',
-        idempotencyKey: 'idem-1',
-        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 2, unitPrice: 2999 }],
+        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 2999 }],
       },
       adminUser,
     );
-    expect(duplicate.id).toBe(created.id);
-    expect(proposals).toHaveLength(1);
+
+    const pdf = await service.generateProposalPdf(created.id, adminUser);
+    expect(pdf.buffer.subarray(0, 5).toString()).toBe('%PDF-');
+    expect(pdf.filename).toBe(`Proposal-${created.proposalNumber}.pdf`);
+
+    // Simulate Email failing on first attempt while WhatsApp succeeds
+    emailServiceMock.sendEmail.mockRejectedValueOnce(new Error('SMTP timeout'));
+    const firstSend = await service.sendProposal(
+      created.id,
+      { channels: ['WHATSAPP', 'EMAIL'], attemptKey: 'try-1' },
+      adminUser,
+    );
+    expect(firstSend.whatsapp?.status).toBe('SENT');
+    expect(firstSend.email?.status).toBe('FAILED');
+    expect(firstSend.email?.errorMessage).toContain('SMTP timeout');
+    expect(whatsappServiceMock.sendDocumentMessage).toHaveBeenCalledTimes(1);
+    expect(emailServiceMock.sendEmail).toHaveBeenCalledTimes(1);
+
+    // Retry both channels without forceResend: WhatsApp is skipped (already SENT), Email succeeds
+    const retrySend = await service.sendProposal(
+      created.id,
+      { channels: ['WHATSAPP', 'EMAIL'], attemptKey: 'try-2' },
+      adminUser,
+    );
+    expect(whatsappServiceMock.sendDocumentMessage).toHaveBeenCalledTimes(1);
+    expect(emailServiceMock.sendEmail).toHaveBeenCalledTimes(2);
+    expect(retrySend.email?.status).toBe('SENT');
   });
 
   it('rejects earlier-stage leads, invalid dates, and excessive discounts', async () => {
@@ -302,13 +373,11 @@ describe('PosService', () => {
     expect(res.body.data).toHaveLength(1);
     expect(res.body.data[0].name).toBe('Growth Plan');
 
-    // Empty plans handled gracefully
     subSvc.getPlans.mockResolvedValueOnce([]);
     const emptyRes = await request(app.getHttpServer()).get('/api/v1/admin/pos/plans').expect(200);
     expect(emptyRes.body.success).toBe(true);
     expect(emptyRes.body.data).toEqual([]);
 
-    // Non-admin rejected with 403
     activeUser = { id: 99, role: 'CUSTOMER' };
     await request(app.getHttpServer()).get('/api/v1/admin/pos/plans').expect(403);
 

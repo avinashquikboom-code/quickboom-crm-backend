@@ -1,11 +1,14 @@
 import { Module } from '@nestjs/common';
 import { PrismaModule } from '../../prisma/prisma.module';
 import { SubscriptionModule } from '../subscription/subscription.module';
+import { EmailModule } from '../email/email.module';
+import { WhatsappModule } from '../whatsapp/whatsapp.module';
+import { S3Module } from '../s3/s3.module';
 import { PosController } from './pos.controller';
 import { PosService } from './pos.service';
 
 @Module({
-  imports: [PrismaModule, SubscriptionModule],
+  imports: [PrismaModule, SubscriptionModule, EmailModule, WhatsappModule, S3Module],
   controllers: [PosController],
   providers: [PosService],
   exports: [PosService],
