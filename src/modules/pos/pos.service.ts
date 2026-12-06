@@ -887,22 +887,113 @@ export class PosService {
     return { buffer, filename, proposal, companyName };
   }
 
-  private normalizeRequestedChannels(input: any): { whatsapp: boolean; email: boolean } {
-    if (Array.isArray(input)) {
-      const upper = input.map((c) => String(c || '').trim().toUpperCase());
-      return {
-        whatsapp: upper.includes('WHATSAPP') || upper.includes('BOTH'),
-        email: upper.includes('EMAIL') || upper.includes('BOTH'),
-      };
+  private normalizeWhatsappPhone(raw: string): string | null {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) return null;
+    const digits = trimmed.replace(/\D/g, '');
+    if (digits.length === 10) return `+91${digits}`;
+    if (digits.length >= 10 && digits.length <= 15) return `+${digits}`;
+    return null;
+  }
+
+  private normalizeEmail(raw: string): string | null {
+    const trimmed = String(raw || '').trim().toLowerCase();
+    if (!trimmed || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) return null;
+    return trimmed;
+  }
+
+  private parseRecipientsPayload(
+    dto: any,
+    primaryPhone: string,
+    primaryEmail: string,
+  ): { whatsapp: string[]; email: string[] } {
+    const rawChannels = dto?.channels ?? dto?.channel ?? dto;
+    const whatsappList: string[] = [];
+    const emailList: string[] = [];
+
+    if (rawChannels && typeof rawChannels === 'object' && !Array.isArray(rawChannels)) {
+      if (Array.isArray(rawChannels.whatsapp)) {
+        for (const p of rawChannels.whatsapp) {
+          const norm = this.normalizeWhatsappPhone(p);
+          if (!norm) {
+            throw new BadRequestException(`Invalid WhatsApp phone number: ${p}`);
+          }
+          if (!whatsappList.includes(norm)) whatsappList.push(norm);
+        }
+      } else if (rawChannels.whatsapp === true && primaryPhone) {
+        const norm = this.normalizeWhatsappPhone(primaryPhone);
+        if (norm) whatsappList.push(norm);
+      }
+
+      if (Array.isArray(rawChannels.email)) {
+        for (const e of rawChannels.email) {
+          const norm = this.normalizeEmail(e);
+          if (!norm) {
+            throw new BadRequestException(`Invalid email address: ${e}`);
+          }
+          if (!emailList.includes(norm)) emailList.push(norm);
+        }
+      } else if (rawChannels.email === true && primaryEmail) {
+        const norm = this.normalizeEmail(primaryEmail);
+        if (norm) emailList.push(norm);
+      }
+    } else if (Array.isArray(rawChannels)) {
+      const upper = rawChannels.map((c) => String(c || '').trim().toUpperCase());
+      if (upper.includes('WHATSAPP') || upper.includes('BOTH')) {
+        const norm = this.normalizeWhatsappPhone(primaryPhone);
+        if (norm) whatsappList.push(norm);
+        else whatsappList.push(primaryPhone || '');
+      }
+      if (upper.includes('EMAIL') || upper.includes('BOTH')) {
+        const norm = this.normalizeEmail(primaryEmail);
+        if (norm) emailList.push(norm);
+        else emailList.push(primaryEmail || '');
+      }
+    } else {
+      const val = String(rawChannels || '').trim().toUpperCase();
+      if (val === 'WHATSAPP' || val === 'BOTH') {
+        const norm = this.normalizeWhatsappPhone(primaryPhone);
+        whatsappList.push(norm || primaryPhone || '');
+      }
+      if (val === 'EMAIL' || val === 'BOTH') {
+        const norm = this.normalizeEmail(primaryEmail);
+        emailList.push(norm || primaryEmail || '');
+      }
     }
-    const val = String(input || '').trim().toUpperCase();
-    if (val === 'BOTH') return { whatsapp: true, email: true };
-    if (val === 'WHATSAPP') return { whatsapp: true, email: false };
-    if (val === 'EMAIL') return { whatsapp: false, email: true };
-    return {
-      whatsapp: Boolean(input?.whatsapp),
-      email: Boolean(input?.email),
-    };
+
+    return { whatsapp: whatsappList, email: emailList };
+  }
+
+  async updateRecipients(
+    id: number,
+    dto: { whatsapp?: string[]; email?: string[] },
+    user: any,
+  ) {
+    this.assertAdminOrStaff(user);
+    const proposal: any = await this.getProposalById(id, user);
+    const primaryPhone = this.normalizeWhatsappPhone(proposal.customerPhone || proposal.lead?.phone || '');
+    const primaryEmail = this.normalizeEmail(proposal.customerEmail || proposal.lead?.email || '');
+
+    const whatsapp: string[] = [];
+    for (const p of Array.isArray(dto?.whatsapp) ? dto.whatsapp : []) {
+      const norm = this.normalizeWhatsappPhone(p);
+      if (!norm) throw new BadRequestException(`Invalid WhatsApp phone number: ${p}`);
+      if (norm !== primaryPhone && !whatsapp.includes(norm)) whatsapp.push(norm);
+    }
+
+    const email: string[] = [];
+    for (const e of Array.isArray(dto?.email) ? dto.email : []) {
+      const norm = this.normalizeEmail(e);
+      if (!norm) throw new BadRequestException(`Invalid email address: ${e}`);
+      if (norm !== primaryEmail && !email.includes(norm)) email.push(norm);
+    }
+
+    await this.prisma.posProposal.update({
+      where: { id: proposal.id },
+      data: { extraRecipients: { whatsapp, email } },
+    });
+
+    return this.getDeliveryStatus(proposal.id, user);
   }
 
   async sendProposal(
@@ -911,207 +1002,267 @@ export class PosService {
     user: any,
   ) {
     this.assertAdminOrStaff(user);
-    const channels = this.normalizeRequestedChannels(dto?.channels ?? dto?.channel ?? dto);
-    if (!channels.whatsapp && !channels.email) {
-      throw new BadRequestException('Please select at least one delivery channel (WhatsApp or Email).');
+    const { buffer: pdfBuffer, filename, proposal, companyName } = await this.generateProposalPdf(id, user);
+    const primaryPhoneRaw = String(proposal.customerPhone || proposal.lead?.phone || '').trim();
+    const primaryEmailRaw = String(proposal.customerEmail || proposal.lead?.email || '').trim();
+    const primaryPhoneNorm = this.normalizeWhatsappPhone(primaryPhoneRaw);
+    const primaryEmailNorm = this.normalizeEmail(primaryEmailRaw);
+
+    const parsed = this.parseRecipientsPayload(dto, primaryPhoneRaw, primaryEmailRaw);
+    if (parsed.whatsapp.length === 0 && parsed.email.length === 0) {
+      throw new BadRequestException('Please select at least one recipient for WhatsApp or Email.');
     }
 
-    const { buffer: pdfBuffer, filename, proposal, companyName } = await this.generateProposalPdf(id, user);
+    // Persist any additional recipients onto PosProposal.extraRecipients without altering Lead/Customer
+    const existingExtra =
+      proposal.extraRecipients && typeof proposal.extraRecipients === 'object'
+        ? proposal.extraRecipients
+        : { whatsapp: [], email: [] };
+    const mergedExtraWa = Array.from(
+      new Set([
+        ...(Array.isArray(existingExtra.whatsapp) ? existingExtra.whatsapp : []),
+        ...parsed.whatsapp.filter((p) => p && p !== primaryPhoneNorm),
+      ]),
+    );
+    const mergedExtraEmail = Array.from(
+      new Set([
+        ...(Array.isArray(existingExtra.email) ? existingExtra.email : []),
+        ...parsed.email.filter((e) => e && e !== primaryEmailNorm),
+      ]),
+    );
+    await this.prisma.posProposal.update({
+      where: { id: proposal.id },
+      data: { extraRecipients: { whatsapp: mergedExtraWa, email: mergedExtraEmail } },
+    });
+
     const attemptKey = dto?.attemptKey ? String(dto.attemptKey).trim() : null;
     const forceResend = Boolean(dto?.resend);
-
-    const recipientPhone = String(proposal.customerPhone || proposal.lead?.phone || '').trim();
-    const recipientEmail = String(proposal.customerEmail || proposal.lead?.email || '').trim();
 
     const existingDeliveries = await this.prisma.posProposalDelivery.findMany({
       where: { proposalId: proposal.id },
       orderBy: { createdAt: 'desc' },
     });
 
-    const latestByChannel = (ch: 'WHATSAPP' | 'EMAIL') =>
-      existingDeliveries.find((d) => d.channel === ch) || null;
+    const latestForRecipient = (ch: 'WHATSAPP' | 'EMAIL', recipient: string) =>
+      existingDeliveries.find(
+        (d) => d.channel === ch && String(d.recipient).toLowerCase() === recipient.toLowerCase(),
+      ) || null;
 
-    const results: Record<string, any> = {};
+    const waResults: any[] = [];
+    const emailResults: any[] = [];
 
-    // 1. WhatsApp delivery
-    if (channels.whatsapp) {
-      const idempKey = attemptKey ? `${proposal.id}:WHATSAPP:${attemptKey}` : null;
+    // 1. WhatsApp delivery (independent per recipient)
+    for (const phone of parsed.whatsapp) {
+      const recipientType = phone === primaryPhoneNorm ? 'PRIMARY' : 'ADDITIONAL';
+      const idempKey = attemptKey ? `${proposal.id}:WHATSAPP:${phone}:${attemptKey}` : null;
       const dup = idempKey
         ? await this.prisma.posProposalDelivery.findUnique({ where: { idempotencyKey: idempKey } })
         : null;
       if (dup) {
-        results.whatsapp = dup;
-      } else {
-        const prevWa = latestByChannel('WHATSAPP');
-        if (!forceResend && prevWa && ['SENT', 'DELIVERED', 'READ'].includes(prevWa.status)) {
-          results.whatsapp = prevWa;
-        } else if (!recipientPhone || recipientPhone.replace(/\D/g, '').length < 10) {
-          results.whatsapp = await this.prisma.posProposalDelivery.create({
+        waResults.push(dup);
+        continue;
+      }
+
+      const prevWa = latestForRecipient('WHATSAPP', phone);
+      if (!forceResend && prevWa && ['SENT', 'DELIVERED', 'READ'].includes(prevWa.status)) {
+        waResults.push(prevWa);
+        continue;
+      }
+
+      if (!phone || phone.replace(/\D/g, '').length < 10) {
+        waResults.push(
+          await this.prisma.posProposalDelivery.create({
             data: {
               proposalId: proposal.id,
               channel: 'WHATSAPP',
-              recipient: recipientPhone || 'MISSING',
+              recipient: phone || 'MISSING',
+              recipientType,
               status: 'FAILED',
-              errorMessage: 'Valid customer/lead WhatsApp mobile number is missing.',
+              errorMessage: 'Valid WhatsApp mobile number is missing.',
               idempotencyKey: idempKey,
             },
-          });
-        } else if (!this.whatsappService) {
-          results.whatsapp = await this.prisma.posProposalDelivery.create({
+          }),
+        );
+        continue;
+      }
+
+      if (!this.whatsappService) {
+        waResults.push(
+          await this.prisma.posProposalDelivery.create({
             data: {
               proposalId: proposal.id,
               channel: 'WHATSAPP',
-              recipient: recipientPhone,
+              recipient: phone,
+              recipientType,
               status: 'FAILED',
               errorMessage: 'WhatsApp service is not available.',
               idempotencyKey: idempKey,
             },
-          });
-        } else {
-          const messageText = `Hello ${proposal.customerName},\n\nYour proposal ${proposal.proposalNumber} from ${companyName} is ready.\n\nPlease find your proposal PDF attached.\n\nThank you.`;
-          let status = 'FAILED';
-          let providerMessageId: string | null = null;
-          let errorMessage: string | null = null;
-          let sentAt: Date | null = null;
-
-          try {
-            const docRes = await this.whatsappService.sendDocumentMessage({
-              to: recipientPhone,
-              pdfBuffer,
-              filename,
-              caption: messageText,
-              requireDocument: true,
-            });
-            if (docRes?.success && docRes?.messageId) {
-              status = 'SENT';
-              providerMessageId = docRes.messageId;
-              sentAt = new Date();
-            } else {
-              errorMessage =
-                docRes?.error ||
-                docRes?.reason ||
-                docRes?.message ||
-                'WhatsApp document delivery failed.';
-            }
-          } catch (err: any) {
-            errorMessage = err?.message || 'WhatsApp delivery failed.';
-          }
-
-          results.whatsapp = await this.prisma.posProposalDelivery.create({
-            data: {
-              proposalId: proposal.id,
-              channel: 'WHATSAPP',
-              recipient: recipientPhone,
-              providerMessageId,
-              status,
-              errorMessage,
-              idempotencyKey: idempKey,
-              sentAt,
-            },
-          });
-        }
+          }),
+        );
+        continue;
       }
+
+      const messageText = `Hello ${proposal.customerName},\n\nYour proposal ${proposal.proposalNumber} from ${companyName} is ready.\n\nPlease find your proposal PDF attached.\n\nThank you.`;
+      let status = 'FAILED';
+      let providerMessageId: string | null = null;
+      let errorMessage: string | null = null;
+      let sentAt: Date | null = null;
+
+      try {
+        const docRes = await this.whatsappService.sendDocumentMessage({
+          to: phone,
+          pdfBuffer,
+          filename,
+          caption: messageText,
+          requireDocument: true,
+        });
+        if (docRes?.success && docRes?.messageId) {
+          status = 'SENT';
+          providerMessageId = docRes.messageId;
+          sentAt = new Date();
+        } else {
+          errorMessage =
+            docRes?.error ||
+            docRes?.reason ||
+            docRes?.message ||
+            'WhatsApp document delivery failed.';
+        }
+      } catch (err: any) {
+        errorMessage = err?.message || 'WhatsApp delivery failed.';
+      }
+
+      waResults.push(
+        await this.prisma.posProposalDelivery.create({
+          data: {
+            proposalId: proposal.id,
+            channel: 'WHATSAPP',
+            recipient: phone,
+            recipientType,
+            providerMessageId,
+            status,
+            errorMessage,
+            idempotencyKey: idempKey,
+            sentAt,
+          },
+        }),
+      );
     }
 
-    // 2. Email delivery
-    if (channels.email) {
-      const idempKey = attemptKey ? `${proposal.id}:EMAIL:${attemptKey}` : null;
+    // 2. Email delivery (separate individual emails per recipient; never CC/expose other recipients)
+    for (const emailAddr of parsed.email) {
+      const recipientType = emailAddr === primaryEmailNorm ? 'PRIMARY' : 'ADDITIONAL';
+      const idempKey = attemptKey ? `${proposal.id}:EMAIL:${emailAddr}:${attemptKey}` : null;
       const dup = idempKey
         ? await this.prisma.posProposalDelivery.findUnique({ where: { idempotencyKey: idempKey } })
         : null;
       if (dup) {
-        results.email = dup;
-      } else {
-        const prevEmail = latestByChannel('EMAIL');
-        if (!forceResend && prevEmail && ['SENT', 'DELIVERED'].includes(prevEmail.status)) {
-          results.email = prevEmail;
-        } else if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
-          results.email = await this.prisma.posProposalDelivery.create({
+        emailResults.push(dup);
+        continue;
+      }
+
+      const prevEmail = latestForRecipient('EMAIL', emailAddr);
+      if (!forceResend && prevEmail && ['SENT', 'DELIVERED'].includes(prevEmail.status)) {
+        emailResults.push(prevEmail);
+        continue;
+      }
+
+      if (!emailAddr || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailAddr)) {
+        emailResults.push(
+          await this.prisma.posProposalDelivery.create({
             data: {
               proposalId: proposal.id,
               channel: 'EMAIL',
-              recipient: recipientEmail || 'MISSING',
+              recipient: emailAddr || 'MISSING',
+              recipientType,
               status: 'FAILED',
-              errorMessage: 'Valid customer/lead email address is missing.',
+              errorMessage: 'Valid email address is missing.',
               idempotencyKey: idempKey,
             },
-          });
-        } else if (!this.emailService) {
-          results.email = await this.prisma.posProposalDelivery.create({
+          }),
+        );
+        continue;
+      }
+
+      if (!this.emailService) {
+        emailResults.push(
+          await this.prisma.posProposalDelivery.create({
             data: {
               proposalId: proposal.id,
               channel: 'EMAIL',
-              recipient: recipientEmail,
+              recipient: emailAddr,
+              recipientType,
               status: 'FAILED',
               errorMessage: 'Email service is not available.',
               idempotencyKey: idempKey,
             },
-          });
-        } else {
-          const subject = `Your Proposal ${proposal.proposalNumber} – ${companyName}`;
-          const html = `
-            <div style="font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6;">
-              <p>Hello ${proposal.customerName},</p>
-              <p>Thank you for your interest.</p>
-              <p>Please find attached your proposal <strong>${proposal.proposalNumber}</strong> with the selected plans, pricing, discount and total amount.</p>
-              <p>Please review the attached document and contact us if you have any questions.</p>
-              <p>Regards,<br/><strong>${companyName}</strong></p>
-            </div>
-          `;
-          let status = 'FAILED';
-          let providerMessageId: string | null = null;
-          let errorMessage: string | null = null;
-          let sentAt: Date | null = null;
-
-          try {
-            const emailRes = await this.emailService.sendEmail(
-              {
-                to: recipientEmail,
-                subject,
-                html,
-                attachments: [
-                  {
-                    filename,
-                    content: pdfBuffer,
-                    contentType: 'application/pdf',
-                  },
-                ],
-              },
-              { customerId: proposal.tenantId, id: Number(user?.id) || undefined },
-            );
-            if (emailRes?.messageId) {
-              status = 'SENT';
-              providerMessageId = emailRes.messageId;
-              sentAt = new Date();
-            } else {
-              errorMessage = 'Email provider did not confirm delivery.';
-            }
-          } catch (err: any) {
-            errorMessage = err?.message || 'Email delivery failed.';
-          }
-
-          results.email = await this.prisma.posProposalDelivery.create({
-            data: {
-              proposalId: proposal.id,
-              channel: 'EMAIL',
-              recipient: recipientEmail,
-              providerMessageId,
-              status,
-              errorMessage,
-              idempotencyKey: idempKey,
-              sentAt,
-            },
-          });
-        }
+          }),
+        );
+        continue;
       }
+
+      const subject = `Your Proposal ${proposal.proposalNumber} – ${companyName}`;
+      const html = `
+        <div style="font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6;">
+          <p>Hello ${proposal.customerName},</p>
+          <p>Thank you for your interest.</p>
+          <p>Please find attached your proposal <strong>${proposal.proposalNumber}</strong> with the selected plans, pricing, discount and total amount.</p>
+          <p>Please review the attached document and contact us if you have any questions.</p>
+          <p>Regards,<br/><strong>${companyName}</strong></p>
+        </div>
+      `;
+      let status = 'FAILED';
+      let providerMessageId: string | null = null;
+      let errorMessage: string | null = null;
+      let sentAt: Date | null = null;
+
+      try {
+        const emailRes = await this.emailService.sendEmail(
+          {
+            to: emailAddr,
+            subject,
+            html,
+            attachments: [
+              {
+                filename,
+                content: pdfBuffer,
+                contentType: 'application/pdf',
+              },
+            ],
+          },
+          { customerId: proposal.tenantId, id: Number(user?.id) || undefined },
+        );
+        if (emailRes?.messageId) {
+          status = 'SENT';
+          providerMessageId = emailRes.messageId;
+          sentAt = new Date();
+        } else {
+          errorMessage = 'Email provider did not confirm delivery.';
+        }
+      } catch (err: any) {
+        errorMessage = err?.message || 'Email delivery failed.';
+      }
+
+      emailResults.push(
+        await this.prisma.posProposalDelivery.create({
+          data: {
+            proposalId: proposal.id,
+            channel: 'EMAIL',
+            recipient: emailAddr,
+            recipientType,
+            providerMessageId,
+            status,
+            errorMessage,
+            idempotencyKey: idempKey,
+            sentAt,
+          },
+        }),
+      );
     }
 
-    // Update proposal status to SENT only if at least one channel succeeded (never ACCEPTED/PAID)
-    const anySent =
-      results.whatsapp?.status === 'SENT' ||
-      results.whatsapp?.status === 'DELIVERED' ||
-      results.email?.status === 'SENT' ||
-      results.email?.status === 'DELIVERED';
+    const anySent = [...waResults, ...emailResults].some(
+      (r) => r?.status === 'SENT' || r?.status === 'DELIVERED' || r?.status === 'READ',
+    );
     if (anySent && proposal.status === 'DRAFT') {
       await this.prisma.posProposal.update({
         where: { id: proposal.id },
@@ -1131,18 +1282,56 @@ export class PosService {
         source: 'ADMIN_PANEL',
         action: 'SEND',
         module: 'POS',
-        description: `Sent POS Proposal ${proposal.proposalNumber} (WhatsApp: ${results.whatsapp?.status || 'SKIPPED'}, Email: ${results.email?.status || 'SKIPPED'})`,
+        description: `Sent POS Proposal ${proposal.proposalNumber} to ${waResults.length} WhatsApp and ${emailResults.length} Email recipient(s)`,
         entityType: 'PosProposal',
         entityId: String(proposal.id),
         method: 'POST',
         details: {
-          whatsappStatus: results.whatsapp?.status || null,
-          emailStatus: results.email?.status || null,
+          whatsappRecipients: waResults.map((r) => ({ recipient: r.recipient, status: r.status })),
+          emailRecipients: emailResults.map((r) => ({ recipient: r.recipient, status: r.status })),
         },
       },
     }).catch(() => null);
 
     return this.getDeliveryStatus(proposal.id, user);
+  }
+
+  async retryFailedRecipients(
+    id: number,
+    dto: { channel?: 'WHATSAPP' | 'EMAIL'; recipient?: string; attemptKey?: string },
+    user: any,
+  ) {
+    this.assertAdminOrStaff(user);
+    const statusData = await this.getDeliveryStatus(id, user);
+
+    const waToRetry = statusData.whatsappRecipients
+      .filter((r: any) => r.status === 'FAILED')
+      .filter((r: any) => !dto?.channel || dto.channel === 'WHATSAPP')
+      .filter((r: any) => !dto?.recipient || r.recipient === this.normalizeWhatsappPhone(dto.recipient))
+      .map((r: any) => r.recipient);
+
+    const emailToRetry = statusData.emailRecipients
+      .filter((r: any) => r.status === 'FAILED')
+      .filter((r: any) => !dto?.channel || dto.channel === 'EMAIL')
+      .filter((r: any) => !dto?.recipient || r.recipient.toLowerCase() === String(dto.recipient).trim().toLowerCase())
+      .map((r: any) => r.recipient);
+
+    if (waToRetry.length === 0 && emailToRetry.length === 0) {
+      throw new BadRequestException('No failed recipients found to retry.');
+    }
+
+    return this.sendProposal(
+      id,
+      {
+        channels: {
+          whatsapp: waToRetry,
+          email: emailToRetry,
+        },
+        attemptKey: dto?.attemptKey,
+        resend: false,
+      },
+      user,
+    );
   }
 
   async getDeliveryStatus(id: number, user: any) {
@@ -1152,6 +1341,56 @@ export class PosService {
       orderBy: { createdAt: 'desc' },
     });
 
+    const primaryPhone = this.normalizeWhatsappPhone(proposal.customerPhone || proposal.lead?.phone || '');
+    const primaryEmail = this.normalizeEmail(proposal.customerEmail || proposal.lead?.email || '');
+    const extra =
+      proposal.extraRecipients && typeof proposal.extraRecipients === 'object'
+        ? proposal.extraRecipients
+        : { whatsapp: [], email: [] };
+
+    const allWaRecipients = Array.from(
+      new Set([
+        ...(primaryPhone ? [primaryPhone] : []),
+        ...(Array.isArray(extra.whatsapp) ? extra.whatsapp : []),
+        ...deliveries.filter((d) => d.channel === 'WHATSAPP').map((d) => d.recipient),
+      ]),
+    );
+    const allEmailRecipients = Array.from(
+      new Set([
+        ...(primaryEmail ? [primaryEmail] : []),
+        ...(Array.isArray(extra.email) ? extra.email.map((e: string) => e.toLowerCase()) : []),
+        ...deliveries.filter((d) => d.channel === 'EMAIL').map((d) => String(d.recipient).toLowerCase()),
+      ]),
+    );
+
+    const whatsappRecipients = allWaRecipients.map((recipient) => {
+      const latest = deliveries.find((d) => d.channel === 'WHATSAPP' && d.recipient === recipient);
+      return (
+        latest || {
+          proposalId: proposal.id,
+          channel: 'WHATSAPP',
+          recipient,
+          recipientType: recipient === primaryPhone ? 'PRIMARY' : 'ADDITIONAL',
+          status: 'NOT_SENT',
+        }
+      );
+    });
+
+    const emailRecipients = allEmailRecipients.map((recipient) => {
+      const latest = deliveries.find(
+        (d) => d.channel === 'EMAIL' && String(d.recipient).toLowerCase() === recipient,
+      );
+      return (
+        latest || {
+          proposalId: proposal.id,
+          channel: 'EMAIL',
+          recipient,
+          recipientType: recipient === primaryEmail ? 'PRIMARY' : 'ADDITIONAL',
+          status: 'NOT_SENT',
+        }
+      );
+    });
+
     const latestWhatsapp = deliveries.find((d) => d.channel === 'WHATSAPP') || null;
     const latestEmail = deliveries.find((d) => d.channel === 'EMAIL') || null;
 
@@ -1159,6 +1398,14 @@ export class PosService {
       proposalId: proposal.id,
       proposalNumber: proposal.proposalNumber,
       proposalStatus: proposal.status,
+      primaryPhone,
+      primaryEmail,
+      savedRecipients: {
+        whatsapp: Array.isArray(extra.whatsapp) ? extra.whatsapp : [],
+        email: Array.isArray(extra.email) ? extra.email : [],
+      },
+      whatsappRecipients,
+      emailRecipients,
       whatsapp: latestWhatsapp,
       email: latestEmail,
       deliveries,

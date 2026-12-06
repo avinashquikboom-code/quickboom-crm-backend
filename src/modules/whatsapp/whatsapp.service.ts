@@ -2664,10 +2664,15 @@ export class WhatsappService {
                 ? 'SENT'
                 : null;
       if (posMapped && (this.prisma as any).posProposalDelivery?.updateMany) {
+        const eventDate = rawStatus?.timestamp
+          ? new Date(Number(rawStatus.timestamp) * 1000)
+          : new Date();
         await (this.prisma as any).posProposalDelivery.updateMany({
           where: { providerMessageId: messageId, channel: 'WHATSAPP' },
           data: {
             status: posMapped,
+            ...(posMapped === 'DELIVERED' ? { deliveredAt: eventDate } : {}),
+            ...(posMapped === 'READ' ? { readAt: eventDate } : {}),
             ...(posMapped === 'FAILED'
               ? { errorMessage: errorMessage || errorCode || 'Meta reported message delivery failure.' }
               : {}),

@@ -507,4 +507,59 @@ describe('PosService', () => {
 
     await app.close();
   });
+
+  it('sends to multiple WhatsApp & Email recipients independently, isolates failures, and retries only failed recipients', async () => {
+    const created = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        customerPhone: '9876543210',
+        customerEmail: 'aarav@sharmadental.in',
+        posDate: '2026-12-06',
+        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 2999 }],
+      },
+      adminUser,
+    );
+
+    whatsappServiceMock.sendDocumentMessage
+      .mockResolvedValueOnce({ success: true, messageId: 'wamid-1' })
+      .mockResolvedValueOnce({ success: false, error: 'Not on WhatsApp' });
+    emailServiceMock.sendEmail
+      .mockResolvedValueOnce({ messageId: 'email-1' })
+      .mockRejectedValueOnce(new Error('Mailbox full'));
+
+    const res = await service.sendProposal(
+      created.id,
+      {
+        channels: {
+          whatsapp: ['+919876543210', '+919999988888'],
+          email: ['aarav@sharmadental.in', 'accounts@sharmadental.in'],
+        },
+        attemptKey: 'multi-1',
+      },
+      adminUser,
+    );
+
+    expect(res.whatsappRecipients).toHaveLength(2);
+    expect(res.emailRecipients).toHaveLength(2);
+    expect(res.whatsappRecipients.find((r: any) => r.recipient === '+919876543210')?.status).toBe('SENT');
+    expect(res.whatsappRecipients.find((r: any) => r.recipient === '+919999988888')?.status).toBe('FAILED');
+    expect(res.emailRecipients.find((r: any) => r.recipient === 'aarav@sharmadental.in')?.status).toBe('SENT');
+    expect(res.emailRecipients.find((r: any) => r.recipient === 'accounts@sharmadental.in')?.status).toBe('FAILED');
+
+    // Individual emails sent separately (each call has single `to`, no CC)
+    expect(emailServiceMock.sendEmail).toHaveBeenCalledTimes(2);
+    expect(emailServiceMock.sendEmail.mock.calls[0][0].to).toBe('aarav@sharmadental.in');
+    expect(emailServiceMock.sendEmail.mock.calls[1][0].to).toBe('accounts@sharmadental.in');
+
+    // Retry all failed: only the 2 failed recipients are retried; successful ones are NOT resent
+    whatsappServiceMock.sendDocumentMessage.mockResolvedValueOnce({ success: true, messageId: 'wamid-2' });
+    emailServiceMock.sendEmail.mockResolvedValueOnce({ messageId: 'email-2' });
+
+    const retryRes = await service.retryFailedRecipients(created.id, { attemptKey: 'retry-1' }, adminUser);
+    expect(whatsappServiceMock.sendDocumentMessage).toHaveBeenCalledTimes(3);
+    expect(emailServiceMock.sendEmail).toHaveBeenCalledTimes(3);
+    expect(retryRes.whatsappRecipients.every((r: any) => r.status === 'SENT')).toBe(true);
+    expect(retryRes.emailRecipients.every((r: any) => r.status === 'SENT')).toBe(true);
+  });
 });
