@@ -4,7 +4,7 @@ import { LeadStatus } from '@prisma/client';
 import * as request from 'supertest';
 import { PosService } from './pos.service';
 import { buildPosProposalVariables, mappingUsesPosProposalVariables } from './pos-template-variables.util';
-import { buildStageTemplateComponents, formatMetaWebhookFailureReason, formatMetaGraphErrorDetails } from '../whatsapp/whatsapp.util';
+import { buildStageTemplateComponents, classifyWhatsAppError, formatMetaWebhookFailureReason, formatMetaGraphErrorDetails, WHATSAPP_ERROR_CODES } from '../whatsapp/whatsapp.util';
 import { getStageVariableFieldRegistry } from '../whatsapp/whatsapp-field-registry';
 import { PosController } from './pos.controller';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -729,7 +729,8 @@ describe('PosService', () => {
     });
     expect(webhookErr).toContain('Meta #131026');
     expect(webhookErr).toContain('Message undeliverable');
-    expect(webhookErr).toContain('Recipient unavailable on WhatsApp');
+    expect(webhookErr).toContain('WhatsApp could not deliver this message. Please verify that the number is registered on WhatsApp, the recipient can receive messages, and their app is updated.');
+    expect(classifyWhatsAppError(400, '131026')).toBe(WHATSAPP_ERROR_CODES.MESSAGE_UNDELIVERABLE);
 
     const graphErr = formatMetaGraphErrorDetails({
       response: {
