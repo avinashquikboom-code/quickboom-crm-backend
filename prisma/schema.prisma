@@ -147,6 +147,8 @@ model Customer {
   leadStageWhatsappDeliveries LeadStageWhatsAppDelivery[]
   leadStageEmailDeliveries    LeadStageEmailDelivery[]
   leadPlanProposals           LeadPlanProposal[]
+  posProposalsTenant          PosProposal[]               @relation("PosProposalTenant")
+  posProposalsLinked          PosProposal[]               @relation("PosProposalLinkedCustomer")
   googleMapsQuota             GoogleMapsQuota?
   googleMapsUsageDaily        GoogleMapsUsageDaily[]
   googleMapsUsageAlerts       GoogleMapsUsageAlert[]
@@ -195,6 +197,7 @@ model Plan {
   monthlySchedules  MonthlySchedule[]
   commissions       Commission[]
   leadPlanProposals LeadPlanProposal[]
+  posProposalItems  PosProposalItem[]
   couponPlans       CouponPlan[]
   couponRedemptions CouponRedemption[]
 
@@ -398,6 +401,7 @@ model User {
   leadStageWhatsappDeliveries LeadStageWhatsAppDelivery[]
   leadStageEmailDeliveries    LeadStageEmailDelivery[]
   leadPlanProposals           LeadPlanProposal[]
+  posProposalsCreated         PosProposal[]               @relation("PosProposalCreatedBy")
   accountDeletionRequests     CustomerDeletionRequest[]   @relation("AccountDeletionRequestedBy")
 
   @@index([customerId])
@@ -557,6 +561,7 @@ model Lead {
   stageWhatsappDeliveries LeadStageWhatsAppDelivery[]
   stageEmailDeliveries    LeadStageEmailDelivery[]
   planProposals           LeadPlanProposal[]
+  posProposals            PosProposal[]
   favourites              EmployeeLeadFavourite[]
   whatsappConversations   WhatsAppConversation[]
 
@@ -5622,4 +5627,61 @@ model CustomerDeletionRequest {
   @@index([status, createdAt])
   @@index([createdAt])
   @@map("customer_deletion_requests")
+}
+
+model PosProposal {
+  id               Int               @id @default(autoincrement())
+  proposalNumber   String            @unique
+  tenantId         Int
+  leadId           Int
+  linkedCustomerId Int?
+  customerName     String
+  customerPhone    String?
+  customerEmail    String?
+  posDate          DateTime
+  packageStartDate DateTime?
+  packageEndDate   DateTime?
+  subtotal         Float
+  discountType     String            @default("PERCENTAGE")
+  discountValue    Float             @default(0)
+  discountAmount   Float             @default(0)
+  netTotal         Float
+  currency         String            @default("INR")
+  notes            String?           @db.Text
+  status           String            @default("DRAFT")
+  idempotencyKey   String?           @unique
+  createdById      Int?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  deletedAt        DateTime?
+  items            PosProposalItem[]
+  tenant           Customer          @relation("PosProposalTenant", fields: [tenantId], references: [id], onDelete: Cascade)
+  lead             Lead              @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  linkedCustomer   Customer?         @relation("PosProposalLinkedCustomer", fields: [linkedCustomerId], references: [id], onDelete: SetNull)
+  createdBy        User?             @relation("PosProposalCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, createdAt])
+  @@index([leadId])
+  @@index([linkedCustomerId])
+  @@index([status])
+  @@index([deletedAt])
+  @@map("pos_proposals")
+}
+
+model PosProposalItem {
+  id         Int         @id @default(autoincrement())
+  proposalId Int
+  planId     Int?
+  planName   String
+  planType   String      @default("MONTHLY")
+  quantity   Int         @default(1)
+  unitPrice  Float
+  lineTotal  Float
+  createdAt  DateTime    @default(now())
+  proposal   PosProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+  plan       Plan?       @relation(fields: [planId], references: [id], onDelete: SetNull)
+
+  @@index([proposalId])
+  @@index([planId])
+  @@map("pos_proposal_items")
 }

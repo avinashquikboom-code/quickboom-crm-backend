@@ -60,6 +60,7 @@ import { InfluencerModule } from './modules/influencer/influencer.module';
 import { AiStudioModule } from './modules/ai-studio/ai-studio.module';
 import { SocialPublishingModule } from './modules/social-publishing/social-publishing.module';
 import { MasterModule } from './modules/master/master.module';
+import { PosModule } from './modules/pos/pos.module';
 import { MetaTemplateModule } from './modules/meta-template/meta-template.module';
 import { CommissionModule } from './modules/commission/commission.module';
 import { GeneralSettingsModule } from './modules/general-settings/general-settings.module';
@@ -133,6 +134,7 @@ import { AppController } from './app.controller';
     AiStudioModule,
     SocialPublishingModule,
     MasterModule,
+    PosModule,
     MetaTemplateModule,
     CommissionModule,
     GeneralSettingsModule,
