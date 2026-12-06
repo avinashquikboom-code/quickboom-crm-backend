@@ -5,6 +5,7 @@ import * as request from 'supertest';
 import { PosService } from './pos.service';
 import { buildPosProposalVariables, mappingUsesPosProposalVariables } from './pos-template-variables.util';
 import { buildStageTemplateComponents } from '../whatsapp/whatsapp.util';
+import { getStageVariableFieldRegistry } from '../whatsapp/whatsapp-field-registry';
 import { PosController } from './pos.controller';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubscriptionService } from '../subscription/subscription.service';
@@ -693,5 +694,30 @@ describe('PosService', () => {
     );
     expect(res.whatsappRecipients[0].status).toBe('SENT');
     expect((res.whatsappRecipients[0] as any).providerMessageId).toBe('wamid-tpl-1');
+
+    const registry = getStageVariableFieldRegistry();
+    const waKeys = registry.whatsapp.map((f) => f.key);
+    expect(waKeys).toEqual(
+      expect.arrayContaining([
+        'leadName',
+        'businessName',
+        'phone',
+        'assignedEmployeeName',
+        'assignedEmployeePhone',
+        'companyName',
+        'stage',
+        'proposal_number',
+        'customer_name',
+        'proposal_date',
+        'package_name',
+        'package_start_date',
+        'package_end_date',
+        'subtotal',
+        'discount',
+        'net_total',
+        'valid_until',
+      ]),
+    );
+    expect(waKeys).not.toContain('proposal_pdf');
   });
 });
