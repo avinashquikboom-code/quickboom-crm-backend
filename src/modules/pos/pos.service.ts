@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { LeadStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
+import { SubscriptionService } from '../subscription/subscription.service';
 import { isUserAdmin, isUserAdminOrStaff, isUserSuperAdmin } from '../../common/utils/role.util';
 
 const ELIGIBLE_PIPELINE_STATUSES: LeadStatus[] = [
@@ -32,7 +33,10 @@ function round2(value: number): number {
 
 @Injectable()
 export class PosService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly subscriptionService: SubscriptionService,
+  ) {}
 
   private assertAdminOrStaff(user: any) {
     if (!isUserSuperAdmin(user) && !isUserAdminOrStaff(user)) {
@@ -90,13 +94,10 @@ export class PosService {
 
   async getPlans(user: any) {
     this.assertAdminOrStaff(user);
-    const plans = await this.prisma.plan.findMany({
-      where: { deletedAt: null, isActive: true },
-      orderBy: [{ monthlyPrice: 'asc' }, { id: 'asc' }],
-    });
+    const plans = await this.subscriptionService.getPlans(false);
 
-    return plans.map((plan: any) => {
-      const features = plan.features && typeof plan.features === 'object' ? plan.features : {};
+    return (Array.isArray(plans) ? plans : []).map((plan: any) => {
+      const features = plan.features && typeof plan.features === 'object' && !Array.isArray(plan.features) ? plan.features : {};
       const monthlyPrice = round2(Number(plan.monthlyPrice || 0));
       const yearlyPrice = round2(Number(plan.yearlyPrice || monthlyPrice * 12));
       const quarterlyPrice = round2(
@@ -111,6 +112,7 @@ export class PosService {
         quarterlyPrice,
         yearlyPrice,
         currency: 'INR',
+        isActive: plan.isActive !== false,
         supportedPlanTypes: ['MONTHLY', 'QUARTERLY', 'YEARLY'],
         durationMonths: {
           MONTHLY: 1,

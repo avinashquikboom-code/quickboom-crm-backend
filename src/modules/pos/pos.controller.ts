@@ -23,7 +23,11 @@ export class PosController {
   @Get('plans')
   @ApiOperation({ summary: 'Fetch all active subscription plans for POS' })
   async getPlans(@CurrentUser() user: any) {
-    return this.posService.getPlans(user);
+    const data = await this.posService.getPlans(user);
+    return {
+      data,
+      message: 'Subscription plans retrieved successfully',
+    };
   }
 
   @Get('leads')

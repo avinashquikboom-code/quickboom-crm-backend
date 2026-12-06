@@ -1,8 +1,13 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { LeadStatus } from '@prisma/client';
+import * as request from 'supertest';
 import { PosService } from './pos.service';
+import { PosController } from './pos.controller';
 import { PrismaService } from '../../prisma/prisma.service';
+import { SubscriptionService } from '../subscription/subscription.service';
+import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { TransformInterceptor } from '../../common/interceptors/transform.interceptor';
 
 describe('PosService', () => {
   let service: PosService;
@@ -143,8 +148,16 @@ describe('PosService', () => {
       $transaction: jest.fn(async (cb: any) => cb(prisma)),
     };
 
+    const subscriptionService = {
+      getPlans: jest.fn(async () => plans),
+    };
+
     const module: TestingModule = await Test.createTestingModule({
-      providers: [PosService, { provide: PrismaService, useValue: prisma }],
+      providers: [
+        PosService,
+        { provide: PrismaService, useValue: prisma },
+        { provide: SubscriptionService, useValue: subscriptionService },
+      ],
     }).compile();
 
     service = module.get(PosService);
@@ -255,5 +268,50 @@ describe('PosService', () => {
     await expect(
       service.getPlans({ id: 99, role: 'CUSTOMER' }),
     ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('registers GET /api/v1/admin/pos/plans and returns standard response wrapper (and handles empty list)', async () => {
+    let activeUser: any = adminUser;
+    const subSvc = { getPlans: jest.fn(async () => plans) };
+    const moduleRef = await Test.createTestingModule({
+      controllers: [PosController],
+      providers: [
+        PosService,
+        { provide: PrismaService, useValue: {} },
+        { provide: SubscriptionService, useValue: subSvc },
+      ],
+    })
+      .overrideGuard(JwtAuthGuard)
+      .useValue({
+        canActivate: (ctx: any) => {
+          const req = ctx.switchToHttp().getRequest();
+          req.user = activeUser;
+          return true;
+        },
+      })
+      .compile();
+
+    const app = moduleRef.createNestApplication();
+    app.setGlobalPrefix('api/v1');
+    app.useGlobalInterceptors(new TransformInterceptor());
+    await app.init();
+
+    const res = await request(app.getHttpServer()).get('/api/v1/admin/pos/plans').expect(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.message).toBe('Subscription plans retrieved successfully');
+    expect(res.body.data).toHaveLength(1);
+    expect(res.body.data[0].name).toBe('Growth Plan');
+
+    // Empty plans handled gracefully
+    subSvc.getPlans.mockResolvedValueOnce([]);
+    const emptyRes = await request(app.getHttpServer()).get('/api/v1/admin/pos/plans').expect(200);
+    expect(emptyRes.body.success).toBe(true);
+    expect(emptyRes.body.data).toEqual([]);
+
+    // Non-admin rejected with 403
+    activeUser = { id: 99, role: 'CUSTOMER' };
+    await request(app.getHttpServer()).get('/api/v1/admin/pos/plans').expect(403);
+
+    await app.close();
   });
 });
