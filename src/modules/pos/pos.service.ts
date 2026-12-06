@@ -37,6 +37,54 @@ function round2(value: number): number {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 }
 
+function extractPlanFeatures(rawFeatures: any): string[] {
+  if (!rawFeatures) return [];
+  if (Array.isArray(rawFeatures)) {
+    return rawFeatures.map((item) => String(item || '').trim()).filter(Boolean);
+  }
+  if (typeof rawFeatures === 'object') {
+    const listCandidates = [
+      rawFeatures.features,
+      rawFeatures.inclusions,
+      rawFeatures.deliverables,
+      rawFeatures.services,
+      rawFeatures.benefits,
+    ];
+    for (const candidate of listCandidates) {
+      if (Array.isArray(candidate) && candidate.length > 0) {
+        return candidate.map((item) => String(item || '').trim()).filter(Boolean);
+      }
+    }
+    const entries: string[] = [];
+    for (const [key, val] of Object.entries(rawFeatures)) {
+      if (['quarterlyPrice', 'monthlyPrice', 'yearlyPrice'].includes(key)) continue;
+      if (val === true) entries.push(key);
+      else if (typeof val === 'string' && val.trim()) entries.push(`${key}: ${val.trim()}`);
+      else if (typeof val === 'number' && val > 0) entries.push(`${key}: ${val}`);
+    }
+    return entries;
+  }
+  return [];
+}
+
+function durationLabelForPlanType(planType?: string | null): string | null {
+  const upper = String(planType || '').trim().toUpperCase();
+  if (upper === 'MONTHLY') return '1 Month (Monthly)';
+  if (upper === 'QUARTERLY') return '3 Months (Quarterly)';
+  if (upper === 'YEARLY') return '12 Months (Yearly)';
+  if (upper === 'ONE_TIME') return 'One-Time';
+  return upper || null;
+}
+
+function formatStorageQuota(storageLimit: any): string | null {
+  const bytes = Number(storageLimit || 0);
+  if (!Number.isFinite(bytes) || bytes <= 0) return null;
+  const gb = bytes / (1024 * 1024 * 1024);
+  if (gb >= 1) return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB Storage`;
+  const mb = Math.round(bytes / (1024 * 1024));
+  return mb > 0 ? `${mb} MB Storage` : null;
+}
+
 @Injectable()
 export class PosService {
   private readonly logger = new Logger(PosService.name);
@@ -316,7 +364,7 @@ export class PosService {
       );
     }
 
-    // Validate plan IDs & compute decimal-safe line totals
+    // Validate plan IDs & capture immutable plan snapshots
     const planIds = Array.from(
       new Set(
         dto.items
@@ -324,14 +372,26 @@ export class PosService {
           .filter((id) => Number.isInteger(id) && id > 0),
       ),
     );
+    const planMap = new Map<number, any>();
     if (planIds.length > 0) {
       const validPlans = await this.prisma.plan.findMany({
         where: { id: { in: planIds }, deletedAt: null },
-        select: { id: true },
+        select: {
+          id: true,
+          name: true,
+          code: true,
+          description: true,
+          userLimit: true,
+          leadLimit: true,
+          storageLimit: true,
+          features: true,
+        },
       });
-      const validSet = new Set(validPlans.map((p) => p.id));
+      for (const p of validPlans) {
+        planMap.set(p.id, p);
+      }
       for (const pid of planIds) {
-        if (!validSet.has(pid)) {
+        if (!planMap.has(pid)) {
           throw new BadRequestException(`Subscription plan #${pid} was not found.`);
         }
       }
@@ -353,6 +413,18 @@ export class PosService {
       const planType = String(item.planType || 'MONTHLY').trim().toUpperCase();
       const lineTotal = round2(quantity * unitPrice);
       const planId = item.planId && Number.isInteger(Number(item.planId)) ? Number(item.planId) : null;
+      const sourcePlan = planId ? planMap.get(planId) : null;
+      const planSnapshot = sourcePlan
+        ? {
+            code: sourcePlan.code || null,
+            description: sourcePlan.description || null,
+            duration: durationLabelForPlanType(planType),
+            userLimit: Number(sourcePlan.userLimit || 0) || null,
+            leadLimit: Number(sourcePlan.leadLimit || 0) || null,
+            storageQuota: formatStorageQuota(sourcePlan.storageLimit),
+            features: extractPlanFeatures(sourcePlan.features),
+          }
+        : undefined;
 
       return {
         planId,
@@ -361,6 +433,7 @@ export class PosService {
         quantity,
         unitPrice,
         lineTotal,
+        ...(planSnapshot ? { planSnapshot } : {}),
       };
     });
 
@@ -693,7 +766,20 @@ export class PosService {
       },
       include: {
         items: {
-          include: { plan: { select: { id: true, name: true, code: true } } },
+          include: {
+            plan: {
+              select: {
+                id: true,
+                name: true,
+                code: true,
+                description: true,
+                userLimit: true,
+                leadLimit: true,
+                storageLimit: true,
+                features: true,
+              },
+            },
+          },
         },
         deliveries: {
           orderBy: { createdAt: 'desc' },
@@ -745,13 +831,34 @@ export class PosService {
       companyPhone: tenant.phone || null,
       companyEmail: tenant.email || null,
       companyAddress,
-      items: (proposal.items || []).map((item: any) => ({
-        planName: item.planName,
-        planType: item.planType,
-        quantity: item.quantity,
-        unitPrice: item.unitPrice,
-        lineTotal: item.lineTotal,
-      })),
+      items: (proposal.items || []).map((item: any) => {
+        const snap = item.planSnapshot && typeof item.planSnapshot === 'object' ? item.planSnapshot : null;
+        const planRec = item.plan || null;
+        const features = snap
+          ? extractPlanFeatures(snap.features)
+          : extractPlanFeatures(planRec?.features);
+        const description = snap?.description ?? planRec?.description ?? null;
+        const code = snap?.code ?? planRec?.code ?? null;
+        const userLimit = snap?.userLimit ?? (planRec?.userLimit ? Number(planRec.userLimit) : null);
+        const leadLimit = snap?.leadLimit ?? (planRec?.leadLimit ? Number(planRec.leadLimit) : null);
+        const storageQuota = snap?.storageQuota ?? formatStorageQuota(planRec?.storageLimit);
+        const duration = snap?.duration ?? durationLabelForPlanType(item.planType);
+
+        return {
+          planName: item.planName,
+          planCode: code,
+          planType: item.planType,
+          duration,
+          description,
+          userLimit,
+          leadLimit,
+          storageQuota,
+          features,
+          quantity: item.quantity,
+          unitPrice: item.unitPrice,
+          lineTotal: item.lineTotal,
+        };
+      }),
     });
 
     if (!buffer || buffer.length === 0 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
