@@ -305,7 +305,7 @@ describe('PosService', () => {
     );
     expect(firstSend.whatsapp?.status).toBe('SENT');
     expect(firstSend.email?.status).toBe('FAILED');
-    expect(firstSend.email?.errorMessage).toContain('SMTP timeout');
+    expect(firstSend.email?.errorMessage).toContain('Provider temporarily unavailable');
     expect(whatsappServiceMock.sendDocumentMessage).toHaveBeenCalledTimes(1);
     expect(emailServiceMock.sendEmail).toHaveBeenCalledTimes(1);
 
@@ -561,5 +561,39 @@ describe('PosService', () => {
     expect(emailServiceMock.sendEmail).toHaveBeenCalledTimes(3);
     expect(retryRes.whatsappRecipients.every((r: any) => r.status === 'SENT')).toBe(true);
     expect(retryRes.emailRecipients.every((r: any) => r.status === 'SENT')).toBe(true);
+  });
+
+  it('isolates an invalid email among valid recipients and classifies SMTP auth/timeout errors safely', async () => {
+    const created = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        customerEmail: 'aarav@sharmadental.in',
+        posDate: '2026-12-06',
+        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 2999 }],
+      },
+      adminUser,
+    );
+
+    emailServiceMock.sendEmail
+      .mockResolvedValueOnce({ messageId: 'email-valid-1' })
+      .mockRejectedValueOnce(new Error('535 5.7.8 Authentication failed'));
+
+    const res = await service.sendProposal(
+      created.id,
+      {
+        channels: {
+          email: ['aarav@sharmadental.in', 'bad-email', 'accounts@sharmadental.in'],
+        },
+        attemptKey: 'mixed-email-1',
+      },
+      adminUser,
+    );
+
+    expect(res.emailRecipients.find((r: any) => r.recipient === 'aarav@sharmadental.in')?.status).toBe('SENT');
+    expect(res.emailRecipients.find((r: any) => r.recipient === 'bad-email')?.status).toBe('FAILED');
+    expect((res.emailRecipients.find((r: any) => r.recipient === 'bad-email') as any)?.errorMessage).toContain('Invalid recipient email');
+    expect(res.emailRecipients.find((r: any) => r.recipient === 'accounts@sharmadental.in')?.status).toBe('FAILED');
+    expect((res.emailRecipients.find((r: any) => r.recipient === 'accounts@sharmadental.in') as any)?.errorMessage).toContain('Authentication failed');
   });
 });
