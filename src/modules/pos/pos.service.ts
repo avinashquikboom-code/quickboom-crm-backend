@@ -1214,44 +1214,69 @@ export class PosService {
       let errorMessage: string | null = null;
       let sentAt: Date | null = null;
 
-      try {
-        const docRes =
-          selectedTemplateId && posTemplateVars && typeof this.whatsappService.sendLeadStageMessage === 'function'
-            ? await this.whatsappService.sendLeadStageMessage({
-                to: phone,
-                stageKey: 'POS_PROPOSAL',
-                variables: posTemplateVars,
-                stageName: 'POS Proposal',
-                customerId: proposal.customerId ? Number(proposal.customerId) : undefined,
-                userId: user?.id ? Number(user.id) : undefined,
-                metaTemplateId: selectedTemplateId,
-                validateOnMeta: true,
-              })
-            : await this.whatsappService.sendDocumentMessage({
-                to: phone,
-                pdfBuffer,
-                filename,
-                caption: messageText,
-                requireDocument: true,
-              });
-        if (docRes?.success && docRes?.messageId) {
-          status = 'SENT';
-          providerMessageId = docRes.messageId;
-          sentAt = new Date();
-        } else {
+      // Check 24-hour customer service window separately when sending without an approved template
+      let windowClosedWithoutTemplate = false;
+      if (!selectedTemplateId && typeof (this.prisma as any).whatsAppConversation?.findFirst === 'function') {
+        const last10 = phone.replace(/\D/g, '').slice(-10);
+        const cutoff = new Date(Date.now() - 24 * 60 * 60 * 1000);
+        const openConv = await (this.prisma as any).whatsAppConversation.findFirst({
+          where: {
+            ...(proposal.customerId ? { tenantId: Number(proposal.customerId) } : {}),
+            ...(last10 ? { phone: { endsWith: last10 } } : { phone }),
+            lastCustomerMessageAt: { gte: cutoff },
+          },
+          orderBy: { lastCustomerMessageAt: 'desc' },
+        });
+        if (!openConv) {
+          windowClosedWithoutTemplate = true;
           errorMessage =
-            docRes?.message ||
-            docRes?.error ||
-            docRes?.details ||
-            docRes?.providerMessage ||
-            docRes?.reason ||
-            'WhatsApp document delivery failed.';
+            '24-hour customer service window is closed for this recipient. Configure an approved WhatsApp template on the Proposal Sent stage (with a DOCUMENT header) to send outside the 24-hour window.';
           this.logger.warn(
-            `[POS_WHATSAPP_SEND_FAIL] proposal=${proposal.proposalNumber} recipient=***${phone.slice(-4)} templateId=${selectedTemplateId || 'NONE'} code=${docRes?.errorCode || 'NONE'} http=${docRes?.providerStatus || 'N/A'} reason=${errorMessage}`,
+            `[POS_WHATSAPP_WINDOW_CLOSED] proposal=${proposal.proposalNumber} recipient=***${phone.slice(-4)}`,
           );
         }
-      } catch (err: any) {
-        errorMessage = err?.message || 'WhatsApp delivery failed.';
+      }
+
+      if (!windowClosedWithoutTemplate) {
+        try {
+          const docRes =
+            selectedTemplateId && posTemplateVars && typeof this.whatsappService.sendLeadStageMessage === 'function'
+              ? await this.whatsappService.sendLeadStageMessage({
+                  to: phone,
+                  stageKey: 'POS_PROPOSAL',
+                  variables: posTemplateVars,
+                  stageName: 'POS Proposal',
+                  customerId: proposal.customerId ? Number(proposal.customerId) : undefined,
+                  userId: user?.id ? Number(user.id) : undefined,
+                  metaTemplateId: selectedTemplateId,
+                  validateOnMeta: true,
+                })
+              : await this.whatsappService.sendDocumentMessage({
+                  to: phone,
+                  pdfBuffer,
+                  filename,
+                  caption: messageText,
+                  requireDocument: true,
+                });
+          if (docRes?.success && docRes?.messageId) {
+            status = 'SENT';
+            providerMessageId = docRes.messageId;
+            sentAt = new Date();
+          } else {
+            errorMessage =
+              docRes?.message ||
+              docRes?.error ||
+              docRes?.details ||
+              docRes?.providerMessage ||
+              docRes?.reason ||
+              'WhatsApp document delivery failed.';
+            this.logger.warn(
+              `[POS_WHATSAPP_SEND_FAIL] proposal=${proposal.proposalNumber} recipient=***${phone.slice(-4)} templateId=${selectedTemplateId || 'NONE'} code=${docRes?.errorCode || 'NONE'} http=${docRes?.providerStatus || 'N/A'} reason=${errorMessage}`,
+            );
+          }
+        } catch (err: any) {
+          errorMessage = err?.message || 'WhatsApp delivery failed.';
+        }
       }
 
       waResults.push(

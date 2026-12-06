@@ -336,6 +336,7 @@ export const WHATSAPP_ERROR_CODES = {
   TEMPLATE_ERROR: 'WHATSAPP_TEMPLATE_ERROR',      // 400 / code 132001 (template not found/inactive)
   WINDOW_EXPIRED: 'WHATSAPP_WINDOW_EXPIRED',      // 400 / code 131047 (24h customer window closed)
   RECIPIENT_NOT_ALLOWED: 'WHATSAPP_RECIPIENT_NOT_ALLOWED', // 400 / code 131030 (test number not allowlisted)
+  MESSAGE_UNDELIVERABLE: 'WHATSAPP_MESSAGE_UNDELIVERABLE', // code 131026 (recipient undeliverable)
   RATE_LIMIT: 'WHATSAPP_RATE_LIMIT',              // 429
   PROVIDER_ERROR: 'WHATSAPP_PROVIDER_ERROR',      // 5xx
   NETWORK_ERROR: 'WHATSAPP_NETWORK_ERROR',        // timeout / ECONNREFUSED
@@ -464,8 +465,13 @@ export function classifyWhatsAppError(httpStatus?: number, metaCode?: string | n
   }
 
   // 3. Test recipient not allowlisted: In dev mode, recipient must be added in Meta Developer Portal
-  if (codeStr === '131030' || codeStr === '131026' || msgLower.includes('recipient phone number not in allowed list')) {
+  if (codeStr === '131030' || msgLower.includes('recipient phone number not in allowed list')) {
     return WHATSAPP_ERROR_CODES.RECIPIENT_NOT_ALLOWED;
+  }
+
+  // 3b. Meta 131026: Message undeliverable (do not conflate with template or 24h window errors)
+  if (codeStr === '131026') {
+    return WHATSAPP_ERROR_CODES.MESSAGE_UNDELIVERABLE;
   }
 
   // 4. Template errors (132000-132016 or template text in message)
@@ -519,6 +525,8 @@ export function friendlyWhatsAppErrorMessage(errorCode: string, metaMessage?: st
       return 'WhatsApp 24-hour service window closed: Free-form text messages can only be sent within 24 hours of a customer replying. To contact customers outside this 24-hour window, use an approved WhatsApp Message Template.';
     case WHATSAPP_ERROR_CODES.RECIPIENT_NOT_ALLOWED:
       return metaMessage ? `WhatsApp recipient rejected: ${metaMessage}. If using a Meta development number, the recipient number must be added to the allowed phone numbers list in Meta Developer Portal.` : 'WhatsApp recipient phone number is not allowed. In development mode, add this number to the allowed list in Meta Developer Portal.';
+    case WHATSAPP_ERROR_CODES.MESSAGE_UNDELIVERABLE:
+      return 'WhatsApp could not deliver this message. Please verify that the number is registered on WhatsApp, the recipient can receive messages, and their app is updated.';
     case WHATSAPP_ERROR_CODES.PERMISSION_ERROR:
       return metaMessage ? `WhatsApp permission denied (HTTP 403): ${metaMessage}. Check your Meta App permissions (whatsapp_business_messaging, whatsapp_business_management).` : 'WhatsApp access is not permitted for this account. Check your Meta App permissions.';
     case WHATSAPP_ERROR_CODES.REQUEST_ERROR:
@@ -558,7 +566,7 @@ export function diagnoseMetaErrorCode(
   const combined = `${message || ''} ${details || ''}`.toLowerCase();
 
   if (codeStr === '131026') {
-    return 'Recipient unavailable on WhatsApp, blocked/unregistered, or outside the 24-hour customer service window without an approved template.';
+    return 'WhatsApp could not deliver this message. Please verify that the number is registered on WhatsApp, the recipient can receive messages, and their app is updated.';
   }
   if (codeStr === '131030' || combined.includes('allowed list')) {
     return 'Recipient phone number is not in Meta Developer Portal allowed test recipients list.';
