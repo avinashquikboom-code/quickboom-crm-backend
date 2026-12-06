@@ -20,6 +20,8 @@ import {
   isLocalPlaceholderTemplate,
   isSendableMetaTemplate,
   buildStageTemplateComponents,
+  formatMetaWebhookFailureReason,
+  formatMetaGraphErrorDetails,
 } from './whatsapp.util';
 
 @Injectable()
@@ -1593,10 +1595,18 @@ export class WhatsappService {
         }
         return { success: false, error: 'WhatsApp media upload did not return a media id.', reason: 'MEDIA_UPLOAD_FAILED' };
       } catch (uploadErr: any) {
-        const reason = this.graphErrorMessage(uploadErr);
-        this.logger.warn(`[WHATSAPP_MEDIA_UPLOAD_FAIL] ${reason}`);
+        const errInfo = formatMetaGraphErrorDetails(uploadErr);
+        this.logger.warn(`[WHATSAPP_MEDIA_UPLOAD_FAIL] ${errInfo.formatted}`);
         if (requireDocument) {
-          return { success: false, error: reason, reason: 'MEDIA_UPLOAD_FAILED', message: reason };
+          return {
+            success: false,
+            error: errInfo.formatted,
+            errorCode: errInfo.code,
+            providerStatus: errInfo.httpStatus,
+            providerMessage: errInfo.message,
+            reason: 'MEDIA_UPLOAD_FAILED',
+            message: errInfo.formatted,
+          };
         }
       }
     }
@@ -1610,10 +1620,7 @@ export class WhatsappService {
   }
 
   private graphErrorMessage(err: any): string {
-    const fbError = err?.response?.data?.error;
-    const code = fbError?.code;
-    const message = fbError?.message || err?.message || 'WhatsApp request failed';
-    return code ? `(#${code}) ${message}` : String(message);
+    return formatMetaGraphErrorDetails(err).formatted;
   }
 
   /**
@@ -2616,6 +2623,7 @@ export class WhatsappService {
     const errObj = isFailed && Array.isArray(rawStatus.errors) && rawStatus.errors[0] ? rawStatus.errors[0] : null;
     const errorCode = errObj?.code ? String(errObj.code) : undefined;
     const errorMessage = errObj?.message || errObj?.title || undefined;
+    const posFailureReason = errObj ? formatMetaWebhookFailureReason(errObj) : undefined;
 
     // Purchase notification delivery state is tracked independently of inbox messages.
     try {
@@ -2667,6 +2675,11 @@ export class WhatsappService {
         const eventDate = rawStatus?.timestamp
           ? new Date(Number(rawStatus.timestamp) * 1000)
           : new Date();
+        if (posMapped === 'FAILED') {
+          this.logger.warn(
+            `[POS_PROPOSAL_WHATSAPP_WEBHOOK_FAIL] wamid=${messageId} recipient=${this.maskPhone(rawStatus?.recipient_id)} code=${errorCode || 'NONE'} reason=${posFailureReason || errorMessage || 'NONE'}`,
+          );
+        }
         await (this.prisma as any).posProposalDelivery.updateMany({
           where: { providerMessageId: messageId, channel: 'WHATSAPP' },
           data: {
@@ -2674,7 +2687,7 @@ export class WhatsappService {
             ...(posMapped === 'DELIVERED' ? { deliveredAt: eventDate } : {}),
             ...(posMapped === 'READ' ? { readAt: eventDate } : {}),
             ...(posMapped === 'FAILED'
-              ? { errorMessage: errorMessage || errorCode || 'Meta reported message delivery failure.' }
+              ? { errorMessage: posFailureReason || errorMessage || errorCode || 'Meta reported message delivery failure.' }
               : {}),
           },
         });
