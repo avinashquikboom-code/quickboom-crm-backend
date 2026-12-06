@@ -935,9 +935,20 @@ export class PosService {
   private normalizeWhatsappPhone(raw: string): string | null {
     const trimmed = String(raw || '').trim();
     if (!trimmed) return null;
+    const hasPlus = trimmed.startsWith('+');
     const digits = trimmed.replace(/\D/g, '');
-    if (digits.length === 10) return `+91${digits}`;
-    if (digits.length >= 10 && digits.length <= 15) return `+${digits}`;
+    if (!hasPlus && digits.length === 10 && /^[6-9]\d{9}$/.test(digits)) {
+      return `+91${digits}`;
+    }
+    if (digits.length === 12 && digits.startsWith('91') && /^[6-9]\d{9}$/.test(digits.slice(2))) {
+      return `+${digits}`;
+    }
+    if (hasPlus && /^[1-9]\d{7,14}$/.test(digits)) {
+      return `+${digits}`;
+    }
+    if (!hasPlus && digits.length >= 11 && digits.length <= 15 && /^[1-9]\d{10,14}$/.test(digits)) {
+      return `+${digits}`;
+    }
     return null;
   }
 
@@ -1101,7 +1112,25 @@ export class PosService {
     const waResults: any[] = [];
     const emailResults: any[] = [];
 
-    const selectedTemplateId = Number(dto?.whatsappTemplateId ?? dto?.templateId ?? 0) || null;
+    let selectedTemplateId = Number(dto?.whatsappTemplateId ?? dto?.templateId ?? 0) || null;
+    let effectiveMapping: Record<string, unknown> | null = dto?.variableMapping || null;
+    if (!selectedTemplateId && parsed.whatsapp.length > 0 && typeof (this.prisma as any).leadStage?.findFirst === 'function') {
+      const proposalStage = await (this.prisma as any).leadStage.findFirst({
+        where: {
+          key: 'PROPOSAL_SENT',
+          isActive: true,
+          deletedAt: null,
+          ...(proposal.customerId ? { customerId: Number(proposal.customerId) } : {}),
+        },
+        orderBy: { id: 'asc' },
+      });
+      if (proposalStage?.whatsappEnabled && proposalStage?.whatsappTemplateId) {
+        selectedTemplateId = Number(proposalStage.whatsappTemplateId);
+        if (!effectiveMapping && proposalStage.whatsappVariableMapping && typeof proposalStage.whatsappVariableMapping === 'object') {
+          effectiveMapping = proposalStage.whatsappVariableMapping as Record<string, unknown>;
+        }
+      }
+    }
     let uploadedMediaId: string | undefined;
     let posTemplateVars: Record<string, string> | null = null;
 
@@ -1119,7 +1148,7 @@ export class PosService {
         }
       }
       const basePosVars = buildPosProposalVariables(proposal);
-      const mapped = applyWhatsappVariableMapping(basePosVars, dto?.variableMapping || null);
+      const mapped = applyWhatsappVariableMapping(basePosVars, effectiveMapping);
       posTemplateVars = {
         ...mapped,
         ...(uploadedMediaId ? { header_media_id: uploadedMediaId } : {}),
@@ -1211,10 +1240,15 @@ export class PosService {
           sentAt = new Date();
         } else {
           errorMessage =
-            docRes?.error ||
-            docRes?.reason ||
             docRes?.message ||
+            docRes?.error ||
+            docRes?.details ||
+            docRes?.providerMessage ||
+            docRes?.reason ||
             'WhatsApp document delivery failed.';
+          this.logger.warn(
+            `[POS_WHATSAPP_SEND_FAIL] proposal=${proposal.proposalNumber} recipient=***${phone.slice(-4)} templateId=${selectedTemplateId || 'NONE'} code=${docRes?.errorCode || 'NONE'} http=${docRes?.providerStatus || 'N/A'} reason=${errorMessage}`,
+          );
         }
       } catch (err: any) {
         errorMessage = err?.message || 'WhatsApp delivery failed.';

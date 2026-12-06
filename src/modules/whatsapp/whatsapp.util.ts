@@ -548,3 +548,86 @@ export function friendlyWhatsAppErrorMessage(errorCode: string, metaMessage?: st
       return metaMessage ? `WhatsApp error: ${metaMessage}` : 'WhatsApp message could not be delivered. Please try again.';
   }
 }
+
+export function diagnoseMetaErrorCode(
+  code?: string | number | null,
+  message?: string | null,
+  details?: string | null,
+): string {
+  const codeStr = code != null ? String(code).trim() : '';
+  const combined = `${message || ''} ${details || ''}`.toLowerCase();
+
+  if (codeStr === '131026') {
+    return 'Recipient unavailable on WhatsApp, blocked/unregistered, or outside the 24-hour customer service window without an approved template.';
+  }
+  if (codeStr === '131030' || combined.includes('allowed list')) {
+    return 'Recipient phone number is not in Meta Developer Portal allowed test recipients list.';
+  }
+  if (codeStr === '131047' || combined.includes('24 hours') || combined.includes('re-engagement')) {
+    return '24-hour customer service window closed; an approved WhatsApp template is required.';
+  }
+  if (codeStr === '131048' || codeStr === '131049' || codeStr === '131056') {
+    return 'WhatsApp messaging policy or per-user frequency limit restricted delivery.';
+  }
+  if (codeStr === '131031' || codeStr === '131042' || codeStr === '368') {
+    return 'WhatsApp Business account restriction or billing/payment method issue.';
+  }
+  if (codeStr === '132000' || codeStr === '132012') {
+    return 'WhatsApp template parameter count or format mismatch.';
+  }
+  if (codeStr === '132001' || codeStr === '132015' || codeStr === '132016') {
+    return 'WhatsApp template does not exist, is paused, or is not approved on Meta.';
+  }
+  if (codeStr === '100' || combined.includes('invalid parameter') || combined.includes('document')) {
+    return 'Invalid request parameter or document media attachment.';
+  }
+  if (codeStr === '130429' || codeStr === '4' || codeStr === '17') {
+    return 'Meta WhatsApp rate limit exceeded.';
+  }
+  if (codeStr === '190') {
+    return 'Meta access token expired or invalid.';
+  }
+  return '';
+}
+
+export function formatMetaWebhookFailureReason(errObj: any): string {
+  if (!errObj || typeof errObj !== 'object') {
+    return 'Meta reported a delivery failure without error details.';
+  }
+  const code = errObj.code != null ? String(errObj.code).trim() : '';
+  const subcode = errObj.error_subcode != null ? String(errObj.error_subcode).trim() : '';
+  const title = String(errObj.title || '').trim();
+  const message = String(errObj.message || '').trim();
+  const details = String(errObj.error_data?.details || '').trim();
+
+  const primary = [title, message && message !== title ? message : '', details && details.toLowerCase() !== title.toLowerCase() ? details : '']
+    .filter(Boolean)
+    .join(' — ');
+  const diagnosis = diagnoseMetaErrorCode(code, message || title, details);
+  const codeLabel = code ? `Meta #${code}${subcode ? `.${subcode}` : ''}` : '';
+  const base = [codeLabel, primary].filter(Boolean).join(': ');
+  if (base && diagnosis) return `${base}. ${diagnosis}`;
+  return base || diagnosis || 'Meta reported a delivery failure without error details.';
+}
+
+export function formatMetaGraphErrorDetails(err: any): {
+  httpStatus?: number;
+  code?: string;
+  subcode?: string;
+  message: string;
+  formatted: string;
+} {
+  const httpStatus = err?.response?.status ? Number(err.response.status) : undefined;
+  const fbError = err?.response?.data?.error;
+  const code = fbError?.code != null ? String(fbError.code) : undefined;
+  const subcode = fbError?.error_subcode != null ? String(fbError.error_subcode) : undefined;
+  const details = fbError?.error_data?.details ? String(fbError.error_data.details) : '';
+  const rawMessage = String(fbError?.message || err?.message || 'WhatsApp request failed').trim();
+  const diagnosis = diagnoseMetaErrorCode(code, rawMessage, details);
+  const codePart = code ? `Meta #${code}${subcode ? `.${subcode}` : ''}` : '';
+  const httpPart = httpStatus ? `HTTP ${httpStatus}` : '';
+  const prefix = [httpPart, codePart].filter(Boolean).join(' / ');
+  const body = details && !rawMessage.includes(details) ? `${rawMessage} (${details})` : rawMessage;
+  const formatted = [prefix ? `${prefix}: ${body}` : body, diagnosis].filter(Boolean).join(' — ');
+  return { httpStatus, code, subcode, message: rawMessage, formatted };
+}

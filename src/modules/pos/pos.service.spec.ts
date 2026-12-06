@@ -4,7 +4,7 @@ import { LeadStatus } from '@prisma/client';
 import * as request from 'supertest';
 import { PosService } from './pos.service';
 import { buildPosProposalVariables, mappingUsesPosProposalVariables } from './pos-template-variables.util';
-import { buildStageTemplateComponents } from '../whatsapp/whatsapp.util';
+import { buildStageTemplateComponents, formatMetaWebhookFailureReason, formatMetaGraphErrorDetails } from '../whatsapp/whatsapp.util';
 import { getStageVariableFieldRegistry } from '../whatsapp/whatsapp-field-registry';
 import { PosController } from './pos.controller';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -719,5 +719,84 @@ describe('PosService', () => {
       ]),
     );
     expect(waKeys).not.toContain('proposal_pdf');
+  });
+
+  it('captures detailed Meta webhook & Graph API error diagnostics, isolates mixed WhatsApp recipients, and retries failed only', async () => {
+    const webhookErr = formatMetaWebhookFailureReason({
+      code: 131026,
+      title: 'Message undeliverable',
+      error_data: { details: 'Message Undeliverable' },
+    });
+    expect(webhookErr).toContain('Meta #131026');
+    expect(webhookErr).toContain('Message undeliverable');
+    expect(webhookErr).toContain('Recipient unavailable on WhatsApp');
+
+    const graphErr = formatMetaGraphErrorDetails({
+      response: {
+        status: 400,
+        data: {
+          error: {
+            code: 131030,
+            error_subcode: 2494002,
+            message: 'Recipient phone number not in allowed list',
+          },
+        },
+      },
+    });
+    expect(graphErr.httpStatus).toBe(400);
+    expect(graphErr.code).toBe('131030');
+    expect(graphErr.subcode).toBe('2494002');
+    expect(graphErr.formatted).toContain('HTTP 400 / Meta #131030.2494002');
+
+    const created = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        posDate: '2026-12-06',
+        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 2999 }],
+      },
+      adminUser,
+    );
+
+    await expect(
+      service.updateRecipients(created.id, { whatsapp: ['1234567890'] }, adminUser),
+    ).rejects.toThrow('Invalid WhatsApp phone number');
+
+    whatsappServiceMock.sendDocumentMessage
+      .mockResolvedValueOnce({ success: true, messageId: 'wamid-ok-1' })
+      .mockResolvedValueOnce({
+        success: false,
+        errorCode: '131026',
+        providerStatus: 400,
+        message: webhookErr,
+      });
+
+    const firstSend = await service.sendProposal(
+      created.id,
+      {
+        channels: { whatsapp: ['+919876543210', '+917990109322'] },
+        attemptKey: 'mixed-wa-1',
+      },
+      adminUser,
+    );
+
+    expect(firstSend.whatsappRecipients.find((r: any) => r.recipient === '+919876543210')?.status).toBe('SENT');
+    const failedRec: any = firstSend.whatsappRecipients.find((r: any) => r.recipient === '+917990109322');
+    expect(failedRec?.status).toBe('FAILED');
+    expect(failedRec?.errorMessage).toContain('Meta #131026');
+
+    whatsappServiceMock.sendDocumentMessage.mockClear();
+    whatsappServiceMock.sendDocumentMessage.mockResolvedValueOnce({ success: true, messageId: 'wamid-retry-1' });
+
+    const retryRes = await service.retryFailedRecipients(
+      created.id,
+      { channel: 'WHATSAPP', attemptKey: 'retry-wa-1' },
+      adminUser,
+    );
+    expect(whatsappServiceMock.sendDocumentMessage).toHaveBeenCalledTimes(1);
+    expect(whatsappServiceMock.sendDocumentMessage).toHaveBeenCalledWith(
+      expect.objectContaining({ to: '+917990109322' }),
+    );
+    expect(retryRes.whatsappRecipients.find((r: any) => r.recipient === '+917990109322')?.status).toBe('SENT');
   });
 });
