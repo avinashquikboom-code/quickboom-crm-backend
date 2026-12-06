@@ -2,11 +2,17 @@ import {
   BadRequestException,
   ForbiddenException,
   Injectable,
+  Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import { LeadStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubscriptionService } from '../subscription/subscription.service';
+import { EmailService } from '../email/email.service';
+import { WhatsappService } from '../whatsapp/whatsapp.service';
+import { S3Service } from '../s3/s3.service';
+import { generatePosProposalPdfBuffer } from '../../common/utils/pos-proposal-pdf.util';
 import { isUserAdmin, isUserAdminOrStaff, isUserSuperAdmin } from '../../common/utils/role.util';
 
 const ELIGIBLE_PIPELINE_STATUSES: LeadStatus[] = [
@@ -33,9 +39,14 @@ function round2(value: number): number {
 
 @Injectable()
 export class PosService {
+  private readonly logger = new Logger(PosService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly subscriptionService: SubscriptionService,
+    @Optional() private readonly emailService?: EmailService,
+    @Optional() private readonly whatsappService?: WhatsappService,
+    @Optional() private readonly s3Service?: S3Service,
   ) {}
 
   private assertAdminOrStaff(user: any) {
@@ -528,6 +539,12 @@ export class PosService {
         items: {
           include: { plan: { select: { id: true, name: true, code: true } } },
         },
+        deliveries: {
+          orderBy: { createdAt: 'desc' },
+        },
+        tenant: {
+          select: { id: true, name: true, companyName: true, phone: true, email: true, address: true, city: true, state: true },
+        },
         lead: {
           select: { id: true, firstName: true, lastName: true, phone: true, email: true, status: true },
         },
@@ -544,5 +561,340 @@ export class PosService {
       throw new NotFoundException(`POS Proposal #${id} not found.`);
     }
     return proposal;
+  }
+
+  async generateProposalPdf(id: number, user: any) {
+    const proposal: any = await this.getProposalById(id, user);
+    const tenant = proposal.tenant || {};
+    const companyName = tenant.companyName || tenant.name || 'QB Suite';
+    const companyAddress = [tenant.address, tenant.city, tenant.state].filter(Boolean).join(', ') || null;
+    const filename = `Proposal-${proposal.proposalNumber}.pdf`;
+
+    const buffer = await generatePosProposalPdfBuffer({
+      proposalNumber: proposal.proposalNumber,
+      status: proposal.status,
+      posDate: proposal.posDate,
+      packageStartDate: proposal.packageStartDate,
+      packageEndDate: proposal.packageEndDate,
+      customerName: proposal.customerName,
+      customerPhone: proposal.customerPhone || proposal.lead?.phone || null,
+      customerEmail: proposal.customerEmail || proposal.lead?.email || null,
+      subtotal: proposal.subtotal,
+      discountType: proposal.discountType,
+      discountValue: proposal.discountValue,
+      discountAmount: proposal.discountAmount,
+      netTotal: proposal.netTotal,
+      notes: proposal.notes,
+      companyName,
+      companyPhone: tenant.phone || null,
+      companyEmail: tenant.email || null,
+      companyAddress,
+      items: (proposal.items || []).map((item: any) => ({
+        planName: item.planName,
+        planType: item.planType,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        lineTotal: item.lineTotal,
+      })),
+    });
+
+    if (this.s3Service?.uploadBuffer && !proposal.pdfStorageKey) {
+      try {
+        const uploaded = await this.s3Service.uploadBuffer(
+          buffer,
+          filename,
+          'application/pdf',
+          `pos-proposals/${proposal.tenantId}`,
+        );
+        if (uploaded?.imageKey) {
+          await this.prisma.posProposal.update({
+            where: { id: proposal.id },
+            data: { pdfStorageKey: uploaded.imageKey },
+          });
+        }
+      } catch (err: any) {
+        this.logger.warn(`[POS_PDF_S3_SKIP] ${err?.message || 'S3 storage unavailable'}`);
+      }
+    }
+
+    return { buffer, filename, proposal, companyName };
+  }
+
+  private normalizeRequestedChannels(input: any): { whatsapp: boolean; email: boolean } {
+    if (Array.isArray(input)) {
+      const upper = input.map((c) => String(c || '').trim().toUpperCase());
+      return {
+        whatsapp: upper.includes('WHATSAPP') || upper.includes('BOTH'),
+        email: upper.includes('EMAIL') || upper.includes('BOTH'),
+      };
+    }
+    const val = String(input || '').trim().toUpperCase();
+    if (val === 'BOTH') return { whatsapp: true, email: true };
+    if (val === 'WHATSAPP') return { whatsapp: true, email: false };
+    if (val === 'EMAIL') return { whatsapp: false, email: true };
+    return {
+      whatsapp: Boolean(input?.whatsapp),
+      email: Boolean(input?.email),
+    };
+  }
+
+  async sendProposal(
+    id: number,
+    dto: { channels?: any; channel?: string; attemptKey?: string; resend?: boolean },
+    user: any,
+  ) {
+    this.assertAdminOrStaff(user);
+    const channels = this.normalizeRequestedChannels(dto?.channels ?? dto?.channel ?? dto);
+    if (!channels.whatsapp && !channels.email) {
+      throw new BadRequestException('Please select at least one delivery channel (WhatsApp or Email).');
+    }
+
+    const { buffer: pdfBuffer, filename, proposal, companyName } = await this.generateProposalPdf(id, user);
+    const attemptKey = dto?.attemptKey ? String(dto.attemptKey).trim() : null;
+    const forceResend = Boolean(dto?.resend);
+
+    const recipientPhone = String(proposal.customerPhone || proposal.lead?.phone || '').trim();
+    const recipientEmail = String(proposal.customerEmail || proposal.lead?.email || '').trim();
+
+    const existingDeliveries = await this.prisma.posProposalDelivery.findMany({
+      where: { proposalId: proposal.id },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const latestByChannel = (ch: 'WHATSAPP' | 'EMAIL') =>
+      existingDeliveries.find((d) => d.channel === ch) || null;
+
+    const results: Record<string, any> = {};
+
+    // 1. WhatsApp delivery
+    if (channels.whatsapp) {
+      const idempKey = attemptKey ? `${proposal.id}:WHATSAPP:${attemptKey}` : null;
+      const dup = idempKey
+        ? await this.prisma.posProposalDelivery.findUnique({ where: { idempotencyKey: idempKey } })
+        : null;
+      if (dup) {
+        results.whatsapp = dup;
+      } else {
+        const prevWa = latestByChannel('WHATSAPP');
+        if (!forceResend && prevWa && ['SENT', 'DELIVERED', 'READ'].includes(prevWa.status)) {
+          results.whatsapp = prevWa;
+        } else if (!recipientPhone || recipientPhone.replace(/\D/g, '').length < 10) {
+          results.whatsapp = await this.prisma.posProposalDelivery.create({
+            data: {
+              proposalId: proposal.id,
+              channel: 'WHATSAPP',
+              recipient: recipientPhone || 'MISSING',
+              status: 'FAILED',
+              errorMessage: 'Valid customer/lead WhatsApp mobile number is missing.',
+              idempotencyKey: idempKey,
+            },
+          });
+        } else if (!this.whatsappService) {
+          results.whatsapp = await this.prisma.posProposalDelivery.create({
+            data: {
+              proposalId: proposal.id,
+              channel: 'WHATSAPP',
+              recipient: recipientPhone,
+              status: 'FAILED',
+              errorMessage: 'WhatsApp service is not available.',
+              idempotencyKey: idempKey,
+            },
+          });
+        } else {
+          const messageText = `Hello ${proposal.customerName},\n\nYour proposal ${proposal.proposalNumber} from ${companyName} is ready.\n\nPlease find your proposal PDF attached.\n\nThank you.`;
+          let status = 'FAILED';
+          let providerMessageId: string | null = null;
+          let errorMessage: string | null = null;
+          let sentAt: Date | null = null;
+
+          try {
+            const docRes = await this.whatsappService.sendDocumentMessage({
+              to: recipientPhone,
+              pdfBuffer,
+              filename,
+              caption: messageText,
+              requireDocument: true,
+            });
+            if (docRes?.success && docRes?.messageId) {
+              status = 'SENT';
+              providerMessageId = docRes.messageId;
+              sentAt = new Date();
+            } else {
+              errorMessage =
+                docRes?.error ||
+                docRes?.reason ||
+                docRes?.message ||
+                'WhatsApp document delivery failed.';
+            }
+          } catch (err: any) {
+            errorMessage = err?.message || 'WhatsApp delivery failed.';
+          }
+
+          results.whatsapp = await this.prisma.posProposalDelivery.create({
+            data: {
+              proposalId: proposal.id,
+              channel: 'WHATSAPP',
+              recipient: recipientPhone,
+              providerMessageId,
+              status,
+              errorMessage,
+              idempotencyKey: idempKey,
+              sentAt,
+            },
+          });
+        }
+      }
+    }
+
+    // 2. Email delivery
+    if (channels.email) {
+      const idempKey = attemptKey ? `${proposal.id}:EMAIL:${attemptKey}` : null;
+      const dup = idempKey
+        ? await this.prisma.posProposalDelivery.findUnique({ where: { idempotencyKey: idempKey } })
+        : null;
+      if (dup) {
+        results.email = dup;
+      } else {
+        const prevEmail = latestByChannel('EMAIL');
+        if (!forceResend && prevEmail && ['SENT', 'DELIVERED'].includes(prevEmail.status)) {
+          results.email = prevEmail;
+        } else if (!recipientEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recipientEmail)) {
+          results.email = await this.prisma.posProposalDelivery.create({
+            data: {
+              proposalId: proposal.id,
+              channel: 'EMAIL',
+              recipient: recipientEmail || 'MISSING',
+              status: 'FAILED',
+              errorMessage: 'Valid customer/lead email address is missing.',
+              idempotencyKey: idempKey,
+            },
+          });
+        } else if (!this.emailService) {
+          results.email = await this.prisma.posProposalDelivery.create({
+            data: {
+              proposalId: proposal.id,
+              channel: 'EMAIL',
+              recipient: recipientEmail,
+              status: 'FAILED',
+              errorMessage: 'Email service is not available.',
+              idempotencyKey: idempKey,
+            },
+          });
+        } else {
+          const subject = `Your Proposal ${proposal.proposalNumber} – ${companyName}`;
+          const html = `
+            <div style="font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6;">
+              <p>Hello ${proposal.customerName},</p>
+              <p>Thank you for your interest.</p>
+              <p>Please find attached your proposal <strong>${proposal.proposalNumber}</strong> with the selected plans, pricing, discount and total amount.</p>
+              <p>Please review the attached document and contact us if you have any questions.</p>
+              <p>Regards,<br/><strong>${companyName}</strong></p>
+            </div>
+          `;
+          let status = 'FAILED';
+          let providerMessageId: string | null = null;
+          let errorMessage: string | null = null;
+          let sentAt: Date | null = null;
+
+          try {
+            const emailRes = await this.emailService.sendEmail(
+              {
+                to: recipientEmail,
+                subject,
+                html,
+                attachments: [
+                  {
+                    filename,
+                    content: pdfBuffer,
+                    contentType: 'application/pdf',
+                  },
+                ],
+              },
+              { customerId: proposal.tenantId, id: Number(user?.id) || undefined },
+            );
+            if (emailRes?.messageId) {
+              status = 'SENT';
+              providerMessageId = emailRes.messageId;
+              sentAt = new Date();
+            } else {
+              errorMessage = 'Email provider did not confirm delivery.';
+            }
+          } catch (err: any) {
+            errorMessage = err?.message || 'Email delivery failed.';
+          }
+
+          results.email = await this.prisma.posProposalDelivery.create({
+            data: {
+              proposalId: proposal.id,
+              channel: 'EMAIL',
+              recipient: recipientEmail,
+              providerMessageId,
+              status,
+              errorMessage,
+              idempotencyKey: idempKey,
+              sentAt,
+            },
+          });
+        }
+      }
+    }
+
+    // Update proposal status to SENT only if at least one channel succeeded (never ACCEPTED/PAID)
+    const anySent =
+      results.whatsapp?.status === 'SENT' ||
+      results.whatsapp?.status === 'DELIVERED' ||
+      results.email?.status === 'SENT' ||
+      results.email?.status === 'DELIVERED';
+    if (anySent && proposal.status === 'DRAFT') {
+      await this.prisma.posProposal.update({
+        where: { id: proposal.id },
+        data: { status: 'SENT' },
+      });
+    }
+
+    await this.prisma.auditLog?.create?.({
+      data: {
+        customerId: proposal.tenantId,
+        userId: Number(user?.id) || undefined,
+        userName:
+          [user?.firstName, user?.lastName].filter(Boolean).join(' ') ||
+          user?.email ||
+          'Admin',
+        userRole: String(user?.role || 'ADMIN'),
+        source: 'ADMIN_PANEL',
+        action: 'SEND',
+        module: 'POS',
+        description: `Sent POS Proposal ${proposal.proposalNumber} (WhatsApp: ${results.whatsapp?.status || 'SKIPPED'}, Email: ${results.email?.status || 'SKIPPED'})`,
+        entityType: 'PosProposal',
+        entityId: String(proposal.id),
+        method: 'POST',
+        details: {
+          whatsappStatus: results.whatsapp?.status || null,
+          emailStatus: results.email?.status || null,
+        },
+      },
+    }).catch(() => null);
+
+    return this.getDeliveryStatus(proposal.id, user);
+  }
+
+  async getDeliveryStatus(id: number, user: any) {
+    const proposal: any = await this.getProposalById(id, user);
+    const deliveries = await this.prisma.posProposalDelivery.findMany({
+      where: { proposalId: proposal.id },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const latestWhatsapp = deliveries.find((d) => d.channel === 'WHATSAPP') || null;
+    const latestEmail = deliveries.find((d) => d.channel === 'EMAIL') || null;
+
+    return {
+      proposalId: proposal.id,
+      proposalNumber: proposal.proposalNumber,
+      proposalStatus: proposal.status,
+      whatsapp: latestWhatsapp,
+      email: latestEmail,
+      deliveries,
+    };
   }
 }

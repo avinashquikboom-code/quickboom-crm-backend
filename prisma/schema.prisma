@@ -5647,15 +5647,17 @@ model PosProposal {
   discountAmount   Float             @default(0)
   netTotal         Float
   currency         String            @default("INR")
-  notes            String?           @db.Text
-  status           String            @default("DRAFT")
-  idempotencyKey   String?           @unique
+  notes            String?               @db.Text
+  status           String                @default("DRAFT")
+  pdfStorageKey    String?
+  idempotencyKey   String?               @unique
   createdById      Int?
-  createdAt        DateTime          @default(now())
-  updatedAt        DateTime          @updatedAt
+  createdAt        DateTime              @default(now())
+  updatedAt        DateTime              @updatedAt
   deletedAt        DateTime?
   items            PosProposalItem[]
-  tenant           Customer          @relation("PosProposalTenant", fields: [tenantId], references: [id], onDelete: Cascade)
+  deliveries       PosProposalDelivery[]
+  tenant           Customer              @relation("PosProposalTenant", fields: [tenantId], references: [id], onDelete: Cascade)
   lead             Lead              @relation(fields: [leadId], references: [id], onDelete: Cascade)
   linkedCustomer   Customer?         @relation("PosProposalLinkedCustomer", fields: [linkedCustomerId], references: [id], onDelete: SetNull)
   createdBy        User?             @relation("PosProposalCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
@@ -5684,4 +5686,23 @@ model PosProposalItem {
   @@index([proposalId])
   @@index([planId])
   @@map("pos_proposal_items")
+}
+
+model PosProposalDelivery {
+  id                Int         @id @default(autoincrement())
+  proposalId        Int
+  channel           String
+  recipient         String
+  providerMessageId String?
+  status            String      @default("PENDING")
+  errorMessage      String?     @db.Text
+  idempotencyKey    String?     @unique
+  sentAt            DateTime?
+  createdAt         DateTime    @default(now())
+  updatedAt         DateTime    @updatedAt
+  proposal          PosProposal @relation(fields: [proposalId], references: [id], onDelete: Cascade)
+
+  @@index([proposalId, channel])
+  @@index([providerMessageId])
+  @@map("pos_proposal_deliveries")
 }
