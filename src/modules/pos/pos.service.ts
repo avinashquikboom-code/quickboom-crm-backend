@@ -478,7 +478,14 @@ export class PosService {
   }
 
   async listProposals(
-    query: { page?: number; limit?: number; search?: string },
+    query: {
+      page?: number;
+      limit?: number;
+      search?: string;
+      status?: string;
+      fromDate?: string;
+      toDate?: string;
+    },
     user: any,
   ) {
     this.assertAdminOrStaff(user);
@@ -492,6 +499,26 @@ export class PosService {
       ...(!isUserSuperAdmin(user) ? { tenantId } : {}),
     };
 
+    if (query?.status && String(query.status).toUpperCase() !== 'ALL') {
+      where.status = String(query.status).trim().toUpperCase();
+    }
+
+    if (query?.fromDate || query?.toDate) {
+      where.createdAt = {};
+      if (query.fromDate) {
+        const d = new Date(query.fromDate);
+        if (!Number.isNaN(d.getTime())) where.createdAt.gte = d;
+      }
+      if (query.toDate) {
+        const d = new Date(query.toDate);
+        if (!Number.isNaN(d.getTime())) {
+          d.setHours(23, 59, 59, 999);
+          where.createdAt.lte = d;
+        }
+      }
+      if (Object.keys(where.createdAt).length === 0) delete where.createdAt;
+    }
+
     if (query?.search && query.search.trim()) {
       const s = query.search.trim();
       where.OR = [
@@ -502,7 +529,7 @@ export class PosService {
       ];
     }
 
-    const [data, total] = await Promise.all([
+    const [rows, total] = await Promise.all([
       this.prisma.posProposal.findMany({
         where,
         skip,
@@ -510,12 +537,22 @@ export class PosService {
         orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
         include: {
           items: true,
+          deliveries: {
+            where: { status: { in: ['SENT', 'DELIVERED', 'READ'] } },
+            orderBy: { sentAt: 'desc' },
+            take: 1,
+          },
           lead: { select: { id: true, firstName: true, lastName: true, status: true } },
           linkedCustomer: { select: { id: true, name: true } },
         },
       }),
       this.prisma.posProposal.count({ where }),
     ]);
+
+    const data = rows.map((row: any) => ({
+      ...row,
+      sentOn: row.deliveries?.[0]?.sentAt || null,
+    }));
 
     return {
       data,
@@ -524,6 +561,125 @@ export class PosService {
       limit,
       totalPages: Math.max(1, Math.ceil(total / limit)),
     };
+  }
+
+  async getProposalSummary(user: any) {
+    this.assertAdminOrStaff(user);
+    const tenantId = this.resolveTenantId(user);
+    const baseWhere: any = {
+      deletedAt: null,
+      ...(!isUserSuperAdmin(user) ? { tenantId } : {}),
+    };
+
+    const [total, sent, draftCount, pendingOnly, accepted, rejected, expired, cancelled] =
+      await Promise.all([
+        this.prisma.posProposal.count({ where: baseWhere }),
+        this.prisma.posProposal.count({ where: { ...baseWhere, status: 'SENT' } }),
+        this.prisma.posProposal.count({ where: { ...baseWhere, status: 'DRAFT' } }),
+        this.prisma.posProposal.count({ where: { ...baseWhere, status: 'PENDING' } }),
+        this.prisma.posProposal.count({ where: { ...baseWhere, status: 'ACCEPTED' } }),
+        this.prisma.posProposal.count({ where: { ...baseWhere, status: 'REJECTED' } }),
+        this.prisma.posProposal.count({ where: { ...baseWhere, status: 'EXPIRED' } }),
+        this.prisma.posProposal.count({ where: { ...baseWhere, status: 'CANCELLED' } }),
+      ]);
+
+    return {
+      total,
+      sent,
+      pending: draftCount + pendingOnly,
+      draft: draftCount,
+      accepted,
+      rejected,
+      expired,
+      cancelled,
+    };
+  }
+
+  async deleteProposal(id: number, user: any) {
+    this.assertAdminOrStaff(user);
+    const existing = await this.getProposalById(id, user);
+
+    await this.prisma.posProposal.update({
+      where: { id: existing.id },
+      data: { deletedAt: new Date() },
+    });
+
+    await this.prisma.auditLog?.create?.({
+      data: {
+        customerId: existing.tenantId,
+        userId: Number(user?.id) || undefined,
+        userName:
+          [user?.firstName, user?.lastName].filter(Boolean).join(' ') ||
+          user?.email ||
+          'Admin',
+        userRole: String(user?.role || 'ADMIN'),
+        source: 'ADMIN_PANEL',
+        action: 'DELETE',
+        module: 'POS',
+        description: `Archived POS Proposal ${existing.proposalNumber} for ${existing.customerName}`,
+        entityType: 'PosProposal',
+        entityId: String(existing.id),
+        method: 'DELETE',
+        details: {
+          proposalNumber: existing.proposalNumber,
+          customerName: existing.customerName,
+        },
+      },
+    }).catch(() => null);
+
+    return {
+      success: true,
+      id: existing.id,
+      proposalNumber: existing.proposalNumber,
+      message: `Proposal ${existing.proposalNumber} deleted successfully.`,
+    };
+  }
+
+  async duplicateProposal(id: number, user: any) {
+    this.assertAdminOrStaff(user);
+    const existing: any = await this.getProposalById(id, user);
+
+    const now = new Date();
+    const dateStamp = now.toISOString().slice(0, 10).replace(/-/g, '');
+    const randomSuffix = Math.floor(1000 + Math.random() * 9000);
+    const proposalNumber = `POS-${dateStamp}-${randomSuffix}`;
+
+    const cloned = await this.prisma.posProposal.create({
+      data: {
+        proposalNumber,
+        tenantId: existing.tenantId,
+        leadId: existing.leadId,
+        linkedCustomerId: existing.linkedCustomerId,
+        customerName: existing.customerName,
+        customerPhone: existing.customerPhone,
+        customerEmail: existing.customerEmail,
+        posDate: now,
+        packageStartDate: existing.packageStartDate,
+        packageEndDate: existing.packageEndDate,
+        subtotal: existing.subtotal,
+        discountType: existing.discountType,
+        discountValue: existing.discountValue,
+        discountAmount: existing.discountAmount,
+        netTotal: existing.netTotal,
+        currency: existing.currency || 'INR',
+        notes: existing.notes,
+        status: 'DRAFT',
+        createdById: Number(user?.id) || null,
+        items: {
+          create: (existing.items || []).map((item: any) => ({
+            planId: item.planId || null,
+            planName: item.planName,
+            planType: item.planType,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice,
+            lineTotal: item.lineTotal,
+          })),
+        },
+      },
+      include: { items: true },
+    });
+
+    return cloned;
   }
 
   async getProposalById(id: number, user: any) {
@@ -597,6 +753,10 @@ export class PosService {
         lineTotal: item.lineTotal,
       })),
     });
+
+    if (!buffer || buffer.length === 0 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+      throw new Error('Generated proposal PDF buffer is empty or invalid.');
+    }
 
     if (this.s3Service?.uploadBuffer && !proposal.pdfStorageKey) {
       try {
