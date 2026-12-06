@@ -1,0 +1,259 @@
+import { Test, TestingModule } from '@nestjs/testing';
+import { BadRequestException, ForbiddenException } from '@nestjs/common';
+import { LeadStatus } from '@prisma/client';
+import { PosService } from './pos.service';
+import { PrismaService } from '../../prisma/prisma.service';
+
+describe('PosService', () => {
+  let service: PosService;
+  let proposals: any[];
+  let leads: any[];
+  let plans: any[];
+  let stages: any[];
+  let auditLogs: any[];
+  let subscriptionsCreated: number;
+  let paymentsCreated: number;
+
+  const adminUser = { id: 1, customerId: 1, role: 'SUPER_ADMIN', firstName: 'Super', lastName: 'Admin' };
+
+  beforeEach(async () => {
+    proposals = [];
+    auditLogs = [];
+    subscriptionsCreated = 0;
+    paymentsCreated = 0;
+
+    stages = [
+      { id: 1, customerId: null, key: 'NEW', name: 'New', sortOrder: 1, isActive: true, deletedAt: null },
+      { id: 2, customerId: null, key: 'CONTACTED', name: 'Contacted', sortOrder: 2, isActive: true, deletedAt: null },
+      { id: 3, customerId: null, key: 'DETAILS_SENT', name: 'Details Sent', sortOrder: 3, isActive: true, deletedAt: null },
+      { id: 4, customerId: null, key: 'PROPOSAL_SENT', name: 'Proposal Sent', sortOrder: 4, isActive: true, deletedAt: null },
+      { id: 5, customerId: null, key: 'WON', name: 'Won', sortOrder: 5, isActive: true, deletedAt: null },
+      { id: 6, customerId: null, key: 'LOST', name: 'Lost', sortOrder: 6, isActive: true, deletedAt: null },
+    ];
+
+    plans = [
+      {
+        id: 10,
+        name: 'Growth Plan',
+        code: 'GROWTH',
+        description: 'Monthly growth',
+        monthlyPrice: 2999,
+        yearlyPrice: 29990,
+        userLimit: 10,
+        leadLimit: 1000,
+        features: { quarterlyPrice: 8499 },
+        isActive: true,
+        deletedAt: null,
+      },
+    ];
+
+    leads = [
+      {
+        id: 100,
+        customerId: 1,
+        firstName: 'Earlier',
+        lastName: 'Lead',
+        phone: '9000000001',
+        email: 'early@example.com',
+        status: LeadStatus.CONTACTED,
+        stageId: 2,
+        stage: stages[1],
+        deletedAt: null,
+        convertedCustomer: null,
+      },
+      {
+        id: 101,
+        customerId: 1,
+        firstName: 'Aarav',
+        lastName: 'Sharma',
+        companyName: 'Sharma Dental',
+        phone: '9876543210',
+        email: 'aarav@sharmadental.in',
+        status: LeadStatus.DETAILS_SENT,
+        stageId: 3,
+        stage: stages[2],
+        deletedAt: null,
+        convertedCustomer: null,
+      },
+      {
+        id: 102,
+        customerId: 1,
+        firstName: 'Priya',
+        lastName: 'Verma',
+        companyName: 'Verma Clinic',
+        phone: '9876500000',
+        email: 'priya@vermaclinic.in',
+        status: LeadStatus.WON,
+        stageId: 5,
+        stage: stages[4],
+        deletedAt: null,
+        convertedCustomer: { id: 501, name: 'Verma Clinic', phone: '9876500000', email: 'priya@vermaclinic.in', deletedAt: null },
+      },
+    ];
+
+    const prisma: any = {
+      leadStage: {
+        findMany: jest.fn(async () => stages),
+      },
+      plan: {
+        findMany: jest.fn(async ({ where }: any) => {
+          if (where?.id?.in) return plans.filter((p) => where.id.in.includes(p.id));
+          return plans;
+        }),
+      },
+      lead: {
+        findMany: jest.fn(async ({ where }: any) => {
+          const stageIds = where?.AND?.[0]?.OR?.[0]?.stageId?.in || [];
+          return leads.filter((l) => stageIds.includes(l.stageId) && l.status !== LeadStatus.LOST);
+        }),
+        findFirst: jest.fn(async ({ where }: any) => leads.find((l) => l.id === where.id) || null),
+      },
+      posProposal: {
+        findUnique: jest.fn(async ({ where }: any) =>
+          proposals.find((p) => p.idempotencyKey && p.idempotencyKey === where.idempotencyKey) || null,
+        ),
+        create: jest.fn(async ({ data }: any) => {
+          const created = {
+            id: proposals.length + 1,
+            ...data,
+            items: data.items?.create || [],
+          };
+          proposals.push(created);
+          return created;
+        }),
+      },
+      auditLog: {
+        create: jest.fn(async ({ data }: any) => {
+          auditLogs.push(data);
+          return data;
+        }),
+      },
+      customerSubscription: {
+        create: jest.fn(async () => {
+          subscriptionsCreated++;
+          return {};
+        }),
+      },
+      paymentHistory: {
+        create: jest.fn(async () => {
+          paymentsCreated++;
+          return {};
+        }),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(prisma)),
+    };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [PosService, { provide: PrismaService, useValue: prisma }],
+    }).compile();
+
+    service = module.get(PosService);
+  });
+
+  it('fetches active plans with monthly, quarterly, and yearly pricing', async () => {
+    const result = await service.getPlans(adminUser);
+    expect(result).toHaveLength(1);
+    expect(result[0]).toEqual(
+      expect.objectContaining({
+        id: 10,
+        name: 'Growth Plan',
+        monthlyPrice: 2999,
+        quarterlyPrice: 8499,
+        yearlyPrice: 29990,
+      }),
+    );
+  });
+
+  it('filters eligible leads to DETAILS_SENT and later stages only', async () => {
+    const result = await service.getEligibleLeads({}, adminUser);
+    expect(result.map((l: any) => l.id)).toEqual([101, 102]);
+  });
+
+  it('calculates subtotal, percentage/fixed discounts, net total server-side, reuses linkedCustomerId, and avoids creating subscriptions/payments', async () => {
+    const created = await service.createProposal(
+      {
+        leadId: 102,
+        customerName: 'Priya Verma',
+        posDate: '2026-12-06',
+        packageStartDate: '2026-12-06',
+        packageEndDate: '2027-03-06',
+        discountType: 'PERCENTAGE',
+        discountValue: 10,
+        idempotencyKey: 'idem-1',
+        items: [
+          { planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 2, unitPrice: 2999 },
+          { planId: null, planName: 'Onboarding', planType: 'ONE_TIME', quantity: 1, unitPrice: 1002 },
+        ],
+      },
+      adminUser,
+    );
+
+    expect(created.subtotal).toBe(7000);
+    expect(created.discountAmount).toBe(700);
+    expect(created.netTotal).toBe(6300);
+    expect(created.linkedCustomerId).toBe(501);
+    expect(subscriptionsCreated).toBe(0);
+    expect(paymentsCreated).toBe(0);
+    expect(auditLogs).toHaveLength(1);
+
+    // Idempotent retry returns the same proposal
+    const duplicate = await service.createProposal(
+      {
+        leadId: 102,
+        customerName: 'Priya Verma',
+        posDate: '2026-12-06',
+        idempotencyKey: 'idem-1',
+        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 2, unitPrice: 2999 }],
+      },
+      adminUser,
+    );
+    expect(duplicate.id).toBe(created.id);
+    expect(proposals).toHaveLength(1);
+  });
+
+  it('rejects earlier-stage leads, invalid dates, and excessive discounts', async () => {
+    await expect(
+      service.createProposal(
+        {
+          leadId: 100,
+          customerName: 'Earlier Lead',
+          posDate: '2026-12-06',
+          items: [{ planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 1000 }],
+        },
+        adminUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.createProposal(
+        {
+          leadId: 101,
+          customerName: 'Aarav Sharma',
+          posDate: '2026-12-06',
+          packageStartDate: '2026-12-10',
+          packageEndDate: '2026-12-05',
+          items: [{ planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 1000 }],
+        },
+        adminUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.createProposal(
+        {
+          leadId: 101,
+          customerName: 'Aarav Sharma',
+          posDate: '2026-12-06',
+          discountType: 'FIXED',
+          discountValue: 1500,
+          items: [{ planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 1000 }],
+        },
+        adminUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.getPlans({ id: 99, role: 'CUSTOMER' }),
+    ).rejects.toThrow(ForbiddenException);
+  });
+});
