@@ -33,6 +33,49 @@ const ELIGIBLE_PIPELINE_STATUSES: LeadStatus[] = [
 
 const EXCLUDED_STAGE_KEYS = new Set(['LOST', 'CANCELLED']);
 
+function escapeHtml(value: any): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function classifyEmailError(err: any): string {
+  const raw = String(
+    err?.response?.data?.message ||
+      err?.message ||
+      err?.stageProviderOutcome?.reason ||
+      '',
+  ).trim();
+  const lower = raw.toLowerCase();
+
+  if (lower.includes('invalid recipient') || lower.includes('550 5.1.1') || lower.includes('user unknown') || lower.includes('no such user')) {
+    return 'Invalid recipient email address.';
+  }
+  if (lower.includes('domain') && (lower.includes('not verified') || lower.includes('unverified') || lower.includes('dkim') || lower.includes('spf'))) {
+    return 'Sender domain not verified.';
+  }
+  if (lower.includes('535') || lower.includes('eauth') || lower.includes('authentication') || lower.includes('invalid login') || lower.includes('username and password')) {
+    return 'Authentication failed. Check SMTP credentials in Settings.';
+  }
+  if (lower.includes('552') || lower.includes('emsgsize') || lower.includes('too large') || lower.includes('size limit')) {
+    return 'Attachment too large for email provider.';
+  }
+  if (lower.includes('rate limit') || lower.includes('too many') || lower.includes('429') || lower.includes('421') || lower.includes('quota')) {
+    return 'Rate limit exceeded. Please retry shortly.';
+  }
+  if (lower.includes('timeout') || lower.includes('etimedout') || lower.includes('econnrefused') || lower.includes('enotfound') || lower.includes('econnreset')) {
+    return 'Provider temporarily unavailable (connection timeout).';
+  }
+  if (lower.includes('not configured') || lower.includes('disabled')) {
+    return raw;
+  }
+  // Never expose raw secrets; return sanitized provider error
+  return raw ? raw.slice(0, 220) : 'Email delivery failed.';
+}
+
 function round2(value: number): number {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 }
@@ -927,11 +970,8 @@ export class PosService {
 
       if (Array.isArray(rawChannels.email)) {
         for (const e of rawChannels.email) {
-          const norm = this.normalizeEmail(e);
-          if (!norm) {
-            throw new BadRequestException(`Invalid email address: ${e}`);
-          }
-          if (!emailList.includes(norm)) emailList.push(norm);
+          const rawStr = String(e || '').trim().toLowerCase();
+          if (rawStr && !emailList.includes(rawStr)) emailList.push(rawStr);
         }
       } else if (rawChannels.email === true && primaryEmail) {
         const norm = this.normalizeEmail(primaryEmail);
@@ -1027,7 +1067,7 @@ export class PosService {
     const mergedExtraEmail = Array.from(
       new Set([
         ...(Array.isArray(existingExtra.email) ? existingExtra.email : []),
-        ...parsed.email.filter((e) => e && e !== primaryEmailNorm),
+        ...parsed.email.filter((e) => this.normalizeEmail(e) && e !== primaryEmailNorm),
       ]),
     );
     await this.prisma.posProposal.update({
@@ -1176,7 +1216,7 @@ export class PosService {
               recipient: emailAddr || 'MISSING',
               recipientType,
               status: 'FAILED',
-              errorMessage: 'Valid email address is missing.',
+              errorMessage: `Invalid recipient email: "${emailAddr || 'missing'}"`,
               idempotencyKey: idempKey,
             },
           }),
@@ -1201,14 +1241,51 @@ export class PosService {
         continue;
       }
 
+      const formatShortDate = (d: any) => {
+        if (!d) return '—';
+        const dt = new Date(d);
+        return Number.isNaN(dt.getTime())
+          ? '—'
+          : dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+      };
+      const packageNames =
+        (proposal.items || []).map((it: any) => it.planName).filter(Boolean).join(', ') || 'Subscription Plan';
+      const safeCustomer = escapeHtml(proposal.customerName || 'Customer');
+      const safeProposalNo = escapeHtml(proposal.proposalNumber);
+      const safeCompany = escapeHtml(companyName);
+      const safePackages = escapeHtml(packageNames);
+      const formattedNet = `INR ${Number(proposal.netTotal || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
       const subject = `Your Proposal ${proposal.proposalNumber} – ${companyName}`;
+      const text = [
+        `Hello ${proposal.customerName || 'Customer'},`,
+        '',
+        'Thank you for your interest.',
+        `Please find attached your proposal ${proposal.proposalNumber} (${packageNames}) for ${formattedNet}.`,
+        `Proposal Date: ${formatShortDate(proposal.posDate)}`,
+        proposal.packageStartDate ? `Package Start: ${formatShortDate(proposal.packageStartDate)}` : null,
+        proposal.packageEndDate ? `Package End: ${formatShortDate(proposal.packageEndDate)}` : null,
+        '',
+        'Please review the attached document and contact us if you have any questions.',
+        '',
+        'Regards,',
+        companyName,
+      ]
+        .filter((line) => line !== null)
+        .join('\n');
+
       const html = `
         <div style="font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6;">
-          <p>Hello ${proposal.customerName},</p>
+          <p>Hello ${safeCustomer},</p>
           <p>Thank you for your interest.</p>
-          <p>Please find attached your proposal <strong>${proposal.proposalNumber}</strong> with the selected plans, pricing, discount and total amount.</p>
+          <p>Please find attached your proposal <strong>${safeProposalNo}</strong> (${safePackages}) with the selected plans, pricing, discount and total amount of <strong>${escapeHtml(formattedNet)}</strong>.</p>
+          <p><strong>Proposal Date:</strong> ${escapeHtml(formatShortDate(proposal.posDate))}${
+            proposal.packageStartDate ? ` &nbsp;|&nbsp; <strong>Start:</strong> ${escapeHtml(formatShortDate(proposal.packageStartDate))}` : ''
+          }${
+            proposal.packageEndDate ? ` &nbsp;|&nbsp; <strong>End:</strong> ${escapeHtml(formatShortDate(proposal.packageEndDate))}` : ''
+          }</p>
           <p>Please review the attached document and contact us if you have any questions.</p>
-          <p>Regards,<br/><strong>${companyName}</strong></p>
+          <p>Regards,<br/><strong>${safeCompany}</strong></p>
         </div>
       `;
       let status = 'FAILED';
@@ -1221,7 +1298,12 @@ export class PosService {
           {
             to: emailAddr,
             subject,
+            text,
             html,
+            companyName,
+            recordType: 'pos_proposal',
+            recordId: String(proposal.id),
+            leadId: proposal.leadId,
             attachments: [
               {
                 filename,
@@ -1229,7 +1311,7 @@ export class PosService {
                 contentType: 'application/pdf',
               },
             ],
-          },
+          } as any,
           { customerId: proposal.tenantId, id: Number(user?.id) || undefined },
         );
         if (emailRes?.messageId) {
@@ -1240,7 +1322,7 @@ export class PosService {
           errorMessage = 'Email provider did not confirm delivery.';
         }
       } catch (err: any) {
-        errorMessage = err?.message || 'Email delivery failed.';
+        errorMessage = classifyEmailError(err);
       }
 
       emailResults.push(
