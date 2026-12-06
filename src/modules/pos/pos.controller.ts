@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   ParseIntPipe,
@@ -51,19 +52,31 @@ export class PosController {
     return this.posService.createProposal(body, user);
   }
 
+  @Get('proposals/summary')
+  @ApiOperation({ summary: 'Get POS proposal summary counts' })
+  async getProposalSummary(@CurrentUser() user: any) {
+    return this.posService.getProposalSummary(user);
+  }
+
   @Get('proposals')
-  @ApiOperation({ summary: 'List POS proposals' })
+  @ApiOperation({ summary: 'List POS proposals with filters and pagination' })
   async listProposals(
     @CurrentUser() user: any,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
     @Query('search') search?: string,
+    @Query('status') status?: string,
+    @Query('fromDate') fromDate?: string,
+    @Query('toDate') toDate?: string,
   ) {
     return this.posService.listProposals(
       {
         page: page ? Number(page) : undefined,
         limit: limit ? Number(limit) : undefined,
         search,
+        status,
+        fromDate,
+        toDate,
       },
       user,
     );
@@ -88,6 +101,7 @@ export class PosController {
     const { buffer, filename } = await this.posService.generateProposalPdf(id, user);
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+    res.setHeader('Content-Length', String(buffer.length));
     res.setHeader('Cache-Control', 'no-store');
     res.send(buffer);
   }
@@ -109,5 +123,23 @@ export class PosController {
     @CurrentUser() user: any,
   ) {
     return this.posService.getDeliveryStatus(id, user);
+  }
+
+  @Post('proposals/:id/duplicate')
+  @ApiOperation({ summary: 'Duplicate an existing POS proposal as a new draft' })
+  async duplicateProposal(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posService.duplicateProposal(id, user);
+  }
+
+  @Delete('proposals/:id')
+  @ApiOperation({ summary: 'Soft-delete (archive) a POS proposal while preserving audit history' })
+  async deleteProposal(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posService.deleteProposal(id, user);
   }
 }

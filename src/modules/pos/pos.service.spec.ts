@@ -128,11 +128,27 @@ describe('PosService', () => {
         findFirst: jest.fn(async ({ where }: any) => leads.find((l) => l.id === where.id) || null),
       },
       posProposal: {
+        findMany: jest.fn(async ({ where }: any) =>
+          proposals
+            .filter((p) => !p.deletedAt)
+            .filter((p) => !where?.status || p.status === where.status)
+            .map((p) => ({
+              ...p,
+              deliveries: deliveries.filter(
+                (d) => d.proposalId === p.id && ['SENT', 'DELIVERED', 'READ'].includes(d.status),
+              ),
+            })),
+        ),
+        count: jest.fn(async ({ where }: any) =>
+          proposals
+            .filter((p) => !p.deletedAt)
+            .filter((p) => !where?.status || p.status === where.status).length,
+        ),
         findUnique: jest.fn(async ({ where }: any) =>
           proposals.find((p) => p.idempotencyKey && p.idempotencyKey === where.idempotencyKey) || null,
         ),
         findFirst: jest.fn(async ({ where }: any) => {
-          const p = proposals.find((row) => row.id === where.id);
+          const p = proposals.find((row) => row.id === where.id && !row.deletedAt);
           if (!p) return null;
           return {
             ...p,
@@ -380,6 +396,105 @@ describe('PosService', () => {
 
     activeUser = { id: 99, role: 'CUSTOMER' };
     await request(app.getHttpServer()).get('/api/v1/admin/pos/plans').expect(403);
+
+    await app.close();
+  });
+
+  it('returns summary counts, duplicates as draft, and soft-deletes proposal while preserving audit history', async () => {
+    const p1 = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        posDate: '2026-12-06',
+        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 2999 }],
+      },
+      adminUser,
+    );
+
+    const summaryBefore = await service.getProposalSummary(adminUser);
+    expect(summaryBefore.total).toBe(1);
+    expect(summaryBefore.pending).toBe(1);
+
+    const cloned = await service.duplicateProposal(p1.id, adminUser);
+    expect(cloned.id).not.toBe(p1.id);
+    expect(cloned.status).toBe('DRAFT');
+
+    const delRes = await service.deleteProposal(p1.id, adminUser);
+    expect(delRes.success).toBe(true);
+    expect(proposals.find((x) => x.id === p1.id)?.deletedAt).toBeInstanceOf(Date);
+
+    const summaryAfter = await service.getProposalSummary(adminUser);
+    expect(summaryAfter.total).toBe(1);
+    expect(auditLogs.some((a) => a.action === 'DELETE' && a.entityId === String(p1.id))).toBe(true);
+  });
+
+  it('streams valid binary PDF bytes with Content-Type, Content-Disposition, and Content-Length on GET /api/v1/admin/pos/proposals/:id/pdf', async () => {
+    const proposalRecord = {
+      id: 4255,
+      proposalNumber: 'POS-20261206-4255',
+      tenantId: 1,
+      status: 'DRAFT',
+      posDate: new Date('2026-12-06'),
+      packageStartDate: new Date('2026-12-06'),
+      packageEndDate: new Date('2027-01-06'),
+      customerName: 'Body Mechanics Gym',
+      customerPhone: '+917990109322',
+      customerEmail: 'gym@example.com',
+      subtotal: 4999,
+      discountType: 'PERCENTAGE',
+      discountValue: 0,
+      discountAmount: 0,
+      netTotal: 4999,
+      notes: 'test purpose',
+      deletedAt: null,
+      tenant: { id: 1, name: 'QB Suite', companyName: 'QB Suite Pvt Ltd', phone: '9999999999', email: 'hello@qbsuite.in' },
+      items: [{ id: 1, planName: 'Spark', planType: 'MONTHLY', quantity: 1, unitPrice: 4999, lineTotal: 4999 }],
+      deliveries: [],
+    };
+    const prismaMock: any = {
+      posProposal: {
+        findFirst: jest.fn(async () => proposalRecord),
+      },
+    };
+    const moduleRef = await Test.createTestingModule({
+      controllers: [PosController],
+      providers: [
+        PosService,
+        { provide: PrismaService, useValue: prismaMock },
+        { provide: SubscriptionService, useValue: { getPlans: jest.fn(async () => []) } },
+      ],
+    })
+      .overrideGuard(JwtAuthGuard)
+      .useValue({
+        canActivate: (ctx: any) => {
+          const req = ctx.switchToHttp().getRequest();
+          req.user = adminUser;
+          return true;
+        },
+      })
+      .compile();
+
+    const app = moduleRef.createNestApplication();
+    app.setGlobalPrefix('api/v1');
+    app.useGlobalInterceptors(new TransformInterceptor());
+    await app.init();
+
+    const res = await request(app.getHttpServer())
+      .get('/api/v1/admin/pos/proposals/4255/pdf')
+      .buffer(true)
+      .parse((resStream: any, cb: any) => {
+        const chunks: Buffer[] = [];
+        resStream.on('data', (chunk: Buffer) => chunks.push(chunk));
+        resStream.on('end', () => cb(null, Buffer.concat(chunks)));
+      })
+      .expect(200);
+
+    expect(res.headers['content-type']).toContain('application/pdf');
+    expect(res.headers['content-disposition']).toBe('attachment; filename="Proposal-POS-20261206-4255.pdf"');
+    const bodyBuf = res.body as Buffer;
+    expect(Number(res.headers['content-length'])).toBe(bodyBuf.length);
+    expect(bodyBuf.length).toBeGreaterThan(1000);
+    expect(bodyBuf.subarray(0, 5).toString('ascii')).toBe('%PDF-');
 
     await app.close();
   });
