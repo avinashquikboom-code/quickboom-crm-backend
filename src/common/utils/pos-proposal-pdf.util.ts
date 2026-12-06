@@ -323,6 +323,8 @@ export async function generatePosProposalPdfBuffer(
     const range = doc.bufferedPageRange();
     for (let i = 0; i < range.count; i++) {
       doc.switchToPage(range.start + i);
+      const prevBottom = doc.page.margins.bottom;
+      doc.page.margins.bottom = 0;
       const footerY = doc.page.height - 34;
       doc
         .moveTo(MARGIN, footerY - 8)
@@ -338,11 +340,14 @@ export async function generatePosProposalPdfBuffer(
           `${safe(data.companyName || 'QB Suite')} • Proposal ${safe(data.proposalNumber)}`,
           MARGIN,
           footerY,
+          { lineBreak: false },
         );
       doc.text(`Page ${i + 1} of ${range.count}`, MARGIN, footerY, {
         width: contentWidth,
         align: 'right',
+        lineBreak: false,
       });
+      doc.page.margins.bottom = prevBottom;
     }
 
     doc.end();
