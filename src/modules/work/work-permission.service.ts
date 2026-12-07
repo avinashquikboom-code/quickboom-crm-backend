@@ -1117,6 +1117,8 @@ export function normalizeActivityType(work: {
     return 'REEL_SHOOT';
   }
   if (rawType === 'CREATIVE_POST') {
+    // The title names the stage ("Creative Post #2: Design"); the word "post" in it is not a publish stage.
+    if ((work.title || '').toLowerCase().includes('design')) return 'POST_DESIGN';
     if (text.includes('publish') || text.includes('post')) return 'REEL_POST';
     return 'POST_DESIGN';
   }
@@ -1124,4 +1126,92 @@ export function normalizeActivityType(work: {
   if (rawType === 'STORY') return 'STORY_DESIGN';
 
   return rawType || 'REEL_SHOOT';
+}
+
+/**
+ * Activity type a pipeline step (WorkTask) needs, read from the step title.
+ * null = no production role is needed (customer review, captions, ...).
+ */
+export function activityTypeForStep(stepTitle: string | null | undefined): string | null {
+  const t = (stepTitle || '').toLowerCase();
+  if (!t) return null;
+  if (t.includes('design')) return 'POST_DESIGN';
+  if (t.includes('shoot')) return 'REEL_SHOOT';
+  if (t.includes('edit') || t.includes('color grad')) return 'REEL_EDIT';
+  if (t.includes('upload') || t.includes('publish') || t.includes('boost')) return 'REEL_POST';
+  return null;
+}
+
+export type ActivityPermission = { isFullAccess: boolean; allowedTypes: Set<string> };
+
+export function permissionAllows(perm: ActivityPermission | null | undefined, activityType: string): boolean {
+  return !!perm && (perm.isFullAccess || perm.allowedTypes.has(activityType));
+}
+
+/**
+ * Who should do one pipeline step: the first candidate (in priority order) whose role supports the step.
+ * Returns null when the step needs a role and no candidate has it, so the step stays unassigned rather
+ * than going to someone who cannot do it. Steps that need no role also return null here; the caller
+ * decides what those get.
+ */
+export function pickStepOwner(
+  stepTitle: string,
+  candidates: Array<{ id: number | null | undefined; perm: ActivityPermission | null | undefined }>,
+): number | null {
+  const type = activityTypeForStep(stepTitle);
+  if (!type) return null;
+  const hit = candidates.find((c) => !!c.id && permissionAllows(c.perm, type));
+  return hit?.id ?? null;
+}
+
+/**
+ * Keywords that identify a team member's specialisation from designation, department or team role.
+ * "video" alone is not an editing keyword: it matches "Videographer", who shoots rather than edits.
+ */
+const TEAM_MEMBER_KEYWORDS: Record<string, string[]> = {
+  REEL_EDIT: ['editor', 'video edit', 'editing'],
+  VIDEO_EDITING: ['editor', 'video edit', 'editing'],
+  POST_DESIGN: ['graphic', 'design', 'artist', 'creative'],
+  STORY_DESIGN: ['graphic', 'design', 'story', 'creative'],
+  REEL_SHOOT: ['photo', 'camera', 'shoot', 'videographer'],
+  REEL_POST: ['social', 'media', 'manager', 'marketing', 'content', 'executive'],
+  STORY_POST: ['social', 'media', 'manager', 'marketing', 'content', 'executive'],
+  INFLUENCER_PROMO: ['influencer', 'promo', 'pr', 'marketing'],
+};
+
+/** Sales / BPO / call-centre staff never take production steps (same rule as WorkService). */
+const SALES_LIKE_PATTERN = /BPO|SALES|TELECALL|TELESELL|CALL CENTER|CALL CENTRE/i;
+
+export type TeamMemberForActivity = {
+  employeeId: number;
+  role?: string | null;
+  employee?: {
+    designation?: { name: string } | null;
+    department?: { name: string } | null;
+  } | null;
+};
+
+/**
+ * Pick a team member whose specialisation fits the activity type. Returns null when nobody on the team
+ * fits: an activity is never handed to a member of another specialisation.
+ * A preferred member (e.g. the work's current assignee) is kept when they fit.
+ */
+export function pickTeamMemberForType(
+  activityType: string,
+  members: TeamMemberForActivity[],
+  preferredId?: number | null,
+  roundRobinIndex: number = 0,
+): number | null {
+  const keywords = TEAM_MEMBER_KEYWORDS[activityType];
+  if (!keywords || !members?.length) return null;
+
+  const eligible = members.filter((m) => {
+    const combined = `${m.employee?.designation?.name || ''} ${m.employee?.department?.name || ''} ${m.role || ''}`.toLowerCase();
+    if (SALES_LIKE_PATTERN.test(combined)) return false;
+    return keywords.some((k) => combined.includes(k));
+  });
+  if (eligible.length === 0) return null;
+
+  if (preferredId && eligible.some((m) => m.employeeId === preferredId)) return preferredId;
+  return eligible[roundRobinIndex % eligible.length].employeeId;
 }

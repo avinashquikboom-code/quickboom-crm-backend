@@ -22,7 +22,13 @@ import {
   cancelUnstartedWorkForSubscriptions,
 } from '../../common/utils/subscription-work-lifecycle.util';
 import { PlanScheduleGateway } from './plan-schedule.gateway';
-import { WorkPermissionService, normalizeActivityType } from './work-permission.service';
+import {
+  WorkPermissionService,
+  normalizeActivityType,
+  activityTypeForStep,
+  pickStepOwner,
+  pickTeamMemberForType,
+} from './work-permission.service';
 import { NotificationService } from '../notification/notification.service';
 
 /** Advisory-lock namespace that serializes plan schedule generation per subscription. */
@@ -437,8 +443,10 @@ export class WorkService {
         ? Number(dto.assignedToId)
         : inheritedOwnerId;
 
+      type AssigneePerm = Awaited<ReturnType<WorkPermissionService['getAllowedActivityTypesForEmployee']>>;
+      let assigneePerm: AssigneePerm | null = null;
       if (resolvedAssignedToId) {
-        const perm = await this.workPermissionService.getAllowedActivityTypesForEmployee(
+        assigneePerm = await this.workPermissionService.getAllowedActivityTypesForEmployee(
           resolvedAssignedToId,
           numCustomerId,
         );
@@ -447,22 +455,23 @@ export class WorkService {
           title: dto.title,
           description: dto.description,
         });
-        if (!perm.isFullAccess && !perm.allowedTypes.has(normalizedType)) {
+        if (!assigneePerm.isFullAccess && !assigneePerm.allowedTypes.has(normalizedType)) {
           throw new BadRequestException(
-            `Cannot assign activity '${dto.title || normalizedType}' to employee #${resolvedAssignedToId}. Their role '${perm.role}' does not support '${normalizedType}'.`,
+            `Cannot assign activity '${dto.title || normalizedType}' to employee #${resolvedAssignedToId}. Their role '${assigneePerm.role}' does not support '${normalizedType}'.`,
           );
         }
       }
 
+      let editorPerm: AssigneePerm | null = null;
       if (dto.editorId) {
         const edId = Number(dto.editorId);
-        const perm = await this.workPermissionService.getAllowedActivityTypesForEmployee(
+        editorPerm = await this.workPermissionService.getAllowedActivityTypesForEmployee(
           edId,
           numCustomerId,
         );
-        if (!perm.isFullAccess && !perm.allowedTypes.has('REEL_EDIT')) {
+        if (!editorPerm.isFullAccess && !editorPerm.allowedTypes.has('REEL_EDIT')) {
           throw new BadRequestException(
-            `Cannot assign editor role to employee #${edId}. Their role '${perm.role}' does not support Video Editing.`,
+            `Cannot assign editor role to employee #${edId}. Their role '${editorPerm.role}' does not support Video Editing.`,
           );
         }
       }
@@ -497,7 +506,23 @@ export class WorkService {
         },
       });
 
-      // Auto-create multi-step deliverable pipeline tasks
+      // Auto-create multi-step deliverable pipeline tasks.
+      // A step goes only to someone whose role does that step: the work's assignee or editor, whichever has
+      // the role. A step with no matching person stays unassigned (team sync or a manager assigns it later).
+      // Steps that need no role (customer review, captions) are never assigned here.
+      const stepOwner = (title: string) =>
+        pickStepOwner(title, [
+          { id: work.assignedToId, perm: assigneePerm },
+          { id: work.editorId, perm: editorPerm },
+        ]);
+      const stepRow = (stepOrder: number, title: string) => ({
+        workId: work.id,
+        title,
+        stepOrder,
+        status: TaskStatus.PENDING,
+        assignedToId: stepOwner(title),
+      });
+
       if (
         dto.workType === WorkType.REELS_SHOOT ||
         dto.workType === WorkType.REEL ||
@@ -505,19 +530,19 @@ export class WorkService {
       ) {
         await tx.workTask.createMany({
           data: [
-            { workId: work.id, title: 'Reels Video Shoot', stepOrder: 1, status: TaskStatus.PENDING, assignedToId: work.assignedToId },
-            { workId: work.id, title: 'Video Editing & Color Grading', stepOrder: 2, status: TaskStatus.PENDING, assignedToId: work.editorId || work.assignedToId },
-            { workId: work.id, title: 'Customer Review & Approval', stepOrder: 3, status: TaskStatus.PENDING },
-            { workId: work.id, title: 'Social Media Feed Upload', stepOrder: 4, status: TaskStatus.PENDING },
+            stepRow(1, 'Reels Video Shoot'),
+            stepRow(2, 'Video Editing & Color Grading'),
+            stepRow(3, 'Customer Review & Approval'),
+            stepRow(4, 'Social Media Feed Upload'),
           ],
         });
       } else {
         await tx.workTask.createMany({
           data: [
-            { workId: work.id, title: 'Creative Post Design', stepOrder: 1, status: TaskStatus.PENDING, assignedToId: work.assignedToId },
-            { workId: work.id, title: 'Captions & Hashtags', stepOrder: 2, status: TaskStatus.PENDING },
-            { workId: work.id, title: 'Customer Review', stepOrder: 3, status: TaskStatus.PENDING },
-            { workId: work.id, title: 'Publishing & Boosting', stepOrder: 4, status: TaskStatus.PENDING },
+            stepRow(1, 'Creative Post Design'),
+            stepRow(2, 'Captions & Hashtags'),
+            stepRow(3, 'Customer Review'),
+            stepRow(4, 'Publishing & Boosting'),
           ],
         });
       }
@@ -1558,48 +1583,14 @@ status: ${item.status}`);
     leaderId?: number | null,
     roundRobinIndex: number = 0,
   ): number | null {
+    // A team with no members at all can only hand work to its leader.
     if (!members || members.length === 0) {
       return leaderId || null;
     }
 
-    const normalizedType = normalizeActivityType(act);
-
-    const memberMatches = (m: any, keywords: string[]) => {
-      const desName = (m.employee?.designation?.name || '').toLowerCase();
-      const deptName = (m.employee?.department?.name || '').toLowerCase();
-      const role = (m.role || '').toLowerCase();
-      const combined = `${desName} ${deptName} ${role}`;
-      return keywords.some((k) => combined.includes(k));
-    };
-
-    let eligibleMembers: typeof members = [];
-
-    if (normalizedType === 'REEL_EDIT' || normalizedType === 'VIDEO_EDITING') {
-      eligibleMembers = members.filter((m) => memberMatches(m, ['editor', 'video edit', 'editing', 'video']));
-    } else if (normalizedType === 'POST_DESIGN') {
-      eligibleMembers = members.filter((m) => memberMatches(m, ['graphic', 'design', 'designer', 'artist', 'creative']));
-    } else if (normalizedType === 'STORY_DESIGN') {
-      eligibleMembers = members.filter((m) => memberMatches(m, ['graphic', 'design', 'designer', 'story', 'creative']));
-    } else if (normalizedType === 'REEL_SHOOT') {
-      eligibleMembers = members.filter((m) => memberMatches(m, ['photo', 'camera', 'shoot', 'videographer', 'photographer']));
-    } else if (normalizedType === 'REEL_POST' || normalizedType === 'STORY_POST') {
-      eligibleMembers = members.filter((m) => memberMatches(m, ['social', 'media', 'manager', 'marketing', 'content', 'executive']));
-    } else if (normalizedType === 'INFLUENCER_PROMO') {
-      eligibleMembers = members.filter((m) => memberMatches(m, ['influencer', 'promo', 'pr', 'marketing']));
-    }
-
-    if (eligibleMembers.length > 0) {
-      const chosen = eligibleMembers[roundRobinIndex % eligibleMembers.length];
-      return chosen.employeeId;
-    }
-
-    // Fallback: Round-robin among all team members or leader
-    if (members.length > 0) {
-      const chosen = members[roundRobinIndex % members.length];
-      return chosen.employeeId;
-    }
-
-    return leaderId || null;
+    // No fallback to "any member": an activity goes only to someone whose specialisation fits it.
+    // When nobody fits, it stays unassigned (visible to the manager) instead of landing on the wrong role.
+    return pickTeamMemberForType(normalizeActivityType(act), members, null, roundRobinIndex);
   }
 
   /**
@@ -1679,6 +1670,11 @@ status: ${item.status}`);
           { teamId: null },
           { teamId: { not: numTeamId } },
           { assignedToId: { notIn: teamPeopleIds } },
+          // Works not yet started whose steps are still open (steps are assigned by role, separately from the work)
+          {
+            status: { in: [WorkStatus.SCHEDULED, WorkStatus.ASSIGNED] },
+            tasks: { some: { assignedToId: null } },
+          },
         ],
         // Never hand out leftover work of deleted / cancelled / expired subscriptions
         AND: [ELIGIBLE_SUBSCRIPTION_WORK_WHERE],
@@ -1712,41 +1708,55 @@ status: ${item.status}`);
           ? WorkStatus.ASSIGNED
           : workRow.status;
 
-      // Nothing to change (e.g. someone outside the team who was assigned by hand)
-      if (
+      // Work row: left alone when it already matches (e.g. someone outside the team assigned by hand)
+      const workChanged = !(
         workRow.teamId === numTeamId &&
         workRow.assignedToId === assignedEmpId &&
         workRow.status === newStatus
-      ) {
-        continue;
+      );
+      if (workChanged) {
+        await prisma.work.update({
+          where: { id: workRow.id },
+          data: {
+            teamId: numTeamId,
+            assignedToId: assignedEmpId,
+            status: newStatus,
+          },
+        });
+        updatedCount++;
       }
 
-      await prisma.work.update({
-        where: { id: workRow.id },
-        data: {
-          teamId: numTeamId,
-          assignedToId: assignedEmpId,
-          status: newStatus,
-        },
-      });
-
-      if (assignedEmpId) {
-        // Also ensure tasks are associated with the employee
-        await prisma.workTask.updateMany({
-          where: { workId: workRow.id, assignedToId: null },
-          data: { assignedToId: assignedEmpId },
-        });
-
-        if (heldBySalesOwner && assignedEmpId !== workRow.assignedToId) {
-          // Steps still waiting on the sales owner follow the work; steps already moved on stay as they are
-          await prisma.workTask.updateMany({
-            where: { workId: workRow.id, assignedToId: workRow.assignedToId, status: TaskStatus.PENDING },
-            data: { assignedToId: assignedEmpId },
-          });
+      // Steps are matched by role, not by the work's person. A step that needs a role goes to a team member
+      // with that role or stays open; a step that needs no role follows the work's assignee.
+      // Steps still waiting on a sales owner move with the work; steps already moved on stay as they are.
+      // Work that has already started or finished is not touched.
+      const notStarted = workRow.status === WorkStatus.SCHEDULED || workRow.status === WorkStatus.ASSIGNED;
+      const moveSalesOwnerSteps = heldBySalesOwner && assignedEmpId !== workRow.assignedToId;
+      const openSteps = notStarted
+        ? await prisma.workTask.findMany({
+            where: {
+              workId: workRow.id,
+              OR: [
+                { assignedToId: null },
+                ...(moveSalesOwnerSteps
+                  ? [{ assignedToId: workRow.assignedToId, status: TaskStatus.PENDING }]
+                  : []),
+              ],
+            },
+            select: { id: true, title: true, assignedToId: true },
+            orderBy: { stepOrder: 'asc' },
+          })
+        : [];
+      for (const step of openSteps) {
+        const stepType = activityTypeForStep(step.title);
+        const owner =
+          stepType === null
+            ? assignedEmpId
+            : pickTeamMemberForType(stepType, team.members, assignedEmpId, i);
+        if (owner !== step.assignedToId) {
+          await prisma.workTask.update({ where: { id: step.id }, data: { assignedToId: owner } });
         }
       }
-
-      updatedCount++;
     }
 
     this.logger.log(
@@ -2263,10 +2273,22 @@ status: ${item.status}`);
       };
     });
 
-    // Enforce role-based activity visibility: only activities supported by the employee's role/permissions
+    // Role-based visibility. An activity shows when the employee's role supports the activity itself, or when a
+    // step assigned to this employee needs a role they have (or no role). Without the second check, an editor
+    // given "Video Editing & Color Grading" on a work typed as a post would never see their own step.
+    const stepFitsRole = (step: { title?: string | null }): boolean => {
+      const stepType = activityTypeForStep(step.title);
+      return stepType === null || allowedTypes.has(stepType);
+    };
     const result = isFullAccess
       ? mapped
-      : mapped.filter((item) => allowedTypes.has(item.activityType));
+      : mapped.filter(
+          (item) =>
+            allowedTypes.has(item.activityType) ||
+            (item.tasks as Array<{ title?: string | null; assignedToId?: number | null }>).some(
+              (step) => step.assignedToId === numEmployeeId && stepFitsRole(step),
+            ),
+        );
 
     this.logger.log(`[EMPLOYEE_CALENDAR_ROLE_FILTER]
 employeeId: ${employeeId}
