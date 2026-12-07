@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { WorkService } from './work.service';
 import { WorkPermissionService } from './work-permission.service';
 import { PrismaService } from '../../prisma/prisma.service';
-import { SubscriptionStatus, TaskStatus, WorkStatus } from '@prisma/client';
+import { SubscriptionStatus, WorkStatus } from '@prisma/client';
 
 /**
  * A customer converted from a lead is owned by the sales / BPO employee who won it.
@@ -68,6 +68,8 @@ describe('Lead-converted customer: calendar task assignment', () => {
       workTask: {
         createMany: jest.fn().mockResolvedValue({ count: 3 }),
         updateMany: jest.fn().mockResolvedValue({ count: 0 }),
+        findMany: jest.fn().mockResolvedValue([]),
+        update: jest.fn().mockResolvedValue({}),
       },
       team: { findUnique: jest.fn().mockResolvedValue(TEAM) },
       $transaction: jest.fn(async (cb) => cb(prisma)),
@@ -178,6 +180,13 @@ describe('Lead-converted customer: calendar task assignment', () => {
 
     it('moves work and still-pending tasks from the sales owner to team members', async () => {
       prisma.work.findMany.mockResolvedValue([work(1), work(2, { status: WorkStatus.SCHEDULED })]);
+      // Each work still holds pending steps of the sales owner: an editing step (needs a video editor) and a caption step (needs no role).
+      prisma.workTask.findMany
+        .mockResolvedValueOnce([
+          { id: 11, title: 'Video Editing & Color Grading', assignedToId: 2 },
+          { id: 12, title: 'Captions & Hashtags', assignedToId: 2 },
+        ])
+        .mockResolvedValueOnce([{ id: 21, title: 'Video Editing & Color Grading', assignedToId: 2 }]);
 
       const updated = await service.syncCustomerTeamWorkAssignments(127, 2);
 
@@ -187,14 +196,14 @@ describe('Lead-converted customer: calendar task assignment', () => {
         expect(u.teamId).toBe(2);
         expect(u.status).toBe(WorkStatus.ASSIGNED);
       }
-      const moveCalls = prisma.workTask.updateMany.mock.calls
-        .map(([args]: any) => args)
-        .filter((a: any) => a.where.assignedToId === 2);
-      expect(moveCalls).toHaveLength(2);
-      for (const c of moveCalls) {
-        expect(c.where.status).toBe(TaskStatus.PENDING);
-        expect(TEAM_PEOPLE).toContain(c.data.assignedToId);
-      }
+      // Editing steps go to the team's video editor (19); the caption step has no role, so it follows the work's new assignee (19).
+      const stepMoves = prisma.workTask.update.mock.calls.map(([a]: any) => ({ id: a.where.id, assignedToId: a.data.assignedToId }));
+      expect(stepMoves).toEqual([
+        { id: 11, assignedToId: 19 },
+        { id: 12, assignedToId: 19 },
+        { id: 21, assignedToId: 19 },
+      ]);
+      expect(prisma.workTask.updateMany).not.toHaveBeenCalled();
     });
 
     it('does not take over work the sales owner already started or finished', async () => {
@@ -207,6 +216,8 @@ describe('Lead-converted customer: calendar task assignment', () => {
 
       expect(workUpdates()).toEqual([]);
       expect(prisma.workTask.updateMany).not.toHaveBeenCalled();
+      expect(prisma.workTask.findMany).not.toHaveBeenCalled();
+      expect(prisma.workTask.update).not.toHaveBeenCalled();
     });
 
     it('does not move a production employee who was assigned by hand outside the team', async () => {
