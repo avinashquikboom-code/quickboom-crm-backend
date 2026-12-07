@@ -38,11 +38,31 @@ describe('Admin Plan PATCH /admin/plans/:id', () => {
           if (where.code !== undefined) return plans.find((p) => p.code === where.code) || null;
           return null;
         }),
+        // Mirrors the real code lookup: equals / startsWith, case-insensitive
+        findMany: jest.fn(async ({ where }: any) => {
+          const matches = (code: string) =>
+            (where.OR || []).some((cond: any) => {
+              const c = String(code).toUpperCase();
+              if (cond.code?.equals) return c === String(cond.code.equals).toUpperCase();
+              if (cond.code?.startsWith) return c.startsWith(String(cond.code.startsWith).toUpperCase());
+              return false;
+            });
+          return plans.filter((p) => matches(p.code)).map((p) => ({ code: p.code }));
+        }),
+        findFirst: jest.fn(async ({ where }: any) =>
+          plans.find((p) => p.name === where.name && (!where.id?.not || p.id !== where.id.not)) || null,
+        ),
+        // Real DB has unique indexes on BOTH Plan.name and Plan.code (soft-deleted rows included)
         create: jest.fn(async ({ data }: any) => {
-          if (plans.some((p) => p.code === data.code)) {
-            const err: any = new Error('Unique constraint failed on the fields: (`code`)');
-            err.code = 'P2002';
-            throw err;
+          // yield so concurrent creates interleave like real requests
+          await new Promise((r) => setImmediate(r));
+          for (const field of ['name', 'code']) {
+            if (plans.some((p) => p[field] === data[field])) {
+              const err: any = new Error(`Unique constraint failed on the fields: (\`${field}\`)`);
+              err.code = 'P2002';
+              err.meta = { target: [field] };
+              throw err;
+            }
           }
           const created = { id: plans.length + 10, ...data, deletedAt: null };
           plans.push(created);
@@ -51,10 +71,13 @@ describe('Admin Plan PATCH /admin/plans/:id', () => {
         update: jest.fn(async ({ where, data }: any) => {
           const idx = plans.findIndex((p) => p.id === where.id);
           if (idx < 0) throw new Error('Not found');
-          if (data.code && plans.some((p, i) => i !== idx && p.code === data.code)) {
-            const err: any = new Error('Unique constraint failed on the fields: (`code`)');
-            err.code = 'P2002';
-            throw err;
+          for (const field of ['name', 'code']) {
+            if (data[field] && plans.some((p, i) => i !== idx && p[field] === data[field])) {
+              const err: any = new Error(`Unique constraint failed on the fields: (\`${field}\`)`);
+              err.code = 'P2002';
+              err.meta = { target: [field] };
+              throw err;
+            }
           }
           plans[idx] = { ...plans[idx], ...data };
           return plans[idx];
@@ -117,47 +140,75 @@ describe('Admin Plan PATCH /admin/plans/:id', () => {
     ).rejects.toThrow(NotFoundException);
   });
 
-  it('auto-generates unique codes for duplicate names, handles concurrent P2002 races, and rejects duplicate manual codes cleanly', async () => {
+  it('auto-generates unique codes, retries P2002 code races without a fixed limit, and reports name/code clashes clearly', async () => {
     const adminUser = { id: 1, role: 'ADMIN' };
 
+    // 1. Blank code -> generated from name ("Plan" suffix dropped)
     const first = await controller.createPlanAdmin(
-      { name: 'Premium Growth Plan', monthlyPrice: 4999 },
+      { name: 'Premium Growth Plan', code: '   ', monthlyPrice: 4999 },
       adminUser,
     );
-    expect(first.code).toBe('PREMIUM_GROWTH_PLAN');
+    expect(first.code).toBe('PREMIUM_GROWTH');
 
-    const second = await controller.createPlanAdmin(
-      { name: 'Premium Growth Plan', monthlyPrice: 5999 },
-      adminUser,
-    );
-    expect(second.code).toBe('PREMIUM_GROWTH_PLAN_2');
+    // 2. Similar names that normalise to the same base get _2, _3, ...
+    const second = await controller.createPlanAdmin({ name: 'Premium Growth', monthlyPrice: 5999 }, adminUser);
+    expect(second.code).toBe('PREMIUM_GROWTH_2');
+    const third = await controller.createPlanAdmin({ name: 'Premium-Growth!', monthlyPrice: 5999 }, adminUser);
+    expect(third.code).toBe('PREMIUM_GROWTH_3');
 
-    // Manual duplicate code must return clean BadRequestException (never raw P2002)
+    // Existing lower/mixed-case code counts as taken (case-insensitive)
+    plans.push({ id: 90, name: 'Legacy', code: 'premium_growth_4', deletedAt: new Date() });
+    const fifth = await controller.createPlanAdmin({ name: 'Premium Growth Pro Plan', monthlyPrice: 1 }, adminUser);
+    expect(fifth.code).toBe('PREMIUM_GROWTH_PRO');
+    const afterLegacy = await controller.createPlanAdmin({ name: 'PREMIUM growth', monthlyPrice: 1 }, adminUser);
+    expect(afterLegacy.code).toBe('PREMIUM_GROWTH_5');
+
+    // Far past the old 25-attempt limit
+    for (let n = 6; n <= 40; n++) {
+      plans.push({ id: 1000 + n, name: `Filler ${n}`, code: `PREMIUM_GROWTH_${n}`, deletedAt: null });
+    }
+    const many = await controller.createPlanAdmin({ name: 'Premium  Growth  ', monthlyPrice: 1 }, adminUser);
+    expect(many.code).toBe('PREMIUM_GROWTH_41');
+
+    // 3. Same name as an existing (or soft-deleted) plan -> clear name error, not the old code error
+    await expect(
+      controller.createPlanAdmin({ name: 'Premium Growth Plan', monthlyPrice: 1 }, adminUser),
+    ).rejects.toThrow('A plan named "Premium Growth Plan" already exists');
+    await expect(
+      controller.createPlanAdmin({ name: 'Legacy', monthlyPrice: 1 }, adminUser),
+    ).rejects.toThrow('A deleted plan named "Legacy" still exists');
+
+    // 4/5. Manual unique code works; duplicate manual code (any case) is rejected cleanly
+    const manual = await controller.createPlanAdmin({ name: 'Custom Tier', code: 'ent-001', monthlyPrice: 1 }, adminUser);
+    expect(manual.code).toBe('ENT_001');
     await expect(
       controller.createPlanAdmin({ name: 'Another Plan', code: 'starter', monthlyPrice: 999 }, adminUser),
-    ).rejects.toThrow(BadRequestException);
+    ).rejects.toThrow('Plan code "STARTER" is already in use');
 
-    // Concurrent creation race: two simultaneous creates with identical names
-    const [concA, concB] = await Promise.all([
-      controller.createPlanAdmin({ name: 'Flash Tier', monthlyPrice: 1000 }, adminUser),
-      controller.createPlanAdmin({ name: 'Flash Tier', monthlyPrice: 1000 }, adminUser),
-    ]);
-    expect(concA.code).not.toBe(concB.code);
-    expect([concA.code, concB.code].sort()).toEqual(['FLASH_TIER', 'FLASH_TIER_2']);
+    // 6. Concurrent creates resolving to the same base -> distinct codes via P2002 retry
+    const results = await Promise.all(
+      ['Flash Tier', 'Flash Tier Plan', 'flash tier!', 'Flash-Tier'].map((name) =>
+        controller.createPlanAdmin({ name, monthlyPrice: 1000 }, adminUser),
+      ),
+    );
+    expect(results.map((r: any) => r.code).sort()).toEqual(['FLASH_TIER', 'FLASH_TIER_2', 'FLASH_TIER_3', 'FLASH_TIER_4']);
 
-    // Editing an existing plan without changing its code succeeds
+    // 7. Editing an existing plan without changing its code succeeds
     const unchangedCodeEdit = await controller.patchPlanAdmin(
       String(first.id),
-      { code: 'PREMIUM_GROWTH_PLAN', monthlyPrice: 5199 },
+      { code: 'PREMIUM_GROWTH', monthlyPrice: 5199 },
       adminUser,
     );
-    expect(unchangedCodeEdit.code).toBe('PREMIUM_GROWTH_PLAN');
+    expect(unchangedCodeEdit.code).toBe('PREMIUM_GROWTH');
     expect(unchangedCodeEdit.monthlyPrice).toBe(5199);
 
-    // Editing a plan to an already-used code throws clean BadRequestException
+    // Editing to a used code / used name gives the matching message
     await expect(
       controller.patchPlanAdmin(String(first.id), { code: 'STARTER' }, adminUser),
-    ).rejects.toThrow(BadRequestException);
+    ).rejects.toThrow('Plan code "STARTER" is already in use');
+    await expect(
+      controller.patchPlanAdmin(String(first.id), { name: 'Starter Plan' }, adminUser),
+    ).rejects.toThrow('A plan named "Starter Plan" already exists');
   });
 
   it('supports Monthly, Quarterly, Half-Yearly, and Yearly pricing, durations, and calendar-month arithmetic', async () => {

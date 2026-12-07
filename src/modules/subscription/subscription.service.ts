@@ -1271,8 +1271,22 @@ export class SubscriptionService {
     return cleaned || 'PLAN';
   }
 
+  /**
+   * True when a Prisma P2002 was raised by the unique index on `field`.
+   * Plan has two unique columns (name, code), so a bare P2002 check is not enough.
+   */
+  private isUniqueConflictOn(err: any, field: 'name' | 'code'): boolean {
+    if (err?.code !== 'P2002') return false;
+    const target = err?.meta?.target;
+    const targets: string[] = Array.isArray(target) ? target.map(String) : target ? [String(target)] : [];
+    if (targets.length > 0) {
+      return targets.some((t) => t === field || t === `Plan_${field}_key` || t.endsWith(`_${field}_key`));
+    }
+    return String(err?.message || '').includes(`(\`${field}\`)`);
+  }
+
   private isUniqueCodeConflict(err: any): boolean {
-    return err?.code === 'P2002';
+    return this.isUniqueConflictOn(err, 'code');
   }
 
   private parseOptionalPrice(value: unknown, fieldLabel: string): number | null {
@@ -1316,48 +1330,35 @@ export class SubscriptionService {
     const storageLimit = this.parseOptionalStorageLimit(rawStorage);
     const features = Array.isArray(dto.features) ? dto.features : ['CRM', 'HRM', 'Payroll Automation'];
 
+    // Plan.name is also unique in the database (Plan_name_key), including soft-deleted plans.
+    // Check it up front so a name clash is reported as such instead of being retried as a code clash.
+    await this.assertPlanNameAvailable(name);
+
+    const data = {
+      name,
+      description: dto.description || '',
+      monthlyPrice,
+      quarterlyPrice,
+      halfYearlyPrice,
+      yearlyPrice,
+      userLimit,
+      leadLimit,
+      storageLimit,
+      features,
+      isActive: true,
+    };
+
     if (hasManualCode) {
-      const existingByCode =
-        typeof this.prisma.plan.findUnique === 'function'
-          ? await this.prisma.plan.findUnique({ where: { code: baseCode } }).catch(() => null)
-          : null;
-      if (existingByCode) {
+      if ((await this.findPlanCodesLike(baseCode, false)).length > 0) {
         throw new BadRequestException(
           `Plan code "${baseCode}" is already in use. Choose another code or leave it blank to auto-generate.`,
         );
       }
       try {
-        const plan = await this.prisma.plan.create({
-          data: {
-            name,
-            code: baseCode,
-            description: dto.description || '',
-            monthlyPrice,
-            quarterlyPrice,
-            halfYearlyPrice,
-            yearlyPrice,
-            userLimit,
-            leadLimit,
-            storageLimit,
-            features,
-            isActive: true,
-          },
-        });
-        return {
-          id: plan.id,
-          name: plan.name,
-          code: plan.code,
-          description: plan.description,
-          monthlyPrice: Number(plan.monthlyPrice),
-          quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
-          halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
-          yearlyPrice: Number(plan.yearlyPrice),
-          userLimit: plan.userLimit ?? null,
-          leadLimit: plan.leadLimit ?? null,
-          storageLimitBytes: plan.storageLimit != null ? Number(plan.storageLimit) : null,
-          features: plan.features,
-        };
+        const plan = await this.prisma.plan.create({ data: { ...data, code: baseCode } });
+        return this.toCreatedPlanResponse(plan);
       } catch (err: any) {
+        if (this.isUniqueConflictOn(err, 'name')) throw this.planNameTakenError(name, false);
         if (this.isUniqueCodeConflict(err)) {
           throw new BadRequestException(
             `Plan code "${baseCode}" is already in use. Choose another code or leave it blank to auto-generate.`,
@@ -1367,59 +1368,92 @@ export class SubscriptionService {
       }
     }
 
-    // Auto-generate unique code with safe P2002 retry for concurrent requests
-    for (let attempt = 1; attempt <= 25; attempt++) {
-      const candidate =
-        attempt <= 20
-          ? attempt === 1
-            ? baseCode
-            : `${baseCode}_${attempt}`
-          : `${baseCode}_${Date.now().toString(36).toUpperCase()}_${attempt}`;
-
-      const taken =
-        typeof this.prisma.plan.findUnique === 'function'
-          ? await this.prisma.plan.findUnique({ where: { code: candidate } }).catch(() => null)
-          : null;
-      if (taken) continue;
-
+    // Auto-generate: BASE, BASE_2, BASE_3, ... using the next free suffix after the highest one in use.
+    // A P2002 on `code` only happens when a concurrent request just took the candidate, so each retry
+    // re-reads the taken codes and moves past it; there is no fixed attempt limit.
+    const autoBase = this.planCodeBaseFromName(name);
+    const conflicted = new Set<string>();
+    for (;;) {
+      const taken = [...(await this.findPlanCodesLike(autoBase, true)), ...conflicted];
+      const candidate = this.nextFreePlanCode(autoBase, taken);
       try {
-        const plan = await this.prisma.plan.create({
-          data: {
-            name,
-            code: candidate,
-            description: dto.description || '',
-            monthlyPrice,
-            quarterlyPrice,
-            halfYearlyPrice,
-            yearlyPrice,
-            userLimit,
-            leadLimit,
-            storageLimit,
-            features,
-            isActive: true,
-          },
-        });
-        return {
-          id: plan.id,
-          name: plan.name,
-          code: plan.code,
-          description: plan.description,
-          monthlyPrice: Number(plan.monthlyPrice),
-          quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
-          halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
-          yearlyPrice: Number(plan.yearlyPrice),
-          userLimit: plan.userLimit ?? null,
-          leadLimit: plan.leadLimit ?? null,
-          storageLimitBytes: plan.storageLimit != null ? Number(plan.storageLimit) : null,
-          features: plan.features,
-        };
+        const plan = await this.prisma.plan.create({ data: { ...data, code: candidate } });
+        return this.toCreatedPlanResponse(plan);
       } catch (err: any) {
-        if (this.isUniqueCodeConflict(err)) continue;
+        if (this.isUniqueConflictOn(err, 'name')) throw this.planNameTakenError(name, false);
+        if (this.isUniqueCodeConflict(err)) {
+          conflicted.add(candidate); // never retry the same candidate
+          continue;
+        }
         throw err;
       }
     }
+  }
 
-    throw new BadRequestException('Could not generate a unique plan code. Please enter a custom plan code.');
+  /** Auto-generated code base from a plan name: "Premium Growth Plan" -> "PREMIUM_GROWTH". */
+  private planCodeBaseFromName(name: string): string {
+    const normalized = this.normalizePlanCode(name);
+    const withoutSuffix = normalized.replace(/_PLAN$/, '');
+    return withoutSuffix || normalized;
+  }
+
+  /**
+   * Existing codes (case-insensitive, soft-deleted plans included, since the unique index covers them)
+   * equal to `base` or, when `withSuffixes`, starting with `base_`.
+   */
+  private async findPlanCodesLike(base: string, withSuffixes: boolean): Promise<string[]> {
+    const rows = await this.prisma.plan.findMany({
+      where: {
+        OR: [
+          { code: { equals: base, mode: 'insensitive' } },
+          ...(withSuffixes ? [{ code: { startsWith: `${base}_`, mode: 'insensitive' as const } }] : []),
+        ],
+      },
+      select: { code: true },
+    });
+    return rows.map((r: any) => String(r.code || '').toUpperCase());
+  }
+
+  /** BASE if free, otherwise the smallest free BASE_n (n >= 2). */
+  private nextFreePlanCode(base: string, takenCodes: Iterable<string>): string {
+    const taken = new Set(takenCodes);
+    if (!taken.has(base)) return base;
+    let n = 2;
+    while (taken.has(`${base}_${n}`)) n++;
+    return `${base}_${n}`;
+  }
+
+  private async assertPlanNameAvailable(name: string, excludeId?: number) {
+    const existing = await this.prisma.plan.findFirst({
+      where: { name, ...(excludeId ? { id: { not: excludeId } } : {}) },
+      select: { id: true, deletedAt: true },
+    });
+    if (existing) throw this.planNameTakenError(name, Boolean(existing.deletedAt));
+  }
+
+  private planNameTakenError(name: string, deleted: boolean) {
+    return new BadRequestException(
+      deleted
+        ? `A deleted plan named "${name}" still exists. Plan names must be unique, so choose a different name.`
+        : `A plan named "${name}" already exists. Choose a different plan name.`,
+    );
+  }
+
+  private toCreatedPlanResponse(plan: any) {
+    return {
+      id: plan.id,
+      name: plan.name,
+      code: plan.code,
+      description: plan.description,
+      monthlyPrice: Number(plan.monthlyPrice),
+      quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
+      halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
+      yearlyPrice: Number(plan.yearlyPrice),
+      userLimit: plan.userLimit ?? null,
+      leadLimit: plan.leadLimit ?? null,
+      storageLimitBytes: plan.storageLimit != null ? Number(plan.storageLimit) : null,
+      features: plan.features,
+    };
   }
 
   async updatePlan(id: number | string, dto: any) {
@@ -1512,6 +1546,9 @@ export class SubscriptionService {
         data: updateData,
       });
     } catch (err: any) {
+      if (this.isUniqueConflictOn(err, 'name')) {
+        throw this.planNameTakenError(updateData.name || existing.name, false);
+      }
       if (this.isUniqueCodeConflict(err)) {
         throw new BadRequestException(
           `Plan code "${updateData.code || ''}" is already in use by another plan.`,
