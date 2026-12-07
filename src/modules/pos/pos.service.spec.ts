@@ -1153,6 +1153,8 @@ describe('PosService', () => {
       expect(singleText).toContain(clause);
     }
     expect(singleText.match(/TERMS & CONDITIONS/g)?.length).toBe(1);
+    expect(singleText).toContain('Page 1 of 2');
+    expect(singleText).toContain('Page 2 of 2');
 
     // 2. Multiple plans + long feature descriptions spanning multiple pages
     const longFeatures = Array.from({ length: 28 }, (_, i) => `Deliverable item #${i + 1}: Full campaign setup, weekly reporting, and optimization support.`);
