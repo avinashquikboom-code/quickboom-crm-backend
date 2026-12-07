@@ -4,6 +4,7 @@ import { LeadStatus } from '@prisma/client';
 import * as request from 'supertest';
 import { PosService } from './pos.service';
 import { generatePosProposalPdfBuffer } from '../../common/utils/pos-proposal-pdf.util';
+import * as zlib from 'zlib';
 import { buildPosProposalVariables, mappingUsesPosProposalVariables, resolveProposalBusinessName } from './pos-template-variables.util';
 import { buildStageTemplateComponents, classifyWhatsAppError, formatMetaWebhookFailureReason, formatMetaGraphErrorDetails, WHATSAPP_ERROR_CODES } from '../whatsapp/whatsapp.util';
 import { getStageVariableFieldRegistry } from '../whatsapp/whatsapp-field-registry';
@@ -1095,5 +1096,104 @@ describe('PosService', () => {
       expect.any(Object),
     );
     expect(retryRes.emailRecipients.find((r: any) => r.recipient === 'finance@sharmadental.in')?.status).toBe('SENT');
+  });
+
+  it('includes all four exact Terms & Conditions clauses in single-plan, multi-plan, and multi-page POS proposal PDFs without duplication', async () => {
+    const extractPdfText = (pdfBuf: Buffer): string => {
+      const raw = pdfBuf.toString('latin1');
+      const parts: string[] = [];
+      const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+      let match: RegExpExecArray | null;
+      while ((match = streamRegex.exec(raw)) !== null) {
+        try {
+          const inflated = zlib.inflateSync(Buffer.from(match[1], 'latin1')).toString('latin1');
+          parts.push(inflated);
+          const decodedLines = inflated
+            .split(/\r?\n/)
+            .map((line) => {
+              const hexChunks = Array.from(line.matchAll(/<([0-9a-fA-F]+)>/g), (m) =>
+                m[1].length % 2 === 0 ? Buffer.from(m[1], 'hex').toString('latin1') : '',
+              );
+              return hexChunks.join('');
+            })
+            .filter(Boolean);
+          parts.push(decodedLines.join('\n'));
+        } catch {
+          // Non-deflated stream
+        }
+      }
+      return parts.join('\n');
+    };
+
+    const expectedClauses = [
+      'TERMS & CONDITIONS',
+      'All services will be provided as per the agreed package.',
+      '50% advance payment is mandatory to initiate the project.',
+      'Project timelines are subject to the timely submission of required information',
+      'agency does not guarantee specific results, sales, leads, or business growth.',
+    ];
+
+    // 1. Single plan (no details)
+    const singlePdf = await generatePosProposalPdfBuffer({
+      proposalNumber: 'POS-TC-1',
+      status: 'DRAFT',
+      posDate: '2026-12-07',
+      customerName: 'Aarav Sharma',
+      subtotal: 2500,
+      discountType: 'FIXED',
+      discountValue: 0,
+      discountAmount: 0,
+      netTotal: 2500,
+      companyName: 'QB Suite',
+      items: [{ planName: 'One-Time Audit', planType: 'ONE_TIME', quantity: 1, unitPrice: 2500, lineTotal: 2500 }],
+    });
+    expect(singlePdf.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+    const singleText = extractPdfText(singlePdf);
+    for (const clause of expectedClauses) {
+      expect(singleText).toContain(clause);
+    }
+    expect(singleText.match(/TERMS & CONDITIONS/g)?.length).toBe(1);
+
+    // 2. Multiple plans + long feature descriptions spanning multiple pages
+    const longFeatures = Array.from({ length: 28 }, (_, i) => `Deliverable item #${i + 1}: Full campaign setup, weekly reporting, and optimization support.`);
+    const multiPagePdf = await generatePosProposalPdfBuffer({
+      proposalNumber: 'POS-TC-MULTI',
+      status: 'SENT',
+      posDate: '2026-12-07',
+      customerName: 'Body Mechanics Gym',
+      subtotal: 25000,
+      discountType: 'FIXED',
+      discountValue: 0,
+      discountAmount: 0,
+      netTotal: 25000,
+      companyName: 'Quik Boom Marketing Agency',
+      items: [
+        {
+          planName: 'Growth Plan',
+          planType: 'MONTHLY',
+          description: 'Comprehensive digital marketing package',
+          features: longFeatures,
+          quantity: 1,
+          unitPrice: 15000,
+          lineTotal: 15000,
+        },
+        {
+          planName: 'Lead Generation Add-on',
+          planType: 'MONTHLY',
+          description: 'Paid ads management',
+          features: ['Meta Ads', 'Google Search Ads'],
+          quantity: 1,
+          unitPrice: 10000,
+          lineTotal: 10000,
+        },
+      ],
+    });
+    expect(multiPagePdf.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+    const multiText = extractPdfText(multiPagePdf);
+    for (const clause of expectedClauses) {
+      expect(multiText).toContain(clause);
+    }
+    expect(multiText.match(/TERMS & CONDITIONS/g)?.length).toBe(1);
+    expect(multiText).toMatch(/Page 2 of \d+/);
   });
 });

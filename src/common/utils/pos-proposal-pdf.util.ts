@@ -94,6 +94,28 @@ export async function generatePosProposalPdfBuffer(
     const contentWidth = pageWidth - MARGIN * 2;
     const pageBottom = () => doc.page.height - FOOTER_SPACE;
 
+    const addContinuationPage = () => {
+      doc.addPage();
+      doc.rect(0, 0, pageWidth, 42).fill(BRAND_DARK);
+      doc.rect(0, 39, pageWidth, 3).fill(BRAND_ACCENT);
+      doc
+        .fillColor('#FFFFFF')
+        .font('Helvetica-Bold')
+        .fontSize(10.5)
+        .text(safe(data.companyName || 'QB Suite'), MARGIN, 14, { width: 280, lineBreak: false });
+      doc
+        .fillColor('#CBD5E1')
+        .font('Helvetica')
+        .fontSize(8.5)
+        .text(
+          `COMMERCIAL PROPOSAL  •  ${safe(data.proposalNumber)}`,
+          pageWidth - MARGIN - 240,
+          15,
+          { width: 240, align: 'right', lineBreak: false },
+        );
+      return 58;
+    };
+
     // Header banner
     doc.rect(0, 0, pageWidth, 102).fill(BRAND_DARK);
     doc.rect(0, 98, pageWidth, 4).fill(BRAND_ACCENT);
@@ -234,8 +256,8 @@ export async function generatePosProposalPdfBuffer(
       const rowH = Math.max(26, nameHeight + 12);
 
       if (y + rowH > pageBottom() - 20) {
-        doc.addPage();
-        y = drawTableHeader(MARGIN);
+        y = addContinuationPage();
+        y = drawTableHeader(y);
       }
 
       if (idx % 2 === 1) {
@@ -275,8 +297,7 @@ export async function generatePosProposalPdfBuffer(
     y += 18;
 
     if (y + 130 > pageBottom()) {
-      doc.addPage();
-      y = MARGIN;
+      y = addContinuationPage();
     }
 
     // Totals Box (right aligned)
@@ -341,8 +362,7 @@ export async function generatePosProposalPdfBuffer(
 
     if (detailedItems.length > 0) {
       if (y + 70 > pageBottom()) {
-        doc.addPage();
-        y = MARGIN;
+        y = addContinuationPage();
       }
 
       doc
@@ -383,8 +403,7 @@ export async function generatePosProposalPdfBuffer(
           14;
 
         if (y + cardHeight > pageBottom()) {
-          doc.addPage();
-          y = MARGIN;
+          y = addContinuationPage();
         }
 
         doc
@@ -472,6 +491,61 @@ export async function generatePosProposalPdfBuffer(
         y += cardHeight + 12;
       }
     }
+
+    // TERMS & CONDITIONS section (after Subscription Plan Details, before footer)
+    const termsClauses = [
+      '1. All services will be provided as per the agreed package. Any additional work or services will be charged separately.',
+      '2. A 50% advance payment is mandatory to initiate the project. All payments are non-refundable once the work has commenced.',
+      '3. Project timelines are subject to the timely submission of required information, content, and approvals by the client.',
+      '4. The agency does not guarantee specific results, sales, leads, or business growth.',
+    ];
+
+    doc.font('Helvetica').fontSize(8.5);
+    const clauseHeights = termsClauses.map((clause) =>
+      doc.heightOfString(clause, { width: contentWidth - 28, lineGap: 1.5 }),
+    );
+    const termsBoxHeight =
+      20 + clauseHeights.reduce((sum, h) => sum + h + 6, 0);
+
+    if (y + 24 + termsBoxHeight > pageBottom()) {
+      y = addContinuationPage();
+    } else if (detailedItems.length === 0) {
+      y += 4;
+    }
+
+    doc
+      .fillColor(BRAND_DARK)
+      .font('Helvetica-Bold')
+      .fontSize(11)
+      .text('TERMS & CONDITIONS', MARGIN, y);
+    doc
+      .moveTo(MARGIN, y + 16)
+      .lineTo(MARGIN + contentWidth, y + 16)
+      .strokeColor(BRAND_ACCENT)
+      .lineWidth(1.5)
+      .stroke();
+
+    y += 24;
+
+    doc
+      .roundedRect(MARGIN, y, contentWidth, termsBoxHeight, 8)
+      .fillAndStroke(CARD_BG, BORDER);
+
+    let termsY = y + 12;
+    for (let idx = 0; idx < termsClauses.length; idx++) {
+      const clause = termsClauses[idx];
+      doc
+        .fillColor(TEXT_SECONDARY)
+        .font('Helvetica')
+        .fontSize(8.5)
+        .text(clause, MARGIN + 14, termsY, {
+          width: contentWidth - 28,
+          lineGap: 1.5,
+        });
+      termsY += clauseHeights[idx] + 6;
+    }
+
+    y += termsBoxHeight + 10;
 
     // Page numbering footer across all pages
     const range = doc.bufferedPageRange();
