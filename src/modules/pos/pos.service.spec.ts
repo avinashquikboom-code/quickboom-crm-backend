@@ -3,7 +3,7 @@ import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { LeadStatus } from '@prisma/client';
 import * as request from 'supertest';
 import { PosService } from './pos.service';
-import { buildPosProposalVariables, mappingUsesPosProposalVariables } from './pos-template-variables.util';
+import { buildPosProposalVariables, mappingUsesPosProposalVariables, resolveProposalBusinessName } from './pos-template-variables.util';
 import { buildStageTemplateComponents, classifyWhatsAppError, formatMetaWebhookFailureReason, formatMetaGraphErrorDetails, WHATSAPP_ERROR_CODES } from '../whatsapp/whatsapp.util';
 import { getStageVariableFieldRegistry } from '../whatsapp/whatsapp-field-registry';
 import { PosController } from './pos.controller';
@@ -158,6 +158,7 @@ describe('PosService', () => {
           return {
             ...p,
             tenant: { id: 1, name: 'QB Suite', companyName: 'QB Suite Pvt Ltd', phone: '9999999999', email: 'hello@qbsuite.in' },
+            lead: leads.find((l) => l.id === p.leadId) || null,
             deliveries: deliveries.filter((d) => d.proposalId === p.id),
           };
         }),
@@ -799,5 +800,114 @@ describe('PosService', () => {
       expect.objectContaining({ to: '+917990109322' }),
     );
     expect(retryRes.whatsappRecipients.find((r: any) => r.recipient === '+917990109322')?.status).toBe('SENT');
+  });
+
+  it('keeps WhatsApp 131026 failures strictly isolated from Email delivery records and retries', async () => {
+    const created = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        customerPhone: '+917990109322',
+        customerEmail: 'aarav@sharmadental.in',
+        posDate: '2026-12-06',
+        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 2999 }],
+      },
+      adminUser,
+    );
+
+    whatsappServiceMock.sendDocumentMessage.mockResolvedValueOnce({
+      success: false,
+      errorCode: '131026',
+      message: 'Meta #131026: Message undeliverable',
+    });
+    emailServiceMock.sendEmail.mockResolvedValueOnce({ messageId: 'email-ok-99' });
+
+    const res = await service.sendProposal(
+      created.id,
+      {
+        channels: {
+          whatsapp: ['+917990109322'],
+          email: ['aarav@sharmadental.in'],
+        },
+        attemptKey: 'wa-fail-email-ok',
+      },
+      adminUser,
+    );
+
+    expect(res.whatsapp?.status).toBe('FAILED');
+    expect(res.whatsapp?.errorMessage).toContain('Meta #131026');
+    expect(res.email?.status).toBe('SENT');
+    expect(res.email?.errorMessage ?? null).toBeNull();
+    expect(res.emailRecipients).toHaveLength(1);
+    expect(res.emailRecipients[0].recipient).toBe('aarav@sharmadental.in');
+    expect(res.emailRecipients[0].channel).toBe('EMAIL');
+
+    // Retrying WHATSAPP must never re-trigger Email
+    emailServiceMock.sendEmail.mockClear();
+    whatsappServiceMock.sendDocumentMessage.mockResolvedValueOnce({ success: true, messageId: 'wamid-fixed-1' });
+    await service.retryFailedRecipients(created.id, { channel: 'WHATSAPP', attemptKey: 'wa-only-retry' }, adminUser);
+    expect(emailServiceMock.sendEmail).not.toHaveBeenCalled();
+  });
+
+  it('resolves businessName from linked lead.companyName (e.g. Body Mechanics Gym) instead of literal key or agency name, with safe fallback', async () => {
+    const vars = buildPosProposalVariables({
+      proposalNumber: 'POS-20261207-1001',
+      customerName: 'Rahul Verma',
+      proposalDate: '2026-12-07T00:00:00.000Z',
+      packageStartDate: '2026-12-07T00:00:00.000Z',
+      packageEndDate: '2027-01-06T00:00:00.000Z',
+      subtotal: 10000,
+      discountAmount: 1000,
+      netTotal: 9000,
+      tenant: { name: 'Quik Boom Marketing Agency', companyName: 'Quik Boom Marketing Agency' },
+      lead: { firstName: 'Rahul', lastName: 'Verma', companyName: 'Body Mechanics Gym' },
+      items: [{ planName: 'Gym Pro Plan' }],
+    });
+
+    expect(vars.businessName).toBe('Body Mechanics Gym');
+    expect(vars.businessName).not.toBe('businessName');
+    expect(vars.businessName).not.toBe('Quik Boom Marketing Agency');
+    expect(vars.customer_name).toBe('Rahul Verma');
+
+    // Fallback to customerName when companyName is missing, and to 'Customer' when both are missing
+    expect(resolveProposalBusinessName({ customerName: 'Aarav Sharma', tenant: { companyName: 'Quik Boom Marketing Agency' } })).toBe('Aarav Sharma');
+    expect(resolveProposalBusinessName({ tenant: { companyName: 'Quik Boom Marketing Agency' } })).toBe('Customer');
+
+    const created = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        posDate: '2026-12-07',
+        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 2999 }],
+      },
+      adminUser,
+    );
+
+    await service.sendProposal(
+      created.id,
+      {
+        channels: { whatsapp: ['+919876543210'] },
+        whatsappTemplateId: 42,
+        variableMapping: {
+          '1': 'businessName',
+          '2': 'proposal_number',
+          '3': 'net_total',
+        },
+        attemptKey: 'wa-biz-name-1',
+      },
+      adminUser,
+    );
+
+    expect(whatsappServiceMock.sendLeadStageMessage).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: '+919876543210',
+        metaTemplateId: 42,
+        variables: expect.objectContaining({
+          '1': 'Sharma Dental',
+          '2': created.proposalNumber,
+          header_media_id: '9988776655',
+        }),
+      }),
+    );
   });
 });
