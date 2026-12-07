@@ -357,8 +357,8 @@ export async function generatePosProposalPdfBuffer(
       (it) =>
         Boolean(String(it.description || '').trim()) ||
         (Array.isArray(it.features) && it.features.length > 0) ||
-        Number(it.userLimit || 0) > 0 ||
-        Number(it.leadLimit || 0) > 0 ||
+        it.userLimit != null ||
+        it.leadLimit != null ||
         Boolean(String(it.storageQuota || '').trim()) ||
         Boolean(String(it.duration || '').trim()),
     );
@@ -385,9 +385,9 @@ export async function generatePosProposalPdfBuffer(
       for (const item of detailedItems) {
         const features = Array.isArray(item.features) ? item.features : [];
         const quotaParts = [
-          Number(item.userLimit || 0) > 0 ? `Users Limit: ${item.userLimit}` : null,
-          Number(item.leadLimit || 0) > 0 ? `Leads Limit: ${Number(item.leadLimit).toLocaleString('en-IN')}` : null,
-          item.storageQuota ? safe(item.storageQuota) : null,
+          item.userLimit != null ? `Seat Capacity: ${item.userLimit}` : null,
+          item.leadLimit != null ? `Lead Limit: ${Number(item.leadLimit).toLocaleString('en-IN')}` : null,
+          item.storageQuota ? `Storage: ${safe(item.storageQuota)}` : null,
         ].filter(Boolean) as string[];
 
         const descText = item.description ? safe(item.description) : '';
@@ -490,7 +490,7 @@ export async function generatePosProposalPdfBuffer(
             .fillColor(BRAND_DARK)
             .font('Helvetica-Bold')
             .fontSize(7.5)
-            .text(`Quotas & Limits: ${quotaParts.join('  •  ')}`, MARGIN + 10, innerY, {
+            .text(`QUOTAS & LIMITS: ${quotaParts.join('  •  ')}`, MARGIN + 10, innerY, {
               width: contentWidth - 20,
             });
           innerY += 13;

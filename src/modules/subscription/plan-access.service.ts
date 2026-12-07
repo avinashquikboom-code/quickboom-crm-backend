@@ -61,9 +61,9 @@ export interface EffectivePlan {
   basePrice: number;
   customPrice: number | null;
   isCustomized: boolean;
-  userLimit: number;
-  leadLimit: number;
-  storageLimitBytes: number | bigint;
+  userLimit: number | null;
+  leadLimit: number | null;
+  storageLimitBytes: number | bigint | null;
   scheduleLimit: number;
   usedSchedules: number;
   remainingSchedules: number;
@@ -297,9 +297,12 @@ export class PlanAccessService {
       ? sub.customLeadLimit
       : basePlan.leadLimit;
 
-    const effectiveStorageLimitBytes = sub?.customStorageLimit !== null && sub?.customStorageLimit !== undefined
-      ? BigInt(sub.customStorageLimit)
-      : BigInt(basePlan.storageLimit);
+    const effectiveStorageLimitBytes =
+      sub?.customStorageLimit !== null && sub?.customStorageLimit !== undefined
+        ? BigInt(sub.customStorageLimit)
+        : basePlan.storageLimit !== null && basePlan.storageLimit !== undefined
+          ? BigInt(basePlan.storageLimit)
+          : null;
 
     const effectiveFeatures = sub?.customFeatures || basePlan.features;
 
@@ -506,9 +509,9 @@ export class PlanAccessService {
         paidAt: inst.paidAt,
       })),
       isCustomized,
-      userLimit: effectiveUserLimit,
-      leadLimit: effectiveLeadLimit,
-      storageLimitBytes: Number(effectiveStorageLimitBytes),
+      userLimit: effectiveUserLimit ?? null,
+      leadLimit: effectiveLeadLimit ?? null,
+      storageLimitBytes: effectiveStorageLimitBytes != null ? Number(effectiveStorageLimitBytes) : null,
       scheduleLimit: totalScheduleLimit,
       usedSchedules: totalUsedSchedules,
       remainingSchedules,
@@ -579,7 +582,7 @@ export class PlanAccessService {
   async checkUserLimit(customerId: number | string): Promise<EffectivePlan> {
     const plan = await this.checkSubscriptionActive(customerId);
 
-    if (plan.usage.currentUsers >= plan.userLimit) {
+    if (plan.userLimit != null && plan.usage.currentUsers >= plan.userLimit) {
       throw new BadRequestException(
         `User limit reached. Your current plan allows a maximum of ${plan.userLimit} users. (Current: ${plan.usage.currentUsers})`,
       );
@@ -594,7 +597,7 @@ export class PlanAccessService {
   async checkLeadLimit(customerId: number | string): Promise<EffectivePlan> {
     const plan = await this.checkSubscriptionActive(customerId);
 
-    if (plan.usage.currentLeads >= plan.leadLimit) {
+    if (plan.leadLimit != null && plan.usage.currentLeads >= plan.leadLimit) {
       throw new BadRequestException(
         `Lead limit reached. Your current plan allows a maximum of ${plan.leadLimit} leads. (Current: ${plan.usage.currentLeads})`,
       );
@@ -611,6 +614,9 @@ export class PlanAccessService {
     newFileSizeBytes: number | bigint = 0,
   ): Promise<EffectivePlan> {
     const plan = await this.checkSubscriptionActive(customerId);
+    if (plan.storageLimitBytes == null) {
+      return plan;
+    }
     const added = BigInt(newFileSizeBytes);
     const currentBytes = BigInt(plan.usage.currentStorageBytes);
     const limitBytes = BigInt(plan.storageLimitBytes);

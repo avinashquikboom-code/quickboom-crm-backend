@@ -185,9 +185,9 @@ model Plan {
   description       String?
   monthlyPrice      Float
   yearlyPrice       Float
-  userLimit         Int
-  leadLimit         Int
-  storageLimit      BigInt
+  userLimit         Int?
+  leadLimit         Int?
+  storageLimit      BigInt?
   features          Json
   isActive          Boolean                @default(true)
   createdAt         DateTime               @default(now())
