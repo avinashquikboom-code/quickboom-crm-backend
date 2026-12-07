@@ -521,4 +521,29 @@ describe('WhatsappInboxController', () => {
     await expect(controller.listConversations('12', { id: 5 }, query)).resolves.toEqual({ data: [], meta: { total: 0 } });
     expect(service.listConversations).toHaveBeenCalledWith(12, { id: 5 }, query);
   });
+
+  it('never marks TEXT messages as hasMedia even if mediaUrl or media metadata is present, while preserving DOCUMENT/IMAGE/VIDEO/AUDIO', () => {
+    const inboxService = new WhatsappInboxService({} as any, {} as any, {} as any, {} as any);
+    const enrichedText = inboxService.enrichMessageForClient({
+      id: 10,
+      type: 'TEXT',
+      body: 'Hello https://example.com',
+      mediaUrl: 'https://example.com',
+      rawPayload: { __mediaMeta: { mediaId: 'legacy-1' } },
+    });
+    expect(enrichedText.type).toBe('text');
+    expect(enrichedText.hasMedia).toBe(false);
+    expect(enrichedText.mediaAccessUrl).toBeNull();
+    expect(enrichedText.mediaUrl).toBeNull();
+
+    const enrichedDoc = inboxService.enrichMessageForClient({
+      id: 11,
+      type: 'document',
+      fileName: 'Proposal-POS-1001.pdf',
+      mediaUrl: 'https://cdn.example.com/Proposal-POS-1001.pdf',
+    });
+    expect(enrichedDoc.type).toBe('document');
+    expect(enrichedDoc.hasMedia).toBe(true);
+    expect(enrichedDoc.mediaAccessUrl).toBe('/whatsapp/inbox/messages/11/media');
+  });
 });
