@@ -1,7 +1,7 @@
 export interface StageVariableFieldOption {
   key: string;
   label: string;
-  group: 'CRM / Lead Fields' | 'POS / Proposal Fields';
+  group: 'CRM / Lead Fields' | 'Follow-up / Scheduling Fields' | 'POS / Proposal Fields';
   sample: string;
 }
 
@@ -24,6 +24,15 @@ export const CRM_WHATSAPP_FIELD_OPTIONS: StageVariableFieldOption[] = [
   { key: 'stage', label: 'Lead stage', group: 'CRM / Lead Fields', sample: 'Current stage' },
 ];
 
+export const FOLLOW_UP_FIELD_OPTIONS: StageVariableFieldOption[] = [
+  { key: 'follow_up_date', label: 'Follow-up Date', group: 'Follow-up / Scheduling Fields', sample: '07 Dec 2026' },
+  { key: 'follow_up_time', label: 'Follow-up Time', group: 'Follow-up / Scheduling Fields', sample: '03:30 PM' },
+  { key: 'follow_up_datetime', label: 'Follow-up Date & Time', group: 'Follow-up / Scheduling Fields', sample: '07 Dec 2026, 03:30 PM' },
+  { key: 'follow_up_notes', label: 'Follow-up Notes', group: 'Follow-up / Scheduling Fields', sample: 'Follow-up scheduled with client' },
+  { key: 'assigned_employee_name', label: 'Assigned Executive Name', group: 'Follow-up / Scheduling Fields', sample: 'Assigned Executive' },
+  { key: 'assigned_employee_phone', label: 'Assigned Executive Phone', group: 'Follow-up / Scheduling Fields', sample: '+91 9811122233' },
+];
+
 export const POS_PROPOSAL_FIELD_OPTIONS: StageVariableFieldOption[] = [
   { key: 'proposal_number', label: 'Proposal Number', group: 'POS / Proposal Fields', sample: 'POS-20261206-4255' },
   { key: 'customer_name', label: 'Customer Name', group: 'POS / Proposal Fields', sample: 'Aarav Sharma' },
@@ -39,7 +48,15 @@ export const POS_PROPOSAL_FIELD_OPTIONS: StageVariableFieldOption[] = [
 
 export function getStageVariableFieldRegistry() {
   return {
-    whatsapp: [...CRM_WHATSAPP_FIELD_OPTIONS, ...POS_PROPOSAL_FIELD_OPTIONS],
-    email: [...CRM_EMAIL_FIELD_OPTIONS, ...POS_PROPOSAL_FIELD_OPTIONS],
+    whatsapp: [
+      ...CRM_WHATSAPP_FIELD_OPTIONS,
+      ...FOLLOW_UP_FIELD_OPTIONS,
+      ...POS_PROPOSAL_FIELD_OPTIONS,
+    ],
+    email: [
+      ...CRM_EMAIL_FIELD_OPTIONS,
+      ...FOLLOW_UP_FIELD_OPTIONS,
+      ...POS_PROPOSAL_FIELD_OPTIONS,
+    ],
   };
 }

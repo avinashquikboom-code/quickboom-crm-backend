@@ -42,6 +42,7 @@ import {
 import { PlanAccessService } from "../subscription/plan-access.service";
 import {
   applyWhatsappVariableMapping,
+  buildFollowUpTemplateVariables,
   buildStageAutomationIdempotencyKey,
   validateTemplateVariableBag,
   didLeadPipelineStageChange,
@@ -7933,10 +7934,15 @@ Sent by ${senderOrgName} via CRM.
       }
     }
 
-    const followUpDateStr = lead.nextFollowUpDate
-      ? new Date(lead.nextFollowUpDate).toLocaleDateString("en-IN")
-      : "";
-    const followUpTimeStr = lead.nextFollowUpTime || "";
+    const followUpVars = buildFollowUpTemplateVariables({
+      nextFollowUpDate: lead.nextFollowUpDate,
+      nextFollowUpTime: lead.nextFollowUpTime,
+      notes: (dto as any)?.notes || (dto as any)?.remark || lead.notes || "",
+      assignedEmployeeName,
+      assignedEmployeePhone,
+    });
+    const followUpDateStr = followUpVars.follow_up_date;
+    const followUpTimeStr = followUpVars.follow_up_time;
 
     let variables: Record<string, string> = {
       leadName: leadFullName,
@@ -7960,6 +7966,7 @@ Sent by ${senderOrgName} via CRM.
       startTime: followUpTimeStr,
       nextFollowUpDate: followUpDateStr,
       nextFollowUpTime: followUpTimeStr,
+      ...followUpVars,
     };
 
     const stageMapping =

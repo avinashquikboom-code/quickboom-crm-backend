@@ -11,8 +11,10 @@ import {
   shouldAdvanceLeadToVisitScheduled,
   shouldMoveLeadToVisitScheduledOnExplicitSchedule,
   applyWhatsappVariableMapping,
+  buildFollowUpTemplateVariables,
 } from './lead-stage-automation.util';
 import { buildStageTemplateComponents } from '../whatsapp/whatsapp.util';
+import { getStageVariableFieldRegistry } from '../whatsapp/whatsapp-field-registry';
 import { LeadStageWhatsappDeliveryService } from './lead-stage-whatsapp-delivery.service';
 import { LeadStageEmailDeliveryService } from './lead-stage-email-delivery.service';
 
@@ -214,5 +216,69 @@ describe('lead-stage-automation.util', () => {
       templateId: 7,
     });
     expect(key).toBe('stage_1_99_2_3_WHATSAPP_7');
+  });
+
+  it('registers all Follow-up / Scheduling Fields in the WhatsApp & Email field registry', () => {
+    const registry = getStageVariableFieldRegistry();
+    const waKeys = registry.whatsapp.map((f) => f.key);
+    expect(waKeys).toEqual(
+      expect.arrayContaining([
+        'follow_up_date',
+        'follow_up_time',
+        'follow_up_datetime',
+        'follow_up_notes',
+        'assigned_employee_name',
+        'assigned_employee_phone',
+        'leadName',
+        'proposal_number',
+      ]),
+    );
+  });
+
+  it('formats scheduled follow-up date and time in Asia/Kolkata and builds WhatsApp template parameters', () => {
+    const vars = buildFollowUpTemplateVariables({
+      nextFollowUpDate: '2026-12-06T18:30:00.000Z', // 07 Dec 2026 00:00:00 IST
+      nextFollowUpTime: '15:30',
+      notes: 'Discuss annual gym plan',
+      assignedEmployeeName: 'Riya Patel',
+      assignedEmployeePhone: '+91 9811122233',
+    });
+    expect(vars).toEqual({
+      follow_up_date: '07 Dec 2026',
+      follow_up_time: '03:30 PM',
+      follow_up_datetime: '07 Dec 2026, 03:30 PM',
+      follow_up_notes: 'Discuss annual gym plan',
+      assigned_employee_name: 'Riya Patel',
+      assigned_employee_phone: '+91 9811122233',
+    });
+
+    const mapped = applyWhatsappVariableMapping(
+      { leadName: 'Aarav Sharma', ...vars },
+      {
+        '1': 'leadName',
+        '2': 'follow_up_date',
+        '3': 'follow_up_time',
+        '4': 'assigned_employee_name',
+      },
+    );
+    const components = buildStageTemplateComponents(
+      [{ type: 'BODY', text: 'Hi {{1}}, follow-up on {{2}} at {{3}} with {{4}}.' }],
+      mapped,
+    );
+    expect(components[0].parameters.map((p: any) => p.text)).toEqual([
+      'Aarav Sharma',
+      '07 Dec 2026',
+      '03:30 PM',
+      'Riya Patel',
+    ]);
+
+    // Missing follow-up record must not invent current date or leak variable keys
+    const emptyFollowUp = buildFollowUpTemplateVariables({
+      nextFollowUpDate: null,
+      nextFollowUpTime: null,
+    });
+    expect(emptyFollowUp.follow_up_date).toBe('');
+    expect(emptyFollowUp.follow_up_time).toBe('');
+    expect(emptyFollowUp.follow_up_datetime).toBe('');
   });
 });
