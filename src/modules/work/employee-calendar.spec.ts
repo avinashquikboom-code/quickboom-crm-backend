@@ -184,6 +184,7 @@ describe('Employee Calendar Isolation & Mapping Tests', () => {
         }),
       },
       employee: {
+        findMany: jest.fn().mockResolvedValue([]),
         findUnique: jest.fn().mockImplementation(({ where }: any) => {
           if (where.id === 1) return { id: 1, firstName: 'John', lastName: 'Photographer', userId: 1 };
           if (where.id === 2) return { id: 2, firstName: 'Alice', lastName: 'Editor', userId: 2 };
@@ -317,6 +318,75 @@ describe('Employee Calendar Isolation & Mapping Tests', () => {
     const calendar = await workService.getEmployeeCalendar(2, { date: '2026-08-29' });
     const teamItem = calendar.find((c) => c.id === '104');
     expect(teamItem).toBeUndefined();
+  });
+
+  it('Does not show a deleted employee still named on the customer (stale text, no live FK)', async () => {
+    prisma.work.findMany.mockResolvedValueOnce([
+      {
+        ...mockWorkItems[2],
+        id: 201,
+        customerId: 31,
+        customer: { ...mockWorkItems[2].customer, id: 31, assignedEmployeeId: null, assignedEmployee: 'Ravi Kumar' },
+      },
+    ]);
+    prisma.employee.findMany.mockResolvedValueOnce([{ customerId: 31, firstName: 'Priya', lastName: 'Shah' }]);
+
+    const calendar = await workService.getEmployeeCalendar(1, { date: '2026-08-29' });
+    const item = calendar.find((c) => c.id === '201');
+    expect(item).toBeDefined();
+    expect(item?.assignedEmployee).not.toBe('Ravi Kumar');
+    expect(item?.assignedEmployees).not.toContain('Ravi Kumar');
+  });
+
+  it('Keeps a customer-assigned name that still matches a live employee', async () => {
+    prisma.work.findMany.mockResolvedValueOnce([
+      {
+        ...mockWorkItems[2],
+        id: 202,
+        customerId: 32,
+        customer: { ...mockWorkItems[2].customer, id: 32, assignedEmployeeId: null, assignedEmployee: 'Ravi Kumar' },
+      },
+    ]);
+    prisma.employee.findMany.mockResolvedValueOnce([{ customerId: 32, firstName: 'Ravi', lastName: 'Kumar' }]);
+
+    const calendar = await workService.getEmployeeCalendar(1, { date: '2026-08-29' });
+    expect(calendar.find((c) => c.id === '202')?.assignedEmployee).toBe('Ravi Kumar');
+  });
+
+  it("Does not match the login user's id against Employee ids in the visibility query", async () => {
+    // Viewer is employee 5, whose login user id is 7. Employee 7 is someone else.
+    prisma.employee.findUnique.mockResolvedValueOnce({ id: 5, firstName: 'Eve', lastName: 'Viewer', userId: 7, customerId: 1 });
+    const captured: any[] = [];
+    prisma.work.findMany.mockImplementationOnce(async (args: any) => {
+      captured.push(args.where);
+      return [];
+    });
+
+    await workService.getEmployeeCalendar(5);
+    const orConditions = captured[0].OR as any[];
+    expect(orConditions).not.toContainEqual({ assignedToId: 7 });
+    expect(orConditions).not.toContainEqual({ editorId: 7 });
+    expect(orConditions).not.toContainEqual({ tasks: { some: { assignedToId: 7 } } });
+    expect(orConditions).toContainEqual({ assignedToId: 5 });
+  });
+
+  it('Resolves a login user only through a linked employee, never by matching Employee.id', async () => {
+    const employees = [{ id: 9, userId: 4, email: 'other@crm.com' }];
+    const matchEmployees = ({ where }: any) =>
+      employees.find((e) =>
+        where.OR.some(
+          (c: any) =>
+            (c.userId !== undefined && c.userId === e.userId) ||
+            (c.id !== undefined && c.id === e.id) ||
+            (c.email?.equals !== undefined && c.email.equals === e.email),
+        ),
+      ) ?? null;
+
+    prisma.employee.findFirst.mockImplementationOnce(matchEmployees);
+    await expect(workService.resolveEmployeeIdForUser({ id: 9 })).resolves.toBeNull();
+
+    prisma.employee.findFirst.mockImplementationOnce(matchEmployees);
+    await expect(workService.resolveEmployeeIdForUser({ id: 4 })).resolves.toBe(9);
   });
 
   it('Correctly returns month activities without boundary truncation', async () => {

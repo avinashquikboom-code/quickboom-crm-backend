@@ -1911,13 +1911,8 @@ status: ${item.status}`);
         { tasks: { some: { assignedToId: numEmployeeId } } },
       ];
 
-      if (empRecord?.userId) {
-        orConditions.push(
-          { assignedToId: empRecord.userId },
-          { editorId: empRecord.userId },
-          { tasks: { some: { assignedToId: empRecord.userId } } },
-        );
-      }
+      // Work.assignedToId, Work.editorId and WorkTask.assignedToId all reference Employee.id.
+      // The login user id is a different id space, so it is never matched against them.
 
       // Direct 1-on-1 customer assignment fallback: activities belonging to customers directly assigned to this employee,
       // provided the activity is not explicitly assigned to a different staff member
@@ -2149,6 +2144,22 @@ status: ${item.status}`);
       return `${y}-${m}-${day}`;
     };
 
+    // Live staff per customer, used to vet the customer's free-text assignee below.
+    const liveStaffByCustomer = await this.getLiveStaffForCustomerNames(items);
+
+    // The customer's free-text `assignedEmployee` survives an employee's deletion
+    // (only the FK is nulled), so keep it only while it still names a live employee.
+    const normName = (v: string) => v.trim().toLowerCase().replace(/\s+/g, ' ');
+    const liveCustomerAssigneeName = (w: (typeof items)[number]): string | null => {
+      const stored = (w.customer?.assignedEmployee || '').trim();
+      if (!stored) return null;
+      if (w.customer?.assignedEmployeeId) return stored; // FK still points at a live employee
+      const isLive = (liveStaffByCustomer.get(w.customerId) ?? []).some((s) =>
+        [`${s.firstName} ${s.lastName}`, s.firstName, s.lastName].some((n) => normName(n) === normName(stored)),
+      );
+      return isLive ? stored : null;
+    };
+
     const mapped = filteredItems.map((w) => {
       const purchaseRef = w.subscriptionId
         ? `PUR-${String(w.subscriptionId).padStart(3, '0')}`
@@ -2187,7 +2198,7 @@ status: ${item.status}`);
         ? `${w.assignedTo.firstName} ${w.assignedTo.lastName}`.trim()
         : (w.editor
             ? `${w.editor.firstName} ${w.editor.lastName}`.trim()
-            : (w.customer?.assignedEmployee || (empRecord && w.customer?.assignedEmployeeId === numEmployeeId ? `${empRecord.firstName} ${empRecord.lastName}`.trim() : 'Staff')));
+            : (liveCustomerAssigneeName(w) || (empRecord && w.customer?.assignedEmployeeId === numEmployeeId ? `${empRecord.firstName} ${empRecord.lastName}`.trim() : 'Staff')));
 
       const smHandler = w.customer?.socialMediaHandlers?.[0];
       const platform = smHandler?.platform || 'Instagram';
@@ -2286,6 +2297,40 @@ assignedEmployee: ${item.assignedEmployee}`);
     }
 
     return result;
+  }
+
+  /**
+   * Live staff per customer, used to vet a customer's free-text `assignedEmployee`.
+   * Only customers whose name would be shown without a live FK are looked up.
+   * If the lookup fails, the map is empty, so no stale name is shown.
+   */
+  private async getLiveStaffForCustomerNames(
+    items: Array<{ customerId: number; assignedTo: unknown; editor: unknown; customer?: any }>,
+  ): Promise<Map<number, Array<{ firstName: string; lastName: string }>>> {
+    const byCustomer = new Map<number, Array<{ firstName: string; lastName: string }>>();
+    const customerIds = Array.from(
+      new Set(
+        items
+          .filter((w) => !w.assignedTo && !w.editor && !w.customer?.assignedEmployeeId && w.customer?.assignedEmployee)
+          .map((w) => w.customerId),
+      ),
+    );
+    if (customerIds.length === 0) return byCustomer;
+
+    try {
+      const staff = await this.prisma.employee.findMany({
+        where: { customerId: { in: customerIds } },
+        select: { customerId: true, firstName: true, lastName: true },
+      });
+      for (const s of staff) {
+        const list = byCustomer.get(s.customerId) ?? [];
+        list.push({ firstName: s.firstName, lastName: s.lastName });
+        byCustomer.set(s.customerId, list);
+      }
+    } catch (err: any) {
+      this.logger.warn(`Live staff lookup for calendar assignee names failed: ${err?.message}`);
+    }
+    return byCustomer;
   }
 
   /**
@@ -2442,8 +2487,8 @@ assignedEmployee: ${item.assignedEmployee}`);
 
     const orConditions: any[] = [];
     if (!isNaN(rawId) && rawId > 0) {
+      // Match the user's linked employee only. Never compare the user id with Employee.id.
       orConditions.push({ userId: rawId });
-      orConditions.push({ id: rawId });
     }
     if (email) {
       orConditions.push({ email: { equals: email, mode: 'insensitive' } });

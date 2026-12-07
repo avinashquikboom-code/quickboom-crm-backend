@@ -648,8 +648,8 @@ export class TeamService {
 
     const orConditions: any[] = [];
     if (!isNaN(rawId) && rawId > 0) {
+      // Match the user's linked employee only. Never compare the user id with Employee.id.
       orConditions.push({ userId: rawId });
-      orConditions.push({ id: rawId });
     }
     if (email) {
       orConditions.push({ email: { equals: email, mode: 'insensitive' } });
