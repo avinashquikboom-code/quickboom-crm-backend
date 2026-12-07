@@ -1945,20 +1945,20 @@ export class WhatsappInboxService {
   enrichMessageForClient(msg: any) {
     if (!msg) return msg;
     const rawMeta = this.extractRawMediaMeta(msg);
-    const hasMedia = Boolean(
-      msg.mediaUrl ||
-        rawMeta.mediaId ||
-        ['image', 'document', 'video', 'audio', 'voice', 'sticker'].includes(String(msg.type || '').toLowerCase()),
-    );
+    const normalizedType = String(msg.type || 'text').trim().toLowerCase();
+    const isMediaType = ['image', 'document', 'video', 'audio', 'voice', 'sticker'].includes(normalizedType);
+    const hasMedia = isMediaType;
     return {
       ...msg,
+      type: normalizedType,
       hasMedia,
-      isVoiceNote: rawMeta.isVoiceNote,
-      fileSize: rawMeta.fileSize || null,
+      isVoiceNote: isMediaType ? rawMeta.isVoiceNote : false,
+      fileSize: isMediaType ? (rawMeta.fileSize || null) : null,
+      mediaUrl: isMediaType ? (msg.mediaUrl || null) : null,
       mediaStatus: hasMedia ? rawMeta.mediaStatus || (msg.mediaUrl ? 'AVAILABLE' : 'PENDING') : null,
-      mediaError: rawMeta.lastError || null,
-      mediaId: rawMeta.mediaId || null,
-      mediaSha256: rawMeta.sha256 || null,
+      mediaError: hasMedia ? (rawMeta.lastError || null) : null,
+      mediaId: isMediaType ? (rawMeta.mediaId || null) : null,
+      mediaSha256: isMediaType ? (rawMeta.sha256 || null) : null,
       mediaAccessUrl: hasMedia ? `/whatsapp/inbox/messages/${msg.id}/media` : null,
     };
   }
