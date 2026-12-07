@@ -833,7 +833,18 @@ export class PosService {
           select: { id: true, name: true, companyName: true, phone: true, email: true, address: true, city: true, state: true },
         },
         lead: {
-          select: { id: true, firstName: true, lastName: true, phone: true, email: true, status: true },
+          select: {
+            id: true,
+            title: true,
+            firstName: true,
+            lastName: true,
+            companyName: true,
+            phone: true,
+            email: true,
+            status: true,
+            stage: { select: { name: true } },
+            assignedTo: { select: { firstName: true, lastName: true, phone: true } },
+          },
         },
         linkedCustomer: {
           select: { id: true, name: true, phone: true, email: true },
