@@ -492,7 +492,76 @@ export async function generatePosProposalPdfBuffer(
       }
     }
 
-    // TERMS & CONDITIONS section (after Subscription Plan Details, before footer)
+    // Dedicated final A4 page for TERMS & CONDITIONS
+    doc.addPage();
+    doc.rect(0, 0, pageWidth, 102).fill(BRAND_DARK);
+    doc.rect(0, 98, pageWidth, 4).fill(BRAND_ACCENT);
+
+    const termsLogo = drawPdfHeaderLogo(doc, { x: MARGIN, y: 18, maxWidth: 44, maxHeight: 44 });
+    const termsTitleX = termsLogo.rendered ? termsLogo.textStartX : MARGIN;
+
+    doc
+      .fillColor('#FFFFFF')
+      .font('Helvetica-Bold')
+      .fontSize(15)
+      .text(safe(data.companyName || 'QUIK BOOM MARKETING AGENCY'), termsTitleX, 20, { width: 290 });
+
+    if (contactLine) {
+      doc
+        .fillColor('#CBD5E1')
+        .font('Helvetica')
+        .fontSize(8.5)
+        .text(safe(contactLine), termsTitleX, 42, { width: 290 });
+    }
+    if (data.companyAddress) {
+      doc
+        .fillColor('#94A3B8')
+        .font('Helvetica')
+        .fontSize(8)
+        .text(safe(data.companyAddress), termsTitleX, 55, { width: 290, lineGap: 1 });
+    }
+
+    doc
+      .fillColor('#86EFAC')
+      .font('Helvetica-Bold')
+      .fontSize(9)
+      .text('COMMERCIAL PROPOSAL', pageWidth - MARGIN - 200, 20, {
+        width: 200,
+        align: 'right',
+      });
+    doc
+      .fillColor('#FFFFFF')
+      .font('Helvetica-Bold')
+      .fontSize(13.5)
+      .text(safe(data.proposalNumber), pageWidth - MARGIN - 200, 35, {
+        width: 200,
+        align: 'right',
+      });
+    doc
+      .fillColor('#E2E8F0')
+      .font('Helvetica')
+      .fontSize(8.5)
+      .text(`Client: ${safe(data.customerName || 'Customer')}`, pageWidth - MARGIN - 220, 56, {
+        width: 220,
+        align: 'right',
+      });
+
+    let termsSectionY = 128;
+
+    doc
+      .fillColor(BRAND_DARK)
+      .font('Helvetica-Bold')
+      .fontSize(13)
+      .text('TERMS & CONDITIONS', MARGIN, termsSectionY);
+    doc
+      .moveTo(MARGIN, termsSectionY + 20)
+      .lineTo(MARGIN + contentWidth, termsSectionY + 20)
+      .strokeColor(BRAND_ACCENT)
+      .lineWidth(2)
+      .stroke();
+
+    termsSectionY += 34;
+
     const termsClauses = [
       '1. All services will be provided as per the agreed package. Any additional work or services will be charged separately.',
       '2. A 50% advance payment is mandatory to initiate the project. All payments are non-refundable once the work has commenced.',
@@ -500,52 +569,45 @@ export async function generatePosProposalPdfBuffer(
       '4. The agency does not guarantee specific results, sales, leads, or business growth.',
     ];
 
-    doc.font('Helvetica').fontSize(8.5);
+    doc.font('Helvetica').fontSize(10);
     const clauseHeights = termsClauses.map((clause) =>
-      doc.heightOfString(clause, { width: contentWidth - 28, lineGap: 1.5 }),
+      doc.heightOfString(clause, { width: contentWidth - 40, lineGap: 3.5 }),
     );
+    const clausePadding = 16;
     const termsBoxHeight =
-      20 + clauseHeights.reduce((sum, h) => sum + h + 6, 0);
-
-    if (y + 24 + termsBoxHeight > pageBottom()) {
-      y = addContinuationPage();
-    } else if (detailedItems.length === 0) {
-      y += 4;
-    }
+      28 +
+      clauseHeights.reduce((sum, h) => sum + h + clausePadding * 2, 0);
 
     doc
-      .fillColor(BRAND_DARK)
-      .font('Helvetica-Bold')
-      .fontSize(11)
-      .text('TERMS & CONDITIONS', MARGIN, y);
+      .roundedRect(MARGIN, termsSectionY, contentWidth, termsBoxHeight, 10)
+      .fillAndStroke('#FFFFFF', BORDER);
     doc
-      .moveTo(MARGIN, y + 16)
-      .lineTo(MARGIN + contentWidth, y + 16)
-      .strokeColor(BRAND_ACCENT)
-      .lineWidth(1.5)
-      .stroke();
+      .rect(MARGIN, termsSectionY, contentWidth, 8)
+      .fill(SOFT_BG);
 
-    y += 24;
-
-    doc
-      .roundedRect(MARGIN, y, contentWidth, termsBoxHeight, 8)
-      .fillAndStroke(CARD_BG, BORDER);
-
-    let termsY = y + 12;
+    let termsY = termsSectionY + 22;
     for (let idx = 0; idx < termsClauses.length; idx++) {
       const clause = termsClauses[idx];
       doc
-        .fillColor(TEXT_SECONDARY)
+        .fillColor(TEXT)
         .font('Helvetica')
-        .fontSize(8.5)
-        .text(clause, MARGIN + 14, termsY, {
-          width: contentWidth - 28,
-          lineGap: 1.5,
+        .fontSize(10)
+        .text(clause, MARGIN + 20, termsY, {
+          width: contentWidth - 40,
+          lineGap: 3.5,
         });
-      termsY += clauseHeights[idx] + 6;
-    }
+      termsY += clauseHeights[idx] + clausePadding;
 
-    y += termsBoxHeight + 10;
+      if (idx < termsClauses.length - 1) {
+        doc
+          .moveTo(MARGIN + 20, termsY)
+          .lineTo(MARGIN + contentWidth - 20, termsY)
+          .strokeColor(BORDER)
+          .lineWidth(0.75)
+          .stroke();
+      }
+      termsY += clausePadding;
+    }
 
     // Page numbering footer across all pages
     const range = doc.bufferedPageRange();
