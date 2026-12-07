@@ -1249,6 +1249,19 @@ export class SubscriptionService {
     return BigInt(num);
   }
 
+  private normalizePlanCode(raw: string): string {
+    const cleaned = String(raw || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    return cleaned || 'PLAN';
+  }
+
+  private isUniqueCodeConflict(err: any): boolean {
+    return err?.code === 'P2002';
+  }
+
   async createPlan(dto: {
     name: string;
     code?: string;
@@ -1261,7 +1274,12 @@ export class SubscriptionService {
     storageLimit?: number | null;
     features?: string[];
   }) {
-    const code = dto.code || dto.name.toUpperCase().replace(/[^A-Z0-9]/g, '_');
+    const name = String(dto.name || '').trim();
+    if (!name) {
+      throw new BadRequestException('Plan name is required.');
+    }
+    const hasManualCode = typeof dto.code === 'string' && dto.code.trim().length > 0;
+    const baseCode = this.normalizePlanCode(hasManualCode ? dto.code! : name);
     const monthlyPrice = Number(dto.monthlyPrice) || 0;
     const yearlyPrice = dto.yearlyPrice ? Number(dto.yearlyPrice) : monthlyPrice * 10;
     const userLimit = this.parseOptionalLimit(dto.userLimit, 'Seat Capacity');
@@ -1270,33 +1288,102 @@ export class SubscriptionService {
     const storageLimit = this.parseOptionalStorageLimit(rawStorage);
     const features = Array.isArray(dto.features) ? dto.features : ['CRM', 'HRM', 'Payroll Automation'];
 
-    const plan = await this.prisma.plan.create({
-      data: {
-        name: dto.name,
-        code,
-        description: dto.description || '',
-        monthlyPrice,
-        yearlyPrice,
-        userLimit,
-        leadLimit,
-        storageLimit,
-        features,
-        isActive: true,
-      },
-    });
+    if (hasManualCode) {
+      const existingByCode =
+        typeof this.prisma.plan.findUnique === 'function'
+          ? await this.prisma.plan.findUnique({ where: { code: baseCode } }).catch(() => null)
+          : null;
+      if (existingByCode) {
+        throw new BadRequestException(
+          `Plan code "${baseCode}" is already in use. Choose another code or leave it blank to auto-generate.`,
+        );
+      }
+      try {
+        const plan = await this.prisma.plan.create({
+          data: {
+            name,
+            code: baseCode,
+            description: dto.description || '',
+            monthlyPrice,
+            yearlyPrice,
+            userLimit,
+            leadLimit,
+            storageLimit,
+            features,
+            isActive: true,
+          },
+        });
+        return {
+          id: plan.id,
+          name: plan.name,
+          code: plan.code,
+          description: plan.description,
+          monthlyPrice: Number(plan.monthlyPrice),
+          yearlyPrice: Number(plan.yearlyPrice),
+          userLimit: plan.userLimit ?? null,
+          leadLimit: plan.leadLimit ?? null,
+          storageLimitBytes: plan.storageLimit != null ? Number(plan.storageLimit) : null,
+          features: plan.features,
+        };
+      } catch (err: any) {
+        if (this.isUniqueCodeConflict(err)) {
+          throw new BadRequestException(
+            `Plan code "${baseCode}" is already in use. Choose another code or leave it blank to auto-generate.`,
+          );
+        }
+        throw err;
+      }
+    }
 
-    return {
-      id: plan.id,
-      name: plan.name,
-      code: plan.code,
-      description: plan.description,
-      monthlyPrice: Number(plan.monthlyPrice),
-      yearlyPrice: Number(plan.yearlyPrice),
-      userLimit: plan.userLimit ?? null,
-      leadLimit: plan.leadLimit ?? null,
-      storageLimitBytes: plan.storageLimit != null ? Number(plan.storageLimit) : null,
-      features: plan.features,
-    };
+    // Auto-generate unique code with safe P2002 retry for concurrent requests
+    for (let attempt = 1; attempt <= 25; attempt++) {
+      const candidate =
+        attempt <= 20
+          ? attempt === 1
+            ? baseCode
+            : `${baseCode}_${attempt}`
+          : `${baseCode}_${Date.now().toString(36).toUpperCase()}_${attempt}`;
+
+      const taken =
+        typeof this.prisma.plan.findUnique === 'function'
+          ? await this.prisma.plan.findUnique({ where: { code: candidate } }).catch(() => null)
+          : null;
+      if (taken) continue;
+
+      try {
+        const plan = await this.prisma.plan.create({
+          data: {
+            name,
+            code: candidate,
+            description: dto.description || '',
+            monthlyPrice,
+            yearlyPrice,
+            userLimit,
+            leadLimit,
+            storageLimit,
+            features,
+            isActive: true,
+          },
+        });
+        return {
+          id: plan.id,
+          name: plan.name,
+          code: plan.code,
+          description: plan.description,
+          monthlyPrice: Number(plan.monthlyPrice),
+          yearlyPrice: Number(plan.yearlyPrice),
+          userLimit: plan.userLimit ?? null,
+          leadLimit: plan.leadLimit ?? null,
+          storageLimitBytes: plan.storageLimit != null ? Number(plan.storageLimit) : null,
+          features: plan.features,
+        };
+      } catch (err: any) {
+        if (this.isUniqueCodeConflict(err)) continue;
+        throw err;
+      }
+    }
+
+    throw new BadRequestException('Could not generate a unique plan code. Please enter a custom plan code.');
   }
 
   async updatePlan(id: number | string, dto: any) {
@@ -1319,9 +1406,19 @@ export class SubscriptionService {
       updateData.name = trimmed;
     }
     if (dto.code !== undefined) {
-      const trimmed = typeof dto.code === 'string' ? dto.code.trim().toUpperCase() : '';
-      if (!trimmed) throw new BadRequestException('Plan code cannot be empty.');
-      updateData.code = trimmed;
+      const rawCode = typeof dto.code === 'string' ? dto.code.trim() : '';
+      if (!rawCode) throw new BadRequestException('Plan code cannot be empty.');
+      const normalizedCode = this.normalizePlanCode(rawCode);
+      if (normalizedCode !== existing.code) {
+        const conflict =
+          typeof this.prisma.plan.findUnique === 'function'
+            ? await this.prisma.plan.findUnique({ where: { code: normalizedCode } }).catch(() => null)
+            : null;
+        if (conflict && Number(conflict.id) !== planId) {
+          throw new BadRequestException(`Plan code "${normalizedCode}" is already in use by another plan.`);
+        }
+      }
+      updateData.code = normalizedCode;
     }
     if (dto.description !== undefined) {
       updateData.description = typeof dto.description === 'string' ? dto.description.trim() : '';
@@ -1366,10 +1463,20 @@ export class SubscriptionService {
       updateData.isActive = Boolean(dto.isActive);
     }
 
-    const plan = await this.prisma.plan.update({
-      where: { id: planId },
-      data: updateData,
-    });
+    let plan: any;
+    try {
+      plan = await this.prisma.plan.update({
+        where: { id: planId },
+        data: updateData,
+      });
+    } catch (err: any) {
+      if (this.isUniqueCodeConflict(err)) {
+        throw new BadRequestException(
+          `Plan code "${updateData.code || ''}" is already in use by another plan.`,
+        );
+      }
+      throw err;
+    }
 
     return {
       id: plan.id,

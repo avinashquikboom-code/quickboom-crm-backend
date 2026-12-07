@@ -28,10 +28,29 @@ describe('Admin Plan PATCH /admin/plans/:id', () => {
 
     const prismaMock: any = {
       plan: {
-        findUnique: jest.fn(async ({ where }: any) => plans.find((p) => p.id === where.id) || null),
+        findUnique: jest.fn(async ({ where }: any) => {
+          if (where.id !== undefined) return plans.find((p) => p.id === where.id) || null;
+          if (where.code !== undefined) return plans.find((p) => p.code === where.code) || null;
+          return null;
+        }),
+        create: jest.fn(async ({ data }: any) => {
+          if (plans.some((p) => p.code === data.code)) {
+            const err: any = new Error('Unique constraint failed on the fields: (`code`)');
+            err.code = 'P2002';
+            throw err;
+          }
+          const created = { id: plans.length + 10, ...data, deletedAt: null };
+          plans.push(created);
+          return created;
+        }),
         update: jest.fn(async ({ where, data }: any) => {
           const idx = plans.findIndex((p) => p.id === where.id);
           if (idx < 0) throw new Error('Not found');
+          if (data.code && plans.some((p, i) => i !== idx && p.code === data.code)) {
+            const err: any = new Error('Unique constraint failed on the fields: (`code`)');
+            err.code = 'P2002';
+            throw err;
+          }
           plans[idx] = { ...plans[idx], ...data };
           return plans[idx];
         }),
@@ -91,5 +110,48 @@ describe('Admin Plan PATCH /admin/plans/:id', () => {
     await expect(
       controller.patchPlanAdmin('999', { name: 'Missing' }, adminUser),
     ).rejects.toThrow(NotFoundException);
+  });
+
+  it('auto-generates unique codes for duplicate names, handles concurrent P2002 races, and rejects duplicate manual codes cleanly', async () => {
+    const adminUser = { id: 1, role: 'ADMIN' };
+
+    const first = await controller.createPlanAdmin(
+      { name: 'Premium Growth Plan', monthlyPrice: 4999 },
+      adminUser,
+    );
+    expect(first.code).toBe('PREMIUM_GROWTH_PLAN');
+
+    const second = await controller.createPlanAdmin(
+      { name: 'Premium Growth Plan', monthlyPrice: 5999 },
+      adminUser,
+    );
+    expect(second.code).toBe('PREMIUM_GROWTH_PLAN_2');
+
+    // Manual duplicate code must return clean BadRequestException (never raw P2002)
+    await expect(
+      controller.createPlanAdmin({ name: 'Another Plan', code: 'starter', monthlyPrice: 999 }, adminUser),
+    ).rejects.toThrow(BadRequestException);
+
+    // Concurrent creation race: two simultaneous creates with identical names
+    const [concA, concB] = await Promise.all([
+      controller.createPlanAdmin({ name: 'Flash Tier', monthlyPrice: 1000 }, adminUser),
+      controller.createPlanAdmin({ name: 'Flash Tier', monthlyPrice: 1000 }, adminUser),
+    ]);
+    expect(concA.code).not.toBe(concB.code);
+    expect([concA.code, concB.code].sort()).toEqual(['FLASH_TIER', 'FLASH_TIER_2']);
+
+    // Editing an existing plan without changing its code succeeds
+    const unchangedCodeEdit = await controller.patchPlanAdmin(
+      String(first.id),
+      { code: 'PREMIUM_GROWTH_PLAN', monthlyPrice: 5199 },
+      adminUser,
+    );
+    expect(unchangedCodeEdit.code).toBe('PREMIUM_GROWTH_PLAN');
+    expect(unchangedCodeEdit.monthlyPrice).toBe(5199);
+
+    // Editing a plan to an already-used code throws clean BadRequestException
+    await expect(
+      controller.patchPlanAdmin(String(first.id), { code: 'STARTER' }, adminUser),
+    ).rejects.toThrow(BadRequestException);
   });
 });
