@@ -19,6 +19,11 @@ import {
 } from '@prisma/client';
 import { calculateSubscriptionDates } from '../../common/utils/subscription-date.util';
 import { cancelUnstartedWorkForSubscriptions } from '../../common/utils/subscription-work-lifecycle.util';
+import {
+  billingCycleDurationMonths,
+  normalizeBillingCycle,
+  resolvePlanPriceForCycle,
+} from './billing-cycle.util';
 
 export const DEFAULT_BUFFER_DAYS = 0;
 
@@ -794,13 +799,11 @@ export class InstallmentService {
       throw new BadRequestException('This subscription plan is no longer available. Please refresh the plans.');
     }
 
-    const cycle = (dto.billingCycle as SubscriptionBillingCycle) || SubscriptionBillingCycle.MONTHLY;
+    const cycle = normalizeBillingCycle(dto.billingCycle);
     const basePrice =
       dto.customPrice !== undefined && dto.customPrice !== null
         ? Number(dto.customPrice)
-        : cycle === SubscriptionBillingCycle.YEARLY
-        ? Number(plan.yearlyPrice)
-        : Number(plan.monthlyPrice);
+        : resolvePlanPriceForCycle(plan, cycle);
 
     const fullTotalAmount = Math.round(basePrice * 1.18);
     const totalInstallments = 2; // Strict 50% Advance + 50% Second Installment
@@ -812,7 +815,7 @@ export class InstallmentService {
     const secondInstallmentBase = Math.round((secondInstallmentTotal / 1.18) * 100) / 100;
     const secondInstallmentTax = Math.round((secondInstallmentTotal - secondInstallmentBase) * 100) / 100;
 
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const durationMonths = billingCycleDurationMonths(cycle);
     const { startDate, endDate: newEndDate } = calculateSubscriptionDates(now, durationMonths);
     const secondDueDate = new Date(startDate);
     secondDueDate.setDate(secondDueDate.getDate() + 30);

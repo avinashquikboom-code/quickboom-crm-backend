@@ -5,6 +5,7 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { Prisma, SubscriptionBillingCycle } from '@prisma/client';
+import { normalizeBillingCycle, resolvePlanPriceForCycle } from './billing-cycle.util';
 import { PrismaService } from '../../prisma/prisma.service';
 
 export interface CouponPriceResult {
@@ -362,14 +363,8 @@ export class CouponService {
     if (!plan) {
       throw new NotFoundException('Package not found');
     }
-    const cycle =
-      String(params.billingCycle || 'MONTHLY').toUpperCase() === 'YEARLY'
-        ? SubscriptionBillingCycle.YEARLY
-        : SubscriptionBillingCycle.MONTHLY;
-    const originalAmount =
-      cycle === SubscriptionBillingCycle.YEARLY
-        ? Number(plan.yearlyPrice)
-        : Number(plan.monthlyPrice);
+    const cycle = normalizeBillingCycle(params.billingCycle);
+    const originalAmount = resolvePlanPriceForCycle(plan, cycle);
     const coupon = await this.findApplicableCoupon(params.couponCode);
     await this.assertRedeemable(coupon, params.customerId, plan.id, originalAmount);
     return this.priceCoupon(coupon, originalAmount, params.paymentOption);

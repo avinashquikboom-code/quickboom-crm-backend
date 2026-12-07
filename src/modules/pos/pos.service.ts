@@ -82,6 +82,44 @@ function round2(value: number): number {
   return Math.round((Number(value) + Number.EPSILON) * 100) / 100;
 }
 
+/** Subscription billing cycles a plan-linked POS item may use. */
+export const POS_BILLING_CYCLES: Record<string, { label: string; months: number }> = {
+  MONTHLY: { label: 'Monthly', months: 1 },
+  QUARTERLY: { label: 'Quarterly', months: 3 },
+  HALF_YEARLY: { label: 'Half-Yearly', months: 6 },
+  YEARLY: { label: 'Yearly', months: 12 },
+};
+
+/**
+ * Return the saved price of a plan for one billing cycle, or null when that
+ * cycle has no configured price. Never derives one cycle's price from another.
+ */
+export function resolvePlanCyclePrice(plan: any, cycle: string): number | null {
+  if (!plan) return null;
+  const features =
+    plan.features && typeof plan.features === 'object' && !Array.isArray(plan.features) ? plan.features : {};
+  const pick = (...candidates: any[]): number | null => {
+    for (const raw of candidates) {
+      if (raw === null || raw === undefined || raw === '') continue;
+      const num = Number(raw);
+      if (Number.isFinite(num) && num >= 0) return round2(num);
+    }
+    return null;
+  };
+  switch (String(cycle || '').toUpperCase()) {
+    case 'MONTHLY':
+      return pick(plan.monthlyPrice);
+    case 'QUARTERLY':
+      return pick(plan.quarterlyPrice, features.quarterlyPrice);
+    case 'HALF_YEARLY':
+      return pick(plan.halfYearlyPrice, features.halfYearlyPrice);
+    case 'YEARLY':
+      return pick(plan.yearlyPrice);
+    default:
+      return null;
+  }
+}
+
 function extractPlanFeatures(rawFeatures: any): string[] {
   if (!rawFeatures) return [];
   if (Array.isArray(rawFeatures)) {
@@ -203,12 +241,11 @@ export class PosService {
     const plans = await this.subscriptionService.getPlans(false);
 
     return (Array.isArray(plans) ? plans : []).map((plan: any) => {
-      const features = plan.features && typeof plan.features === 'object' && !Array.isArray(plan.features) ? plan.features : {};
-      const monthlyPrice = round2(Number(plan.monthlyPrice || 0));
-      const yearlyPrice = round2(Number(plan.yearlyPrice || monthlyPrice * 12));
-      const quarterlyPrice = round2(
-        Number(features.quarterlyPrice ?? monthlyPrice * 3),
-      );
+      // null = billing cycle not configured on the plan (never substituted from another cycle)
+      const monthlyPrice = resolvePlanCyclePrice(plan, 'MONTHLY');
+      const quarterlyPrice = resolvePlanCyclePrice(plan, 'QUARTERLY');
+      const halfYearlyPrice = resolvePlanCyclePrice(plan, 'HALF_YEARLY');
+      const yearlyPrice = resolvePlanCyclePrice(plan, 'YEARLY');
       return {
         id: plan.id,
         name: plan.name,
@@ -216,13 +253,18 @@ export class PosService {
         description: plan.description || null,
         monthlyPrice,
         quarterlyPrice,
+        halfYearlyPrice,
         yearlyPrice,
         currency: 'INR',
         isActive: plan.isActive !== false,
-        supportedPlanTypes: ['MONTHLY', 'QUARTERLY', 'YEARLY'],
+        supportedPlanTypes: ['MONTHLY', 'QUARTERLY', 'HALF_YEARLY', 'YEARLY'],
+        availablePlanTypes: Object.keys(POS_BILLING_CYCLES).filter(
+          (cycle) => resolvePlanCyclePrice(plan, cycle) !== null,
+        ),
         durationMonths: {
           MONTHLY: 1,
           QUARTERLY: 3,
+          HALF_YEARLY: 6,
           YEARLY: 12,
         },
         userLimit: plan.userLimit ?? null,
@@ -433,6 +475,10 @@ export class PosService {
           leadLimit: true,
           storageLimit: true,
           features: true,
+          monthlyPrice: true,
+          quarterlyPrice: true,
+          halfYearlyPrice: true,
+          yearlyPrice: true,
         },
       });
       for (const p of validPlans) {
@@ -454,17 +500,42 @@ export class PosService {
       if (!Number.isInteger(quantity) || quantity <= 0) {
         throw new BadRequestException(`Row ${idx + 1}: Quantity must be at least 1.`);
       }
-      const unitPrice = round2(Number(item.unitPrice));
+      let unitPrice = round2(Number(item.unitPrice));
       if (!Number.isFinite(unitPrice) || unitPrice < 0) {
         throw new BadRequestException(`Row ${idx + 1}: Unit Price must be 0 or greater.`);
       }
       const planType = String(item.planType || 'MONTHLY').trim().toUpperCase();
-      const lineTotal = round2(quantity * unitPrice);
       const planId = item.planId && Number.isInteger(Number(item.planId)) ? Number(item.planId) : null;
       const sourcePlan = planId ? planMap.get(planId) : null;
+
+      // Plan-linked rows: billing cycle must be one the plan has a saved price for,
+      // and that saved price is used (custom rows keep their entered price).
+      let billingCycle: { label: string; months: number } | null = null;
+      if (sourcePlan) {
+        billingCycle = POS_BILLING_CYCLES[planType] || null;
+        if (!billingCycle) {
+          throw new BadRequestException(
+            `Row ${idx + 1}: Billing cycle must be Monthly, Quarterly, Half-Yearly or Yearly.`,
+          );
+        }
+        const configuredPrice = resolvePlanCyclePrice(sourcePlan, planType);
+        if (configuredPrice === null) {
+          throw new BadRequestException(
+            `Row ${idx + 1}: ${billingCycle.label} billing is not configured for plan "${sourcePlan.name}".`,
+          );
+        }
+        unitPrice = configuredPrice;
+      }
+      const lineTotal = round2(quantity * unitPrice);
       const planSnapshot = sourcePlan
         ? {
             planId: sourcePlan.id,
+            planName: String(sourcePlan.name || planName).trim(),
+            billingCycle: planType,
+            billingCycleLabel: billingCycle!.label,
+            durationMonths: billingCycle!.months,
+            planPrice: unitPrice,
+            priceCapturedAt: new Date().toISOString(),
             code: sourcePlan.code ? String(sourcePlan.code).trim() : null,
             description: String(sourcePlan.description || '').trim() || null,
             duration: extractPlanDuration(sourcePlan.features),
@@ -795,6 +866,10 @@ export class PosService {
             quantity: item.quantity,
             unitPrice: item.unitPrice,
             lineTotal: item.lineTotal,
+            // Keep the original plan/price snapshot so the copy never re-reads live plan prices
+            ...(item.planSnapshot && typeof item.planSnapshot === 'object'
+              ? { planSnapshot: item.planSnapshot }
+              : {}),
           })),
         },
       },
@@ -878,6 +953,8 @@ export class PosService {
       posDate: proposal.posDate,
       packageStartDate: proposal.packageStartDate,
       packageEndDate: proposal.packageEndDate,
+      // Same source as the email/WhatsApp `valid_until` variable
+      validUntil: proposal.validUntil || proposal.packageEndDate || null,
       customerName: proposal.customerName,
       customerPhone: proposal.customerPhone || proposal.lead?.phone || null,
       customerEmail: proposal.customerEmail || proposal.lead?.email || null,
@@ -915,11 +992,22 @@ export class PosService {
         const duration = snap
           ? (String(snap.duration || '').trim() || null)
           : extractPlanDuration(planRec?.features);
+        // Billing cycle comes from the stored item (+ snapshot), never from the live plan
+        const cycleKey = String(snap?.billingCycle || item.planType || '').toUpperCase();
+        const cycle = POS_BILLING_CYCLES[cycleKey] || null;
+        const durationMonths =
+          snap?.durationMonths != null ? Number(snap.durationMonths) : cycle ? cycle.months : null;
 
         return {
           planName: item.planName,
           planCode: code,
           planType: item.planType,
+          billingCycleLabel: String(snap?.billingCycleLabel || cycle?.label || '').trim() || null,
+          billingDuration:
+            durationMonths != null && Number.isFinite(durationMonths)
+              ? `${durationMonths} ${durationMonths === 1 ? 'Month' : 'Months'}`
+              : null,
+          planPrice: snap?.planPrice != null ? Number(snap.planPrice) : null,
           duration,
           description,
           userLimit,

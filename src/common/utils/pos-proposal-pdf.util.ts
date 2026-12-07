@@ -41,6 +41,7 @@ export interface PosProposalPdfInput {
   posDate: Date | string;
   packageStartDate?: Date | string | null;
   packageEndDate?: Date | string | null;
+  validUntil?: Date | string | null;
   customerName: string;
   customerPhone?: string | null;
   customerEmail?: string | null;
@@ -58,6 +59,9 @@ export interface PosProposalPdfInput {
     planName: string;
     planCode?: string | null;
     planType: string;
+    billingCycleLabel?: string | null;
+    billingDuration?: string | null;
+    planPrice?: number | null;
     duration?: string | null;
     description?: string | null;
     userLimit?: number | null;
@@ -182,7 +186,7 @@ export async function generatePosProposalPdfBuffer(
 
     // Customer & Schedule Cards (compact side-by-side)
     const halfW = (contentWidth - 12) / 2;
-    const cardH = 68;
+    const cardH = 80;
 
     // Left Card: Prepared For
     doc
@@ -221,7 +225,8 @@ export async function generatePosProposalPdfBuffer(
       .fontSize(8)
       .text(`Proposal Date: ${formatDate(data.posDate)}`, rightX + 10, y + 22, { width: halfW - 20 })
       .text(`Package Start: ${formatDate(data.packageStartDate)}`, rightX + 10, y + 35, { width: halfW - 20 })
-      .text(`Package End: ${formatDate(data.packageEndDate)}`, rightX + 10, y + 48, { width: halfW - 20 });
+      .text(`Package End: ${formatDate(data.packageEndDate)}`, rightX + 10, y + 48, { width: halfW - 20 })
+      .text(`Proposal Valid Until: ${formatDate(data.validUntil)}`, rightX + 10, y + 61, { width: halfW - 20 });
 
     y += cardH + 10;
 
@@ -236,7 +241,7 @@ export async function generatePosProposalPdfBuffer(
       doc.rect(MARGIN, topY, contentWidth, 22).fill(BRAND_DARK);
       doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(7.5);
       doc.text('PLAN / ITEM NAME', MARGIN + 8, topY + 7, { width: colPlanW - 12 });
-      doc.text('TYPE', MARGIN + colPlanW, topY + 7, { width: colTypeW });
+      doc.text('BILLING CYCLE', MARGIN + colPlanW, topY + 7, { width: colTypeW });
       doc.text('QTY', MARGIN + colPlanW + colTypeW, topY + 7, { width: colQtyW, align: 'right' });
       doc.text('UNIT PRICE', MARGIN + colPlanW + colTypeW + colQtyW, topY + 7, {
         width: colUnitW,
@@ -256,7 +261,13 @@ export async function generatePosProposalPdfBuffer(
       const nameText = safe(item.planName || 'Plan');
       doc.font('Helvetica-Bold').fontSize(8.5);
       const nameHeight = doc.heightOfString(nameText, { width: colPlanW - 12 });
-      const rowH = Math.max(21, nameHeight + 10);
+      const cycleText = safe(item.billingCycleLabel || item.planType || 'MONTHLY');
+      const cycleDurationText = item.billingDuration ? safe(item.billingDuration) : '';
+      doc.font('Helvetica').fontSize(8);
+      const cycleHeight =
+        doc.heightOfString(cycleText, { width: colTypeW - 4 }) +
+        (cycleDurationText ? doc.heightOfString(cycleDurationText, { width: colTypeW - 4 }) + 1 : 0);
+      const rowH = Math.max(21, nameHeight + 10, cycleHeight + 10);
 
       if (y + rowH > pageBottom() - 20) {
         y = addContinuationPage();
@@ -277,7 +288,13 @@ export async function generatePosProposalPdfBuffer(
       doc.text(nameText, MARGIN + 8, y + 6, { width: colPlanW - 12 });
 
       doc.fillColor(TEXT_SECONDARY).font('Helvetica').fontSize(8);
-      doc.text(safe(item.planType || 'MONTHLY'), MARGIN + colPlanW, y + 6, { width: colTypeW });
+      doc.text(cycleText, MARGIN + colPlanW, y + 6, { width: colTypeW - 4 });
+      if (cycleDurationText) {
+        doc.fillColor(TEXT_MUTED).fontSize(7.5).text(cycleDurationText, MARGIN + colPlanW, doc.y + 1, {
+          width: colTypeW - 4,
+        });
+        doc.fillColor(TEXT_SECONDARY).fontSize(8);
+      }
       doc.text(String(item.quantity || 1), MARGIN + colPlanW + colTypeW, y + 6, {
         width: colQtyW,
         align: 'right',
@@ -464,8 +481,10 @@ export async function generatePosProposalPdfBuffer(
         let innerY = y + 26;
 
         const metaLine = [
-          `Plan Type: ${safe(item.planType || 'MONTHLY')}`,
-          item.duration ? `Duration / Validity: ${safe(item.duration)}` : null,
+          `Billing Cycle: ${safe(item.billingCycleLabel || item.planType || 'MONTHLY')}`,
+          item.billingDuration ? `Duration: ${safe(item.billingDuration)}` : null,
+          `Plan Price: ${formatInr(item.planPrice != null ? item.planPrice : item.unitPrice)}`,
+          item.duration ? `Validity: ${safe(item.duration)}` : null,
         ]
           .filter(Boolean)
           .join('   |   ');

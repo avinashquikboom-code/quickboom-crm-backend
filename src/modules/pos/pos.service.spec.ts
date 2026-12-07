@@ -245,6 +245,62 @@ describe('PosService', () => {
     );
   });
 
+  it('returns null (unavailable) for billing cycles without a saved price instead of deriving one', async () => {
+    const result = await service.getPlans(adminUser);
+    expect(result[0].halfYearlyPrice).toBeNull();
+    expect(result[0].availablePlanTypes).toEqual(['MONTHLY', 'QUARTERLY', 'YEARLY']);
+  });
+
+  it.each([
+    ['MONTHLY', 2999, 1],
+    ['QUARTERLY', 8499, 3],
+    ['YEARLY', 29990, 12],
+  ])('creates a %s proposal using the saved plan price and snapshots cycle, duration and price', async (cycle, price, months) => {
+    const created = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        posDate: '2026-12-07',
+        // a stale/tampered client price must not be used for a plan-linked row
+        items: [{ planId: 10, planName: 'Growth Plan', planType: cycle, quantity: 1, unitPrice: 1 }],
+      },
+      adminUser,
+    );
+    expect(created.items[0].planType).toBe(cycle);
+    expect(created.items[0].unitPrice).toBe(price);
+    expect(created.subtotal).toBe(price);
+    expect(created.items[0].planSnapshot).toEqual(
+      expect.objectContaining({
+        planName: 'Growth Plan',
+        billingCycle: cycle,
+        durationMonths: months,
+        planPrice: price,
+      }),
+    );
+
+    // Later plan price edits must not change the historical proposal
+    plans[0].monthlyPrice = 1;
+    plans[0].yearlyPrice = 1;
+    plans[0].features = {};
+    const pdf = await service.generateProposalPdf(created.id, adminUser);
+    expect(pdf.buffer.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+    expect(pdf.proposal.items[0].unitPrice).toBe(price);
+  });
+
+  it('rejects a plan-linked billing cycle that has no configured price', async () => {
+    await expect(
+      service.createProposal(
+        {
+          leadId: 101,
+          customerName: 'Aarav Sharma',
+          posDate: '2026-12-07',
+          items: [{ planId: 10, planName: 'Growth Plan', planType: 'HALF_YEARLY', quantity: 1, unitPrice: 15000 }],
+        },
+        adminUser,
+      ),
+    ).rejects.toThrow('Half-Yearly billing is not configured');
+  });
+
   it('filters eligible leads to DETAILS_SENT and later stages only', async () => {
     const result = await service.getEligibleLeads({}, adminUser);
     expect(result.map((l: any) => l.id)).toEqual([101, 102]);
@@ -985,7 +1041,7 @@ describe('PosService', () => {
         leadId: 101,
         customerName: 'Aarav Sharma',
         posDate: '2026-12-07',
-        items: [{ planId: 30, planName: 'One-Time Audit', planType: 'ONE_TIME', quantity: 1, unitPrice: 2500 }],
+        items: [{ planId: 30, planName: 'One-Time Audit', planType: 'MONTHLY', quantity: 1, unitPrice: 2500 }],
       },
       adminUser,
     );

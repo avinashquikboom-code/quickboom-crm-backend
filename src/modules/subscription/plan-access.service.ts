@@ -7,6 +7,7 @@ import {
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubscriptionStatus } from '@prisma/client';
+import { resolvePlanPriceForCycle } from './billing-cycle.util';
 
 export interface EffectivePlanUsage {
   currentUsers: number;
@@ -181,9 +182,7 @@ export class PlanAccessService {
           price:
             upcomingSub.customPrice !== null && upcomingSub.customPrice !== undefined
               ? Number(upcomingSub.customPrice)
-              : upcomingSub.billingCycle === 'YEARLY'
-              ? Number(upcomingSub.plan.yearlyPrice)
-              : Number(upcomingSub.plan.monthlyPrice),
+              : resolvePlanPriceForCycle(upcomingSub.plan, upcomingSub.billingCycle, { allowFallback: true }),
         }
       : null;
 
@@ -306,9 +305,7 @@ export class PlanAccessService {
 
     const effectiveFeatures = sub?.customFeatures || basePlan.features;
 
-    const basePrice = sub?.billingCycle === 'YEARLY'
-      ? Number(basePlan.yearlyPrice)
-      : Number(basePlan.monthlyPrice);
+    const basePrice = resolvePlanPriceForCycle(basePlan, sub?.billingCycle, { allowFallback: true });
 
     const effectivePrice = sub?.customPrice !== null && sub?.customPrice !== undefined
       ? Number(sub.customPrice)
