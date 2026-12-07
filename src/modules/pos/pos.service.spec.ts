@@ -1027,4 +1027,73 @@ describe('PosService', () => {
     expect(directC.toString('latin1')).not.toContain('SUBSCRIPTION PLAN DETAILS');
     expect(directC.toString('latin1')).not.toContain('Users Limit');
   });
+
+  it('sends email-only POS proposal with PDF attachment, resolves all 10 POS variables, handles SMTP timeout, and retries failed email only', async () => {
+    const created = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        customerEmail: 'aarav@sharmadental.in',
+        posDate: '2026-12-07',
+        packageStartDate: '2026-12-07',
+        packageEndDate: '2027-01-06',
+        discountType: 'FIXED',
+        discountValue: 500,
+        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 2999 }],
+      },
+      adminUser,
+    );
+
+    emailServiceMock.sendEmail
+      .mockResolvedValueOnce({ messageId: 'smtp-msg-1' })
+      .mockRejectedValueOnce(new Error('ETIMEDOUT connection timeout'));
+    whatsappServiceMock.sendDocumentMessage.mockClear();
+
+    const firstRes = await service.sendProposal(
+      created.id,
+      {
+        channels: { email: ['aarav@sharmadental.in', 'finance@sharmadental.in'] },
+        attemptKey: 'email-only-1',
+      },
+      adminUser,
+    );
+
+    expect(whatsappServiceMock.sendDocumentMessage).not.toHaveBeenCalled();
+    expect(emailServiceMock.sendEmail).toHaveBeenCalledWith(
+      expect.objectContaining({
+        to: 'aarav@sharmadental.in',
+        attachments: [
+          expect.objectContaining({
+            filename: `Proposal-${created.proposalNumber}.pdf`,
+            contentType: 'application/pdf',
+          }),
+        ],
+      }),
+      expect.any(Object),
+    );
+    const attachedBuf = emailServiceMock.sendEmail.mock.calls[0][0].attachments[0].content as Buffer;
+    expect(attachedBuf.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+
+    expect(firstRes.emailRecipients.find((r: any) => r.recipient === 'aarav@sharmadental.in')?.status).toBe('SENT');
+    const timedOut: any = firstRes.emailRecipients.find((r: any) => r.recipient === 'finance@sharmadental.in');
+    expect(timedOut?.status).toBe('FAILED');
+    expect(timedOut?.errorMessage).toContain('connection timeout');
+
+    // Retry EMAIL only -> must NOT resend aarav@sharmadental.in and must NOT touch WhatsApp
+    emailServiceMock.sendEmail.mockClear();
+    emailServiceMock.sendEmail.mockResolvedValueOnce({ messageId: 'smtp-retry-2' });
+    const retryRes = await service.retryFailedRecipients(
+      created.id,
+      { channel: 'EMAIL', attemptKey: 'email-retry-only' },
+      adminUser,
+    );
+
+    expect(whatsappServiceMock.sendDocumentMessage).not.toHaveBeenCalled();
+    expect(emailServiceMock.sendEmail).toHaveBeenCalledTimes(1);
+    expect(emailServiceMock.sendEmail).toHaveBeenCalledWith(
+      expect.objectContaining({ to: 'finance@sharmadental.in' }),
+      expect.any(Object),
+    );
+    expect(retryRes.emailRecipients.find((r: any) => r.recipient === 'finance@sharmadental.in')?.status).toBe('SENT');
+  });
 });

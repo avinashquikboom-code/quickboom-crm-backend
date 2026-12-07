@@ -1080,7 +1080,9 @@ export class PosService {
       resend?: boolean;
       templateId?: number | string;
       whatsappTemplateId?: number | string;
+      emailTemplateId?: number | string;
       variableMapping?: Record<string, string>;
+      emailVariableMapping?: Record<string, string>;
     },
     user: any,
   ) {
@@ -1136,7 +1138,12 @@ export class PosService {
 
     let selectedTemplateId = Number(dto?.whatsappTemplateId ?? dto?.templateId ?? 0) || null;
     let effectiveMapping: Record<string, unknown> | null = dto?.variableMapping || null;
-    if (!selectedTemplateId && parsed.whatsapp.length > 0 && typeof (this.prisma as any).leadStage?.findFirst === 'function') {
+    let selectedEmailTemplateId = Number(dto?.emailTemplateId ?? 0) || null;
+    let effectiveEmailMapping: Record<string, unknown> | null = dto?.emailVariableMapping || null;
+    if (
+      ((!selectedTemplateId && parsed.whatsapp.length > 0) || (!selectedEmailTemplateId && parsed.email.length > 0)) &&
+      typeof (this.prisma as any).leadStage?.findFirst === 'function'
+    ) {
       const proposalStage = await (this.prisma as any).leadStage.findFirst({
         where: {
           key: 'PROPOSAL_SENT',
@@ -1146,10 +1153,16 @@ export class PosService {
         },
         orderBy: { id: 'asc' },
       });
-      if (proposalStage?.whatsappEnabled && proposalStage?.whatsappTemplateId) {
+      if (!selectedTemplateId && proposalStage?.whatsappEnabled && proposalStage?.whatsappTemplateId) {
         selectedTemplateId = Number(proposalStage.whatsappTemplateId);
         if (!effectiveMapping && proposalStage.whatsappVariableMapping && typeof proposalStage.whatsappVariableMapping === 'object') {
           effectiveMapping = proposalStage.whatsappVariableMapping as Record<string, unknown>;
+        }
+      }
+      if (!selectedEmailTemplateId && proposalStage?.emailEnabled && proposalStage?.emailTemplateId) {
+        selectedEmailTemplateId = Number(proposalStage.emailTemplateId);
+        if (!effectiveEmailMapping && proposalStage.emailVariableMapping && typeof proposalStage.emailVariableMapping === 'object') {
+          effectiveEmailMapping = proposalStage.emailVariableMapping as Record<string, unknown>;
         }
       }
     }
@@ -1370,48 +1383,70 @@ export class PosService {
         continue;
       }
 
-      const formatShortDate = (d: any) => {
-        if (!d) return '—';
-        const dt = new Date(d);
-        return Number.isNaN(dt.getTime())
-          ? '—'
-          : dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
-      };
-      const packageNames =
-        (proposal.items || []).map((it: any) => it.planName).filter(Boolean).join(', ') || 'Subscription Plan';
-      const safeCustomer = escapeHtml(proposal.customerName || 'Customer');
-      const safeProposalNo = escapeHtml(proposal.proposalNumber);
+      const posVars = buildPosProposalVariables(proposal);
+      const emailVars = applyWhatsappVariableMapping(
+        {
+          ...posVars,
+          companyName,
+        },
+        effectiveEmailMapping,
+      );
+      const interpolateEmailTemplate = (tpl: string) =>
+        String(tpl || '').replace(/\{\{\s*([\w.]+)\s*\}\}/g, (_m, key) => {
+          const val = emailVars[key];
+          return val !== undefined && val !== null && String(val).trim() !== '' ? String(val) : '';
+        });
+
+      let configuredEmailTpl: any = null;
+      if (selectedEmailTemplateId && typeof (this.prisma as any).emailTemplate?.findFirst === 'function') {
+        configuredEmailTpl = await (this.prisma as any).emailTemplate.findFirst({
+          where: { id: selectedEmailTemplateId, deletedAt: null, isActive: true },
+        });
+      }
+
+      const packageNames = posVars.package_name && posVars.package_name !== '-' ? posVars.package_name : 'Subscription Plan';
+      const safeCustomer = escapeHtml(posVars.customer_name || 'Customer');
+      const safeProposalNo = escapeHtml(posVars.proposal_number);
       const safeCompany = escapeHtml(companyName);
       const safePackages = escapeHtml(packageNames);
-      const formattedNet = `INR ${Number(proposal.netTotal || 0).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+      const formattedNet = posVars.net_total;
 
-      const subject = `Your Proposal ${proposal.proposalNumber} – ${companyName}`;
-      const text = [
-        `Hello ${proposal.customerName || 'Customer'},`,
-        '',
-        'Thank you for your interest.',
-        `Please find attached your proposal ${proposal.proposalNumber} (${packageNames}) for ${formattedNet}.`,
-        `Proposal Date: ${formatShortDate(proposal.posDate)}`,
-        proposal.packageStartDate ? `Package Start: ${formatShortDate(proposal.packageStartDate)}` : null,
-        proposal.packageEndDate ? `Package End: ${formatShortDate(proposal.packageEndDate)}` : null,
-        '',
-        'Please review the attached document and contact us if you have any questions.',
-        '',
-        'Regards,',
-        companyName,
-      ]
-        .filter((line) => line !== null)
-        .join('\n');
+      const subject = configuredEmailTpl?.subject
+        ? interpolateEmailTemplate(configuredEmailTpl.subject)
+        : `Your Proposal ${posVars.proposal_number} – ${companyName}`;
+      const text = configuredEmailTpl?.body
+        ? interpolateEmailTemplate(configuredEmailTpl.body).replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim()
+        : [
+            `Hello ${posVars.customer_name || 'Customer'},`,
+            '',
+            'Thank you for your interest.',
+            `Please find attached your proposal ${posVars.proposal_number} (${packageNames}) for ${formattedNet}.`,
+            `Proposal Date: ${posVars.proposal_date}`,
+            posVars.package_start_date !== '-' ? `Package Start: ${posVars.package_start_date}` : null,
+            posVars.package_end_date !== '-' ? `Package End: ${posVars.package_end_date}` : null,
+            posVars.valid_until !== '-' ? `Valid Until: ${posVars.valid_until}` : null,
+            '',
+            'Please review the attached document and contact us if you have any questions.',
+            '',
+            'Regards,',
+            companyName,
+          ]
+            .filter((line) => line !== null)
+            .join('\n');
 
-      const html = `
+      const html = configuredEmailTpl?.body
+        ? interpolateEmailTemplate(configuredEmailTpl.body)
+        : `
         <div style="font-family: Arial, sans-serif; color: #0f172a; line-height: 1.6;">
           <p>Hello ${safeCustomer},</p>
           <p>Thank you for your interest.</p>
-          <p>Please find attached your proposal <strong>${safeProposalNo}</strong> (${safePackages}) with the selected plans, pricing, discount and total amount of <strong>${escapeHtml(formattedNet)}</strong>.</p>
-          <p><strong>Proposal Date:</strong> ${escapeHtml(formatShortDate(proposal.posDate))}${
-            proposal.packageStartDate ? ` &nbsp;|&nbsp; <strong>Start:</strong> ${escapeHtml(formatShortDate(proposal.packageStartDate))}` : ''
+          <p>Please find attached your proposal <strong>${safeProposalNo}</strong> (${safePackages}) with the selected plans, pricing, discount (${escapeHtml(posVars.discount)}) and total amount of <strong>${escapeHtml(formattedNet)}</strong>.</p>
+          <p><strong>Proposal Date:</strong> ${escapeHtml(posVars.proposal_date)}${
+            posVars.package_start_date !== '-' ? ` &nbsp;|&nbsp; <strong>Start:</strong> ${escapeHtml(posVars.package_start_date)}` : ''
           }${
-            proposal.packageEndDate ? ` &nbsp;|&nbsp; <strong>End:</strong> ${escapeHtml(formatShortDate(proposal.packageEndDate))}` : ''
+            posVars.package_end_date !== '-' ? ` &nbsp;|&nbsp; <strong>End:</strong> ${escapeHtml(posVars.package_end_date)}` : ''
+          }${
+            posVars.valid_until !== '-' ? ` &nbsp;|&nbsp; <strong>Valid Until:</strong> ${escapeHtml(posVars.valid_until)}` : ''
           }</p>
           <p>Please review the attached document and contact us if you have any questions.</p>
           <p>Regards,<br/><strong>${safeCompany}</strong></p>
@@ -1422,36 +1457,50 @@ export class PosService {
       let errorMessage: string | null = null;
       let sentAt: Date | null = null;
 
-      try {
-        const emailRes = await this.emailService.sendEmail(
-          {
-            to: emailAddr,
-            subject,
-            text,
-            html,
-            companyName,
-            recordType: 'pos_proposal',
-            recordId: String(proposal.id),
-            leadId: proposal.leadId,
-            attachments: [
-              {
-                filename,
-                content: pdfBuffer,
-                contentType: 'application/pdf',
-              },
-            ],
-          } as any,
-          { customerId: proposal.tenantId, id: Number(user?.id) || undefined },
-        );
-        if (emailRes?.messageId) {
-          status = 'SENT';
-          providerMessageId = emailRes.messageId;
-          sentAt = new Date();
-        } else {
-          errorMessage = 'Email provider did not confirm delivery.';
+      if (!pdfBuffer?.length || pdfBuffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
+        errorMessage = 'Proposal PDF attachment buffer is empty or invalid.';
+      } else {
+        try {
+          const emailRes = await this.emailService.sendEmail(
+            {
+              to: emailAddr,
+              subject,
+              text,
+              html,
+              companyName,
+              templateId: configuredEmailTpl?.id ? Number(configuredEmailTpl.id) : undefined,
+              recordType: 'pos_proposal',
+              recordId: String(proposal.id),
+              leadId: proposal.leadId,
+              attachments: [
+                {
+                  filename,
+                  content: pdfBuffer,
+                  contentType: 'application/pdf',
+                },
+              ],
+            } as any,
+            { customerId: proposal.tenantId, id: Number(user?.id) || undefined },
+          );
+          if (emailRes?.messageId) {
+            status = 'SENT';
+            providerMessageId = emailRes.messageId;
+            sentAt = new Date();
+            this.logger.log(
+              `[POS_EMAIL_SENT] proposal=${proposal.proposalNumber} recipient=${emailAddr.replace(/(^.).*(@.*$)/, '$1***$2')} messageId=${emailRes.messageId}`,
+            );
+          } else {
+            errorMessage = 'Email provider did not confirm delivery.';
+            this.logger.warn(
+              `[POS_EMAIL_SEND_FAIL] proposal=${proposal.proposalNumber} recipient=${emailAddr.replace(/(^.).*(@.*$)/, '$1***$2')} reason=${errorMessage}`,
+            );
+          }
+        } catch (err: any) {
+          errorMessage = classifyEmailError(err);
+          this.logger.warn(
+            `[POS_EMAIL_SEND_FAIL] proposal=${proposal.proposalNumber} recipient=${emailAddr.replace(/(^.).*(@.*$)/, '$1***$2')} reason=${errorMessage}`,
+          );
         }
-      } catch (err: any) {
-        errorMessage = classifyEmailError(err);
       }
 
       emailResults.push(
