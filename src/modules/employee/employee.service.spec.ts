@@ -592,6 +592,17 @@ describe('EmployeeService — Customer Data Isolation', () => {
       expect(prisma.employee.delete).toHaveBeenCalledWith({
         where: { id: 50 },
       });
+      // The tenant row's FK and its free-text copy of the name are cleared together.
+      expect(prisma.customer.updateMany).toHaveBeenCalledWith({
+        where: {
+          id: 1,
+          OR: [
+            { assignedEmployeeId: 50 },
+            { assignedEmployeeId: null, assignedEmployee: { equals: 'Jane Doe', mode: 'insensitive' } },
+          ],
+        },
+        data: { assignedEmployeeId: null, assignedEmployee: null },
+      });
     });
 
     it('remove: a salary structure and other setup-only records do not block, and are removed first', async () => {

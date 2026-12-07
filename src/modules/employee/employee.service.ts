@@ -2678,7 +2678,19 @@ export class EmployeeService {
         await tx.department.updateMany({ where: { customerId: empCustomerId, headId: numId }, data: { headId: null } });
       }
       if (tx.customer?.updateMany) {
-        await tx.customer.updateMany({ where: { id: empCustomerId, assignedEmployeeId: numId }, data: { assignedEmployeeId: null } });
+        // The tenant row keeps a free-text copy of its assigned employee's name. Clear it with the FK,
+        // so a deleted employee is not shown as the assignee on the calendar.
+        const deletedName = `${existing.firstName ?? ''} ${existing.lastName ?? ''}`.trim();
+        await tx.customer.updateMany({
+          where: {
+            id: empCustomerId,
+            OR: [
+              { assignedEmployeeId: numId },
+              { assignedEmployeeId: null, assignedEmployee: { equals: deletedName, mode: 'insensitive' } },
+            ],
+          },
+          data: { assignedEmployeeId: null, assignedEmployee: null },
+        });
       }
       if (tx.lead?.updateMany) {
         await tx.lead.updateMany({ where: { customerId: empCustomerId, employeeId: numId }, data: { employeeId: null } });
