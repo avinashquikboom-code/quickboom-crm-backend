@@ -298,6 +298,63 @@ export function resolveWhatsappVariableTag(
   return val !== undefined ? String(val) : '';
 }
 
+export function formatFollowUpDateIST(value: Date | string | null | undefined): string {
+  if (!value) return '';
+  const dt = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(dt.getTime())) return '';
+  return dt.toLocaleDateString('en-IN', {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    timeZone: 'Asia/Kolkata',
+  });
+}
+
+export function formatFollowUpTime12h(value: string | null | undefined): string {
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  const ampmMatch = raw.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)$/i);
+  if (ampmMatch) {
+    const h = String(Number(ampmMatch[1])).padStart(2, '0');
+    return `${h}:${ampmMatch[2]} ${ampmMatch[3].toUpperCase()}`;
+  }
+  const h24Match = raw.match(/^(\d{1,2}):(\d{2})(?::\d{2})?$/);
+  if (h24Match) {
+    let hour = Number(h24Match[1]);
+    const min = h24Match[2];
+    if (hour >= 0 && hour <= 23) {
+      const period = hour >= 12 ? 'PM' : 'AM';
+      hour = hour % 12 || 12;
+      return `${String(hour).padStart(2, '0')}:${min} ${period}`;
+    }
+  }
+  return raw;
+}
+
+export function buildFollowUpTemplateVariables(params: {
+  nextFollowUpDate?: Date | string | null;
+  nextFollowUpTime?: string | null;
+  notes?: string | null;
+  assignedEmployeeName?: string | null;
+  assignedEmployeePhone?: string | null;
+}): Record<string, string> {
+  const followUpDate = formatFollowUpDateIST(params.nextFollowUpDate);
+  const followUpTime = formatFollowUpTime12h(params.nextFollowUpTime);
+  const followUpDatetime = [followUpDate, followUpTime].filter(Boolean).join(', ');
+  const followUpNotes = String(params.notes || '').trim();
+  const execName = String(params.assignedEmployeeName || '').trim();
+  const execPhone = String(params.assignedEmployeePhone || '').trim();
+
+  return {
+    follow_up_date: followUpDate,
+    follow_up_time: followUpTime,
+    follow_up_datetime: followUpDatetime,
+    follow_up_notes: followUpNotes,
+    assigned_employee_name: execName,
+    assigned_employee_phone: execPhone,
+  };
+}
+
 /** Apply admin-configured stage mapping (Meta tag → lead field key or literal). */
 export function applyWhatsappVariableMapping(
   base: Record<string, string>,
