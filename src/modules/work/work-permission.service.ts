@@ -1135,6 +1135,8 @@ export function normalizeActivityType(work: {
 export function activityTypeForStep(stepTitle: string | null | undefined): string | null {
   const t = (stepTitle || '').toLowerCase();
   if (!t) return null;
+  // Rework steps ("Execute Rework / Re-edit / Redesign") cover whatever the work was: they follow its assignee.
+  if (t.includes('rework')) return null;
   if (t.includes('design')) return 'POST_DESIGN';
   if (t.includes('shoot')) return 'REEL_SHOOT';
   if (t.includes('edit') || t.includes('color grad')) return 'REEL_EDIT';

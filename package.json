@@ -17,6 +17,7 @@
     "prisma:migrate": "prisma migrate dev",
     "prisma:studio": "prisma studio",
     "customer:reconcile-archives": "ts-node -r tsconfig-paths/register scripts/reconcile-archived-customers.ts",
+    "work:reset-role-steps": "ts-node -r tsconfig-paths/register scripts/reset-role-mismatched-steps.ts",
     "lint": "eslint \"{src,apps,libs,test}/**/*.ts\" --fix",
     "test": "jest",
     "test:watch": "jest --watch",
