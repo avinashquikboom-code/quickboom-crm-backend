@@ -923,9 +923,9 @@ describe('PosService', () => {
         description: 'Monthly reels and creative management',
         monthlyPrice: 12000,
         yearlyPrice: 120000,
-        userLimit: 0,
-        leadLimit: 0,
-        storageLimit: BigInt(0),
+        userLimit: null,
+        leadLimit: null,
+        storageLimit: null,
         features: ['12 Reels / Month', '15 Static Posts'],
         isActive: true,
         deletedAt: null,
@@ -937,9 +937,9 @@ describe('PosService', () => {
         description: null,
         monthlyPrice: 2500,
         yearlyPrice: 2500,
-        userLimit: 0,
-        leadLimit: 0,
-        storageLimit: BigInt(0),
+        userLimit: null,
+        leadLimit: null,
+        storageLimit: null,
         features: [],
         isActive: true,
         deletedAt: null,
@@ -1230,5 +1230,74 @@ describe('PosService', () => {
     }
     expect(multiText.match(/TERMS & CONDITIONS/g)?.length).toBe(1);
     expect(multiText).toMatch(/Page 2 of \d+/);
+  });
+
+  it('conditionally displays Seat Capacity, Lead Limit, and Storage in PDFs only when configured (including 0 vs null)', async () => {
+    const extractPdfText = (pdfBuf: Buffer): string => {
+      const raw = pdfBuf.toString('latin1');
+      const parts: string[] = [];
+      const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+      let match: RegExpExecArray | null;
+      while ((match = streamRegex.exec(raw)) !== null) {
+        try {
+          const inflated = zlib.inflateSync(Buffer.from(match[1], 'latin1')).toString('latin1');
+          const decodedLines = inflated
+            .split(/\r?\n/)
+            .map((line) =>
+              Array.from(line.matchAll(/<([0-9a-fA-F]+)>/g), (m) =>
+                m[1].length % 2 === 0 ? Buffer.from(m[1], 'hex').toString('latin1') : '',
+              ).join(''),
+            )
+            .filter(Boolean);
+          parts.push(decodedLines.join('\n'));
+        } catch {
+          // ignore
+        }
+      }
+      return parts.join('\n');
+    };
+
+    // Plan with Seat Capacity + Storage only (no Lead Limit) and another plan with 0 Seat Capacity
+    const pdf = await generatePosProposalPdfBuffer({
+      proposalNumber: 'POS-QUOTA-1',
+      status: 'DRAFT',
+      posDate: '2026-12-07',
+      customerName: 'Body Mechanics Gym',
+      subtotal: 15000,
+      discountType: 'FIXED',
+      discountValue: 0,
+      discountAmount: 0,
+      netTotal: 15000,
+      companyName: 'QUIK BOOM MARKETING AGENCY',
+      items: [
+        {
+          planName: 'Plan B',
+          planType: 'MONTHLY',
+          description: 'Two quotas only',
+          userLimit: 10,
+          leadLimit: null,
+          storageQuota: '5 GB',
+          quantity: 1,
+          unitPrice: 10000,
+          lineTotal: 10000,
+        },
+        {
+          planName: 'Plan Zero',
+          planType: 'MONTHLY',
+          description: 'Explicit zero seat capacity',
+          userLimit: 0,
+          leadLimit: null,
+          storageQuota: null,
+          quantity: 1,
+          unitPrice: 5000,
+          lineTotal: 5000,
+        },
+      ],
+    });
+    const text = extractPdfText(pdf);
+    expect(text).toContain('QUOTAS & LIMITS: Seat Capacity: 10');
+    expect(text).toContain('Storage: 5 GB');
+    expect(text).not.toContain('Lead Limit');
+    expect(text).toContain('QUOTAS & LIMITS: Seat Capacity: 0');
   });
 });

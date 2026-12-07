@@ -120,12 +120,16 @@ function extractPlanDuration(rawFeatures: any): string | null {
 }
 
 function formatStorageQuota(storageLimit: any): string | null {
-  const bytes = Number(storageLimit || 0);
-  if (!Number.isFinite(bytes) || bytes <= 0) return null;
+  if (storageLimit === null || storageLimit === undefined || storageLimit === '') return null;
+  const bytes = Number(storageLimit);
+  if (!Number.isFinite(bytes) || bytes < 0) return null;
+  if (bytes === 0) return '0 Bytes';
   const gb = bytes / (1024 * 1024 * 1024);
-  if (gb >= 1) return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB Storage`;
-  const mb = Math.round(bytes / (1024 * 1024));
-  return mb > 0 ? `${mb} MB Storage` : null;
+  if (gb >= 1) return `${Number.isInteger(gb) ? gb : gb.toFixed(1)} GB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb >= 1) return `${Number.isInteger(mb) ? mb : mb.toFixed(1)} MB`;
+  const kb = Math.max(1, Math.round(bytes / 1024));
+  return `${kb} KB`;
 }
 
 @Injectable()
@@ -221,8 +225,9 @@ export class PosService {
           QUARTERLY: 3,
           YEARLY: 12,
         },
-        userLimit: plan.userLimit,
-        leadLimit: plan.leadLimit,
+        userLimit: plan.userLimit ?? null,
+        leadLimit: plan.leadLimit ?? null,
+        storageLimitBytes: plan.storageLimitBytes ?? null,
       };
     });
   }
@@ -463,8 +468,8 @@ export class PosService {
             code: sourcePlan.code ? String(sourcePlan.code).trim() : null,
             description: String(sourcePlan.description || '').trim() || null,
             duration: extractPlanDuration(sourcePlan.features),
-            userLimit: Number(sourcePlan.userLimit) > 0 ? Number(sourcePlan.userLimit) : null,
-            leadLimit: Number(sourcePlan.leadLimit) > 0 ? Number(sourcePlan.leadLimit) : null,
+            userLimit: sourcePlan.userLimit != null ? Number(sourcePlan.userLimit) : null,
+            leadLimit: sourcePlan.leadLimit != null ? Number(sourcePlan.leadLimit) : null,
             storageQuota: formatStorageQuota(sourcePlan.storageLimit),
             features: extractPlanFeatures(sourcePlan.features),
           }
@@ -899,11 +904,11 @@ export class PosService {
           ? (String(snap.code || '').trim() || null)
           : (String(planRec?.code || '').trim() || null);
         const userLimit = snap
-          ? (Number(snap.userLimit) > 0 ? Number(snap.userLimit) : null)
-          : (Number(planRec?.userLimit) > 0 ? Number(planRec.userLimit) : null);
+          ? (snap.userLimit != null ? Number(snap.userLimit) : null)
+          : (planRec?.userLimit != null ? Number(planRec.userLimit) : null);
         const leadLimit = snap
-          ? (Number(snap.leadLimit) > 0 ? Number(snap.leadLimit) : null)
-          : (Number(planRec?.leadLimit) > 0 ? Number(planRec.leadLimit) : null);
+          ? (snap.leadLimit != null ? Number(snap.leadLimit) : null)
+          : (planRec?.leadLimit != null ? Number(planRec.leadLimit) : null);
         const storageQuota = snap
           ? (String(snap.storageQuota || '').trim() || null)
           : formatStorageQuota(planRec?.storageLimit);

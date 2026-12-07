@@ -175,9 +175,9 @@ export class SubscriptionService {
         description: p.description,
         monthlyPrice: Number(p.monthlyPrice),
         yearlyPrice: Number(p.yearlyPrice),
-        userLimit: p.userLimit,
-        leadLimit: p.leadLimit,
-        storageLimitBytes: Number(p.storageLimit),
+        userLimit: p.userLimit ?? null,
+        leadLimit: p.leadLimit ?? null,
+        storageLimitBytes: p.storageLimit != null ? Number(p.storageLimit) : null,
         features: p.features,
         isActive: p.isActive,
         isRecommended: p.code === 'STANDARD',
@@ -198,8 +198,8 @@ export class SubscriptionService {
     });
     const normalized = all.map((plan) => ({
       id: plan.id, name: plan.name, code: plan.code, description: plan.description,
-      monthlyPrice: plan.monthlyPrice, yearlyPrice: plan.yearlyPrice, userLimit: plan.userLimit,
-      leadLimit: plan.leadLimit, storageLimitBytes: plan.storageLimit.toString(), features: plan.features,
+      monthlyPrice: plan.monthlyPrice, yearlyPrice: plan.yearlyPrice, userLimit: plan.userLimit ?? null,
+      leadLimit: plan.leadLimit ?? null, storageLimitBytes: plan.storageLimit != null ? plan.storageLimit.toString() : null, features: plan.features,
       isActive: plan.isActive, deletedAt: plan.deletedAt, createdAt: plan.createdAt, updatedAt: plan.updatedAt,
       subscriberCount: plan._count.subscriptions,
     }));
@@ -221,7 +221,7 @@ export class SubscriptionService {
       if (status === 'inactive' && plan.isActive) return false;
       return !search || [plan.name, plan.code, plan.description || ''].some((value) => value.toLowerCase().includes(search));
     });
-    rows.sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name) : sort === 'subscribers' ? b.subscriberCount - a.subscriberCount : sort === 'seats' ? b.userLimit - a.userLimit : +b.createdAt - +a.createdAt);
+    rows.sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name) : sort === 'subscribers' ? b.subscriberCount - a.subscriberCount : sort === 'seats' ? (a.userLimit ?? -1) - (b.userLimit ?? -1) : +b.createdAt - +a.createdAt);
     return { data: rows.slice((page - 1) * limit, page * limit), meta: { page, limit, total: rows.length }, summary };
   }
 
@@ -258,9 +258,9 @@ export class SubscriptionService {
       description: plan.description,
       monthlyPrice: Number(plan.monthlyPrice),
       yearlyPrice: Number(plan.yearlyPrice),
-      userLimit: plan.userLimit,
-      leadLimit: plan.leadLimit,
-      storageLimitBytes: Number(plan.storageLimit),
+      userLimit: plan.userLimit ?? null,
+      leadLimit: plan.leadLimit ?? null,
+      storageLimitBytes: plan.storageLimit != null ? Number(plan.storageLimit) : null,
       features: plan.features,
       isActive: plan.isActive,
       isRecommended: plan.code === 'STANDARD',
@@ -325,11 +325,11 @@ export class SubscriptionService {
 
     const effectiveUserLimit = sub.customUserLimit !== null && sub.customUserLimit !== undefined
       ? sub.customUserLimit
-      : (sub.plan?.userLimit || 5);
+      : (sub.plan?.userLimit ?? null);
 
     const effectiveLeadLimit = sub.customLeadLimit !== null && sub.customLeadLimit !== undefined
       ? sub.customLeadLimit
-      : (sub.plan?.leadLimit || 500);
+      : (sub.plan?.leadLimit ?? null);
 
     const effectiveFeatures = sub.customFeatures || (latestCustomOrder?.selectedFeatures as any) || sub.plan?.features || [];
 
@@ -1231,23 +1231,43 @@ export class SubscriptionService {
     });
   }
 
+  private parseOptionalLimit(value: unknown, fieldLabel: string): number | null {
+    if (value === undefined || value === null || value === '') return null;
+    const num = Number(value);
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) {
+      throw new BadRequestException(`${fieldLabel} must be a non-negative integer.`);
+    }
+    return num;
+  }
+
+  private parseOptionalStorageLimit(value: unknown): bigint | null {
+    if (value === undefined || value === null || value === '') return null;
+    const num = Number(value);
+    if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) {
+      throw new BadRequestException('Storage (Bytes) must be a non-negative integer.');
+    }
+    return BigInt(num);
+  }
+
   async createPlan(dto: {
     name: string;
     code?: string;
     description?: string;
     monthlyPrice: number;
     yearlyPrice?: number;
-    userLimit?: number;
-    leadLimit?: number;
-    storageLimitBytes?: number;
+    userLimit?: number | null;
+    leadLimit?: number | null;
+    storageLimitBytes?: number | null;
+    storageLimit?: number | null;
     features?: string[];
   }) {
     const code = dto.code || dto.name.toUpperCase().replace(/[^A-Z0-9]/g, '_');
     const monthlyPrice = Number(dto.monthlyPrice) || 0;
     const yearlyPrice = dto.yearlyPrice ? Number(dto.yearlyPrice) : monthlyPrice * 10;
-    const userLimit = Number(dto.userLimit) || 20;
-    const leadLimit = Number(dto.leadLimit) || 1000;
-    const storageLimit = dto.storageLimitBytes ? BigInt(dto.storageLimitBytes) : BigInt(10737418240);
+    const userLimit = this.parseOptionalLimit(dto.userLimit, 'Seat Capacity');
+    const leadLimit = this.parseOptionalLimit(dto.leadLimit, 'Lead Limit');
+    const rawStorage = dto.storageLimitBytes !== undefined ? dto.storageLimitBytes : dto.storageLimit;
+    const storageLimit = this.parseOptionalStorageLimit(rawStorage);
     const features = Array.isArray(dto.features) ? dto.features : ['CRM', 'HRM', 'Payroll Automation'];
 
     const plan = await this.prisma.plan.create({
@@ -1272,8 +1292,9 @@ export class SubscriptionService {
       description: plan.description,
       monthlyPrice: Number(plan.monthlyPrice),
       yearlyPrice: Number(plan.yearlyPrice),
-      userLimit: plan.userLimit,
-      leadLimit: plan.leadLimit,
+      userLimit: plan.userLimit ?? null,
+      leadLimit: plan.leadLimit ?? null,
+      storageLimitBytes: plan.storageLimit != null ? Number(plan.storageLimit) : null,
       features: plan.features,
     };
   }
@@ -1307,17 +1328,15 @@ export class SubscriptionService {
     if (dto.yearlyPrice !== undefined && !isNaN(Number(dto.yearlyPrice))) {
       updateData.yearlyPrice = Number(dto.yearlyPrice);
     }
-    if (dto.userLimit !== undefined && !isNaN(Number(dto.userLimit))) {
-      updateData.userLimit = Number(dto.userLimit);
+    if (dto.userLimit !== undefined) {
+      updateData.userLimit = this.parseOptionalLimit(dto.userLimit, 'Seat Capacity');
     }
-    if (dto.leadLimit !== undefined && !isNaN(Number(dto.leadLimit))) {
-      updateData.leadLimit = Number(dto.leadLimit);
+    if (dto.leadLimit !== undefined) {
+      updateData.leadLimit = this.parseOptionalLimit(dto.leadLimit, 'Lead Limit');
     }
     if (dto.storageLimit !== undefined || dto.storageLimitBytes !== undefined) {
-      const storage = dto.storageLimit !== undefined ? dto.storageLimit : dto.storageLimitBytes;
-      if (!isNaN(Number(storage))) {
-        updateData.storageLimit = BigInt(storage);
-      }
+      const storage = dto.storageLimitBytes !== undefined ? dto.storageLimitBytes : dto.storageLimit;
+      updateData.storageLimit = this.parseOptionalStorageLimit(storage);
     }
     if (dto.features !== undefined) {
       if (Array.isArray(dto.features)) {
@@ -1347,9 +1366,9 @@ export class SubscriptionService {
       description: plan.description,
       monthlyPrice: Number(plan.monthlyPrice),
       yearlyPrice: Number(plan.yearlyPrice),
-      userLimit: plan.userLimit,
-      leadLimit: plan.leadLimit,
-      storageLimitBytes: Number(plan.storageLimit),
+      userLimit: plan.userLimit ?? null,
+      leadLimit: plan.leadLimit ?? null,
+      storageLimitBytes: plan.storageLimit != null ? Number(plan.storageLimit) : null,
       features: plan.features,
       isActive: plan.isActive,
     };
@@ -1874,9 +1893,14 @@ export class SubscriptionService {
       const paymentId = latestPayment?.paymentId || latestPayment?.transactionId || (latestPayment ? `TXN-${latestPayment.id}` : null);
       const orderId = latestPayment?.orderId || latestPayment?.orderNumber || (customOrder?.orderNumber || null);
 
-      const userLimit = sub.customUserLimit || sub.plan?.userLimit || 5;
-      const leadLimit = sub.customLeadLimit || sub.plan?.leadLimit || 500;
-      const storageLimit = sub.customStorageLimit ? Number(sub.customStorageLimit) : Number(sub.plan?.storageLimit || 5368709120);
+      const userLimit = sub.customUserLimit ?? sub.plan?.userLimit ?? null;
+      const leadLimit = sub.customLeadLimit ?? sub.plan?.leadLimit ?? null;
+      const storageLimit =
+        sub.customStorageLimit != null
+          ? Number(sub.customStorageLimit)
+          : sub.plan?.storageLimit != null
+            ? Number(sub.plan.storageLimit)
+            : null;
 
       // Quotas / Deliverables calculation
       let deliverablesQuota: Array<{ name: string; total: number; used: number; remaining: number }> = [];
@@ -1936,7 +1960,7 @@ export class SubscriptionService {
         rawStatus: sub.status,
         isActive: displayStatus === 'ACTIVE',
         isCurrent: false,
-        includedUsers: `${customer._count.users || 1} / ${userLimit} Users`,
+        includedUsers: userLimit != null ? `${customer._count.users || 1} / ${userLimit} Users` : `${customer._count.users || 1} Users`,
         userLimit,
         leadLimit,
         storageLimit,
