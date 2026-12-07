@@ -2,6 +2,11 @@ import { BadRequestException, ForbiddenException, NotFoundException, RequestMeth
 import { METHOD_METADATA, PATH_METADATA } from '@nestjs/common/constants';
 import { SubscriptionController } from './subscription.controller';
 import { SubscriptionService } from './subscription.service';
+import {
+  addCalendarMonths,
+  billingCycleDurationMonths,
+  resolvePlanPriceForCycle,
+} from './billing-cycle.util';
 
 describe('Admin Plan PATCH /admin/plans/:id', () => {
   let controller: SubscriptionController;
@@ -153,5 +158,49 @@ describe('Admin Plan PATCH /admin/plans/:id', () => {
     await expect(
       controller.patchPlanAdmin(String(first.id), { code: 'STARTER' }, adminUser),
     ).rejects.toThrow(BadRequestException);
+  });
+
+  it('supports Monthly, Quarterly, Half-Yearly, and Yearly pricing, durations, and calendar-month arithmetic', async () => {
+    const adminUser = { id: 1, role: 'ADMIN' };
+
+    const fourCyclePlan = await controller.createPlanAdmin(
+      {
+        name: 'Agency Scale',
+        monthlyPrice: 5000,
+        quarterlyPrice: 14000,
+        halfYearlyPrice: 27000,
+        yearlyPrice: 50000,
+      },
+      adminUser,
+    );
+    expect(fourCyclePlan.monthlyPrice).toBe(5000);
+    expect(fourCyclePlan.quarterlyPrice).toBe(14000);
+    expect(fourCyclePlan.halfYearlyPrice).toBe(27000);
+    expect(fourCyclePlan.yearlyPrice).toBe(50000);
+
+    // Omitted quarterly/halfYearly prices stay null (never auto-calculated)
+    const twoCyclePlan = await controller.createPlanAdmin(
+      { name: 'Basic Monthly', monthlyPrice: 1000, yearlyPrice: 10000 },
+      adminUser,
+    );
+    expect(twoCyclePlan.quarterlyPrice).toBeNull();
+    expect(twoCyclePlan.halfYearlyPrice).toBeNull();
+    expect(() => resolvePlanPriceForCycle(twoCyclePlan, 'QUARTERLY')).toThrow(BadRequestException);
+    expect(() => resolvePlanPriceForCycle(twoCyclePlan, 'HALF_YEARLY')).toThrow(BadRequestException);
+
+    // Exact cycle durations & prices
+    expect(billingCycleDurationMonths('MONTHLY')).toBe(1);
+    expect(billingCycleDurationMonths('QUARTERLY')).toBe(3);
+    expect(billingCycleDurationMonths('HALF_YEARLY')).toBe(6);
+    expect(billingCycleDurationMonths('YEARLY')).toBe(12);
+    expect(resolvePlanPriceForCycle(fourCyclePlan, 'QUARTERLY')).toBe(14000);
+    expect(resolvePlanPriceForCycle(fourCyclePlan, 'HALF_YEARLY')).toBe(27000);
+
+    // Calendar-month clamping for month-end & leap years
+    expect(addCalendarMonths(new Date('2024-01-31T00:00:00.000Z'), 1).toISOString().slice(0, 10)).toBe('2024-02-29');
+    expect(addCalendarMonths(new Date('2025-01-31T00:00:00.000Z'), 1).toISOString().slice(0, 10)).toBe('2025-02-28');
+    expect(addCalendarMonths(new Date('2026-01-31T00:00:00.000Z'), 3).toISOString().slice(0, 10)).toBe('2026-04-30');
+    expect(addCalendarMonths(new Date('2026-08-31T00:00:00.000Z'), 6).toISOString().slice(0, 10)).toBe('2027-02-28');
+    expect(addCalendarMonths(new Date('2024-02-29T00:00:00.000Z'), 12).toISOString().slice(0, 10)).toBe('2025-02-28');
   });
 });

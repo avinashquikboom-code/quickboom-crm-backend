@@ -29,6 +29,11 @@ import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-noti
 import { extractDeliverableQuotas } from '../../common/utils/plan-deliverable.util';
 import { cancelUnstartedWorkForSubscriptions } from '../../common/utils/subscription-work-lifecycle.util';
 import {
+  billingCycleDurationMonths,
+  normalizeBillingCycle,
+  resolvePlanPriceForCycle,
+} from './billing-cycle.util';
+import {
   calculatePlanExpiry,
   calculateSubscriptionStartDate,
   calculateSubscriptionDates,
@@ -174,6 +179,8 @@ export class SubscriptionService {
         subtitle,
         description: p.description,
         monthlyPrice: Number(p.monthlyPrice),
+        quarterlyPrice: p.quarterlyPrice != null ? Number(p.quarterlyPrice) : null,
+        halfYearlyPrice: p.halfYearlyPrice != null ? Number(p.halfYearlyPrice) : null,
         yearlyPrice: Number(p.yearlyPrice),
         userLimit: p.userLimit ?? null,
         leadLimit: p.leadLimit ?? null,
@@ -198,7 +205,11 @@ export class SubscriptionService {
     });
     const normalized = all.map((plan) => ({
       id: plan.id, name: plan.name, code: plan.code, description: plan.description,
-      monthlyPrice: plan.monthlyPrice, yearlyPrice: plan.yearlyPrice, userLimit: plan.userLimit ?? null,
+      monthlyPrice: plan.monthlyPrice,
+      quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
+      halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
+      yearlyPrice: plan.yearlyPrice,
+      userLimit: plan.userLimit ?? null,
       leadLimit: plan.leadLimit ?? null, storageLimitBytes: plan.storageLimit != null ? plan.storageLimit.toString() : null, features: plan.features,
       isActive: plan.isActive, deletedAt: plan.deletedAt, createdAt: plan.createdAt, updatedAt: plan.updatedAt,
       subscriberCount: plan._count.subscriptions,
@@ -257,6 +268,8 @@ export class SubscriptionService {
       subtitle,
       description: plan.description,
       monthlyPrice: Number(plan.monthlyPrice),
+      quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
+      halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
       yearlyPrice: Number(plan.yearlyPrice),
       userLimit: plan.userLimit ?? null,
       leadLimit: plan.leadLimit ?? null,
@@ -321,7 +334,7 @@ export class SubscriptionService {
       ? Number(sub.customPrice)
       : (latestCustomOrder?.totalAmount !== undefined
           ? Number(latestCustomOrder.totalAmount)
-          : (sub.billingCycle === SubscriptionBillingCycle.YEARLY ? planYearlyPrice : planMonthlyPrice));
+          : (sub.plan ? resolvePlanPriceForCycle(sub.plan, sub.billingCycle, { allowFallback: true }) : planMonthlyPrice));
 
     const effectiveUserLimit = sub.customUserLimit !== null && sub.customUserLimit !== undefined
       ? sub.customUserLimit
@@ -894,12 +907,12 @@ export class SubscriptionService {
       throw new BadRequestException('This subscription plan is no longer available. Please refresh the plans.');
     }
 
-    const cycle = dto.billingCycle || SubscriptionBillingCycle.MONTHLY;
-    const basePrice = cycle === SubscriptionBillingCycle.MONTHLY ? Number(plan.monthlyPrice) : Number(plan.yearlyPrice);
+    const cycle = normalizeBillingCycle(dto.billingCycle);
+    const basePrice = resolvePlanPriceForCycle(plan, cycle);
     const tax = basePrice * 0.18;
     const total = basePrice + tax;
 
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const durationMonths = billingCycleDurationMonths(cycle);
     const purchaseDate = new Date();
     const subscriptionDates = resolvePlanSubscriptionDates(purchaseDate, durationMonths, null);
     const startDate = subscriptionDates.startDate;
@@ -1262,11 +1275,22 @@ export class SubscriptionService {
     return err?.code === 'P2002';
   }
 
+  private parseOptionalPrice(value: unknown, fieldLabel: string): number | null {
+    if (value === undefined || value === null || value === '') return null;
+    const num = Number(value);
+    if (!Number.isFinite(num) || num < 0) {
+      throw new BadRequestException(`${fieldLabel} must be a non-negative number.`);
+    }
+    return num;
+  }
+
   async createPlan(dto: {
     name: string;
     code?: string;
     description?: string;
     monthlyPrice: number;
+    quarterlyPrice?: number | null;
+    halfYearlyPrice?: number | null;
     yearlyPrice?: number;
     userLimit?: number | null;
     leadLimit?: number | null;
@@ -1281,7 +1305,11 @@ export class SubscriptionService {
     const hasManualCode = typeof dto.code === 'string' && dto.code.trim().length > 0;
     const baseCode = this.normalizePlanCode(hasManualCode ? dto.code! : name);
     const monthlyPrice = Number(dto.monthlyPrice) || 0;
-    const yearlyPrice = dto.yearlyPrice ? Number(dto.yearlyPrice) : monthlyPrice * 10;
+    const quarterlyPrice = this.parseOptionalPrice(dto.quarterlyPrice, 'Quarterly Price');
+    const halfYearlyPrice = this.parseOptionalPrice(dto.halfYearlyPrice, 'Half-Yearly Price');
+    const yearlyPrice = dto.yearlyPrice !== undefined && dto.yearlyPrice !== null && String(dto.yearlyPrice) !== ''
+      ? Number(dto.yearlyPrice)
+      : monthlyPrice * 10;
     const userLimit = this.parseOptionalLimit(dto.userLimit, 'Seat Capacity');
     const leadLimit = this.parseOptionalLimit(dto.leadLimit, 'Lead Limit');
     const rawStorage = dto.storageLimitBytes !== undefined ? dto.storageLimitBytes : dto.storageLimit;
@@ -1305,6 +1333,8 @@ export class SubscriptionService {
             code: baseCode,
             description: dto.description || '',
             monthlyPrice,
+            quarterlyPrice,
+            halfYearlyPrice,
             yearlyPrice,
             userLimit,
             leadLimit,
@@ -1319,6 +1349,8 @@ export class SubscriptionService {
           code: plan.code,
           description: plan.description,
           monthlyPrice: Number(plan.monthlyPrice),
+          quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
+          halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
           yearlyPrice: Number(plan.yearlyPrice),
           userLimit: plan.userLimit ?? null,
           leadLimit: plan.leadLimit ?? null,
@@ -1357,6 +1389,8 @@ export class SubscriptionService {
             code: candidate,
             description: dto.description || '',
             monthlyPrice,
+            quarterlyPrice,
+            halfYearlyPrice,
             yearlyPrice,
             userLimit,
             leadLimit,
@@ -1371,6 +1405,8 @@ export class SubscriptionService {
           code: plan.code,
           description: plan.description,
           monthlyPrice: Number(plan.monthlyPrice),
+          quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
+          halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
           yearlyPrice: Number(plan.yearlyPrice),
           userLimit: plan.userLimit ?? null,
           leadLimit: plan.leadLimit ?? null,
@@ -1430,6 +1466,12 @@ export class SubscriptionService {
       }
       updateData.monthlyPrice = val;
     }
+    if (dto.quarterlyPrice !== undefined) {
+      updateData.quarterlyPrice = this.parseOptionalPrice(dto.quarterlyPrice, 'Quarterly Price');
+    }
+    if (dto.halfYearlyPrice !== undefined) {
+      updateData.halfYearlyPrice = this.parseOptionalPrice(dto.halfYearlyPrice, 'Half-Yearly Price');
+    }
     if (dto.yearlyPrice !== undefined) {
       const val = Number(dto.yearlyPrice);
       if (!Number.isFinite(val) || val < 0) {
@@ -1484,6 +1526,8 @@ export class SubscriptionService {
       code: plan.code,
       description: plan.description,
       monthlyPrice: Number(plan.monthlyPrice),
+      quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
+      halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
       yearlyPrice: Number(plan.yearlyPrice),
       userLimit: plan.userLimit ?? null,
       leadLimit: plan.leadLimit ?? null,
@@ -2001,7 +2045,7 @@ export class SubscriptionService {
         ? Number(sub.customPrice)
         : (customOrder?.totalAmount !== undefined
             ? Number(customOrder.totalAmount)
-            : (sub.billingCycle === SubscriptionBillingCycle.YEARLY ? planYearlyPrice : planMonthlyPrice));
+            : (sub.plan ? resolvePlanPriceForCycle(sub.plan, sub.billingCycle, { allowFallback: true }) : 0));
 
       const gst = Math.round(basePrice * 0.18);
       const totalAmount = basePrice + gst;
@@ -2149,12 +2193,8 @@ export class SubscriptionService {
       throw new NotFoundException(`Plan #${dto.planId} not found`);
     }
 
-    const cycle =
-      dto.billingCycle === 'YEARLY'
-        ? SubscriptionBillingCycle.YEARLY
-        : SubscriptionBillingCycle.MONTHLY;
-
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const cycle = normalizeBillingCycle(dto.billingCycle);
+    const durationMonths = billingCycleDurationMonths(cycle);
     const startDate = dto.startDate ? new Date(dto.startDate) : calculateSubscriptionStartDate(new Date());
     const endDate = dto.endDate
       ? new Date(dto.endDate)
@@ -2163,9 +2203,7 @@ export class SubscriptionService {
     const basePrice =
       dto.customPrice !== undefined && dto.customPrice !== null
         ? Number(dto.customPrice)
-        : cycle === SubscriptionBillingCycle.YEARLY
-        ? Number(plan.yearlyPrice)
-        : Number(plan.monthlyPrice);
+        : resolvePlanPriceForCycle(plan, cycle);
 
     const gst = Math.round(basePrice * 0.18);
     const totalAmount = basePrice + gst;
@@ -2330,23 +2368,18 @@ export class SubscriptionService {
       throw new NotFoundException(`New Plan #${dto.newPlanId} not found`);
     }
 
-    const cycle =
-      dto.billingCycle === 'YEARLY'
-        ? SubscriptionBillingCycle.YEARLY
-        : dto.billingCycle === 'MONTHLY'
-        ? SubscriptionBillingCycle.MONTHLY
-        : oldSub.billingCycle || SubscriptionBillingCycle.MONTHLY;
+    const cycle = dto.billingCycle
+      ? normalizeBillingCycle(dto.billingCycle)
+      : oldSub.billingCycle || SubscriptionBillingCycle.MONTHLY;
 
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const durationMonths = billingCycleDurationMonths(cycle);
     const startDate = dto.startDate ? new Date(dto.startDate) : calculateSubscriptionStartDate(new Date());
     const endDate = calculatePlanExpiry(startDate, durationMonths);
 
     const basePrice =
       dto.customPrice !== undefined && dto.customPrice !== null
         ? Number(dto.customPrice)
-        : cycle === SubscriptionBillingCycle.YEARLY
-        ? Number(newPlan.yearlyPrice)
-        : Number(newPlan.monthlyPrice);
+        : resolvePlanPriceForCycle(newPlan, cycle);
 
     const gst = Math.round(basePrice * 0.18);
     const totalAmount = basePrice + gst;
@@ -2471,14 +2504,11 @@ export class SubscriptionService {
       throw new BadRequestException('Cannot renew an archived or inactive customer subscription.');
     }
 
-    const cycle =
-      dto.billingCycle === 'YEARLY'
-        ? SubscriptionBillingCycle.YEARLY
-        : dto.billingCycle === 'MONTHLY'
-        ? SubscriptionBillingCycle.MONTHLY
-        : sub.billingCycle || SubscriptionBillingCycle.MONTHLY;
+    const cycle = dto.billingCycle
+      ? normalizeBillingCycle(dto.billingCycle)
+      : sub.billingCycle || SubscriptionBillingCycle.MONTHLY;
 
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const durationMonths = billingCycleDurationMonths(cycle);
     const now = new Date();
 
     // If currently expired, start from today. If currently active, extend from existing endDate.
@@ -2491,9 +2521,7 @@ export class SubscriptionService {
     const basePrice =
       dto.customPrice !== undefined && dto.customPrice !== null
         ? Number(dto.customPrice)
-        : cycle === SubscriptionBillingCycle.YEARLY
-        ? Number(sub.plan.yearlyPrice)
-        : Number(sub.plan.monthlyPrice);
+        : resolvePlanPriceForCycle(sub.plan, cycle);
 
     const gst = Math.round(basePrice * 0.18);
     const totalAmount = basePrice + gst;
@@ -2595,7 +2623,7 @@ export class SubscriptionService {
     }
 
     const now = new Date();
-    const durationMonths = sub.duration || (sub.billingCycle === SubscriptionBillingCycle.YEARLY ? 12 : 1);
+    const durationMonths = sub.duration || billingCycleDurationMonths(sub.billingCycle);
     let startDate = sub.startDate;
     let endDate = sub.endDate;
 
@@ -3112,14 +3140,14 @@ export class SubscriptionService {
     }
 
     const cycle = sub.billingCycle || SubscriptionBillingCycle.MONTHLY;
-    const durationMonths = sub.duration || (cycle === 'YEARLY' ? 12 : 1);
+    const durationMonths = sub.duration || billingCycleDurationMonths(cycle);
     const purchaseDate = payment.createdAt || new Date();
     const startDate = sub.startDate
       ? new Date(sub.startDate)
       : resolvePlanSubscriptionDates(purchaseDate, durationMonths, null).startDate;
     const endDate = calculatePlanExpiry(startDate, durationMonths);
 
-    const fullBaseAmount = cycle === 'YEARLY' ? Number(plan.yearlyPrice) : Number(plan.monthlyPrice);
+    const fullBaseAmount = resolvePlanPriceForCycle(plan, cycle, { allowFallback: true });
     const fullGstAmount = Math.round(fullBaseAmount * 0.18);
     const fullTotalAmount = fullBaseAmount + fullGstAmount;
 

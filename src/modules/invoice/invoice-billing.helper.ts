@@ -1,4 +1,5 @@
 import { InvoiceStatus, SubscriptionBillingCycle, SubscriptionStatus } from '@prisma/client';
+import { resolvePlanPriceForCycle } from '../subscription/billing-cycle.util';
 import PDFDocument = require('pdfkit');
 import { drawPdfHeaderLogo } from '../../common/utils/report-branding.util';
 import * as fs from 'fs';
@@ -79,15 +80,7 @@ export function computeNextBillingFromSubscription(sub: any): {
   if (sub.customPrice != null && Number(sub.customPrice) > 0) {
     basePrice = Number(sub.customPrice);
   } else if (sub.plan) {
-    if (cycle === SubscriptionBillingCycle.YEARLY) {
-      basePrice = Number(sub.plan.yearlyPrice || 0);
-    } else if (cycle === 'QUARTERLY') {
-      basePrice = roundCurrency(Number(sub.plan.monthlyPrice || 0) * 3);
-    } else if (cycle === 'HALF_YEARLY') {
-      basePrice = roundCurrency(Number(sub.plan.monthlyPrice || 0) * 6);
-    } else {
-      basePrice = Number(sub.plan.monthlyPrice || 0);
-    }
+    basePrice = roundCurrency(resolvePlanPriceForCycle(sub.plan, cycle, { allowFallback: true }));
   }
 
   let discount = 0;

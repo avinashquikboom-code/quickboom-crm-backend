@@ -184,6 +184,8 @@ model Plan {
   code              String                 @unique
   description       String?
   monthlyPrice      Float
+  quarterlyPrice    Float?
+  halfYearlyPrice   Float?
   yearlyPrice       Float
   userLimit         Int?
   leadLimit         Int?
@@ -2730,6 +2732,8 @@ enum SubscriptionStatus {
 
 enum SubscriptionBillingCycle {
   MONTHLY
+  QUARTERLY
+  HALF_YEARLY
   YEARLY
 }
 
