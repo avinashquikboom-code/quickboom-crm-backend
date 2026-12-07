@@ -49,14 +49,11 @@ describe('Admin Plan PATCH /admin/plans/:id', () => {
             });
           return plans.filter((p) => matches(p.code)).map((p) => ({ code: p.code }));
         }),
-        findFirst: jest.fn(async ({ where }: any) =>
-          plans.find((p) => p.name === where.name && (!where.id?.not || p.id !== where.id.not)) || null,
-        ),
-        // Real DB has unique indexes on BOTH Plan.name and Plan.code (soft-deleted rows included)
+        // Real DB: only Plan.code is unique (soft-deleted rows included); names may repeat
         create: jest.fn(async ({ data }: any) => {
           // yield so concurrent creates interleave like real requests
           await new Promise((r) => setImmediate(r));
-          for (const field of ['name', 'code']) {
+          for (const field of ['code']) {
             if (plans.some((p) => p[field] === data[field])) {
               const err: any = new Error(`Unique constraint failed on the fields: (\`${field}\`)`);
               err.code = 'P2002';
@@ -71,7 +68,7 @@ describe('Admin Plan PATCH /admin/plans/:id', () => {
         update: jest.fn(async ({ where, data }: any) => {
           const idx = plans.findIndex((p) => p.id === where.id);
           if (idx < 0) throw new Error('Not found');
-          for (const field of ['name', 'code']) {
+          for (const field of ['code']) {
             if (data[field] && plans.some((p, i) => i !== idx && p[field] === data[field])) {
               const err: any = new Error(`Unique constraint failed on the fields: (\`${field}\`)`);
               err.code = 'P2002';
@@ -170,13 +167,12 @@ describe('Admin Plan PATCH /admin/plans/:id', () => {
     const many = await controller.createPlanAdmin({ name: 'Premium  Growth  ', monthlyPrice: 1 }, adminUser);
     expect(many.code).toBe('PREMIUM_GROWTH_41');
 
-    // 3. Same name as an existing (or soft-deleted) plan -> clear name error, not the old code error
-    await expect(
-      controller.createPlanAdmin({ name: 'Premium Growth Plan', monthlyPrice: 1 }, adminUser),
-    ).rejects.toThrow('A plan named "Premium Growth Plan" already exists');
-    await expect(
-      controller.createPlanAdmin({ name: 'Legacy', monthlyPrice: 1 }, adminUser),
-    ).rejects.toThrow('A deleted plan named "Legacy" still exists');
+    // 3. Same name as an existing / soft-deleted plan is allowed and gets the next free code
+    const sameName = await controller.createPlanAdmin({ name: 'Premium Growth Plan', monthlyPrice: 1 }, adminUser);
+    expect(sameName.name).toBe('Premium Growth Plan');
+    expect(sameName.code).toBe('PREMIUM_GROWTH_42');
+    const reusedDeletedName = await controller.createPlanAdmin({ name: 'Legacy', monthlyPrice: 1 }, adminUser);
+    expect(reusedDeletedName.code).toBe('LEGACY');
 
     // 4/5. Manual unique code works; duplicate manual code (any case) is rejected cleanly
     const manual = await controller.createPlanAdmin({ name: 'Custom Tier', code: 'ent-001', monthlyPrice: 1 }, adminUser);
@@ -202,13 +198,13 @@ describe('Admin Plan PATCH /admin/plans/:id', () => {
     expect(unchangedCodeEdit.code).toBe('PREMIUM_GROWTH');
     expect(unchangedCodeEdit.monthlyPrice).toBe(5199);
 
-    // Editing to a used code / used name gives the matching message
+    // Editing to a used code is rejected; renaming to an existing name is allowed
     await expect(
       controller.patchPlanAdmin(String(first.id), { code: 'STARTER' }, adminUser),
     ).rejects.toThrow('Plan code "STARTER" is already in use');
-    await expect(
-      controller.patchPlanAdmin(String(first.id), { name: 'Starter Plan' }, adminUser),
-    ).rejects.toThrow('A plan named "Starter Plan" already exists');
+    const renamed = await controller.patchPlanAdmin(String(first.id), { name: 'Starter Plan' }, adminUser);
+    expect(renamed.name).toBe('Starter Plan');
+    expect(renamed.code).toBe('PREMIUM_GROWTH');
   });
 
   it('supports Monthly, Quarterly, Half-Yearly, and Yearly pricing, durations, and calendar-month arithmetic', async () => {

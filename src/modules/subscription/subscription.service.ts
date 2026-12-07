@@ -1273,7 +1273,8 @@ export class SubscriptionService {
 
   /**
    * True when a Prisma P2002 was raised by the unique index on `field`.
-   * Plan has two unique columns (name, code), so a bare P2002 check is not enough.
+   * Only `code` is unique on Plan now (Plan_name_key was dropped), but checking the target keeps a
+   * future unique column from being mistaken for a code clash and retried forever.
    */
   private isUniqueConflictOn(err: any, field: 'name' | 'code'): boolean {
     if (err?.code !== 'P2002') return false;
@@ -1330,10 +1331,6 @@ export class SubscriptionService {
     const storageLimit = this.parseOptionalStorageLimit(rawStorage);
     const features = Array.isArray(dto.features) ? dto.features : ['CRM', 'HRM', 'Payroll Automation'];
 
-    // Plan.name is also unique in the database (Plan_name_key), including soft-deleted plans.
-    // Check it up front so a name clash is reported as such instead of being retried as a code clash.
-    await this.assertPlanNameAvailable(name);
-
     const data = {
       name,
       description: dto.description || '',
@@ -1358,7 +1355,6 @@ export class SubscriptionService {
         const plan = await this.prisma.plan.create({ data: { ...data, code: baseCode } });
         return this.toCreatedPlanResponse(plan);
       } catch (err: any) {
-        if (this.isUniqueConflictOn(err, 'name')) throw this.planNameTakenError(name, false);
         if (this.isUniqueCodeConflict(err)) {
           throw new BadRequestException(
             `Plan code "${baseCode}" is already in use. Choose another code or leave it blank to auto-generate.`,
@@ -1380,7 +1376,6 @@ export class SubscriptionService {
         const plan = await this.prisma.plan.create({ data: { ...data, code: candidate } });
         return this.toCreatedPlanResponse(plan);
       } catch (err: any) {
-        if (this.isUniqueConflictOn(err, 'name')) throw this.planNameTakenError(name, false);
         if (this.isUniqueCodeConflict(err)) {
           conflicted.add(candidate); // never retry the same candidate
           continue;
@@ -1421,22 +1416,6 @@ export class SubscriptionService {
     let n = 2;
     while (taken.has(`${base}_${n}`)) n++;
     return `${base}_${n}`;
-  }
-
-  private async assertPlanNameAvailable(name: string, excludeId?: number) {
-    const existing = await this.prisma.plan.findFirst({
-      where: { name, ...(excludeId ? { id: { not: excludeId } } : {}) },
-      select: { id: true, deletedAt: true },
-    });
-    if (existing) throw this.planNameTakenError(name, Boolean(existing.deletedAt));
-  }
-
-  private planNameTakenError(name: string, deleted: boolean) {
-    return new BadRequestException(
-      deleted
-        ? `A deleted plan named "${name}" still exists. Plan names must be unique, so choose a different name.`
-        : `A plan named "${name}" already exists. Choose a different plan name.`,
-    );
   }
 
   private toCreatedPlanResponse(plan: any) {
@@ -1546,9 +1525,6 @@ export class SubscriptionService {
         data: updateData,
       });
     } catch (err: any) {
-      if (this.isUniqueConflictOn(err, 'name')) {
-        throw this.planNameTakenError(updateData.name || existing.name, false);
-      }
       if (this.isUniqueCodeConflict(err)) {
         throw new BadRequestException(
           `Plan code "${updateData.code || ''}" is already in use by another plan.`,
