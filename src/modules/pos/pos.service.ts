@@ -270,6 +270,8 @@ export class PosService {
         userLimit: plan.userLimit ?? null,
         leadLimit: plan.leadLimit ?? null,
         storageLimitBytes: plan.storageLimitBytes ?? null,
+        duration: extractPlanDuration(plan.features),
+        features: extractPlanFeatures(plan.features),
       };
     });
   }

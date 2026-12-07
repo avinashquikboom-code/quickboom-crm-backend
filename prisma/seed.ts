@@ -348,6 +348,31 @@ async function main() {
         'Meta & Google Ads Budget will be paid by the client.',
       ],
     },
+    {
+      name: 'Premium Growth Plan',
+      code: 'PREMIUM_GROWTH',
+      description:
+        'Premium digital marketing solution designed to maximize brand visibility, audience engagement and business growth through high-quality video content, creative posts, complete social media management and performance marketing campaigns.',
+      monthlyPrice: 18999,
+      quarterlyPrice: 56997,
+      halfYearlyPrice: 113994,
+      yearlyPrice: 189990,
+      isActive: true,
+      features: [
+        '15 Reels',
+        '2 Creative Posts',
+        '5 Stories',
+        'Complete Social Media Management',
+        'Premium Content Strategy & Caption Writing',
+        'Advanced Hashtag Research',
+        'Meta Ads Campaign Setup & Management',
+        'Google Ads Campaign Setup & Management',
+        'Detailed Monthly Analytics Report',
+        'Priority Graphic Designing',
+        'Ads Run Throughout Campaign / Content Execution Period',
+        'Meta & Google Ads Budget Paid by Client',
+      ],
+    },
   ];
 
   for (const p of plans) {
@@ -363,10 +388,17 @@ async function main() {
         data: {
           name: p.name,
           monthlyPrice: p.monthlyPrice,
+          ...(p.quarterlyPrice !== undefined
+            ? { quarterlyPrice: p.quarterlyPrice }
+            : {}),
+          ...(p.halfYearlyPrice !== undefined
+            ? { halfYearlyPrice: p.halfYearlyPrice }
+            : {}),
           yearlyPrice: p.yearlyPrice,
           description: p.description,
           features: p.features,
           isActive: true,
+          deletedAt: null,
         },
       });
       console.log(`✅ Refreshed plan: ${p.name}`);
