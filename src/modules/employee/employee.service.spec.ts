@@ -605,6 +605,52 @@ describe('EmployeeService — Customer Data Isolation', () => {
       });
     });
 
+    describe('remove: credential state after deletion', () => {
+      // Mirrors the user lookup in remove(): an admin role keeps the account, owning work does not.
+      const userWith = (roleTypes: string[], ownsWork: boolean) =>
+        jest.fn(async ({ where }: any) => {
+          if (where.userRoles) {
+            const isAdmin = roleTypes.some((t) => ['SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN'].includes(t));
+            return isAdmin ? { id: 10 } : null;
+          }
+          // Legacy predicate: any admin role OR any assigned/created work link.
+          const legacyMatch = roleTypes.some((t) => ['SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN'].includes(t)) || ownsWork;
+          return legacyMatch ? { id: 10 } : null;
+        });
+
+      const arrangeRemoval = () => {
+        prisma.employee.findFirst.mockResolvedValue(mockEmployee);
+        [
+          'attendance', 'salarySlip', 'payrollItem', 'employeeClaim', 'employeeLoan', 'commission',
+          'commissionWithdrawal', 'leaveRequest', 'employeeDeduction',
+        ].forEach((m) => {
+          prisma[m].count.mockResolvedValue(0);
+        });
+      };
+
+      it('deactivates the login of a removed employee who still owns assigned leads or tasks', async () => {
+        arrangeRemoval();
+        prisma.user.findFirst = userWith([], true);
+
+        await service.remove({ id: 50, customerId: 1, isSuperAdmin: false });
+
+        expect(prisma.user.update).toHaveBeenCalledWith(
+          expect.objectContaining({ where: { id: 10 }, data: expect.objectContaining({ isActive: false }) }),
+        );
+      });
+
+      it('keeps an admin account active after its employee record is removed', async () => {
+        arrangeRemoval();
+        prisma.user.findFirst = userWith(['TENANT_ADMIN'], true);
+
+        await service.remove({ id: 50, customerId: 1, isSuperAdmin: false });
+
+        expect(prisma.user.update).not.toHaveBeenCalledWith(
+          expect.objectContaining({ data: expect.objectContaining({ isActive: false }) }),
+        );
+      });
+    });
+
     it('remove: a salary structure and other setup-only records do not block, and are removed first', async () => {
       prisma.employee.findFirst.mockResolvedValue(mockEmployee);
       prisma.salaryStructure.count.mockResolvedValue(1); // the reported case

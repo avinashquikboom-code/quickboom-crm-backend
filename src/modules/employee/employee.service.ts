@@ -2604,17 +2604,13 @@ export class EmployeeService {
 
       // Invalidate tokens/sessions
       if (userId) {
-        // Keep shared/admin accounts intact, but disable employee-only credentials.
+        // Keep admin accounts intact, but disable employee-only credentials. Only an admin role makes
+        // a credential shared. Owning leads, tasks, tickets, deals or contacts does not: those are data
+        // links, and a removed employee who still owns them must not keep logging in.
         const isSharedOrAdmin = await tx.user.findFirst({
           where: {
             id: userId,
-            OR: [
-              { userRoles: { some: { role: { type: { in: [RoleType.SUPER_ADMIN, RoleType.CUSTOMER_ADMIN, RoleType.TENANT_ADMIN] } } } } },
-              { assignedLeads: { some: {} } }, { createdLeads: { some: {} } },
-              { assignedDeals: { some: {} } }, { assignedContacts: { some: {} } },
-              { assignedTickets: { some: {} } }, { createdTickets: { some: {} } },
-              { assignedTasks: { some: {} } }, { createdTasks: { some: {} } },
-            ],
+            userRoles: { some: { role: { type: { in: [RoleType.SUPER_ADMIN, RoleType.CUSTOMER_ADMIN, RoleType.TENANT_ADMIN] } } } },
           },
           select: { id: true },
         });
