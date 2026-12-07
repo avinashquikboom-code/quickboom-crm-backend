@@ -10,8 +10,8 @@ const TEXT = '#0F172A';
 const TEXT_SECONDARY = '#475569';
 const TEXT_MUTED = '#64748B';
 
-const MARGIN = 40;
-const FOOTER_SPACE = 54;
+const MARGIN = 34;
+const FOOTER_SPACE = 38;
 
 const safe = (value: string) => String(value || '').replace(/₹\s*/g, 'INR ');
 
@@ -70,6 +70,13 @@ export interface PosProposalPdfInput {
   }>;
 }
 
+export const POS_TERMS_AND_CONDITIONS = [
+  '1. All services will be provided as per the agreed package. Any additional work or services will be charged separately.',
+  '2. A 50% advance payment is mandatory to initiate the project. All payments are non-refundable once the work has commenced.',
+  '3. Project timelines are subject to the timely submission of required information, content, and approvals by the client.',
+  '4. The agency does not guarantee specific results, sales, leads, or business growth.',
+] as const;
+
 export async function generatePosProposalPdfBuffer(
   data: PosProposalPdfInput,
 ): Promise<Buffer> {
@@ -96,164 +103,160 @@ export async function generatePosProposalPdfBuffer(
 
     const addContinuationPage = () => {
       doc.addPage();
-      doc.rect(0, 0, pageWidth, 42).fill(BRAND_DARK);
-      doc.rect(0, 39, pageWidth, 3).fill(BRAND_ACCENT);
+      doc.rect(0, 0, pageWidth, 38).fill(BRAND_DARK);
+      doc.rect(0, 35, pageWidth, 3).fill(BRAND_ACCENT);
       doc
         .fillColor('#FFFFFF')
         .font('Helvetica-Bold')
-        .fontSize(10.5)
-        .text(safe(data.companyName || 'QB Suite'), MARGIN, 14, { width: 280, lineBreak: false });
+        .fontSize(10)
+        .text(safe(data.companyName || 'QB Suite'), MARGIN, 12, { width: 280, lineBreak: false });
       doc
         .fillColor('#CBD5E1')
         .font('Helvetica')
-        .fontSize(8.5)
+        .fontSize(8)
         .text(
           `COMMERCIAL PROPOSAL  •  ${safe(data.proposalNumber)}`,
           pageWidth - MARGIN - 240,
-          15,
+          13,
           { width: 240, align: 'right', lineBreak: false },
         );
-      return 58;
+      return 50;
     };
 
-    // Header banner
-    doc.rect(0, 0, pageWidth, 102).fill(BRAND_DARK);
-    doc.rect(0, 98, pageWidth, 4).fill(BRAND_ACCENT);
+    // Compact Header Banner (76pt)
+    doc.rect(0, 0, pageWidth, 76).fill(BRAND_DARK);
+    doc.rect(0, 73, pageWidth, 3).fill(BRAND_ACCENT);
 
-    const logoResult = drawPdfHeaderLogo(doc, { x: MARGIN, y: 18, maxWidth: 44, maxHeight: 44 });
+    const logoResult = drawPdfHeaderLogo(doc, { x: MARGIN, y: 15, maxWidth: 38, maxHeight: 38 });
     const titleX = logoResult.rendered ? logoResult.textStartX : MARGIN;
 
     doc
       .fillColor('#FFFFFF')
       .font('Helvetica-Bold')
-      .fontSize(16)
-      .text(safe(data.companyName || 'QB Suite'), titleX, 20, { width: 280 });
+      .fontSize(14)
+      .text(safe(data.companyName || 'QB Suite'), titleX, 16, { width: 300 });
 
     const contactLine = [data.companyPhone, data.companyEmail].filter(Boolean).join(' • ');
     if (contactLine) {
       doc
         .fillColor('#CBD5E1')
         .font('Helvetica')
-        .fontSize(8.5)
-        .text(safe(contactLine), titleX, 42, { width: 290 });
+        .fontSize(8)
+        .text(safe(contactLine), titleX, 34, { width: 300 });
     }
     if (data.companyAddress) {
       doc
         .fillColor('#94A3B8')
         .font('Helvetica')
-        .fontSize(8)
-        .text(safe(data.companyAddress), titleX, 55, { width: 290, lineGap: 1 });
+        .fontSize(7.5)
+        .text(safe(data.companyAddress), titleX, 46, { width: 300 });
     }
 
-    // Right header: Proposal badge
+    // Right header: Proposal badge & status
     doc
       .fillColor('#86EFAC')
       .font('Helvetica-Bold')
-      .fontSize(9)
-      .text('COMMERCIAL PROPOSAL', pageWidth - MARGIN - 190, 20, {
-        width: 190,
+      .fontSize(8)
+      .text('COMMERCIAL PROPOSAL', pageWidth - MARGIN - 200, 15, {
+        width: 200,
         align: 'right',
       });
     doc
       .fillColor('#FFFFFF')
       .font('Helvetica-Bold')
-      .fontSize(14)
-      .text(safe(data.proposalNumber), pageWidth - MARGIN - 190, 35, {
-        width: 190,
+      .fontSize(12.5)
+      .text(safe(data.proposalNumber), pageWidth - MARGIN - 200, 28, {
+        width: 200,
         align: 'right',
       });
     doc
       .fillColor('#E2E8F0')
       .font('Helvetica')
-      .fontSize(8.5)
-      .text(`Date: ${formatDate(data.posDate)}  |  Status: ${data.status}`, pageWidth - MARGIN - 210, 56, {
+      .fontSize(8)
+      .text(`Date: ${formatDate(data.posDate)}  |  Status: ${data.status}`, pageWidth - MARGIN - 210, 46, {
         width: 210,
         align: 'right',
       });
 
-    let y = 120;
+    let y = 88;
 
-    // Customer & Schedule Cards
-    const halfW = (contentWidth - 14) / 2;
-    const cardH = 88;
+    // Customer & Schedule Cards (compact side-by-side)
+    const halfW = (contentWidth - 12) / 2;
+    const cardH = 68;
 
     // Left Card: Prepared For
     doc
-      .roundedRect(MARGIN, y, halfW, cardH, 8)
+      .roundedRect(MARGIN, y, halfW, cardH, 6)
       .fillAndStroke(CARD_BG, BORDER);
     doc
       .fillColor(BRAND_ACCENT)
       .font('Helvetica-Bold')
-      .fontSize(8)
-      .text('PREPARED FOR', MARGIN + 12, y + 10);
+      .fontSize(7.5)
+      .text('PREPARED FOR', MARGIN + 10, y + 8);
     doc
       .fillColor(TEXT)
       .font('Helvetica-Bold')
-      .fontSize(11)
-      .text(safe(data.customerName), MARGIN + 12, y + 24, { width: halfW - 24 });
+      .fontSize(10)
+      .text(safe(data.customerName || 'Customer'), MARGIN + 10, y + 20, { width: halfW - 20 });
     doc
       .fillColor(TEXT_SECONDARY)
       .font('Helvetica')
-      .fontSize(8.5)
-      .text(`Phone: ${safe(data.customerPhone || '—')}`, MARGIN + 12, y + 46, {
-        width: halfW - 24,
-      })
-      .text(`Email: ${safe(data.customerEmail || '—')}`, MARGIN + 12, y + 60, {
-        width: halfW - 24,
-      });
+      .fontSize(8)
+      .text(`Phone: ${safe(data.customerPhone || '—')}`, MARGIN + 10, y + 36, { width: halfW - 20 })
+      .text(`Email: ${safe(data.customerEmail || '—')}`, MARGIN + 10, y + 48, { width: halfW - 20 });
 
-    // Right Card: Package Schedule
-    const rightX = MARGIN + halfW + 14;
+    // Right Card: Dates
+    const rightX = MARGIN + halfW + 12;
     doc
-      .roundedRect(rightX, y, halfW, cardH, 8)
+      .roundedRect(rightX, y, halfW, cardH, 6)
       .fillAndStroke(SOFT_BG, BORDER);
     doc
       .fillColor(BRAND_DARK)
       .font('Helvetica-Bold')
-      .fontSize(8)
-      .text('PROPOSAL & PACKAGE DATES', rightX + 12, y + 10);
+      .fontSize(7.5)
+      .text('PROPOSAL & PACKAGE DATES', rightX + 10, y + 8);
     doc
       .fillColor(TEXT_SECONDARY)
       .font('Helvetica')
-      .fontSize(8.5)
-      .text(`Proposal Date: ${formatDate(data.posDate)}`, rightX + 12, y + 28)
-      .text(`Package Start: ${formatDate(data.packageStartDate)}`, rightX + 12, y + 44)
-      .text(`Package End: ${formatDate(data.packageEndDate)}`, rightX + 12, y + 60);
+      .fontSize(8)
+      .text(`Proposal Date: ${formatDate(data.posDate)}`, rightX + 10, y + 22, { width: halfW - 20 })
+      .text(`Package Start: ${formatDate(data.packageStartDate)}`, rightX + 10, y + 35, { width: halfW - 20 })
+      .text(`Package End: ${formatDate(data.packageEndDate)}`, rightX + 10, y + 48, { width: halfW - 20 });
 
-    y += cardH + 20;
+    y += cardH + 10;
 
-    // Items Table Header
-    const colPlanW = contentWidth - 260;
-    const colTypeW = 75;
-    const colQtyW = 40;
-    const colUnitW = 70;
-    const colTotalW = 75;
+    // Items Table
+    const colPlanW = contentWidth * 0.44;
+    const colTypeW = contentWidth * 0.16;
+    const colQtyW = contentWidth * 0.08;
+    const colUnitW = contentWidth * 0.16;
+    const colTotalW = contentWidth * 0.16;
 
     const drawTableHeader = (topY: number) => {
-      doc.rect(MARGIN, topY, contentWidth, 26).fill(BRAND_DARK);
-      doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(8.5);
-      doc.text('PLAN / ITEM NAME', MARGIN + 10, topY + 8, { width: colPlanW - 12 });
-      doc.text('TYPE', MARGIN + colPlanW, topY + 8, { width: colTypeW });
-      doc.text('QTY', MARGIN + colPlanW + colTypeW, topY + 8, { width: colQtyW, align: 'right' });
-      doc.text('UNIT PRICE', MARGIN + colPlanW + colTypeW + colQtyW, topY + 8, {
+      doc.rect(MARGIN, topY, contentWidth, 22).fill(BRAND_DARK);
+      doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(7.5);
+      doc.text('PLAN / ITEM NAME', MARGIN + 8, topY + 7, { width: colPlanW - 12 });
+      doc.text('TYPE', MARGIN + colPlanW, topY + 7, { width: colTypeW });
+      doc.text('QTY', MARGIN + colPlanW + colTypeW, topY + 7, { width: colQtyW, align: 'right' });
+      doc.text('UNIT PRICE', MARGIN + colPlanW + colTypeW + colQtyW, topY + 7, {
         width: colUnitW,
         align: 'right',
       });
-      doc.text('TOTAL', MARGIN + colPlanW + colTypeW + colQtyW + colUnitW, topY + 8, {
-        width: colTotalW - 10,
+      doc.text('TOTAL', MARGIN + colPlanW + colTypeW + colQtyW + colUnitW, topY + 7, {
+        width: colTotalW - 8,
         align: 'right',
       });
-      return topY + 26;
+      return topY + 22;
     };
 
     y = drawTableHeader(y);
 
-    // Table Rows
     const items = Array.isArray(data.items) ? data.items : [];
     items.forEach((item, idx) => {
       const nameText = safe(item.planName || 'Plan');
-      const nameHeight = doc.heightOfString(nameText, { width: colPlanW - 14 });
-      const rowH = Math.max(26, nameHeight + 12);
+      doc.font('Helvetica-Bold').fontSize(8.5);
+      const nameHeight = doc.heightOfString(nameText, { width: colPlanW - 12 });
+      const rowH = Math.max(21, nameHeight + 10);
 
       if (y + rowH > pageBottom() - 20) {
         y = addContinuationPage();
@@ -270,45 +273,45 @@ export async function generatePosProposalPdfBuffer(
         .lineWidth(0.5)
         .stroke();
 
-      doc.fillColor(TEXT).font('Helvetica-Bold').fontSize(9);
-      doc.text(nameText, MARGIN + 10, y + 7, { width: colPlanW - 14 });
+      doc.fillColor(TEXT).font('Helvetica-Bold').fontSize(8.5);
+      doc.text(nameText, MARGIN + 8, y + 6, { width: colPlanW - 12 });
 
-      doc.fillColor(TEXT_SECONDARY).font('Helvetica').fontSize(8.5);
-      doc.text(safe(item.planType || 'MONTHLY'), MARGIN + colPlanW, y + 7, { width: colTypeW });
-      doc.text(String(item.quantity || 1), MARGIN + colPlanW + colTypeW, y + 7, {
+      doc.fillColor(TEXT_SECONDARY).font('Helvetica').fontSize(8);
+      doc.text(safe(item.planType || 'MONTHLY'), MARGIN + colPlanW, y + 6, { width: colTypeW });
+      doc.text(String(item.quantity || 1), MARGIN + colPlanW + colTypeW, y + 6, {
         width: colQtyW,
         align: 'right',
       });
-      doc.text(formatInr(item.unitPrice), MARGIN + colPlanW + colTypeW + colQtyW, y + 7, {
+      doc.text(formatInr(item.unitPrice), MARGIN + colPlanW + colTypeW + colQtyW, y + 6, {
         width: colUnitW,
         align: 'right',
       });
-      doc.fillColor(TEXT).font('Helvetica-Bold').fontSize(9);
+      doc.fillColor(TEXT).font('Helvetica-Bold').fontSize(8.5);
       doc.text(
         formatInr(item.lineTotal),
         MARGIN + colPlanW + colTypeW + colQtyW + colUnitW,
-        y + 7,
-        { width: colTotalW - 10, align: 'right' },
+        y + 6,
+        { width: colTotalW - 8, align: 'right' },
       );
 
       y += rowH;
     });
 
-    y += 18;
+    y += 10;
 
-    if (y + 130 > pageBottom()) {
+    if (y + 84 > pageBottom()) {
       y = addContinuationPage();
     }
 
-    // Totals Box (right aligned)
-    const totalsW = 240;
+    // Compact Totals Box (right aligned)
+    const totalsW = 225;
     const totalsX = MARGIN + contentWidth - totalsW;
-    doc.roundedRect(totalsX, y, totalsW, 92, 8).fillAndStroke(SOFT_BG, BORDER);
+    doc.roundedRect(totalsX, y, totalsW, 70, 6).fillAndStroke(SOFT_BG, BORDER);
 
-    doc.fillColor(TEXT_SECONDARY).font('Helvetica').fontSize(9);
-    doc.text('Subtotal', totalsX + 14, y + 14);
-    doc.fillColor(TEXT).font('Helvetica-Bold').text(formatInr(data.subtotal), totalsX + 14, y + 14, {
-      width: totalsW - 28,
+    doc.fillColor(TEXT_SECONDARY).font('Helvetica').fontSize(8);
+    doc.text('Subtotal', totalsX + 12, y + 10);
+    doc.fillColor(TEXT).font('Helvetica-Bold').text(formatInr(data.subtotal), totalsX + 12, y + 10, {
+      width: totalsW - 24,
       align: 'right',
     });
 
@@ -316,40 +319,40 @@ export async function generatePosProposalPdfBuffer(
       data.discountType === 'PERCENTAGE'
         ? `Discount (${Number(data.discountValue || 0)}%)`
         : 'Discount (Fixed)';
-    doc.fillColor(TEXT_SECONDARY).font('Helvetica').fontSize(9);
-    doc.text(discountLabel, totalsX + 14, y + 34);
-    doc.fillColor('#DC2626').font('Helvetica-Bold').text(`- ${formatInr(data.discountAmount)}`, totalsX + 14, y + 34, {
-      width: totalsW - 28,
+    doc.fillColor(TEXT_SECONDARY).font('Helvetica').fontSize(8);
+    doc.text(discountLabel, totalsX + 12, y + 26);
+    doc.fillColor('#DC2626').font('Helvetica-Bold').text(`- ${formatInr(data.discountAmount)}`, totalsX + 12, y + 26, {
+      width: totalsW - 24,
       align: 'right',
     });
 
     doc
-      .moveTo(totalsX + 14, y + 54)
-      .lineTo(totalsX + totalsW - 14, y + 54)
+      .moveTo(totalsX + 12, y + 42)
+      .lineTo(totalsX + totalsW - 12, y + 42)
       .strokeColor(BORDER)
       .stroke();
 
-    doc.fillColor(BRAND_DARK).font('Helvetica-Bold').fontSize(11);
-    doc.text('Net Total', totalsX + 14, y + 64);
-    doc.fillColor(BRAND_ACCENT).font('Helvetica-Bold').fontSize(12);
-    doc.text(formatInr(data.netTotal), totalsX + 14, y + 63, {
-      width: totalsW - 28,
+    doc.fillColor(BRAND_DARK).font('Helvetica-Bold').fontSize(10);
+    doc.text('Net Total', totalsX + 12, y + 49);
+    doc.fillColor(BRAND_ACCENT).font('Helvetica-Bold').fontSize(10.5);
+    doc.text(formatInr(data.netTotal), totalsX + 12, y + 49, {
+      width: totalsW - 24,
       align: 'right',
     });
 
     // Notes (left side beside totals)
     if (data.notes) {
-      doc.fillColor(BRAND_DARK).font('Helvetica-Bold').fontSize(9).text('NOTES', MARGIN, y + 4);
+      doc.fillColor(BRAND_DARK).font('Helvetica-Bold').fontSize(8).text('NOTES', MARGIN, y + 4);
       doc
         .fillColor(TEXT_SECONDARY)
         .font('Helvetica')
-        .fontSize(8.5)
-        .text(safe(data.notes), MARGIN, y + 18, { width: contentWidth - totalsW - 24 });
+        .fontSize(8)
+        .text(safe(data.notes), MARGIN, y + 16, { width: contentWidth - totalsW - 18 });
     }
 
-    y += 108;
+    y += 80;
 
-    // SUBSCRIPTION PLAN DETAILS section
+    // SUBSCRIPTION PLAN DETAILS section (only saved plan data, compact layout)
     const detailedItems = items.filter(
       (it) =>
         Boolean(String(it.description || '').trim()) ||
@@ -361,56 +364,81 @@ export async function generatePosProposalPdfBuffer(
     );
 
     if (detailedItems.length > 0) {
-      if (y + 70 > pageBottom()) {
+      if (y + 52 > pageBottom()) {
         y = addContinuationPage();
       }
 
       doc
         .fillColor(BRAND_DARK)
         .font('Helvetica-Bold')
-        .fontSize(11)
+        .fontSize(9.5)
         .text('SUBSCRIPTION PLAN DETAILS', MARGIN, y);
       doc
-        .moveTo(MARGIN, y + 16)
-        .lineTo(MARGIN + contentWidth, y + 16)
+        .moveTo(MARGIN, y + 13)
+        .lineTo(MARGIN + contentWidth, y + 13)
         .strokeColor(BRAND_ACCENT)
-        .lineWidth(1.5)
+        .lineWidth(1.2)
         .stroke();
 
-      y += 26;
+      y += 20;
 
       for (const item of detailedItems) {
         const features = Array.isArray(item.features) ? item.features : [];
         const quotaParts = [
-          item.userLimit ? `Users Limit: ${item.userLimit}` : null,
-          item.leadLimit ? `Leads Limit: ${item.leadLimit.toLocaleString('en-IN')}` : null,
-          item.storageQuota ? item.storageQuota : null,
+          Number(item.userLimit || 0) > 0 ? `Users Limit: ${item.userLimit}` : null,
+          Number(item.leadLimit || 0) > 0 ? `Leads Limit: ${Number(item.leadLimit).toLocaleString('en-IN')}` : null,
+          item.storageQuota ? safe(item.storageQuota) : null,
         ].filter(Boolean) as string[];
 
         const descText = item.description ? safe(item.description) : '';
+        doc.font('Helvetica').fontSize(8);
         const descHeight = descText
-          ? doc.heightOfString(descText, { width: contentWidth - 28, fontSize: 8.5 } as any)
+          ? doc.heightOfString(descText, { width: contentWidth - 20 })
           : 0;
-        const featuresHeight = features.reduce((sum, f) => {
-          return sum + doc.heightOfString(`• ${safe(f)}`, { width: contentWidth - 36 }) + 3;
-        }, 0);
+
+        // Use compact 2-column grid for short feature bullets when there are >= 3 features
+        const useTwoCols =
+          features.length >= 3 && features.every((f) => String(f || '').length <= 44);
+        const colFeatureW = (contentWidth - 36) / 2;
+
+        let featuresHeight = 0;
+        const featureRowHeights: number[] = [];
+        if (useTwoCols) {
+          for (let i = 0; i < features.length; i += 2) {
+            const leftH = doc.heightOfString(`• ${safe(features[i])}`, { width: colFeatureW });
+            const rightH =
+              i + 1 < features.length
+                ? doc.heightOfString(`• ${safe(features[i + 1])}`, { width: colFeatureW })
+                : 0;
+            const rowH = Math.max(leftH, rightH) + 2;
+            featureRowHeights.push(rowH);
+            featuresHeight += rowH;
+          }
+        } else {
+          for (const feat of features) {
+            const h = doc.heightOfString(`• ${safe(feat)}`, { width: contentWidth - 26 }) + 2;
+            featureRowHeights.push(h);
+            featuresHeight += h;
+          }
+        }
 
         const cardHeight =
-          44 +
-          (descHeight > 0 ? descHeight + 8 : 0) +
-          (quotaParts.length > 0 ? 18 : 0) +
-          (features.length > 0 ? 18 + featuresHeight : 0) +
-          14;
+          22 + // header bar
+          14 + // Plan Type / Duration line
+          (descHeight > 0 ? descHeight + 5 : 0) +
+          (quotaParts.length > 0 ? 13 : 0) +
+          (features.length > 0 ? 13 + featuresHeight : 0) +
+          8;
 
         if (y + cardHeight > pageBottom()) {
           y = addContinuationPage();
         }
 
         doc
-          .roundedRect(MARGIN, y, contentWidth, cardHeight, 8)
+          .roundedRect(MARGIN, y, contentWidth, cardHeight, 6)
           .fillAndStroke('#FFFFFF', BORDER);
         doc
-          .rect(MARGIN, y, contentWidth, 28)
+          .rect(MARGIN, y, contentWidth, 21)
           .fill(SOFT_BG);
 
         const headingText = item.planCode
@@ -419,21 +447,21 @@ export async function generatePosProposalPdfBuffer(
         doc
           .fillColor(BRAND_DARK)
           .font('Helvetica-Bold')
-          .fontSize(10.5)
-          .text(headingText, MARGIN + 12, y + 8, { width: contentWidth - 210 });
+          .fontSize(9)
+          .text(headingText, MARGIN + 10, y + 6, { width: contentWidth - 190 });
 
         doc
           .fillColor(BRAND_ACCENT)
           .font('Helvetica-Bold')
-          .fontSize(9.5)
+          .fontSize(8.5)
           .text(
             `${item.quantity} x ${formatInr(item.unitPrice)} = ${formatInr(item.lineTotal)}`,
-            MARGIN + contentWidth - 200,
-            y + 9,
-            { width: 188, align: 'right' },
+            MARGIN + contentWidth - 180,
+            y + 6,
+            { width: 170, align: 'right' },
           );
 
-        let innerY = y + 34;
+        let innerY = y + 26;
 
         const metaLine = [
           `Plan Type: ${safe(item.planType || 'MONTHLY')}`,
@@ -444,169 +472,103 @@ export async function generatePosProposalPdfBuffer(
         doc
           .fillColor(TEXT_MUTED)
           .font('Helvetica-Bold')
-          .fontSize(8)
-          .text(metaLine, MARGIN + 12, innerY, { width: contentWidth - 24 });
-        innerY += 14;
+          .fontSize(7.5)
+          .text(metaLine, MARGIN + 10, innerY, { width: contentWidth - 20 });
+        innerY += 12;
 
         if (descText) {
           doc
             .fillColor(TEXT_SECONDARY)
             .font('Helvetica')
-            .fontSize(8.5)
-            .text(descText, MARGIN + 12, innerY, { width: contentWidth - 24 });
-          innerY += descHeight + 8;
+            .fontSize(8)
+            .text(descText, MARGIN + 10, innerY, { width: contentWidth - 20 });
+          innerY += descHeight + 5;
         }
 
         if (quotaParts.length > 0) {
           doc
             .fillColor(BRAND_DARK)
             .font('Helvetica-Bold')
-            .fontSize(8)
-            .text(`Quotas & Limits: ${quotaParts.join('  •  ')}`, MARGIN + 12, innerY, {
-              width: contentWidth - 24,
+            .fontSize(7.5)
+            .text(`Quotas & Limits: ${quotaParts.join('  •  ')}`, MARGIN + 10, innerY, {
+              width: contentWidth - 20,
             });
-          innerY += 16;
+          innerY += 13;
         }
 
         if (features.length > 0) {
           doc
             .fillColor(BRAND_DARK)
             .font('Helvetica-Bold')
-            .fontSize(8.5)
-            .text('Features & Inclusions:', MARGIN + 12, innerY);
-          innerY += 14;
+            .fontSize(8)
+            .text('Features & Inclusions:', MARGIN + 10, innerY);
+          innerY += 12;
 
-          for (const feat of features) {
-            const line = `• ${safe(feat)}`;
-            const lineH = doc.heightOfString(line, { width: contentWidth - 36 });
-            doc
-              .fillColor(TEXT)
-              .font('Helvetica')
-              .fontSize(8.5)
-              .text(line, MARGIN + 18, innerY, { width: contentWidth - 36 });
-            innerY += lineH + 3;
+          doc.fillColor(TEXT).font('Helvetica').fontSize(8);
+          if (useTwoCols) {
+            let rowIdx = 0;
+            for (let i = 0; i < features.length; i += 2) {
+              doc.text(`• ${safe(features[i])}`, MARGIN + 14, innerY, { width: colFeatureW });
+              if (i + 1 < features.length) {
+                doc.text(`• ${safe(features[i + 1])}`, MARGIN + 22 + colFeatureW, innerY, {
+                  width: colFeatureW,
+                });
+              }
+              innerY += featureRowHeights[rowIdx++];
+            }
+          } else {
+            for (let i = 0; i < features.length; i++) {
+              doc.text(`• ${safe(features[i])}`, MARGIN + 14, innerY, { width: contentWidth - 26 });
+              innerY += featureRowHeights[i];
+            }
           }
         }
 
-        y += cardHeight + 12;
+        y += cardHeight + 8;
       }
     }
 
-    // Dedicated final A4 page for TERMS & CONDITIONS
-    doc.addPage();
-    doc.rect(0, 0, pageWidth, 102).fill(BRAND_DARK);
-    doc.rect(0, 98, pageWidth, 4).fill(BRAND_ACCENT);
+    // TERMS & CONDITIONS section (on the same A4 page below Subscription Plan Details)
+    doc.font('Helvetica').fontSize(7.8);
+    const clauseHeights = POS_TERMS_AND_CONDITIONS.map((clause) =>
+      doc.heightOfString(clause, { width: contentWidth - 24, lineGap: 1.5 }),
+    );
+    const termsBoxHeight =
+      14 + clauseHeights.reduce((sum, h) => sum + h + 4.5, 0);
 
-    const termsLogo = drawPdfHeaderLogo(doc, { x: MARGIN, y: 18, maxWidth: 44, maxHeight: 44 });
-    const termsTitleX = termsLogo.rendered ? termsLogo.textStartX : MARGIN;
-
-    doc
-      .fillColor('#FFFFFF')
-      .font('Helvetica-Bold')
-      .fontSize(15)
-      .text(safe(data.companyName || 'QUIK BOOM MARKETING AGENCY'), termsTitleX, 20, { width: 290 });
-
-    if (contactLine) {
-      doc
-        .fillColor('#CBD5E1')
-        .font('Helvetica')
-        .fontSize(8.5)
-        .text(safe(contactLine), termsTitleX, 42, { width: 290 });
+    if (y + 20 + termsBoxHeight > pageBottom()) {
+      y = addContinuationPage();
     }
-    if (data.companyAddress) {
-      doc
-        .fillColor('#94A3B8')
-        .font('Helvetica')
-        .fontSize(8)
-        .text(safe(data.companyAddress), termsTitleX, 55, { width: 290, lineGap: 1 });
-    }
-
-    doc
-      .fillColor('#86EFAC')
-      .font('Helvetica-Bold')
-      .fontSize(9)
-      .text('COMMERCIAL PROPOSAL', pageWidth - MARGIN - 200, 20, {
-        width: 200,
-        align: 'right',
-      });
-    doc
-      .fillColor('#FFFFFF')
-      .font('Helvetica-Bold')
-      .fontSize(13.5)
-      .text(safe(data.proposalNumber), pageWidth - MARGIN - 200, 35, {
-        width: 200,
-        align: 'right',
-      });
-    doc
-      .fillColor('#E2E8F0')
-      .font('Helvetica')
-      .fontSize(8.5)
-      .text(`Client: ${safe(data.customerName || 'Customer')}`, pageWidth - MARGIN - 220, 56, {
-        width: 220,
-        align: 'right',
-      });
-
-    let termsSectionY = 128;
 
     doc
       .fillColor(BRAND_DARK)
       .font('Helvetica-Bold')
-      .fontSize(13)
-      .text('TERMS & CONDITIONS', MARGIN, termsSectionY);
+      .fontSize(9.5)
+      .text('TERMS & CONDITIONS', MARGIN, y);
     doc
-      .moveTo(MARGIN, termsSectionY + 20)
-      .lineTo(MARGIN + contentWidth, termsSectionY + 20)
+      .moveTo(MARGIN, y + 13)
+      .lineTo(MARGIN + contentWidth, y + 13)
       .strokeColor(BRAND_ACCENT)
-      .lineWidth(2)
+      .lineWidth(1.2)
       .stroke();
 
-    termsSectionY += 34;
-
-    const termsClauses = [
-      '1. All services will be provided as per the agreed package. Any additional work or services will be charged separately.',
-      '2. A 50% advance payment is mandatory to initiate the project. All payments are non-refundable once the work has commenced.',
-      '3. Project timelines are subject to the timely submission of required information, content, and approvals by the client.',
-      '4. The agency does not guarantee specific results, sales, leads, or business growth.',
-    ];
-
-    doc.font('Helvetica').fontSize(10);
-    const clauseHeights = termsClauses.map((clause) =>
-      doc.heightOfString(clause, { width: contentWidth - 40, lineGap: 3.5 }),
-    );
-    const clausePadding = 16;
-    const termsBoxHeight =
-      28 +
-      clauseHeights.reduce((sum, h) => sum + h + clausePadding * 2, 0);
+    y += 19;
 
     doc
-      .roundedRect(MARGIN, termsSectionY, contentWidth, termsBoxHeight, 10)
-      .fillAndStroke('#FFFFFF', BORDER);
-    doc
-      .rect(MARGIN, termsSectionY, contentWidth, 8)
-      .fill(SOFT_BG);
+      .roundedRect(MARGIN, y, contentWidth, termsBoxHeight, 6)
+      .fillAndStroke(CARD_BG, BORDER);
 
-    let termsY = termsSectionY + 22;
-    for (let idx = 0; idx < termsClauses.length; idx++) {
-      const clause = termsClauses[idx];
+    let termsY = y + 9;
+    for (let idx = 0; idx < POS_TERMS_AND_CONDITIONS.length; idx++) {
       doc
-        .fillColor(TEXT)
+        .fillColor(TEXT_SECONDARY)
         .font('Helvetica')
-        .fontSize(10)
-        .text(clause, MARGIN + 20, termsY, {
-          width: contentWidth - 40,
-          lineGap: 3.5,
+        .fontSize(7.8)
+        .text(POS_TERMS_AND_CONDITIONS[idx], MARGIN + 12, termsY, {
+          width: contentWidth - 24,
+          lineGap: 1.5,
         });
-      termsY += clauseHeights[idx] + clausePadding;
-
-      if (idx < termsClauses.length - 1) {
-        doc
-          .moveTo(MARGIN + 20, termsY)
-          .lineTo(MARGIN + contentWidth - 20, termsY)
-          .strokeColor(BORDER)
-          .lineWidth(0.75)
-          .stroke();
-      }
-      termsY += clausePadding;
+      termsY += clauseHeights[idx] + 4.5;
     }
 
     // Page numbering footer across all pages
@@ -615,19 +577,19 @@ export async function generatePosProposalPdfBuffer(
       doc.switchToPage(range.start + i);
       const prevBottom = doc.page.margins.bottom;
       doc.page.margins.bottom = 0;
-      const footerY = doc.page.height - 34;
+      const footerY = doc.page.height - 24;
       doc
-        .moveTo(MARGIN, footerY - 8)
-        .lineTo(pageWidth - MARGIN, footerY - 8)
+        .moveTo(MARGIN, footerY - 6)
+        .lineTo(pageWidth - MARGIN, footerY - 6)
         .strokeColor(BORDER)
         .lineWidth(0.5)
         .stroke();
       doc
         .fillColor(TEXT_MUTED)
         .font('Helvetica')
-        .fontSize(8)
+        .fontSize(7.5)
         .text(
-          `${safe(data.companyName || 'QB Suite')} • Proposal ${safe(data.proposalNumber)}`,
+          `${safe(data.companyName || 'QUIK BOOM MARKETING AGENCY')} • Proposal ${safe(data.proposalNumber)}`,
           MARGIN,
           footerY,
           { lineBreak: false },

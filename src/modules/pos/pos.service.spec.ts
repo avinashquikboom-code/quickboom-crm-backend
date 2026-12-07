@@ -1153,8 +1153,41 @@ describe('PosService', () => {
       expect(singleText).toContain(clause);
     }
     expect(singleText.match(/TERMS & CONDITIONS/g)?.length).toBe(1);
-    expect(singleText).toContain('Page 1 of 2');
-    expect(singleText).toContain('Page 2 of 2');
+    expect(singleText).toContain('Page 1 of 1');
+
+    // 1b. Standard proposal with plan description, limits, and features fits on ONE A4 page with all 4 Terms
+    const standardOnePage = await generatePosProposalPdfBuffer({
+      proposalNumber: 'POS-TC-STD',
+      status: 'SENT',
+      posDate: '2026-12-07',
+      customerName: 'Body Mechanics Gym',
+      subtotal: 15000,
+      discountType: 'FIXED',
+      discountValue: 1500,
+      discountAmount: 1500,
+      netTotal: 13500,
+      companyName: 'QUIK BOOM MARKETING AGENCY',
+      items: [
+        {
+          planName: 'Growth Plan',
+          planCode: 'GROWTH',
+          planType: 'MONTHLY',
+          description: 'Monthly digital marketing and lead generation retainer.',
+          userLimit: 10,
+          leadLimit: 1000,
+          storageQuota: '10 GB Storage',
+          features: ['Meta & Google Ads Management', '12 Reels / Month', 'Weekly Performance Report', 'CRM Access'],
+          quantity: 1,
+          unitPrice: 15000,
+          lineTotal: 15000,
+        },
+      ],
+    });
+    const stdText = extractPdfText(standardOnePage);
+    for (const clause of expectedClauses) {
+      expect(stdText).toContain(clause);
+    }
+    expect(stdText).toContain('Page 1 of 1');
 
     // 2. Multiple plans + long feature descriptions spanning multiple pages
     const longFeatures = Array.from({ length: 28 }, (_, i) => `Deliverable item #${i + 1}: Full campaign setup, weekly reporting, and optimization support.`);
