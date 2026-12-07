@@ -800,4 +800,51 @@ describe('PosService', () => {
     );
     expect(retryRes.whatsappRecipients.find((r: any) => r.recipient === '+917990109322')?.status).toBe('SENT');
   });
+
+  it('keeps WhatsApp 131026 failures strictly isolated from Email delivery records and retries', async () => {
+    const created = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        customerPhone: '+917990109322',
+        customerEmail: 'aarav@sharmadental.in',
+        posDate: '2026-12-06',
+        items: [{ planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 2999 }],
+      },
+      adminUser,
+    );
+
+    whatsappServiceMock.sendDocumentMessage.mockResolvedValueOnce({
+      success: false,
+      errorCode: '131026',
+      message: 'Meta #131026: Message undeliverable',
+    });
+    emailServiceMock.sendEmail.mockResolvedValueOnce({ messageId: 'email-ok-99' });
+
+    const res = await service.sendProposal(
+      created.id,
+      {
+        channels: {
+          whatsapp: ['+917990109322'],
+          email: ['aarav@sharmadental.in'],
+        },
+        attemptKey: 'wa-fail-email-ok',
+      },
+      adminUser,
+    );
+
+    expect(res.whatsapp?.status).toBe('FAILED');
+    expect(res.whatsapp?.errorMessage).toContain('Meta #131026');
+    expect(res.email?.status).toBe('SENT');
+    expect(res.email?.errorMessage ?? null).toBeNull();
+    expect(res.emailRecipients).toHaveLength(1);
+    expect(res.emailRecipients[0].recipient).toBe('aarav@sharmadental.in');
+    expect(res.emailRecipients[0].channel).toBe('EMAIL');
+
+    // Retrying WHATSAPP must never re-trigger Email
+    emailServiceMock.sendEmail.mockClear();
+    whatsappServiceMock.sendDocumentMessage.mockResolvedValueOnce({ success: true, messageId: 'wamid-fixed-1' });
+    await service.retryFailedRecipients(created.id, { channel: 'WHATSAPP', attemptKey: 'wa-only-retry' }, adminUser);
+    expect(emailServiceMock.sendEmail).not.toHaveBeenCalled();
+  });
 });

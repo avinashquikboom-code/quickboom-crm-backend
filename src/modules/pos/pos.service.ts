@@ -1543,14 +1543,14 @@ export class PosService {
         ...(Array.isArray(extra.whatsapp) ? extra.whatsapp : []),
         ...deliveries.filter((d) => d.channel === 'WHATSAPP').map((d) => d.recipient),
       ]),
-    );
+    ).filter((r) => r && !String(r).includes('@'));
     const allEmailRecipients = Array.from(
       new Set([
         ...(primaryEmail ? [primaryEmail] : []),
         ...(Array.isArray(extra.email) ? extra.email.map((e: string) => e.toLowerCase()) : []),
         ...deliveries.filter((d) => d.channel === 'EMAIL').map((d) => String(d.recipient).toLowerCase()),
       ]),
-    );
+    ).filter((r) => r && !/^\+?\d{10,15}$/.test(String(r).trim()));
 
     const whatsappRecipients = allWaRecipients.map((recipient) => {
       const latest = deliveries.find((d) => d.channel === 'WHATSAPP' && d.recipient === recipient);
