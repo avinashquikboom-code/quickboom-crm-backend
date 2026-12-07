@@ -1308,25 +1308,37 @@ export class SubscriptionService {
     const existing = await this.prisma.plan.findUnique({
       where: { id: planId },
     });
-    if (!existing) {
+    if (!existing || existing.deletedAt) {
       throw new NotFoundException(`Plan with ID ${planId} not found`);
     }
 
     const updateData: any = {};
-    if (dto.name !== undefined && typeof dto.name === 'string' && dto.name.trim().length > 0) {
-      updateData.name = dto.name.trim();
+    if (dto.name !== undefined) {
+      const trimmed = typeof dto.name === 'string' ? dto.name.trim() : '';
+      if (!trimmed) throw new BadRequestException('Plan name cannot be empty.');
+      updateData.name = trimmed;
     }
-    if (dto.code !== undefined && typeof dto.code === 'string' && dto.code.trim().length > 0) {
-      updateData.code = dto.code.trim().toUpperCase();
+    if (dto.code !== undefined) {
+      const trimmed = typeof dto.code === 'string' ? dto.code.trim().toUpperCase() : '';
+      if (!trimmed) throw new BadRequestException('Plan code cannot be empty.');
+      updateData.code = trimmed;
     }
     if (dto.description !== undefined) {
       updateData.description = typeof dto.description === 'string' ? dto.description.trim() : '';
     }
-    if (dto.monthlyPrice !== undefined && !isNaN(Number(dto.monthlyPrice))) {
-      updateData.monthlyPrice = Number(dto.monthlyPrice);
+    if (dto.monthlyPrice !== undefined) {
+      const val = Number(dto.monthlyPrice);
+      if (!Number.isFinite(val) || val < 0) {
+        throw new BadRequestException('Monthly price must be a non-negative number.');
+      }
+      updateData.monthlyPrice = val;
     }
-    if (dto.yearlyPrice !== undefined && !isNaN(Number(dto.yearlyPrice))) {
-      updateData.yearlyPrice = Number(dto.yearlyPrice);
+    if (dto.yearlyPrice !== undefined) {
+      const val = Number(dto.yearlyPrice);
+      if (!Number.isFinite(val) || val < 0) {
+        throw new BadRequestException('Yearly price must be a non-negative number.');
+      }
+      updateData.yearlyPrice = val;
     }
     if (dto.userLimit !== undefined) {
       updateData.userLimit = this.parseOptionalLimit(dto.userLimit, 'Seat Capacity');
