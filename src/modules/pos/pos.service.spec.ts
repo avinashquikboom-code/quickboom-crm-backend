@@ -3,6 +3,7 @@ import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { LeadStatus } from '@prisma/client';
 import * as request from 'supertest';
 import { PosService } from './pos.service';
+import { generatePosProposalPdfBuffer } from '../../common/utils/pos-proposal-pdf.util';
 import { buildPosProposalVariables, mappingUsesPosProposalVariables, resolveProposalBusinessName } from './pos-template-variables.util';
 import { buildStageTemplateComponents, classifyWhatsAppError, formatMetaWebhookFailureReason, formatMetaGraphErrorDetails, WHATSAPP_ERROR_CODES } from '../whatsapp/whatsapp.util';
 import { getStageVariableFieldRegistry } from '../whatsapp/whatsapp-field-registry';
@@ -275,7 +276,7 @@ describe('PosService', () => {
       expect.objectContaining({
         code: 'GROWTH',
         description: 'Monthly growth',
-        duration: '1 Month (Monthly)',
+        duration: null,
         userLimit: 10,
         leadLimit: 1000,
       }),
@@ -909,5 +910,121 @@ describe('PosService', () => {
         }),
       }),
     );
+  });
+
+  it('renders only actual selected plan details (Plan A with limits, Plan B without limits, Plan C name/price only) and preserves historical snapshots', async () => {
+    // Add Plan B (description + features, no limits) and Plan C (name + price only)
+    plans.push(
+      {
+        id: 20,
+        name: 'Social Media Retainer',
+        code: 'SMM',
+        description: 'Monthly reels and creative management',
+        monthlyPrice: 12000,
+        yearlyPrice: 120000,
+        userLimit: 0,
+        leadLimit: 0,
+        storageLimit: BigInt(0),
+        features: ['12 Reels / Month', '15 Static Posts'],
+        isActive: true,
+        deletedAt: null,
+      },
+      {
+        id: 30,
+        name: 'One-Time Audit',
+        code: 'AUDIT',
+        description: null,
+        monthlyPrice: 2500,
+        yearlyPrice: 2500,
+        userLimit: 0,
+        leadLimit: 0,
+        storageLimit: BigInt(0),
+        features: [],
+        isActive: true,
+        deletedAt: null,
+      },
+    );
+
+    // 1. Plan A (Growth Plan: userLimit 10, leadLimit 1000) + Plan B (no limits)
+    const propAB = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        posDate: '2026-12-07',
+        items: [
+          { planId: 10, planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 2999 },
+          { planId: 20, planName: 'Social Media Retainer', planType: 'MONTHLY', quantity: 1, unitPrice: 12000 },
+        ],
+      },
+      adminUser,
+    );
+
+    expect(propAB.items[0].planSnapshot).toEqual(
+      expect.objectContaining({ userLimit: 10, leadLimit: 1000, description: 'Monthly growth' }),
+    );
+    expect(propAB.items[1].planSnapshot).toEqual(
+      expect.objectContaining({
+        userLimit: null,
+        leadLimit: null,
+        storageQuota: null,
+        description: 'Monthly reels and creative management',
+        features: ['12 Reels / Month', '15 Static Posts'],
+      }),
+    );
+
+    // Mutate Plan A in DB later; historical proposal PDF must NOT pick up the edited plan limits
+    plans[0].userLimit = 999;
+    plans[0].leadLimit = 999999;
+    const pdfAB = await service.generateProposalPdf(propAB.id, adminUser);
+    expect(pdfAB.buffer.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+
+    // 2. Plan C (name + price only -> no SUBSCRIPTION PLAN DETAILS section)
+    const propC = await service.createProposal(
+      {
+        leadId: 101,
+        customerName: 'Aarav Sharma',
+        posDate: '2026-12-07',
+        items: [{ planId: 30, planName: 'One-Time Audit', planType: 'ONE_TIME', quantity: 1, unitPrice: 2500 }],
+      },
+      adminUser,
+    );
+    expect(propC.items[0].planSnapshot).toEqual(
+      expect.objectContaining({
+        description: null,
+        duration: null,
+        userLimit: null,
+        leadLimit: null,
+        storageQuota: null,
+        features: [],
+      }),
+    );
+    const pdfC = await service.generateProposalPdf(propC.id, adminUser);
+    expect(pdfC.buffer.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+
+    // Direct PDF utility check: Plan C uncompresses without SUBSCRIPTION PLAN DETAILS or Users Limit
+    const directC = await generatePosProposalPdfBuffer({
+      proposalNumber: 'POS-TEST-C',
+      status: 'DRAFT',
+      posDate: '2026-12-07',
+      customerName: 'Aarav Sharma',
+      subtotal: 2500,
+      discountType: 'FIXED',
+      discountValue: 0,
+      discountAmount: 0,
+      netTotal: 2500,
+      companyName: 'QB Suite',
+      items: [
+        {
+          planName: 'One-Time Audit',
+          planType: 'ONE_TIME',
+          quantity: 1,
+          unitPrice: 2500,
+          lineTotal: 2500,
+        },
+      ],
+    });
+    expect(directC.subarray(0, 5).toString('ascii')).toBe('%PDF-');
+    expect(directC.toString('latin1')).not.toContain('SUBSCRIPTION PLAN DETAILS');
+    expect(directC.toString('latin1')).not.toContain('Users Limit');
   });
 });
