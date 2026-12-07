@@ -102,7 +102,7 @@ function extractPlanFeatures(rawFeatures: any): string[] {
     }
     const entries: string[] = [];
     for (const [key, val] of Object.entries(rawFeatures)) {
-      if (['quarterlyPrice', 'monthlyPrice', 'yearlyPrice'].includes(key)) continue;
+      if (['quarterlyPrice', 'monthlyPrice', 'yearlyPrice', 'duration', 'validity'].includes(key)) continue;
       if (val === true) entries.push(key);
       else if (typeof val === 'string' && val.trim()) entries.push(`${key}: ${val.trim()}`);
       else if (typeof val === 'number' && val > 0) entries.push(`${key}: ${val}`);
@@ -112,13 +112,11 @@ function extractPlanFeatures(rawFeatures: any): string[] {
   return [];
 }
 
-function durationLabelForPlanType(planType?: string | null): string | null {
-  const upper = String(planType || '').trim().toUpperCase();
-  if (upper === 'MONTHLY') return '1 Month (Monthly)';
-  if (upper === 'QUARTERLY') return '3 Months (Quarterly)';
-  if (upper === 'YEARLY') return '12 Months (Yearly)';
-  if (upper === 'ONE_TIME') return 'One-Time';
-  return upper || null;
+function extractPlanDuration(rawFeatures: any): string | null {
+  if (!rawFeatures || typeof rawFeatures !== 'object' || Array.isArray(rawFeatures)) return null;
+  const raw = rawFeatures.duration ?? rawFeatures.validity ?? null;
+  const str = raw != null ? String(raw).trim() : '';
+  return str || null;
 }
 
 function formatStorageQuota(storageLimit: any): string | null {
@@ -461,11 +459,12 @@ export class PosService {
       const sourcePlan = planId ? planMap.get(planId) : null;
       const planSnapshot = sourcePlan
         ? {
-            code: sourcePlan.code || null,
-            description: sourcePlan.description || null,
-            duration: durationLabelForPlanType(planType),
-            userLimit: Number(sourcePlan.userLimit || 0) || null,
-            leadLimit: Number(sourcePlan.leadLimit || 0) || null,
+            planId: sourcePlan.id,
+            code: sourcePlan.code ? String(sourcePlan.code).trim() : null,
+            description: String(sourcePlan.description || '').trim() || null,
+            duration: extractPlanDuration(sourcePlan.features),
+            userLimit: Number(sourcePlan.userLimit) > 0 ? Number(sourcePlan.userLimit) : null,
+            leadLimit: Number(sourcePlan.leadLimit) > 0 ? Number(sourcePlan.leadLimit) : null,
             storageQuota: formatStorageQuota(sourcePlan.storageLimit),
             features: extractPlanFeatures(sourcePlan.features),
           }
@@ -889,16 +888,28 @@ export class PosService {
       companyAddress,
       items: (proposal.items || []).map((item: any) => {
         const snap = item.planSnapshot && typeof item.planSnapshot === 'object' ? item.planSnapshot : null;
-        const planRec = item.plan || null;
+        const planRec = !snap ? (item.plan || null) : null;
         const features = snap
           ? extractPlanFeatures(snap.features)
           : extractPlanFeatures(planRec?.features);
-        const description = snap?.description ?? planRec?.description ?? null;
-        const code = snap?.code ?? planRec?.code ?? null;
-        const userLimit = snap?.userLimit ?? (planRec?.userLimit ? Number(planRec.userLimit) : null);
-        const leadLimit = snap?.leadLimit ?? (planRec?.leadLimit ? Number(planRec.leadLimit) : null);
-        const storageQuota = snap?.storageQuota ?? formatStorageQuota(planRec?.storageLimit);
-        const duration = snap?.duration ?? durationLabelForPlanType(item.planType);
+        const description = snap
+          ? (String(snap.description || '').trim() || null)
+          : (String(planRec?.description || '').trim() || null);
+        const code = snap
+          ? (String(snap.code || '').trim() || null)
+          : (String(planRec?.code || '').trim() || null);
+        const userLimit = snap
+          ? (Number(snap.userLimit) > 0 ? Number(snap.userLimit) : null)
+          : (Number(planRec?.userLimit) > 0 ? Number(planRec.userLimit) : null);
+        const leadLimit = snap
+          ? (Number(snap.leadLimit) > 0 ? Number(snap.leadLimit) : null)
+          : (Number(planRec?.leadLimit) > 0 ? Number(planRec.leadLimit) : null);
+        const storageQuota = snap
+          ? (String(snap.storageQuota || '').trim() || null)
+          : formatStorageQuota(planRec?.storageLimit);
+        const duration = snap
+          ? (String(snap.duration || '').trim() || null)
+          : extractPlanDuration(planRec?.features);
 
         return {
           planName: item.planName,

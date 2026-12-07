@@ -331,12 +331,12 @@ export async function generatePosProposalPdfBuffer(
     // SUBSCRIPTION PLAN DETAILS section
     const detailedItems = items.filter(
       (it) =>
-        Boolean(it.description) ||
+        Boolean(String(it.description || '').trim()) ||
         (Array.isArray(it.features) && it.features.length > 0) ||
-        Boolean(it.userLimit) ||
-        Boolean(it.leadLimit) ||
-        Boolean(it.storageQuota) ||
-        Boolean(it.duration),
+        Number(it.userLimit || 0) > 0 ||
+        Number(it.leadLimit || 0) > 0 ||
+        Boolean(String(it.storageQuota || '').trim()) ||
+        Boolean(String(it.duration || '').trim()),
     );
 
     if (detailedItems.length > 0) {
