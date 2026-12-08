@@ -17,6 +17,13 @@ describe('WhatsappService', () => {
       customer: {
         findUnique: jest.fn(),
       },
+      customerWhatsAppDelivery: {
+        create: jest.fn().mockResolvedValue({ id: 1 }),
+        update: jest.fn(),
+      },
+      metaTemplate: {
+        findFirst: jest.fn().mockResolvedValue(null),
+      },
       notification: {
         findFirst: jest.fn(),
         findMany: jest.fn(),
@@ -203,7 +210,7 @@ describe('WhatsappService', () => {
   });
 
   describe('Plan Activation WhatsApp', () => {
-    it('sends plan_activation_success template successfully with all variables', async () => {
+    it('sends the admin-assigned plan purchase template', async () => {
       mockedAxios.post.mockResolvedValueOnce({
         data: { messages: [{ id: 'wamid.test.plan.456' }] },
       } as any);
@@ -218,6 +225,17 @@ describe('WhatsappService', () => {
         id: 777,
         data: { type: 'PLAN_PURCHASE_SUCCESS' },
       });
+
+      const template = {
+        templateName: 'assigned_plan_template',
+        metaTemplateId: '123456789',
+        language: 'en_US',
+        status: 'APPROVED',
+        headerType: 'TEXT',
+        body: Array.from({ length: 16 }, (_, i) => `{{${i + 1}}}`).join(' '),
+      };
+      prisma.metaTemplate.findFirst.mockResolvedValue(template);
+      prisma.customer.findUnique.mockResolvedValue({ id: 201, name: 'Tech Solutions', phone: '9876543210', users: [] });
 
       const result = await service.sendPlanActivationMessage({
         customerId: 201,
@@ -240,14 +258,13 @@ describe('WhatsappService', () => {
           to: '919876543210',
           type: 'template',
           template: expect.objectContaining({
-            name: 'plan_activation_success',
+            name: 'assigned_plan_template',
             components: [
               {
                 type: 'body',
                 parameters: expect.arrayContaining([
                   { type: 'text', text: 'Tech Solutions' },
                   { type: 'text', text: 'Enterprise Growth' },
-                  { type: 'text', text: 'Yearly' },
                 ]),
               },
             ],
@@ -280,6 +297,14 @@ describe('WhatsappService', () => {
     });
 
     it('handles Meta API failure gracefully without throwing unhandled exceptions', async () => {
+      prisma.metaTemplate.findFirst.mockResolvedValue({
+        templateName: 'assigned_plan_template',
+        metaTemplateId: '123456789',
+        language: 'en_US',
+        status: 'APPROVED',
+        headerType: 'TEXT',
+        body: Array.from({ length: 16 }, (_, i) => `{{${i + 1}}}`).join(' '),
+      });
       mockedAxios.post.mockRejectedValueOnce({
         response: {
           data: {
@@ -291,23 +316,12 @@ describe('WhatsappService', () => {
         },
       });
 
-      // Fallback text attempt also fails
-      mockedAxios.post.mockRejectedValueOnce({
-        response: {
-          data: {
-            error: {
-              code: 131000,
-              message: 'Service unavailable',
-            },
-          },
-        },
-      });
-
       prisma.notification.findMany.mockResolvedValueOnce([]);
-      prisma.customer.findUnique.mockResolvedValueOnce({
+      prisma.customer.findUnique.mockResolvedValue({
         id: 202,
         name: 'Fail Test Corp',
         phone: '9876543210',
+        users: [],
       });
 
       const result = await service.sendPlanActivationMessage({

@@ -6004,3 +6004,29 @@ model HopKidCouponRecordMirror {
   @@index([code])
   @@map("hopkid_coupon_record_mirrors")
 }
+
+model CustomerWhatsAppDelivery {
+  id                Int       @id @default(autoincrement())
+  idempotencyKey    String    @unique
+  eventKey          String
+  customerId        Int
+  subscriptionId    Int?
+  workId            Int?
+  templateName      String?
+  recipient         String? // masked
+  params            Json
+  status            String    @default("PENDING") // PENDING | SENT | DELIVERED | READ | FAILED
+  providerMessageId String?
+  errorCode         String?
+  error             String?   @db.Text
+  retryable         Boolean   @default(false)
+  attempts          Int       @default(0)
+  sentAt            DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([customerId])
+  @@index([providerMessageId])
+  @@index([status])
+  @@map("customer_whatsapp_deliveries")
+}

@@ -347,10 +347,16 @@ export class NotificationService {
 
     // If customerId is given without userId, find customer owner/first user
     if (!targetUserId && targetCustomerId) {
-      const firstUser = await this.prisma.user.findFirst({
-        where: { customerId: targetCustomerId, deletedAt: null },
-        select: { id: true },
-      });
+      // Prefer the customer's own login over an employee of that company.
+      const firstUser =
+        (await this.prisma.user.findFirst({
+          where: { customerId: targetCustomerId, deletedAt: null, employee: null },
+          select: { id: true },
+        })) ||
+        (await this.prisma.user.findFirst({
+          where: { customerId: targetCustomerId, deletedAt: null },
+          select: { id: true },
+        }));
       if (firstUser) {
         targetUserId = firstUser.id;
       } else {
@@ -433,6 +439,23 @@ export class NotificationService {
         },
       });
       this.logger.log(`Cleaned up ${fcmResult.invalidTokens.length} invalid FCM token(s).`);
+    }
+
+    const deliveryStatus =
+      tokens.length === 0 ? 'NO_ACTIVE_TOKENS' : fcmResult.successCount > 0 ? 'FCM_ACCEPTED' : 'FCM_DELIVERY_FAILED';
+    if (dbNotification?.id) {
+      await this.prisma.notification
+        .update?.({
+          where: { id: dbNotification.id },
+          data: {
+            data: {
+              ...((dbNotification.data as any) || data),
+              deliveryStatus,
+              ...(deliveryStatus === 'FCM_ACCEPTED' ? { sentAt: new Date().toISOString() } : {}),
+            },
+          },
+        })
+        ?.catch?.(() => null);
     }
 
     return {
@@ -839,13 +862,14 @@ export class NotificationService {
   /**
    * Send Subscription Expiry Notification to Customer
    */
-  async sendSubscriptionExpiringNotification(customerId: number, subscription: any, daysRemaining = 3) {
+  async sendSubscriptionExpiringNotification(customerId: number, subscription: any, daysRemaining = 1, eventKey?: string) {
     try {
       const planName = subscription.plan?.name || 'Subscription Plan';
       const endDate = subscription.endDate ? new Date(subscription.endDate).toISOString().split('T')[0] : 'soon';
 
-      const title = '⚠️ Your Plan Expires Soon';
-      const body = `Your ${planName} plan will expire in 3 days. Renew your plan to continue using QB Suite.`;
+      const when = daysRemaining === 1 ? 'Tomorrow' : `in ${daysRemaining} Days`;
+      const title = `Your Plan Expires ${when}!`;
+      const body = `Your ${planName} subscription will expire on ${endDate}. Renew your plan to continue enjoying our services.`;
 
       const pushResult = await this.sendPushNotification({
         customerId,
@@ -857,7 +881,11 @@ export class NotificationService {
           subscriptionId: String(subscription.id),
           customerId: String(customerId),
           planName,
+          planId: String(subscription.plan?.id ?? subscription.planId ?? ''),
           expiryDate: endDate,
+          endDate,
+          screen: 'subscription_details',
+          ...(eventKey ? { eventKey } : {}),
         },
       });
 
@@ -868,7 +896,7 @@ export class NotificationService {
           if (email) {
             const template = await this.emailTemplateService.findByKey('PLAN_EXPIRY_REMINDER', customerId);
             const rendered = renderEmailTemplate(
-              { subject: template?.subject || 'Action Required: Your {{planName}} Plan Expires in 3 Days – {{companyName}}', body: template?.body || '' },
+              { subject: template?.subject || 'Action Required: Your {{planName}} Plan Expires in {{daysRemaining}} Day(s) – {{companyName}}', body: template?.body || '' },
               {
                 customerName,
                 planName,
@@ -888,7 +916,7 @@ export class NotificationService {
               eventType: 'PLAN_EXPIRY_REMINDER',
               templateId: template?.id,
             });
-            this.logger.log(`[EMAIL] 3-day plan expiry reminder email sent to customer #${customerId} (${email})`);
+            this.logger.log(`[EMAIL] Plan expiry reminder email sent to customer #${customerId} (${email})`);
           }
         }
       } catch (emailErr: any) {
@@ -904,7 +932,7 @@ export class NotificationService {
             expiryDate: endDate,
             daysRemaining,
           });
-          this.logger.log(`[WHATSAPP] 3-day plan expiry reminder WhatsApp sent to customer #${customerId}`);
+          this.logger.log(`[WHATSAPP] Plan expiry reminder WhatsApp sent to customer #${customerId}`);
         }
       } catch (waErr: any) {
         this.logger.warn(`[WHATSAPP] Plan expiry reminder WhatsApp notice: ${waErr?.message}`);
@@ -2229,7 +2257,7 @@ export class NotificationService {
       // 1. Resolve userId if not explicitly provided
       if (!targetUserId) {
         const firstUser = await this.prisma.user.findFirst({
-          where: { customerId, deletedAt: null },
+          where: { customerId, deletedAt: null, employee: null },
           select: { id: true },
         });
         if (firstUser) {
@@ -2256,6 +2284,16 @@ export class NotificationService {
         take: 5,
       });
 
+      // A webhook retried hours later must not notify again for the same payment.
+      const samePayment = paymentId
+        ? await this.prisma.notification.findFirst({
+            where: { customerId, type: 'PLAN_PURCHASE_SUCCESS', data: { path: ['paymentId'], equals: String(paymentId) } },
+          })
+        : null;
+      if (samePayment) {
+        return { notification: samePayment, fcmSent: true, skippedDuplicate: true };
+      }
+
       const isDuplicate = recentNotifs.some((n) => {
         const data = (n.data as any) || {};
         if (paymentId && data.paymentId && String(data.paymentId) === String(paymentId)) {
@@ -2281,8 +2319,14 @@ export class NotificationService {
         };
       }
 
-      const title = 'Plan Purchase Successful';
-      const body = `Your ${planName} has been purchased successfully.`;
+      const subscription = await this.prisma.customerSubscription
+        ?.findUnique?.({ where: { id: Number(subscriptionId) }, select: { endDate: true } })
+        ?.catch?.(() => null);
+      const validUntil = subscription?.endDate
+        ? new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' }).format(new Date(subscription.endDate))
+        : null;
+      const title = 'Plan Activated Successfully!';
+      const body = `Your ${planName} plan has been activated successfully.${validUntil ? ` Your subscription is valid until ${validUntil}.` : ''}`;
       const payloadData: Record<string, string> = {
         type: 'PLAN_PURCHASE_SUCCESS',
         subscriptionId: String(subscriptionId),
@@ -2290,6 +2334,7 @@ export class NotificationService {
         planName,
         customerId: String(customerId),
         status: 'ACTIVE',
+        screen: 'subscription_details',
       };
 
       // 3. Create in-app Notification database record
@@ -2321,7 +2366,7 @@ export class NotificationService {
           isActive: true,
           OR: [
             { userId: targetUserId },
-            { user: { customerId: Number(customerId), deletedAt: null } },
+            { user: { customerId: Number(customerId), deletedAt: null, employee: null } },
           ],
         },
         select: { token: true },
