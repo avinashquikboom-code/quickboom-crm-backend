@@ -396,8 +396,9 @@ export class S3Service {
       return trimmed;
     }
 
-    // Resolve legacy local uploads to absolute reachable backend URL so Admin & Mobile can display them
-    if (trimmed.startsWith('/uploads/') || trimmed.startsWith('uploads/')) {
+    // Paths served by this API (legacy local uploads, Google business photos) are not S3 keys.
+    // Return an absolute backend URL so Admin & Mobile can display them.
+    if (trimmed.startsWith('/uploads/') || trimmed.startsWith('uploads/') || trimmed.startsWith('/api/')) {
       const apiHost = (
         process.env.API_BASE_URL ||
         process.env.APP_URL ||
