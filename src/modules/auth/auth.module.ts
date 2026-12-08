@@ -1,4 +1,4 @@
-import { SelfProfileController } from './self-profile.controller';
+import { CustomerChangePasswordController, SelfProfileController } from './self-profile.controller';
 import { SelfProfileService } from './self-profile.service';
 import { Module, forwardRef } from '@nestjs/common';
 import { JwtModule } from '@nestjs/jwt';
@@ -21,7 +21,7 @@ import { WhatsappModule } from '../whatsapp/whatsapp.module';
     WhatsappModule,
     forwardRef(() => WorkModule),
   ],
-  controllers: [SelfProfileController, AuthController, MobileAuthController, AdminAuthController],
+  controllers: [SelfProfileController, CustomerChangePasswordController, AuthController, MobileAuthController, AdminAuthController],
   providers: [SelfProfileService, AuthService, JwtStrategy, QBIdGenerator],
   exports: [AuthService, JwtStrategy, QBIdGenerator, PassportModule],
 })
