@@ -2,7 +2,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { LeadStatus } from '@prisma/client';
 import * as request from 'supertest';
-import { PosService } from './pos.service';
+import { PosService, decideProposalSentTransition } from './pos.service';
+import { LeadRepository } from '../lead/lead.repository';
 import { generatePosProposalPdfBuffer } from '../../common/utils/pos-proposal-pdf.util';
 import * as zlib from 'zlib';
 import { buildPosProposalVariables, mappingUsesPosProposalVariables, resolveProposalBusinessName } from './pos-template-variables.util';
@@ -29,6 +30,9 @@ describe('PosService', () => {
   let paymentsCreated: number;
   let emailServiceMock: any;
   let whatsappServiceMock: any;
+  let timeline: any[];
+  let statusHistory: any[];
+  let leadRepositoryMock: any;
 
   const adminUser = { id: 1, customerId: 1, role: 'SUPER_ADMIN', firstName: 'Super', lastName: 'Admin' };
 
@@ -36,6 +40,8 @@ describe('PosService', () => {
     proposals = [];
     deliveries = [];
     auditLogs = [];
+    timeline = [];
+    statusHistory = [];
     subscriptionsCreated = 0;
     paymentsCreated = 0;
 
@@ -76,6 +82,7 @@ describe('PosService', () => {
         stageId: 2,
         stage: stages[1],
         deletedAt: null,
+        updatedAt: new Date('2026-12-01T00:00:00Z'),
         convertedCustomer: null,
       },
       {
@@ -90,6 +97,7 @@ describe('PosService', () => {
         stageId: 3,
         stage: stages[2],
         deletedAt: null,
+        updatedAt: new Date('2026-12-01T00:00:00Z'),
         convertedCustomer: null,
       },
       {
@@ -104,9 +112,36 @@ describe('PosService', () => {
         stageId: 5,
         stage: stages[4],
         deletedAt: null,
+        updatedAt: new Date('2026-12-01T00:00:00Z'),
         convertedCustomer: { id: 501, name: 'Verma Clinic', phone: '9876500000', email: 'priya@vermaclinic.in', deletedAt: null },
       },
     ];
+
+    // Mirrors LeadRepository.updateStatus: optimistic concurrency on updatedAt/status/stageId,
+    // one LeadStatusHistory row per real transition.
+    leadRepositoryMock = {
+      updateStatus: jest.fn(
+        async (customerId: any, id: any, fromStatus: any, toStatus: any, userId: any, notes: any, stageId: any, fromStageId: any, stageName: any, _inline: any, expectedUpdatedAt: any, outbox: any) => {
+          await new Promise((r) => setImmediate(r));
+          const lead = leads.find((l) => l.id === Number(id) && l.customerId === Number(customerId));
+          if (
+            !lead ||
+            (expectedUpdatedAt && lead.updatedAt.getTime() !== new Date(expectedUpdatedAt).getTime()) ||
+            lead.status !== fromStatus ||
+            (lead.stageId ?? null) !== (fromStageId ?? null)
+          ) {
+            throw new BadRequestException('Lead changed while saving. Refresh the lead before trying again.');
+          }
+          lead.status = toStatus;
+          lead.stageId = stageId;
+          lead.stage = stages.find((st) => st.id === stageId) || null;
+          lead.updatedAt = new Date(lead.updatedAt.getTime() + 1000);
+          statusHistory.push({ leadId: lead.id, fromStatus, toStatus, fromStageId, toStageId: stageId, notes, outbox });
+          timeline.push({ leadId: lead.id, action: 'STATUS_CHANGED' });
+          return statusHistory.length;
+        },
+      ),
+    };
 
     emailServiceMock = {
       sendEmail: jest.fn(async () => ({ messageId: 'email-msg-1' })),
@@ -129,8 +164,8 @@ describe('PosService', () => {
       },
       lead: {
         findMany: jest.fn(async ({ where }: any) => {
-          const stageIds = where?.AND?.[0]?.OR?.[0]?.stageId?.in || [];
-          return leads.filter((l) => stageIds.includes(l.stageId) && l.status !== LeadStatus.LOST);
+          const tenant = (where?.AND || []).find((f: any) => f.customerId != null)?.customerId;
+          return leads.filter((l) => !l.deletedAt && (tenant == null || l.customerId === tenant));
         }),
         findFirst: jest.fn(async ({ where }: any) => leads.find((l) => l.id === where.id) || null),
       },
@@ -181,7 +216,10 @@ describe('PosService', () => {
       },
       posProposalDelivery: {
         findMany: jest.fn(async ({ where }: any) =>
-          deliveries.filter((d) => d.proposalId === where.proposalId).slice().reverse(),
+          deliveries
+            .filter((d) => (where.proposalId?.in ? where.proposalId.in.includes(d.proposalId) : d.proposalId === where.proposalId))
+            .slice()
+            .reverse(),
         ),
         findUnique: jest.fn(async ({ where }: any) =>
           deliveries.find((d) => d.idempotencyKey && d.idempotencyKey === where.idempotencyKey) || null,
@@ -195,6 +233,12 @@ describe('PosService', () => {
       auditLog: {
         create: jest.fn(async ({ data }: any) => {
           auditLogs.push(data);
+          return data;
+        }),
+      },
+      leadActivityTimeline: {
+        create: jest.fn(async ({ data }: any) => {
+          timeline.push(data);
           return data;
         }),
       },
@@ -222,6 +266,7 @@ describe('PosService', () => {
         PosService,
         { provide: PrismaService, useValue: prisma },
         { provide: SubscriptionService, useValue: subscriptionService },
+        { provide: LeadRepository, useValue: leadRepositoryMock },
         { provide: EmailService, useValue: emailServiceMock },
         { provide: WhatsappService, useValue: whatsappServiceMock },
         { provide: S3Service, useValue: {} },
@@ -301,9 +346,9 @@ describe('PosService', () => {
     ).rejects.toThrow('Half-Yearly billing is not configured');
   });
 
-  it('filters eligible leads to DETAILS_SENT and later stages only', async () => {
+  it('lists leads at every pipeline stage (no DETAILS_SENT gate)', async () => {
     const result = await service.getEligibleLeads({}, adminUser);
-    expect(result.map((l: any) => l.id)).toEqual([101, 102]);
+    expect(result.map((l: any) => l.id)).toEqual([100, 101, 102]);
   });
 
   it('calculates subtotal, percentage/fixed discounts, net total server-side, reuses linkedCustomerId, and avoids creating subscriptions/payments', async () => {
@@ -384,18 +429,17 @@ describe('PosService', () => {
     expect(retrySend.email?.status).toBe('SENT');
   });
 
-  it('rejects earlier-stage leads, invalid dates, and excessive discounts', async () => {
-    await expect(
-      service.createProposal(
-        {
-          leadId: 100,
-          customerName: 'Earlier Lead',
-          posDate: '2026-12-06',
-          items: [{ planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 1000 }],
-        },
-        adminUser,
-      ),
-    ).rejects.toThrow(BadRequestException);
+  it('accepts earlier-stage leads but rejects invalid dates and excessive discounts', async () => {
+    const early = await service.createProposal(
+      {
+        leadId: 100,
+        customerName: 'Earlier Lead',
+        posDate: '2026-12-06',
+        items: [{ planName: 'Growth Plan', planType: 'MONTHLY', quantity: 1, unitPrice: 1000 }],
+      },
+      adminUser,
+    );
+    expect(early.leadId).toBe(100);
 
     await expect(
       service.createProposal(
@@ -1355,5 +1399,164 @@ describe('PosService', () => {
     expect(text).toContain('Storage: 5 GB');
     expect(text).not.toContain('Lead Limit');
     expect(text).toContain('QUOTAS & LIMITS: Seat Capacity: 0');
+  });
+
+  describe('lead stage after proposal delivery', () => {
+    const create = (leadId: number) =>
+      service.createProposal(
+        {
+          leadId,
+          customerName: 'Test Lead',
+          customerPhone: '9876543210',
+          customerEmail: 'lead@example.com',
+          posDate: '2026-12-08',
+          items: [{ planId: 10, planName: 'Growth Plan', planType: 'QUARTERLY', quantity: 1, unitPrice: 0 }],
+        },
+        adminUser,
+      );
+    const lead = (id: number) => leads.find((l) => l.id === id);
+
+    beforeEach(() => {
+      leads.push({
+        id: 103, customerId: 1, firstName: 'New', lastName: 'Lead', phone: '9876543210', email: 'lead@example.com',
+        status: LeadStatus.NEW, stageId: 1, stage: stages[0], deletedAt: null,
+        updatedAt: new Date('2026-12-01T00:00:00Z'), convertedCustomer: null,
+      });
+    });
+
+    it.each([
+      [103, 'NEW'],
+      [100, 'CONTACTED'],
+      [101, 'DETAILS_SENT'],
+    ])('creates a proposal for a %s-stage lead without changing its stage', async (leadId) => {
+      const before = { status: lead(leadId).status, stageId: lead(leadId).stageId };
+      const created = await create(leadId);
+      expect(created.items[0].unitPrice).toBe(8499);
+      expect(lead(leadId).status).toBe(before.status);
+      expect(lead(leadId).stageId).toBe(before.stageId);
+      expect(leadRepositoryMock.updateStatus).not.toHaveBeenCalled();
+      expect(timeline).toEqual([
+        expect.objectContaining({
+          leadId,
+          action: 'POS_PROPOSAL_CREATED',
+          metadata: expect.objectContaining({
+            proposalNumber: created.proposalNumber,
+            items: [expect.objectContaining({ planName: 'Growth Plan', billingCycle: 'Quarterly' })],
+            netTotal: 8499,
+          }),
+        }),
+      ]);
+    });
+
+    it('moves the lead to PROPOSAL_SENT after a successful WhatsApp send, without triggering stage automation', async () => {
+      const created = await create(103);
+      await service.sendProposal(created.id, { channels: ['WHATSAPP'] }, adminUser);
+      expect(lead(103).status).toBe(LeadStatus.PROPOSAL_SENT);
+      expect(lead(103).stageId).toBe(4);
+      expect(statusHistory).toHaveLength(1);
+      expect(statusHistory[0]).toEqual(
+        expect.objectContaining({ fromStatus: LeadStatus.NEW, toStatus: LeadStatus.PROPOSAL_SENT, fromStageId: 1, toStageId: 4, outbox: undefined }),
+      );
+      expect(statusHistory[0].notes).toContain(created.proposalNumber);
+      expect(timeline.find((t) => t.action === 'POS_PROPOSAL_SENT')?.metadata).toEqual(
+        expect.objectContaining({
+          proposalId: created.id,
+          whatsappStatus: 'SENT',
+          emailStatus: 'NOT_SELECTED',
+          channels: ['WHATSAPP'],
+          stageOutcome: 'MOVED',
+          previousStage: 'New',
+          newStage: 'Proposal Sent',
+        }),
+      );
+    });
+
+    it('moves the lead after a successful Email-only send', async () => {
+      const created = await create(100);
+      await service.sendProposal(created.id, { channels: ['EMAIL'] }, adminUser);
+      expect(lead(100).status).toBe(LeadStatus.PROPOSAL_SENT);
+      expect(statusHistory).toHaveLength(1);
+    });
+
+    it('moves once when both channels are selected and only one succeeds', async () => {
+      whatsappServiceMock.sendDocumentMessage.mockResolvedValueOnce({ success: false, error: 'Not on WhatsApp' });
+      const created = await create(101);
+      await service.sendProposal(created.id, { channels: ['WHATSAPP', 'EMAIL'] }, adminUser);
+      expect(lead(101).status).toBe(LeadStatus.PROPOSAL_SENT);
+      expect(statusHistory).toHaveLength(1);
+      expect(timeline.find((t) => t.action === 'POS_PROPOSAL_SENT')?.metadata).toEqual(
+        expect.objectContaining({ whatsappStatus: 'FAILED', emailStatus: 'SENT', channels: ['EMAIL'] }),
+      );
+    });
+
+    it('keeps the stage when all channels fail, then moves exactly once on retry with no duplicate history', async () => {
+      whatsappServiceMock.sendDocumentMessage.mockResolvedValueOnce({ success: false, error: 'Provider down' });
+      emailServiceMock.sendEmail.mockRejectedValueOnce(new Error('SMTP timeout'));
+      const created = await create(103);
+      await service.sendProposal(created.id, { channels: ['WHATSAPP', 'EMAIL'], attemptKey: 'a1' }, adminUser);
+      expect(lead(103).status).toBe(LeadStatus.NEW);
+      expect(statusHistory).toHaveLength(0);
+      expect(proposals.find((p) => p.id === created.id)?.status).toBe('DRAFT');
+      expect(timeline.find((t) => t.action === 'POS_PROPOSAL_SEND_FAILED')?.metadata).toEqual(
+        expect.objectContaining({ whatsappStatus: 'FAILED', emailStatus: 'FAILED', stageOutcome: 'NOT_ATTEMPTED_ALL_CHANNELS_FAILED' }),
+      );
+
+      await service.retryFailedRecipients(created.id, { attemptKey: 'a2' }, adminUser);
+      expect(lead(103).status).toBe(LeadStatus.PROPOSAL_SENT);
+      expect(statusHistory).toHaveLength(1);
+
+      // Replaying the same attempt and re-sending to already-sent recipients adds nothing
+      await service.sendProposal(created.id, { channels: ['WHATSAPP', 'EMAIL'], attemptKey: 'a2' }, adminUser);
+      await service.sendProposal(created.id, { channels: ['WHATSAPP', 'EMAIL'] }, adminUser);
+      expect(statusHistory).toHaveLength(1);
+      expect(proposals.filter((p) => p.leadId === 103)).toHaveLength(1);
+      expect(timeline.filter((t) => t.action === 'POS_PROPOSAL_SENT')).toHaveLength(1);
+    });
+
+    it('records one transition when two sends race for the same lead', async () => {
+      const a = await create(100);
+      const b = await create(100);
+      await Promise.all([
+        service.sendProposal(a.id, { channels: ['EMAIL'] }, adminUser),
+        service.sendProposal(b.id, { channels: ['EMAIL'] }, adminUser),
+      ]);
+      expect(lead(100).status).toBe(LeadStatus.PROPOSAL_SENT);
+      expect(statusHistory).toHaveLength(1);
+      const outcomes = timeline.filter((t) => t.action === 'POS_PROPOSAL_SENT').map((t) => t.metadata.stageOutcome).sort();
+      expect(outcomes).toEqual(['ALREADY_PROPOSAL_SENT', 'MOVED']);
+    });
+
+    it('does not overwrite a terminal (WON) lead or downgrade a later-stage lead, but still records the activity', async () => {
+      const won = await create(102);
+      await service.sendProposal(won.id, { channels: ['EMAIL'] }, adminUser);
+      expect(lead(102).status).toBe(LeadStatus.WON);
+
+      stages.push({ id: 7, customerId: null, key: 'NEGOTIATION', name: 'Negotiation', sortOrder: 4.5, isActive: true, deletedAt: null });
+      leads.push({
+        id: 104, customerId: 1, firstName: 'Neg', lastName: 'Lead', phone: '9876543210', email: 'neg@example.com',
+        status: LeadStatus.NEGOTIATION, stageId: 7, stage: stages[6], deletedAt: null,
+        updatedAt: new Date('2026-12-01T00:00:00Z'), convertedCustomer: null,
+      });
+      const neg = await create(104);
+      await service.sendProposal(neg.id, { channels: ['EMAIL'] }, adminUser);
+      expect(lead(104).status).toBe(LeadStatus.NEGOTIATION);
+
+      expect(statusHistory).toHaveLength(0);
+      const outcomes = timeline.filter((t) => t.action === 'POS_PROPOSAL_SENT').map((t) => t.metadata.stageOutcome);
+      expect(outcomes).toEqual(['TERMINAL_STAGE', 'LATER_STAGE']);
+    });
+
+    it('decides transitions from configured pipeline order', () => {
+      const target = { id: 4, sortOrder: 8 };
+      expect(decideProposalSentTransition({ status: 'NEW' }, { id: 1, key: 'NEW', sortOrder: 1 }, target)).toBe('MOVE');
+      expect(decideProposalSentTransition({ status: 'PROPOSAL_SENT' }, { id: 4, key: 'PROPOSAL_SENT', sortOrder: 8 }, target)).toBe('ALREADY_PROPOSAL_SENT');
+      expect(decideProposalSentTransition({ status: 'NEGOTIATION' }, { id: 9, key: 'NEGOTIATION', sortOrder: 9 }, target)).toBe('LATER_STAGE');
+      expect(decideProposalSentTransition({ status: 'LOST' }, { id: 12, key: 'LOST', sortOrder: 12 }, target)).toBe('TERMINAL_STAGE');
+      expect(decideProposalSentTransition({ status: 'WON' }, null, target)).toBe('TERMINAL_STAGE');
+      // A custom tenant stage placed after Proposal Sent is not downgraded
+      expect(decideProposalSentTransition({ status: 'FOLLOW_UP' }, { id: 50, key: 'DEMO_DONE', sortOrder: 8.5 }, target)).toBe('LATER_STAGE');
+      // No stage row and no order information -> allowed
+      expect(decideProposalSentTransition({ status: 'CONTACTED' }, null, target)).toBe('MOVE');
+    });
   });
 });

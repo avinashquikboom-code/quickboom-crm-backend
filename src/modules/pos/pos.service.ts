@@ -16,24 +16,55 @@ import { generatePosProposalPdfBuffer } from '../../common/utils/pos-proposal-pd
 import { isUserAdmin, isUserAdminOrStaff, isUserSuperAdmin } from '../../common/utils/role.util';
 import { buildPosProposalVariables } from './pos-template-variables.util';
 import { applyWhatsappVariableMapping } from '../lead/lead-stage-automation.util';
+import { LeadRepository } from '../lead/lead.repository';
 
-const ELIGIBLE_PIPELINE_STATUSES: LeadStatus[] = [
-  LeadStatus.DETAILS_SENT,
-  LeadStatus.FOLLOW_UP,
-  LeadStatus.VISIT_SCHEDULED,
-  LeadStatus.VISIT_DONE,
-  LeadStatus.PROPOSAL_SENT,
-  LeadStatus.NEGOTIATION,
-  LeadStatus.FINAL_CALL,
-  LeadStatus.WON,
-  LeadStatus.QUALIFIED,
-  LeadStatus.PROPOSAL,
-  LeadStatus.PAYMENT,
-  LeadStatus.WORK_STARTED,
-  LeadStatus.CONVERTED,
-];
+/**
+ * Stages a successful proposal delivery must never overwrite automatically
+ * (same terminal policy as the visit auto-stage: Won / Lost / Cancelled, plus legacy Converted).
+ */
+const PROPOSAL_AUTO_STAGE_TERMINAL_KEYS = new Set([
+  'WON',
+  'LOST',
+  'CANCELLED',
+  'CONVERTED',
+  'CLOSED_WON',
+  'CLOSED_LOST',
+]);
 
-const EXCLUDED_STAGE_KEYS = new Set(['LOST', 'CANCELLED']);
+function normalizeStageKey(value: any): string {
+  return String(value || '')
+    .trim()
+    .toUpperCase()
+    .replace(/[\s-]+/g, '_');
+}
+
+export type ProposalSentStageDecision = 'MOVE' | 'ALREADY_PROPOSAL_SENT' | 'LATER_STAGE' | 'TERMINAL_STAGE';
+
+/**
+ * Decide whether a successful proposal delivery may move a lead to the Proposal Sent stage,
+ * using the configured pipeline order (sortOrder) rather than a hardcoded stage list.
+ */
+export function decideProposalSentTransition(
+  lead: { stageId?: number | null; status?: string | null },
+  currentStage: { id: number; key?: string | null; sortOrder?: number | null } | null,
+  targetStage: { id: number; sortOrder?: number | null },
+): ProposalSentStageDecision {
+  const currentKey = normalizeStageKey(currentStage?.key || lead.status);
+  if (PROPOSAL_AUTO_STAGE_TERMINAL_KEYS.has(currentKey) || PROPOSAL_AUTO_STAGE_TERMINAL_KEYS.has(normalizeStageKey(lead.status))) {
+    return 'TERMINAL_STAGE';
+  }
+  if ((currentStage && currentStage.id === targetStage.id) || (!currentStage && currentKey === 'PROPOSAL_SENT')) {
+    return 'ALREADY_PROPOSAL_SENT';
+  }
+  if (
+    currentStage?.sortOrder != null &&
+    targetStage.sortOrder != null &&
+    Number(currentStage.sortOrder) > Number(targetStage.sortOrder)
+  ) {
+    return 'LATER_STAGE';
+  }
+  return 'MOVE';
+}
 
 function escapeHtml(value: any): string {
   return String(value ?? '')
@@ -180,7 +211,22 @@ export class PosService {
     @Optional() private readonly emailService?: EmailService,
     @Optional() private readonly whatsappService?: WhatsappService,
     @Optional() private readonly s3Service?: S3Service,
+    @Optional() private readonly leadRepository?: LeadRepository,
   ) {}
+
+  /** Plan / billing-cycle summary of a proposal's items, for lead activity metadata. */
+  private summarizeProposalItems(items: any[]): Array<{ planName: string; billingCycle: string | null; quantity: number; lineTotal: number }> {
+    return (Array.isArray(items) ? items : []).map((item: any) => {
+      const snap = item?.planSnapshot && typeof item.planSnapshot === 'object' ? item.planSnapshot : null;
+      const cycle = POS_BILLING_CYCLES[String(snap?.billingCycle || item?.planType || '').toUpperCase()];
+      return {
+        planName: String(item?.planName || ''),
+        billingCycle: cycle ? cycle.label : item?.planType || null,
+        quantity: Number(item?.quantity || 1),
+        lineTotal: Number(item?.lineTotal || 0),
+      };
+    });
+  }
 
   private assertAdminOrStaff(user: any) {
     if (!isUserSuperAdmin(user) && !isUserAdminOrStaff(user)) {
@@ -194,46 +240,21 @@ export class PosService {
     return 1;
   }
 
-  private async getEligibleStageIds(tenantId: number): Promise<{
-    eligibleStageIds: number[];
-    eligibleStageKeys: Set<string>;
-  }> {
-    const stages = await this.prisma.leadStage.findMany({
-      where: {
-        deletedAt: null,
-        isActive: true,
-        OR: [{ customerId: tenantId }, { customerId: null }],
-      },
-      orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
-    });
-
-    const tenantDetailsSent =
-      stages.find((s) => s.customerId === tenantId && s.key.toUpperCase() === 'DETAILS_SENT') ||
-      stages.find((s) => s.key.toUpperCase() === 'DETAILS_SENT');
-
-    const eligibleStageKeys = new Set<string>(ELIGIBLE_PIPELINE_STATUSES.map((s) => String(s)));
-    if (!tenantDetailsSent) {
-      const eligibleIds = stages
-        .filter((s) => eligibleStageKeys.has(s.key.toUpperCase()))
-        .map((s) => s.id);
-      return { eligibleStageIds: eligibleIds, eligibleStageKeys };
+  /** Tenant isolation + (for non-admin staff) own/assigned leads only. Never filters by stage. */
+  private leadAccessFilters(user: any, tenantId: number): any[] {
+    if (isUserSuperAdmin(user)) return [];
+    const filters: any[] = [{ customerId: tenantId }];
+    if (!isUserAdmin(user)) {
+      const empId = Number(user?.employeeId || user?.employee?.id);
+      const userId = Number(user?.id);
+      filters.push({
+        OR: [
+          ...(Number.isInteger(empId) && empId > 0 ? [{ employeeId: empId }] : []),
+          ...(Number.isInteger(userId) && userId > 0 ? [{ assignedToId: userId }] : []),
+        ],
+      });
     }
-
-    const thresholdOrder = tenantDetailsSent.sortOrder;
-    const eligibleStages = stages.filter((s) => {
-      const upperKey = s.key.toUpperCase();
-      if (EXCLUDED_STAGE_KEYS.has(upperKey)) return false;
-      return s.sortOrder >= thresholdOrder || eligibleStageKeys.has(upperKey);
-    });
-
-    for (const s of eligibleStages) {
-      eligibleStageKeys.add(s.key.toUpperCase());
-    }
-
-    return {
-      eligibleStageIds: eligibleStages.map((s) => s.id),
-      eligibleStageKeys,
-    };
+    return filters;
   }
 
   async getPlans(user: any) {
@@ -283,36 +304,11 @@ export class PosService {
     this.assertAdminOrStaff(user);
     const tenantId = this.resolveTenantId(user);
     const limit = Math.min(50, Math.max(1, Number(query?.limit) || 25));
-    const { eligibleStageIds } = await this.getEligibleStageIds(tenantId);
-
+    // Any pipeline stage may receive a proposal; only tenant + ownership access applies.
     const where: any = {
       deletedAt: null,
-      AND: [
-        {
-          OR: [
-            ...(eligibleStageIds.length > 0 ? [{ stageId: { in: eligibleStageIds } }] : []),
-            { status: { in: ELIGIBLE_PIPELINE_STATUSES } },
-          ],
-        },
-        {
-          status: { notIn: [LeadStatus.LOST, LeadStatus.CANCELLED] },
-        },
-      ],
+      AND: [...this.leadAccessFilters(user, tenantId)],
     };
-
-    if (!isUserSuperAdmin(user)) {
-      where.AND.push({ customerId: tenantId });
-      if (!isUserAdmin(user)) {
-        const empId = Number(user?.employeeId || user?.employee?.id);
-        const userId = Number(user?.id);
-        where.AND.push({
-          OR: [
-            ...(Number.isInteger(empId) && empId > 0 ? [{ employeeId: empId }] : []),
-            ...(Number.isInteger(userId) && userId > 0 ? [{ assignedToId: userId }] : []),
-          ],
-        });
-      }
-    }
 
     if (query?.search && query.search.trim()) {
       const s = query.search.trim();
@@ -427,12 +423,12 @@ export class PosService {
       throw new BadRequestException('At least one item row is required.');
     }
 
-    // Verify lead eligibility and tenant access
+    // Verify tenant / ownership access only — proposals are allowed for leads at any pipeline stage
     const lead = await this.prisma.lead.findFirst({
       where: {
         id: leadId,
         deletedAt: null,
-        ...(!isUserSuperAdmin(user) ? { customerId: tenantId } : {}),
+        AND: this.leadAccessFilters(user, tenantId),
       },
       include: {
         stage: true,
@@ -440,20 +436,7 @@ export class PosService {
       },
     });
     if (!lead) {
-      throw new NotFoundException(`Eligible lead #${leadId} not found.`);
-    }
-
-    const { eligibleStageIds, eligibleStageKeys } = await this.getEligibleStageIds(tenantId);
-    const stageKey = String(lead.stage?.key || lead.status || '').toUpperCase();
-    const isLeadEligible =
-      !EXCLUDED_STAGE_KEYS.has(stageKey) &&
-      ((lead.stageId != null && eligibleStageIds.includes(lead.stageId)) ||
-        eligibleStageKeys.has(stageKey));
-
-    if (!isLeadEligible) {
-      throw new BadRequestException(
-        'Selected lead must be in DETAILS_SENT stage or a later pipeline stage.',
-      );
+      throw new NotFoundException(`Lead #${leadId} was not found or you do not have access to it.`);
     }
 
     // Validate plan IDs & capture immutable plan snapshots
@@ -639,6 +622,25 @@ export class PosService {
         },
       });
 
+      // Lead activity: proposal created (does NOT change the lead stage)
+      const itemSummary = this.summarizeProposalItems(proposal.items);
+      await tx.leadActivityTimeline?.create?.({
+        data: {
+          leadId: lead.id,
+          action: 'POS_PROPOSAL_CREATED',
+          description: `POS Proposal ${proposal.proposalNumber} created (${itemSummary
+            .map((i) => `${i.planName}${i.billingCycle ? ` – ${i.billingCycle}` : ''}`)
+            .join(', ')}) for INR ${netTotal}`,
+          metadata: {
+            proposalId: proposal.id,
+            proposalNumber: proposal.proposalNumber,
+            items: itemSummary,
+            netTotal,
+            createdById: Number(user?.id) || null,
+          },
+        },
+      });
+
       await tx.auditLog?.create?.({
         data: {
           customerId: tenantId,
@@ -680,6 +682,7 @@ export class PosService {
       status?: string;
       fromDate?: string;
       toDate?: string;
+      leadId?: number;
     },
     user: any,
   ) {
@@ -693,6 +696,10 @@ export class PosService {
       deletedAt: null,
       ...(!isUserSuperAdmin(user) ? { tenantId } : {}),
     };
+
+    if (Number.isInteger(Number(query?.leadId)) && Number(query?.leadId) > 0) {
+      where.leadId = Number(query.leadId);
+    }
 
     if (query?.status && String(query.status).toUpperCase() !== 'ALL') {
       where.status = String(query.status).trim().toUpperCase();
@@ -744,9 +751,23 @@ export class PosService {
       this.prisma.posProposal.count({ where }),
     ]);
 
+    // Latest WhatsApp / Email delivery status per proposal (additive fields for history views)
+    const channelRows =
+      rows.length > 0
+        ? await this.prisma.posProposalDelivery.findMany({
+            where: { proposalId: { in: rows.map((r: any) => r.id) } },
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            select: { proposalId: true, channel: true, status: true },
+          })
+        : [];
+    const latestChannelStatus = (proposalId: number, channel: string) =>
+      channelRows.find((d: any) => d.proposalId === proposalId && d.channel === channel)?.status || null;
+
     const data = rows.map((row: any) => ({
       ...row,
       sentOn: row.deliveries?.[0]?.sentAt || null,
+      whatsappStatus: latestChannelStatus(row.id, 'WHATSAPP'),
+      emailStatus: latestChannelStatus(row.id, 'EMAIL'),
     }));
 
     return {
@@ -1223,6 +1244,9 @@ export class PosService {
       orderBy: { createdAt: 'desc' },
     });
 
+    // Deliveries that existed before this call (idempotent replays / already-sent recipients)
+    const preExistingDeliveryIds = new Set(existingDeliveries.map((d) => d.id));
+
     const latestForRecipient = (ch: 'WHATSAPP' | 'EMAIL', recipient: string) =>
       existingDeliveries.find(
         (d) => d.channel === ch && String(d.recipient).toLowerCase() === recipient.toLowerCase(),
@@ -1615,14 +1639,29 @@ export class PosService {
       );
     }
 
-    const anySent = [...waResults, ...emailResults].some(
-      (r) => r?.status === 'SENT' || r?.status === 'DELIVERED' || r?.status === 'READ',
-    );
+    const isSuccess = (r: any) => r?.status === 'SENT' || r?.status === 'DELIVERED' || r?.status === 'READ';
+    const anySent = [...waResults, ...emailResults].some(isSuccess);
     if (anySent && proposal.status === 'DRAFT') {
       await this.prisma.posProposal.update({
         where: { id: proposal.id },
         data: { status: 'SENT' },
       });
+    }
+
+    // Only deliveries actually attempted in this call drive the lead stage / activity, so an
+    // idempotent replay or a retry of already-sent recipients never duplicates history.
+    const newWa = waResults.filter((r) => r?.id != null && !preExistingDeliveryIds.has(r.id));
+    const newEmail = emailResults.filter((r) => r?.id != null && !preExistingDeliveryIds.has(r.id));
+    if (newWa.length > 0 || newEmail.length > 0) {
+      const succeededChannels = [
+        ...(newWa.some(isSuccess) ? ['WHATSAPP'] : []),
+        ...(newEmail.some(isSuccess) ? ['EMAIL'] : []),
+      ];
+      const stageResult =
+        succeededChannels.length > 0
+          ? await this.advanceLeadToProposalSent(proposal, succeededChannels, user)
+          : { outcome: 'NOT_ATTEMPTED_ALL_CHANNELS_FAILED' as const };
+      await this.recordProposalSendActivity(proposal, newWa, newEmail, succeededChannels, stageResult, user);
     }
 
     await this.prisma.auditLog?.create?.({
@@ -1649,6 +1688,147 @@ export class PosService {
     }).catch(() => null);
 
     return this.getDeliveryStatus(proposal.id, user);
+  }
+
+  /**
+   * After a provider-confirmed delivery (WhatsApp message id / SMTP message id), move the lead to the
+   * configured Proposal Sent stage through the existing LeadRepository.updateStatus transition
+   * (LeadStatusHistory + timeline in one transaction, optimistic concurrency on updatedAt).
+   * Never downgrades a later stage or overwrites a terminal one, and never fails the send itself.
+   * Stage automation (outbox) is intentionally not triggered: the proposal message was just delivered.
+   */
+  private async advanceLeadToProposalSent(
+    proposal: any,
+    channels: string[],
+    user: any,
+  ): Promise<{
+    outcome: ProposalSentStageDecision | 'MOVED' | 'NO_PROPOSAL_SENT_STAGE' | 'LEAD_NOT_FOUND' | 'ERROR';
+    fromStage?: string | null;
+    toStage?: string | null;
+    error?: string;
+  }> {
+    if (!this.leadRepository) {
+      this.logger.warn(`[POS_LEAD_STAGE] LeadRepository unavailable; lead stage not updated for ${proposal.proposalNumber}`);
+      return { outcome: 'ERROR', error: 'Lead stage service unavailable.' };
+    }
+    const maxAttempts = 3;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        const lead = await this.prisma.lead.findFirst({
+          where: { id: Number(proposal.leadId), deletedAt: null },
+          select: { id: true, customerId: true, status: true, stageId: true, updatedAt: true, stage: true },
+        });
+        if (!lead) return { outcome: 'LEAD_NOT_FOUND' };
+
+        // The lead's own tenant pipeline (tenant stages take precedence over shared ones)
+        const stages = await this.prisma.leadStage.findMany({
+          where: {
+            deletedAt: null,
+            OR: [{ customerId: lead.customerId }, { customerId: null }],
+          },
+          orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+        });
+        const byKey = (key: string, activeOnly: boolean) =>
+          stages.find((st: any) => st.customerId === lead.customerId && normalizeStageKey(st.key) === key && (!activeOnly || st.isActive)) ||
+          stages.find((st: any) => st.customerId == null && normalizeStageKey(st.key) === key && (!activeOnly || st.isActive)) ||
+          null;
+        const target: any = byKey('PROPOSAL_SENT', true);
+        const fromStageName = lead.stage?.name || lead.status || null;
+        if (!target) {
+          this.logger.warn(
+            `[POS_LEAD_STAGE] No active PROPOSAL_SENT stage for tenant=${lead.customerId}; lead #${lead.id} stage unchanged.`,
+          );
+          return { outcome: 'NO_PROPOSAL_SENT_STAGE', fromStage: fromStageName };
+        }
+        const current: any = lead.stage || (lead.stageId == null ? byKey(normalizeStageKey(lead.status), false) : null);
+
+        const decision = decideProposalSentTransition(lead, current, target);
+        if (decision !== 'MOVE') {
+          this.logger.log(
+            `[POS_LEAD_STAGE] lead #${lead.id} kept at "${fromStageName}" (${decision}) after ${proposal.proposalNumber}`,
+          );
+          return { outcome: decision, fromStage: fromStageName, toStage: fromStageName };
+        }
+
+        await this.leadRepository.updateStatus(
+          lead.customerId,
+          lead.id,
+          lead.status as LeadStatus,
+          LeadStatus.PROPOSAL_SENT,
+          Number(user?.id) || 0,
+          `POS Proposal ${proposal.proposalNumber} (#${proposal.id}) sent via ${channels.join(' & ')}`,
+          target.id,
+          lead.stageId ?? null,
+          target.name,
+          false,
+          lead.updatedAt,
+          undefined,
+        );
+        this.logger.log(
+          `[POS_LEAD_STAGE] lead #${lead.id} "${fromStageName}" -> "${target.name}" via ${proposal.proposalNumber} (${channels.join(',')})`,
+        );
+        return { outcome: 'MOVED', fromStage: fromStageName, toStage: target.name };
+      } catch (err: any) {
+        // Optimistic-concurrency conflict (another request changed the lead): re-read and re-decide
+        const conflict = String(err?.message || '').includes('Lead changed while saving');
+        if (conflict && attempt < maxAttempts) continue;
+        this.logger.error(
+          `[POS_LEAD_STAGE] Failed to update lead stage for ${proposal.proposalNumber}: ${err?.message || err}`,
+        );
+        return { outcome: 'ERROR', error: String(err?.message || 'Lead stage update failed.').slice(0, 200) };
+      }
+    }
+    return { outcome: 'ERROR', error: 'Lead stage update failed.' };
+  }
+
+  private async recordProposalSendActivity(
+    proposal: any,
+    newWa: any[],
+    newEmail: any[],
+    succeededChannels: string[],
+    stageResult: { outcome: string; fromStage?: string | null; toStage?: string | null },
+    user: any,
+  ) {
+    const channelStatus = (rows: any[]) =>
+      rows.length === 0
+        ? 'NOT_SELECTED'
+        : rows.some((r) => ['SENT', 'DELIVERED', 'READ'].includes(r?.status))
+          ? rows.every((r) => ['SENT', 'DELIVERED', 'READ'].includes(r?.status))
+            ? 'SENT'
+            : 'PARTIAL'
+          : 'FAILED';
+    const whatsappStatus = channelStatus(newWa);
+    const emailStatus = channelStatus(newEmail);
+    const sent = succeededChannels.length > 0;
+    const items = this.summarizeProposalItems(proposal.items);
+    try {
+      await this.prisma.leadActivityTimeline.create({
+        data: {
+          leadId: Number(proposal.leadId),
+          action: sent ? 'POS_PROPOSAL_SENT' : 'POS_PROPOSAL_SEND_FAILED',
+          description: sent
+            ? `POS Proposal ${proposal.proposalNumber} sent (WhatsApp: ${whatsappStatus}, Email: ${emailStatus})`
+            : `POS Proposal ${proposal.proposalNumber} sending failed (WhatsApp: ${whatsappStatus}, Email: ${emailStatus})`,
+          metadata: {
+            proposalId: proposal.id,
+            proposalNumber: proposal.proposalNumber,
+            leadId: Number(proposal.leadId),
+            items,
+            netTotal: Number(proposal.netTotal || 0),
+            whatsappStatus,
+            emailStatus,
+            channels: succeededChannels,
+            sentAt: sent ? new Date().toISOString() : null,
+            stageOutcome: stageResult.outcome,
+            previousStage: stageResult.fromStage ?? null,
+            newStage: stageResult.toStage ?? null,
+            sentById: Number(user?.id) || null,
+          },
+        },
+      });
+    } catch (err: any) {
+      this.logger.warn(`[POS_LEAD_ACTIVITY] Could not record send activity for ${proposal.proposalNumber}: ${err?.message || err}`);
+    }
   }
 
   async retryFailedRecipients(
