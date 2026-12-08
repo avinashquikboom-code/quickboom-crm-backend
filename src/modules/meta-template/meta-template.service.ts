@@ -38,6 +38,8 @@ export const CRM_META_TEMPLATE_VARIABLES = [
   { key: 'leadEmail', label: '{{leadEmail}}', desc: 'Lead email address' },
 ];
 
+import { RESERVED_WHATSAPP_EVENT_KEYS, WHATSAPP_EVENT_KEYS } from '../../common/constants/whatsapp-events';
+
 @Injectable()
 export class MetaTemplateService {
   private readonly logger = new Logger(MetaTemplateService.name);
@@ -888,6 +890,21 @@ export class MetaTemplateService {
           : {}),
       },
     });
+  }
+
+  /** Assigns a system event to one template, taking it away from any other. Empty clears it. */
+  async setEventKey(id: number, event: string, customerId?: number | string | null) {
+    if (event && !RESERVED_WHATSAPP_EVENT_KEYS.includes(event)) {
+      throw new BadRequestException('Unknown system event.');
+    }
+    const item = await this.findOne(id, customerId);
+    if (event === WHATSAPP_EVENT_KEYS.PASSWORD_RESET_OTP && item.category !== 'AUTHENTICATION') {
+      throw new BadRequestException('The password reset code needs a template in the AUTHENTICATION category.');
+    }
+    if (event) {
+      await this.prisma.metaTemplate.updateMany({ where: { key: event, id: { not: item.id } }, data: { key: null } });
+    }
+    return this.prisma.metaTemplate.update({ where: { id: item.id }, data: { key: event || null } });
   }
 
   /**

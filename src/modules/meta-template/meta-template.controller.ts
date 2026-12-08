@@ -1,5 +1,6 @@
 import {
   Controller,
+  ForbiddenException,
   Get,
   Post,
   Put,
@@ -23,6 +24,8 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../../common/guards/roles.guard';
 import { Roles } from '../../common/decorators/roles.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { isUserSuperAdmin } from '../../common/utils/role.util';
+import { RESERVED_WHATSAPP_EVENT_KEYS } from '../../common/constants/whatsapp-events';
 import { MetaTemplateService } from './meta-template.service';
 import { WhatsAppCampaignService } from './whatsapp-campaign.service';
 import {
@@ -201,6 +204,7 @@ export class MetaTemplateController {
   @Post()
   @ApiOperation({ summary: 'Create a new Meta message template' })
   async create(@Body() dto: CreateMetaTemplateDto, @CurrentUser() user: any) {
+    this.assertMayUseKey(dto.key, user);
     return this.metaTemplateService.create(dto, user?.customerId);
   }
 
@@ -217,7 +221,26 @@ export class MetaTemplateController {
     @Body() dto: UpdateMetaTemplateDto,
     @CurrentUser() user: any,
   ) {
+    this.assertMayUseKey(dto.key, user);
     return this.metaTemplateService.update(id, dto, user?.customerId);
+  }
+
+  @Patch(':id/event')
+  @ApiOperation({ summary: 'Choose the system event this template is used for (Super Admin)' })
+  async setEvent(
+    @Param('id', ParseIntPipe) id: number,
+    @Body('event') event: string,
+    @CurrentUser() user: any,
+  ) {
+    if (!isUserSuperAdmin(user)) throw new ForbiddenException('Only a Super Admin can change system event templates.');
+    return this.metaTemplateService.setEventKey(id, String(event || ''), user?.customerId);
+  }
+
+  private assertMayUseKey(key: string | undefined, user: any) {
+    const normalized = String(key || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+    if (RESERVED_WHATSAPP_EVENT_KEYS.includes(normalized) && !isUserSuperAdmin(user)) {
+      throw new ForbiddenException('This key is reserved for system messages.');
+    }
   }
 
   @Patch(':id/toggle')

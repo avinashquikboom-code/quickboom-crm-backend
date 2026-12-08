@@ -3,7 +3,7 @@ import { HopKidCouponDeliveryService } from './hopkid-coupon-delivery.service';
 describe('HopKid coupon PDF delivery', () => {
   const coupon = {
     id: 1, code: 'HOPKID-AAAA-BBBB', couponValue: 1000, recipientName: 'Test', guardianMobile: '9000000000',
-    guardianEmail: 'test@invalid.test', expiryDate: new Date('2027-01-01'), customerId: null,
+    guardianEmail: 'test@invalid.test', expiryDate: new Date('2027-01-01'), issueDate: new Date('2026-12-08'), customerId: null,
   };
   const pdf = { filename: 'c.pdf', buffer: Buffer.from('%PDF') };
   const build = (claim = 1) => {
