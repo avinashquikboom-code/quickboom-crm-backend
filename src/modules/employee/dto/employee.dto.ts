@@ -77,6 +77,15 @@ export class CreateEmployeeDto {
   @IsOptional()
   employmentType?: string;
 
+  @ApiPropertyOptional({ enum: ['IN_OFFICE', 'FULLY_REMOTE', 'HYBRID'], example: 'IN_OFFICE' })
+  @IsString()
+  @IsOptional()
+  workMode?: string;
+
+  @ApiPropertyOptional({ example: ['MON', 'TUE', 'WED'], description: 'Assigned office days for HYBRID work mode' })
+  @IsOptional()
+  hybridOfficeDays?: string[];
+
   @ApiPropertyOptional({ example: 'Male' })
   @IsString()
   @IsOptional()
@@ -230,6 +239,15 @@ export class UpdateEmployeeDto {
   @IsString()
   @IsOptional()
   employmentType?: string;
+
+  @ApiPropertyOptional({ enum: ['IN_OFFICE', 'FULLY_REMOTE', 'HYBRID'], example: 'IN_OFFICE' })
+  @IsString()
+  @IsOptional()
+  workMode?: string;
+
+  @ApiPropertyOptional({ example: ['MON', 'TUE', 'WED'], description: 'Assigned office days for HYBRID work mode' })
+  @IsOptional()
+  hybridOfficeDays?: string[];
 
   @ApiPropertyOptional({ example: 'Male' })
   @IsString()
