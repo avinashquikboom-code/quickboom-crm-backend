@@ -440,7 +440,9 @@ describe('Advance Payment & Installment Renewal Business Logic (Final Rules)', (
       expect(res.data.bufferPeriodActive).toBe(false);
       expect(res.data.daysRemaining).toBe(0);
       expect(res.data.nextInstallment).toBeNull();
-      expect(res.data.newPlanRequired).toBe(true);
+      // No previous subscription means no renewal context (and no ₹0 plan value).
+      expect(res.data.newPlanRequired).toBe(false);
+      expect(res.data.originalPlanValue).toBeNull();
     });
 
     // Case D: Customer with expired subscription
