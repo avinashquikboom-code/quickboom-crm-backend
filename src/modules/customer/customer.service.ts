@@ -5642,7 +5642,7 @@ export class CustomerService {
     const { customer, leadId } = await this.resolveCustomerOriginLead(customerId);
     if (!leadId) return [];
 
-    const [proposals, activeSub, successfulPayments] = await Promise.all([
+    const [proposals, activeSub, successfulPayments, paidSubs] = await Promise.all([
       this.prisma.leadPlanProposal.findMany({
         where: { leadId, status: { not: 'DRAFT' } },
         orderBy: [{ version: 'desc' }, { id: 'desc' }],
@@ -5659,6 +5659,10 @@ export class CustomerService {
         where: { customerId, status: 'SUCCESS' },
         select: { id: true, planId: true, totalAmount: true, createdAt: true },
       }),
+      this.prisma.customerSubscription.findMany?.({
+        where: { customerId, proposalId: { not: null }, OR: [{ paidAmount: { gt: 0 } }, { status: SubscriptionStatus.ACTIVE }] },
+        select: { proposalId: true },
+      }) ?? [],
     ]);
 
     const totalPaid = successfulPayments.reduce((s, p) => s + Number(p.totalAmount || 0), 0);
@@ -5678,9 +5682,11 @@ export class CustomerService {
 
       const billingCycle = String(cfg.billingCycle || 'MONTHLY').toUpperCase() === 'YEARLY' ? 'YEARLY' : 'MONTHLY';
       const agreedPrice = Number(p.planPrice ?? 0);
-      const isAccepted = p.status === 'ACCEPTED' || p.status === 'CONVERTED';
+      // ACCEPTED alone is not payment: a lead marked Won accepts its proposal before any money.
       const alreadyPaid =
-        isAccepted ||
+        p.status === 'CONVERTED' ||
+        (paidSubs || []).some((s) => s.proposalId === p.id) ||
+        (p.status === 'ACCEPTED' && successfulPayments.some((pay) => pay.planId === p.planId)) ||
         Boolean(
           activeSub &&
             (p.planId ? activeSub.planId === p.planId : true) &&

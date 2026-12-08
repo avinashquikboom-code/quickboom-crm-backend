@@ -2390,7 +2390,28 @@ export class PaymentService {
       throw new NotFoundException('Proposal not found for this customer.');
     }
 
-    if (!allowAlreadyAccepted && (proposal.status === 'ACCEPTED' || proposal.status === 'CONVERTED')) {
+    // A Won lead's proposal is ACCEPTED but unpaid, so ACCEPTED only blocks once money exists.
+    const alreadyPaid = async () => {
+      if (proposal.status === 'CONVERTED') return true;
+      if (proposal.status !== 'ACCEPTED') return false;
+      const paidSub = await this.prisma.customerSubscription?.findFirst?.({
+        where: {
+          customerId: customer.id,
+          proposalId: proposal.id,
+          OR: [{ paidAmount: { gt: 0 } }, { status: 'ACTIVE' }],
+        },
+        select: { id: true },
+      });
+      const payment = await this.prisma.paymentHistory?.findFirst?.({
+        where: { customerId: customer.id, status: 'SUCCESS', planId: proposal.planId },
+        select: { id: true },
+      });
+      // Without a way to check, keep refusing rather than risk charging twice.
+      if (!this.prisma.customerSubscription?.findFirst || !this.prisma.paymentHistory?.findFirst) return true;
+      return Boolean(paidSub || payment);
+    };
+
+    if (!allowAlreadyAccepted && (await alreadyPaid())) {
       throw new BadRequestException('Payment for this proposal has already been recorded.');
     }
 
