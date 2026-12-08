@@ -5,6 +5,14 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { SelfProfileService } from './self-profile.service';
 import { UpdateSelfProfileDto, ChangeSelfPasswordDto, SelfActivityDto } from './dto/self-profile.dto';
 
+/** The Customer App changes passwords here; same rules as POST auth/profile/password. */
+@Controller('auth/customer')
+@UseGuards(JwtAuthGuard)
+export class CustomerChangePasswordController {
+  constructor(private readonly service: SelfProfileService) {}
+  @Post('change-password') change(@CurrentUser() user: any, @Body() dto: ChangeSelfPasswordDto) { return this.service.password(user.id, dto); }
+}
+
 @Controller('auth/profile')
 @UseGuards(JwtAuthGuard)
 export class SelfProfileController {
