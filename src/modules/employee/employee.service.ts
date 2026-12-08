@@ -424,6 +424,8 @@ export class EmployeeService {
         bankDetails: e.bankDetails || null,
         emergencyContact: e.emergencyContact || null,
         employmentType: e.employmentType || 'FULL_TIME',
+        workMode: (e as any).workMode || 'IN_OFFICE',
+        hybridOfficeDays: Array.isArray((e as any).hybridOfficeDays) ? (e as any).hybridOfficeDays : [],
         departmentId: e.departmentId,
         designationId: e.designationId,
         designation: e.designation?.name || 'Staff',
@@ -659,6 +661,8 @@ export class EmployeeService {
       lastName: employee.lastName,
       email: employee.email,
       phone: employee.phone || '+91 98765 43210',
+      workMode: (employee as any).workMode || 'IN_OFFICE',
+      hybridOfficeDays: Array.isArray((employee as any).hybridOfficeDays) ? (employee as any).hybridOfficeDays : [],
       officeId: employee.officeId || null,
       officeObj: employee.office,
       shiftId: employee.shiftId || null,
@@ -1794,6 +1798,10 @@ export class EmployeeService {
         designationId: designation?.id || null,
         employmentType: dto.employmentType || 'FULL_TIME',
         employeeType: dto.employeeType || 'COMPANY',
+        workMode: this.normalizeWorkMode((dto as any).workMode) || 'IN_OFFICE',
+        ...(Array.isArray((dto as any).hybridOfficeDays)
+          ? { hybridOfficeDays: this.normalizeHybridOfficeDays((dto as any).hybridOfficeDays) }
+          : {}),
         city: dto.city || null,
         gender: dto.gender || null,
         dob: dto.dob ? new Date(dto.dob) : null,
@@ -2202,6 +2210,13 @@ export class EmployeeService {
           });
         }
         updateData.designationId = desig.id;
+      }
+
+      if ((dto as any).workMode !== undefined) {
+        updateData.workMode = this.normalizeWorkMode((dto as any).workMode) || 'IN_OFFICE';
+      }
+      if ((dto as any).hybridOfficeDays !== undefined) {
+        updateData.hybridOfficeDays = this.normalizeHybridOfficeDays((dto as any).hybridOfficeDays);
       }
 
       if (dto.officeId !== undefined && dto.officeId !== null && String(dto.officeId).trim() !== '') {
@@ -3289,6 +3304,8 @@ export class EmployeeService {
       designationId: employee.designationId,
       branch: employee.branch || employee.office?.name || 'Head Office',
       officeId: employee.officeId,
+      workMode: (employee as any).workMode || 'IN_OFFICE',
+      hybridOfficeDays: Array.isArray((employee as any).hybridOfficeDays) ? (employee as any).hybridOfficeDays : [],
       office: employee.office,
       employmentType: employee.employmentType || 'FULL_TIME',
       address: employee.address || '',
@@ -4331,5 +4348,28 @@ export class EmployeeService {
         passwordUpdatedAt: employee.user?.updatedAt ?? null,
       },
     };
+  }
+
+  private normalizeWorkMode(raw?: string | null): 'IN_OFFICE' | 'FULLY_REMOTE' | 'HYBRID' | undefined {
+    if (raw === undefined || raw === null) return undefined;
+    const norm = String(raw).trim().toUpperCase().replace(/[\s-]+/g, '_');
+    if (!norm) return undefined;
+    if (['IN_OFFICE', 'OFFICE'].includes(norm)) return 'IN_OFFICE';
+    if (['FULLY_REMOTE', 'REMOTE'].includes(norm)) return 'FULLY_REMOTE';
+    if (norm === 'HYBRID') return 'HYBRID';
+    throw new BadRequestException('Invalid workMode. Allowed values: IN_OFFICE, FULLY_REMOTE, HYBRID.');
+  }
+
+  private normalizeHybridOfficeDays(raw: unknown): string[] {
+    if (!Array.isArray(raw)) return [];
+    const valid = new Set(['MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT', 'SUN']);
+    const result: string[] = [];
+    for (const item of raw) {
+      const day = String(item || '').trim().toUpperCase().slice(0, 3);
+      if (valid.has(day) && !result.includes(day)) {
+        result.push(day);
+      }
+    }
+    return result;
   }
 }

@@ -1475,6 +1475,8 @@ model Employee {
   permissionsUpdatedAt       DateTime                       @default(now())
   officeId                   Int?
   shiftId                    Int?
+  workMode                   String                         @default("IN_OFFICE")
+  hybridOfficeDays           Json?
   attendances                Attendance[]
   customer                   Customer                       @relation(fields: [customerId], references: [id], onDelete: Cascade)
   department                 Department?                    @relation(fields: [departmentId], references: [id])

@@ -104,6 +104,56 @@ export class AttendanceService {
     return employee;
   }
 
+  private async resolveOfficeOptional(employee: any) {
+    try {
+      return await this.resolveOfficeForEmployee(employee);
+    } catch {
+      return null;
+    }
+  }
+
+  private resolveEmployeeWorkModeForDay(employee: any, approvedRemote: any, now: Date) {
+    const savedMode = String(employee?.workMode || 'IN_OFFICE')
+      .trim()
+      .toUpperCase()
+      .replace(/[\s-]+/g, '_');
+    const approvedRemoteActive = isRemoteWorkActiveNow(approvedRemote, now);
+
+    if (savedMode === 'FULLY_REMOTE' || savedMode === 'REMOTE') {
+      return {
+        employeeWorkMode: 'FULLY_REMOTE' as const,
+        attendanceWorkMode: 'FULLY_REMOTE',
+        isRemoteEffective: true,
+        geoFenceRequired: false,
+      };
+    }
+
+    if (savedMode === 'HYBRID') {
+      const officeDays: string[] = Array.isArray(employee?.hybridOfficeDays)
+        ? employee.hybridOfficeDays.map((d: any) => String(d || '').trim().toUpperCase().slice(0, 3))
+        : [];
+      const istOffsetMs = 5.5 * 60 * 60 * 1000;
+      const istDate = new Date(now.getTime() + istOffsetMs);
+      const dayNames = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+      const todayKey = dayNames[istDate.getUTCDay()];
+      const isConfiguredRemoteDay = officeDays.length > 0 && !officeDays.includes(todayKey);
+      const isRemoteEffective = isConfiguredRemoteDay || approvedRemoteActive;
+      return {
+        employeeWorkMode: 'HYBRID' as const,
+        attendanceWorkMode: 'HYBRID',
+        isRemoteEffective,
+        geoFenceRequired: !isRemoteEffective,
+      };
+    }
+
+    return {
+      employeeWorkMode: 'IN_OFFICE' as const,
+      attendanceWorkMode: approvedRemoteActive ? 'REMOTE' : 'IN_OFFICE',
+      isRemoteEffective: approvedRemoteActive,
+      geoFenceRequired: !approvedRemoteActive,
+    };
+  }
+
   async resolveOfficeForEmployee(employee: any) {
     let selectedOffice: any = null;
 
@@ -413,8 +463,24 @@ wasLate: ${wasPunchInLate}`);
 
   async checkIn(user: any, customerId: number | string | undefined, dto: PunchAttendanceDto) {
     const employee = await this.getAuthenticatedEmployee(user, customerId);
-    const office = await this.resolveOfficeForEmployee(employee);
-    const policy = await this.getActiveAttendancePolicy(employee.customerId, office.id);
+    const now = new Date();
+    const { dateStr, start: todayStart, end: todayEnd } = getBusinessDayRange(now);
+
+    // Check if employee has approved remote work for today and active within start/end time window
+    const approvedRemote = await this.prisma.remoteRequest.findFirst({
+      where: {
+        employeeId: employee.id,
+        status: 'APPROVED',
+        fromDate: { lte: todayEnd },
+        toDate: { gte: todayStart },
+      },
+    });
+
+    const modeInfo = this.resolveEmployeeWorkModeForDay(employee, approvedRemote, now);
+    const office = modeInfo.geoFenceRequired
+      ? await this.resolveOfficeForEmployee(employee)
+      : await this.resolveOfficeOptional(employee);
+    const policy = await this.getActiveAttendancePolicy(employee.customerId, office?.id);
 
     // Gracefully handle previous day's or expired open punch records via Auto Check-out
     await this.processAutoCheckOuts({ employeeId: employee.id });
@@ -433,7 +499,11 @@ wasLate: ${wasPunchInLate}`);
       throw new BadRequestException('Valid GPS latitude (-90 to 90) and longitude (-180 to 180) are required.');
     }
 
-    if (dto.latitude === 0 && dto.longitude === 0 && (office.latitude !== 0 || office.longitude !== 0)) {
+    if (
+      dto.latitude === 0 &&
+      dto.longitude === 0 &&
+      (!office || office.latitude !== 0 || office.longitude !== 0)
+    ) {
       throw new BadRequestException('Invalid GPS coordinates (0, 0). Please enable GPS and try again.');
     }
 
@@ -441,54 +511,49 @@ wasLate: ${wasPunchInLate}`);
       throw new BadRequestException('GPS accuracy must be a positive number.');
     }
 
-    const now = new Date();
-    const { dateStr, start: todayStart, end: todayEnd } = getBusinessDayRange(now);
+    const isRemoteActive = modeInfo.isRemoteEffective;
 
-    // Check if employee has approved remote work for today and active within start/end time window
-    const approvedRemote = await this.prisma.remoteRequest.findFirst({
-      where: {
-        employeeId: employee.id,
-        status: 'APPROVED',
-        fromDate: { lte: todayEnd },
-        toDate: { gte: todayStart },
-      },
-    });
-
-    const isRemoteActive = isRemoteWorkActiveNow(approvedRemote, now);
-
-    const distanceMeters = calculateDistanceMeters(
-      Number(dto.latitude),
-      Number(dto.longitude),
-      Number(office.latitude),
-      Number(office.longitude),
-    );
-    const allowedRadius = Number(office.radiusMeters) || 200.0;
+    const distanceMeters = office
+      ? calculateDistanceMeters(
+          Number(dto.latitude),
+          Number(dto.longitude),
+          Number(office.latitude),
+          Number(office.longitude),
+        )
+      : 0;
+    const allowedRadius = Number(office?.radiusMeters) || 200.0;
     const locationStatus = isRemoteActive
       ? 'REMOTE'
       : distanceMeters <= allowedRadius
       ? 'INSIDE_RADIUS'
       : 'OUTSIDE_RADIUS';
-    const workMode = isRemoteActive ? 'REMOTE' : 'OFFICE';
+    const workMode = modeInfo.attendanceWorkMode;
     let locationInStr = isRemoteActive
-      ? `Remote Work (${approvedRemote?.reason || 'Approved Remote Duty'})`
-      : `${office.name} (${distanceMeters}m)`;
+      ? modeInfo.employeeWorkMode === 'FULLY_REMOTE'
+        ? 'Remote Attendance (Fully Remote)'
+        : modeInfo.employeeWorkMode === 'HYBRID' && !isRemoteWorkActiveNow(approvedRemote, now)
+          ? 'Remote Attendance (Hybrid Remote Day)'
+          : `Remote Work (${approvedRemote?.reason || 'Approved Remote Duty'})`
+      : `${office!.name} (${distanceMeters}m)`;
 
     console.log(`[ATTENDANCE GEOFENCE]
 employeeId: ${employee.id}
 employeeCode: ${employee.employeeCode || 'N/A'}
-assignedOfficeId: ${office.id}
-assignedOfficeName: ${office.name}
-officeLat: ${office.latitude}
-officeLng: ${office.longitude}
+assignedOfficeId: ${office?.id ?? 'N/A'}
+assignedOfficeName: ${office?.name ?? 'N/A'}
+officeLat: ${office?.latitude ?? 'N/A'}
+officeLng: ${office?.longitude ?? 'N/A'}
 allowedRadius: ${allowedRadius}
 currentLat: ${dto.latitude}
 currentLng: ${dto.longitude}
 accuracy: ${dto.accuracy ?? 'N/A'}
 calculatedDistance: ${distanceMeters}
+employeeWorkMode: ${modeInfo.employeeWorkMode}
+geoFenceRequired: ${modeInfo.geoFenceRequired}
 isRemoteActive: ${isRemoteActive}`);
 
-    // GEOFENCE VALIDATION: Strict backend validation when remote work is not active
-    if (!isRemoteActive && distanceMeters > allowedRadius) {
+    // GEOFENCE VALIDATION: Strict backend validation when geo-fence is required
+    if (modeInfo.geoFenceRequired && office && distanceMeters > allowedRadius) {
       throw new ForbiddenException({
         statusCode: 403,
         success: false,
@@ -497,7 +562,7 @@ isRemoteActive: ${isRemoteActive}`);
           distanceMeters,
           allowedRadiusMeters: allowedRadius,
           locationStatus: 'OUTSIDE_RADIUS',
-          workMode: 'OFFICE',
+          workMode,
           officeName: office.name,
           office: {
             id: office.id,
@@ -575,7 +640,7 @@ isRemoteActive: ${isRemoteActive}`);
             leaveRequestId: halfDayLeave?.id || null,
             workMode,
             locationStatus,
-            officeId: office.id,
+            officeId: office?.id ?? null,
             latitude: dto.latitude,
             longitude: dto.longitude,
             accuracy: dto.accuracy ?? null,
@@ -602,7 +667,7 @@ isRemoteActive: ${isRemoteActive}`);
             leaveRequestId: halfDayLeave?.id || null,
             workMode,
             locationStatus,
-            officeId: office.id,
+            officeId: office?.id ?? null,
             latitude: dto.latitude,
             longitude: dto.longitude,
             accuracy: dto.accuracy ?? null,
@@ -627,7 +692,7 @@ punchInAtSaved: ${attendance.punchIn?.toISOString()}`);
         success: true,
         message: isLatePunchIn
           ? `Late Punch-In Detected. You punched in ${lateMinutesCount} minutes late today. Your applicable late-mark deduction is ${this.formatLateMoney(lateEvaluation.deduction, lateEvaluation.currency)}.`
-          : `Punch In successful${isRemoteActive ? ' (Remote Work Mode)' : ` at ${office.name}`}. Status: ${attendanceStatus}.`,
+          : `Punch In successful${isRemoteActive ? ' (Remote Work Mode)' : office ? ` at ${office.name}` : ''}. Status: ${attendanceStatus}.`,
         data: {
           attendanceId: attendance.id,
           employeeId: employee.employeeCode || `EMP-${employee.id}`,
@@ -638,13 +703,15 @@ punchInAtSaved: ${attendance.punchIn?.toISOString()}`);
           punchOut: null,
           status: attendance.status,
           workMode,
-          office: {
-            id: office.id,
-            name: office.name,
-            city: office.city,
-            latitude: office.latitude,
-            longitude: office.longitude,
-          },
+          office: office
+            ? {
+                id: office.id,
+                name: office.name,
+                city: office.city,
+                latitude: office.latitude,
+                longitude: office.longitude,
+              }
+            : null,
           distanceMeters,
           allowedRadiusMeters: allowedRadius,
           locationStatus,
@@ -656,13 +723,15 @@ punchInAtSaved: ${attendance.punchIn?.toISOString()}`);
           lateDeduction: lateEvaluation.deduction,
         },
         status: attendance.status,
-        office: {
-          id: office.id,
-          name: office.name,
-          city: office.city,
-          distanceMeters,
-          allowedRadius,
-        },
+        office: office
+          ? {
+              id: office.id,
+              name: office.name,
+              city: office.city,
+              distanceMeters,
+              allowedRadius,
+            }
+          : null,
       };
     });
     await this.notifyAttendanceEvent(employee, result.data.attendanceId, 'PUNCH_IN', 'Punch In Successful', isLatePunchIn
@@ -673,9 +742,6 @@ punchInAtSaved: ${attendance.punchIn?.toISOString()}`);
 
   async checkOut(user: any, customerId: number | string | undefined, dto: PunchAttendanceDto) {
     const employee = await this.getAuthenticatedEmployee(user, customerId);
-    const office = await this.resolveOfficeForEmployee(employee);
-    const policy = await this.getActiveAttendancePolicy(employee.customerId, office.id);
-
     const now = new Date();
     const { dateStr, start: todayStart, end: todayEnd } = getBusinessDayRange(now);
 
@@ -688,15 +754,30 @@ punchInAtSaved: ${attendance.punchIn?.toISOString()}`);
         toDate: { gte: todayStart },
       },
     });
-    const isRemoteActive = isRemoteWorkActiveNow(approvedRemote, now);
+    const modeInfo = this.resolveEmployeeWorkModeForDay(employee, approvedRemote, now);
+    const office = modeInfo.geoFenceRequired
+      ? await this.resolveOfficeForEmployee(employee)
+      : await this.resolveOfficeOptional(employee);
+    const policy = await this.getActiveAttendancePolicy(employee.customerId, office?.id);
+    const isRemoteActive = modeInfo.isRemoteEffective;
 
     let distanceMeters = 0;
-    const allowedRadius = office.radiusMeters || 200.0;
+    const allowedRadius = office?.radiusMeters || 200.0;
     let locationOutStr = isRemoteActive
-      ? `Remote Work (${approvedRemote?.reason || 'Approved Remote Duty'})`
-      : `${office.name}`;
+      ? modeInfo.employeeWorkMode === 'FULLY_REMOTE'
+        ? 'Remote Attendance (Fully Remote)'
+        : modeInfo.employeeWorkMode === 'HYBRID' && !isRemoteWorkActiveNow(approvedRemote, now)
+          ? 'Remote Attendance (Hybrid Remote Day)'
+          : `Remote Work (${approvedRemote?.reason || 'Approved Remote Duty'})`
+      : `${office?.name || 'Office'}`;
 
-    if (dto.latitude !== undefined && dto.longitude !== undefined && !isNaN(dto.latitude) && !isNaN(dto.longitude)) {
+    if (
+      office &&
+      dto.latitude !== undefined &&
+      dto.longitude !== undefined &&
+      !isNaN(dto.latitude) &&
+      !isNaN(dto.longitude)
+    ) {
       distanceMeters = calculateDistanceMeters(
         dto.latitude,
         dto.longitude,
@@ -1173,8 +1254,21 @@ result: SUCCESS`);
   async getMyAttendanceStatus(user: any, customerId: number | string | undefined) {
     const employee = await this.getAuthenticatedEmployee(user, customerId);
     await this.processAutoCheckOuts({ employeeId: employee.id });
-    const office = await this.resolveOfficeForEmployee(employee);
-    const { dateStr, start: todayStart, end: todayEnd } = getBusinessDayRange();
+    const now = new Date();
+    const { dateStr, start: todayStart, end: todayEnd } = getBusinessDayRange(now);
+
+    const approvedRemote = await this.prisma.remoteRequest.findFirst({
+      where: {
+        employeeId: employee.id,
+        status: 'APPROVED',
+        fromDate: { lte: todayEnd },
+        toDate: { gte: todayStart },
+      },
+    });
+    const modeInfo = this.resolveEmployeeWorkModeForDay(employee, approvedRemote, now);
+    const office = modeInfo.geoFenceRequired
+      ? await this.resolveOfficeForEmployee(employee)
+      : await this.resolveOfficeOptional(employee);
 
     const todayAtt = await this.prisma.attendance.findFirst({
       where: {
@@ -1184,15 +1278,6 @@ result: SUCCESS`);
       orderBy: { id: 'desc' },
       include: {
         breaks: true,
-      },
-    });
-
-    const approvedRemote = await this.prisma.remoteRequest.findFirst({
-      where: {
-        employeeId: employee.id,
-        status: 'APPROVED',
-        fromDate: { lte: todayEnd },
-        toDate: { gte: todayStart },
       },
     });
 
@@ -1248,7 +1333,6 @@ result: SUCCESS`);
     const workingHoursVal = Math.round((netWorkingMinutes / 60) * 100) / 100;
     const breakDurationHoursVal = Math.round((totalBreakMinutes / 60) * 100) / 100;
 
-    const now = new Date();
     const isRemoteActive = isRemoteWorkActiveNow(approvedRemote, now);
 
     const lateMark = await this.resolveTodayLateMark(
@@ -1275,14 +1359,16 @@ result: SUCCESS`);
         department: employee.department?.name || 'General',
         designation: employee.designation?.name || 'Staff',
       },
-      assignedOffice: {
-        id: office.id,
-        name: office.name,
-        city: office.city,
-        latitude: office.latitude,
-        longitude: office.longitude,
-        radiusMeters: office.radiusMeters,
-      },
+      assignedOffice: office
+        ? {
+            id: office.id,
+            name: office.name,
+            city: office.city,
+            latitude: office.latitude,
+            longitude: office.longitude,
+            radiusMeters: office.radiusMeters,
+          }
+        : null,
       assignedShift: assignedShift
         ? {
             id: assignedShift.id,
@@ -1295,8 +1381,11 @@ result: SUCCESS`);
             breakDurationMinutes: assignedShift.breakDurationMinutes,
           }
         : null,
-      isRemoteWorkActive: isRemoteActive,
-      workMode: isRemoteActive ? 'REMOTE' : 'OFFICE',
+      employeeWorkMode: modeInfo.employeeWorkMode,
+      hybridOfficeDays: Array.isArray((employee as any).hybridOfficeDays) ? (employee as any).hybridOfficeDays : [],
+      geoFenceRequired: modeInfo.geoFenceRequired,
+      isRemoteWorkActive: modeInfo.isRemoteEffective,
+      workMode: modeInfo.attendanceWorkMode,
       approvedRemote: approvedRemote
         ? {
             id: approvedRemote.id,
