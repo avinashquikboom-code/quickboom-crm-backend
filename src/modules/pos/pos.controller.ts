@@ -69,9 +69,11 @@ export class PosController {
     @Query('status') status?: string,
     @Query('fromDate') fromDate?: string,
     @Query('toDate') toDate?: string,
+    @Query('leadId') leadId?: string,
   ) {
     return this.posService.listProposals(
       {
+        leadId: leadId ? Number(leadId) : undefined,
         page: page ? Number(page) : undefined,
         limit: limit ? Number(limit) : undefined,
         search,
