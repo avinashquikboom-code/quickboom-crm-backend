@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   ForbiddenException,
@@ -170,6 +171,19 @@ export class HopKidCouponsAdminController {
     return this.service.cancelCoupon(publicId, dto, user);
   }
 
+  @Post(':publicId/deliveries/:channel/send')
+  @ApiOperation({ summary: 'Send or retry the coupon PDF on one channel (whatsapp | email)' })
+  sendDelivery(
+    @Param('publicId') publicId: string,
+    @Param('channel') channel: string,
+    @CurrentUser() user: any,
+  ) {
+    this.assertAuthorized(user);
+    const upper = String(channel).toUpperCase();
+    if (upper !== 'WHATSAPP' && upper !== 'EMAIL') throw new BadRequestException('Channel must be whatsapp or email.');
+    return this.service.deliverCoupon(publicId, [upper], user);
+  }
+
   @Get(':publicId/pdf')
   @ApiOperation({ summary: 'Download printable HopKid ₹1,000 Gift Coupon PDF' })
   async downloadPdf(
@@ -232,7 +246,8 @@ export class HopKidCouponsIntegrationController {
 
   private assertSyncSecret(apiKey?: string) {
     const expected = process.env.HOPKID_SYNC_API_KEY;
-    if (expected && apiKey !== expected) {
+    // Fail closed: without a configured key anyone could mark coupons as redeemed.
+    if (!expected || apiKey !== expected) {
       throw new ForbiddenException('Invalid HopKid sync credentials.');
     }
   }

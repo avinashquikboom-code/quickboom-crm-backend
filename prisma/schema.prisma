@@ -5903,6 +5903,7 @@ model HopKidGiftCoupon {
   auditLogs               HopKidCouponAuditLog[]
   syncEvents              HopKidCouponSyncEvent[]
   hopkidMirror            HopKidCouponRecordMirror?
+  deliveries              HopKidCouponDelivery[]
 
   @@index([status])
   @@index([activityType])
@@ -5914,6 +5915,25 @@ model HopKidGiftCoupon {
   @@index([customerId])
   @@index([deletedAt])
   @@map("hopkid_gift_coupons")
+}
+
+model HopKidCouponDelivery {
+  id                Int      @id @default(autoincrement())
+  couponId          Int
+  channel           String // WHATSAPP | EMAIL
+  recipient         String
+  status            String   @default("PENDING") // PENDING | SENT | DELIVERED | READ | FAILED
+  providerMessageId String?
+  error             String?  @db.Text
+  attempts          Int      @default(0)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  coupon HopKidGiftCoupon @relation(fields: [couponId], references: [id], onDelete: Cascade)
+
+  @@unique([couponId, channel])
+  @@index([providerMessageId])
+  @@map("hopkid_coupon_deliveries")
 }
 
 model HopKidCouponAuditLog {

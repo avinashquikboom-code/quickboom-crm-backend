@@ -401,7 +401,8 @@ export class EmailService {
             identifierKey: dto.identifierKey || null,
             recipientEmail: recipient,
             subject,
-            renderedContent: htmlContent || textContent,
+            // Reset emails carry the OTP, which must never be stored.
+            renderedContent: dto.recordType === 'CUSTOMER_PASSWORD_RESET' ? null : htmlContent || textContent,
             eventType: dto.eventType || (dto.templateId ? 'TEMPLATE_SEND' : 'DIRECT_SEND'),
             status: 'SENT',
             providerMessageId: info.messageId,
@@ -458,7 +459,8 @@ export class EmailService {
             identifierKey: dto.identifierKey || null,
             recipientEmail: recipient,
             subject,
-            renderedContent: htmlContent || textContent,
+            // Reset emails carry the OTP, which must never be stored.
+            renderedContent: dto.recordType === 'CUSTOMER_PASSWORD_RESET' ? null : htmlContent || textContent,
             eventType: dto.eventType || (dto.templateId ? 'TEMPLATE_SEND' : 'DIRECT_SEND'),
             status: 'FAILED',
             errorMessage: err?.message || 'Email delivery failed',
