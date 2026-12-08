@@ -19,6 +19,7 @@ import { memoryStorage } from 'multer';
 import { NotificationService } from './notification.service';
 import { NotificationSchedulerService } from './notification-scheduler.service';
 import { S3Service } from '../s3/s3.service';
+import { WhatsappService } from '../whatsapp/whatsapp.service';
 import {
   RegisterDeviceTokenDto,
   UnregisterDeviceTokenDto,
@@ -45,7 +46,26 @@ export class NotificationController {
     private readonly notificationService: NotificationService,
     private readonly notificationSchedulerService: NotificationSchedulerService,
     private readonly s3Service: S3Service,
+    private readonly whatsappService?: WhatsappService,
   ) {}
+
+  @Get('whatsapp-deliveries')
+  @ApiOperation({ summary: 'WhatsApp delivery log for customer events (Super Admin)' })
+  async whatsappDeliveries(
+    @CurrentUser() user: any,
+    @Query('customerId') customerId?: string,
+    @Query('status') status?: string,
+  ) {
+    if (!isUserSuperAdmin(user)) throw new ForbiddenException('Only a Super Admin can view delivery logs.');
+    return this.whatsappService!.listCustomerDeliveries({ customerId: Number(customerId) || undefined, status });
+  }
+
+  @Post('whatsapp-deliveries/:id/retry')
+  @ApiOperation({ summary: 'Retry a failed customer WhatsApp message (Super Admin)' })
+  async retryWhatsapp(@CurrentUser() user: any, @Param('id') id: string) {
+    if (!isUserSuperAdmin(user)) throw new ForbiddenException('Only a Super Admin can retry messages.');
+    return this.whatsappService!.retryCustomerDelivery(Number(id));
+  }
 
   @Get()
   @ApiOperation({ summary: 'Get paginated notifications list' })

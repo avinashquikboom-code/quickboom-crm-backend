@@ -1,3 +1,6 @@
+import { ModuleRef } from '@nestjs/core';
+import { WhatsappService } from '../whatsapp/whatsapp.service';
+import { WHATSAPP_EVENT_KEYS } from '../../common/constants/whatsapp-events';
 import {
   Injectable,
   BadRequestException,
@@ -56,6 +59,7 @@ export class WorkService {
     private readonly workPermissionService: WorkPermissionService,
     @Optional() private readonly planScheduleGateway?: PlanScheduleGateway,
     @Optional() private readonly notificationService?: NotificationService,
+    @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
 
   /**
@@ -574,6 +578,8 @@ export class WorkService {
       date: result.scheduledDate ? new Date(result.scheduledDate).toISOString().split('T')[0] : undefined,
     });
 
+    this.notifySchedule(result, 'CREATED', { customer: true });
+
     // Immediate Push Notification to Assigned Employee
     if (this.notificationService && result.assignedToId) {
       this.notificationService
@@ -584,6 +590,115 @@ export class WorkService {
     }
 
     return result;
+  }
+
+  private scheduleDate(value: any): string {
+    return value
+      ? new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' }).format(new Date(value))
+      : 'a new date';
+  }
+
+  /**
+   * Tells the customer (and, for moves and cancellations, the assigned staff) about a schedule.
+   * Runs in the background and never fails the change that triggered it.
+   */
+  private notifySchedule(
+    work: any,
+    kind: 'CREATED' | 'UPDATED' | 'CANCELLED' | 'GENERATED',
+    audience: { customer?: boolean; staff?: boolean },
+  ) {
+    void (async () => {
+      const date = this.scheduleDate(work.scheduledDate);
+      const name = work.title || 'content activity';
+      const text = {
+        CREATED: ['New Schedule Added', `A new content schedule for ${date} has been added to your calendar.`],
+        GENERATED: ['Your Content Calendar Is Ready', 'Your content schedules have been added to your calendar.'],
+        UPDATED: ['Schedule Updated', `"${name}" is now scheduled for ${date}${work.scheduledTime ? ` at ${work.scheduledTime}` : ''}.`],
+        CANCELLED: ['Schedule Cancelled', `"${name}" planned for ${date} has been cancelled.`],
+      }[kind];
+      const type = `CALENDAR_SCHEDULE_${kind === 'GENERATED' ? 'CREATED' : kind}`;
+      const eventKey =
+        kind === 'GENERATED'
+          ? `CALENDAR_GENERATED:${work.subscriptionId}`
+          : `${type}:${work.id}:${kind === 'UPDATED' ? new Date(work.updatedAt || Date.now()).getTime() : 'once'}`;
+
+      const recipients = [
+        ...(audience.customer ? await this.resolveCustomerRecipients(work.customerId) : []),
+        ...(audience.staff ? [work.assignedTo?.userId, work.editor?.userId].filter(Boolean) : []),
+      ];
+      for (const userId of new Set<number>(recipients)) {
+        const duplicate = await this.prisma.notification.findFirst({
+          where: { userId, type, data: { path: ['eventKey'], equals: eventKey } },
+          select: { id: true },
+        });
+        if (duplicate) continue;
+        const data: Record<string, any> = {
+          customerId: String(work.customerId),
+          screen: 'customer_calendar',
+          eventKey,
+          ...(kind === 'GENERATED'
+            ? { subscriptionId: String(work.subscriptionId) }
+            : { workId: String(work.id), scheduleId: String(work.id) }),
+        };
+        const row = await this.prisma.notification.create({
+          data: { customerId: work.customerId, userId, title: text[0], message: text[1], type, data },
+        });
+        await this.deliverWorkNotification({ id: row.id, userId, customerId: work.customerId, title: text[0], message: text[1], type, data });
+      }
+      await this.sendScheduleWhatsApp(work, kind, eventKey);
+    })().catch((err) => this.logger.warn(`[SCHEDULE_NOTIFY] workId=${work?.id} kind=${kind} error=${err?.message}`));
+  }
+
+  /** WhatsApp copy of a schedule event; independent of the in-app and push notifications. */
+  private async sendScheduleWhatsApp(work: any, kind: 'CREATED' | 'UPDATED' | 'CANCELLED' | 'GENERATED', eventKey: string) {
+    const whatsapp = this.moduleRef?.get(WhatsappService, { strict: false });
+    if (!whatsapp) return;
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: work.customerId },
+      include: { assignedEmployeeRel: true },
+    });
+    const name = customer?.name || customer?.companyName || 'Customer';
+    const company = customer?.companyName || name;
+
+    if (kind !== 'GENERATED') {
+      await whatsapp.sendCustomerEvent({
+        eventKey: WHATSAPP_EVENT_KEYS[`SCHEDULE_${kind}`],
+        customerId: work.customerId,
+        workId: work.id,
+        idempotencyKey: eventKey,
+        params: [name, work.title || 'content activity', this.scheduleDate(work.scheduledDate), work.scheduledTime || 'To be confirmed', company],
+      });
+      return;
+    }
+
+    // Loaded lazily to avoid a file import cycle between the work and customer modules.
+    const { CustomerService } = require('../customer/customer.service');
+    const customers: any = this.moduleRef!.get(CustomerService, { strict: false });
+    const pdf = await customers.generateCustomerCalendarSchedulePdf(work.customerId);
+    const [sub, first] = await Promise.all([
+      this.prisma.customerSubscription.findUnique({ where: { id: work.subscriptionId }, include: { plan: true } }),
+      this.prisma.work.findFirst({
+        where: { customerId: work.customerId, subscriptionId: work.subscriptionId },
+        orderBy: { scheduledDate: 'asc' },
+      }),
+    ]);
+    await whatsapp.sendCustomerEvent({
+      eventKey: WHATSAPP_EVENT_KEYS.CALENDAR_PDF,
+      customerId: work.customerId,
+      subscriptionId: work.subscriptionId,
+      idempotencyKey: eventKey,
+      document: { buffer: pdf.buffer, filename: pdf.filename },
+      params: [
+        company,
+        sub?.plan?.name || 'Subscription Plan',
+        this.scheduleDate(sub?.startDate),
+        this.scheduleDate(sub?.endDate),
+        this.scheduleDate(first?.scheduledDate || sub?.startDate),
+        this.scheduleDate(first?.scheduledDate || sub?.startDate),
+        [customer?.assignedEmployeeRel?.firstName, customer?.assignedEmployeeRel?.lastName].filter(Boolean).join(' ') || 'To be assigned',
+        await whatsapp.sellerName(WHATSAPP_EVENT_KEYS.CALENDAR_PDF),
+      ],
+    });
   }
 
   /** Active customer-side logins (not employees) that should receive notifications about a customer's work. */
@@ -803,6 +918,20 @@ export class WorkService {
       planId: result.subscriptionId,
       date: result.scheduledDate ? new Date(result.scheduledDate).toISOString().split('T')[0] : undefined,
     });
+
+    if (dto.status === WorkStatus.CANCELLED && existing.status !== WorkStatus.CANCELLED) {
+      this.notifySchedule(result, 'CANCELLED', { customer: true, staff: true });
+    } else if (
+      (dto.scheduledDate && new Date(dto.scheduledDate).getTime() !== new Date(existing.scheduledDate as any).getTime()) ||
+      (dto.scheduledTime !== undefined && dto.scheduledTime !== existing.scheduledTime)
+    ) {
+      this.notifySchedule(result, 'UPDATED', { customer: true, staff: true });
+    }
+    if (result.assignedToId && result.assignedToId !== existing.assignedToId) {
+      this.notificationService
+        ?.sendWorkAssignmentNotification(result.assignedToId, result, Boolean(existing.assignedToId))
+        .catch((err) => this.logger.warn(`Failed to send work assignment notification: ${err?.message}`));
+    }
 
     // Notification 4: Employee Starts Work -> customer. Sent once per work (event key), after the status commit.
     if (
@@ -1149,6 +1278,12 @@ export class WorkService {
       },
     });
 
+    if (updated.assignedToId && updated.assignedToId !== existing.assignedToId) {
+      this.notificationService
+        ?.sendWorkAssignmentNotification(updated.assignedToId, updated, Boolean(existing.assignedToId))
+        .catch((err) => this.logger.warn(`Failed to send work assignment notification: ${err?.message}`));
+    }
+
     return {
       success: true,
       message: 'Staff successfully assigned to schedule.',
@@ -1193,6 +1328,8 @@ export class WorkService {
         work: updated,
       };
     });
+
+    this.notifySchedule(existing, 'CANCELLED', { customer: true, staff: true });
 
     this.emitRealtimeScheduleEvent(existing.customerId, 'PLAN_SCHEDULE_DELETED', {
       scheduleId: existing.id,
@@ -2913,6 +3050,10 @@ assignedEmployee: ${item.assignedEmployee}`);
       return [...existingWorks, ...createdItems];
     }, { maxWait: 10000, timeout: 30000 });
 
+    if (totalCreated > 0) {
+      this.notifySchedule({ customerId: numCustomerId, subscriptionId: targetSub.id }, 'GENERATED', { customer: true });
+    }
+
     return {
       success: true,
       message: `Successfully generated ${totalCreated} plan workflow activities for customer CUST-${numCustomerId}.`,
@@ -3136,20 +3277,8 @@ assignedEmployee: ${item.assignedEmployee}`);
       return updated;
     });
 
-    // Notify assigned staff if present
-    const staffUserIds = [result.assignedTo?.userId, result.editor?.userId].filter(Boolean) as number[];
-    for (const uid of staffUserIds) {
-      await this.prisma.notification.create({
-        data: {
-          customerId: result.customerId,
-          userId: uid,
-          title: 'Schedule Updated by Customer',
-          message: `Customer rescheduled "${result.title}" to ${newDate.toLocaleDateString()} at ${result.scheduledTime}.`,
-          type: 'SCHEDULE_RESCHEDULED',
-          data: { workId: result.id, newDate: result.scheduledDate },
-        },
-      });
-    }
+    // The customer made this change, so only the assigned staff need to hear about it.
+    this.notifySchedule(result, 'UPDATED', { staff: true });
 
     return {
       success: true,

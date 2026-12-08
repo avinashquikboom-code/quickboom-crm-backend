@@ -1,3 +1,4 @@
+import { WHATSAPP_EVENT_KEYS } from '../../common/constants/whatsapp-events';
 import { classifyMetaFailure } from '../lead/lead-stage-provider-outcome';
 import { Injectable, Logger, Optional } from '@nestjs/common';
 import { ModuleRef } from '@nestjs/core';
@@ -337,10 +338,8 @@ export class WhatsappService {
     // Check if custom template does not exist locally (TEST 3)
     const knownSystemTemplates = [
       'customer_welcome',
-      'plan_activation_success',
       'payment_success',
       'calendar_scheduled',
-      'plan_expiry_reminder',
       'hello_world',
     ];
     const isSystemTemplate = knownSystemTemplates.includes(resolvedTemplateName);
@@ -1175,6 +1174,228 @@ export class WhatsappService {
     return { errorReason: 'DOWNLOAD_FAILED', error: 'Failed to download Meta media' };
   }
 
+  private businessDate(value?: string | Date | null): string {
+    if (!value) return 'To be confirmed';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    return new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', timeZone: 'Asia/Kolkata' }).format(date);
+  }
+
+  /** Our business name as customers should read it: the company that owns the event's template. */
+  async sellerName(eventKey: string): Promise<string> {
+    const template: any = await this.prisma.metaTemplate?.findFirst({
+      where: { key: eventKey, deletedAt: null },
+      include: { customer: { select: { companyName: true } } },
+    });
+    return template?.customer?.companyName || 'QB Suite';
+  }
+
+  /** The 16 body values of the plan purchase template, in order. */
+  private async planPurchaseParams(input: {
+    customerId: number;
+    planName: string;
+    subscriptionId?: number;
+  }): Promise<string[]> {
+    const { customerId, subscriptionId } = input;
+    const [customer, sub, payment, firstWork] = await Promise.all([
+      this.prisma.customer.findUnique({ where: { id: customerId }, include: { assignedEmployeeRel: true } }),
+      subscriptionId ? this.prisma.customerSubscription?.findUnique({ where: { id: subscriptionId } }) : null,
+      subscriptionId
+        ? this.prisma.paymentHistory?.findFirst({
+            where: { subscriptionId, customerId, deletedAt: null },
+            orderBy: { createdAt: 'desc' },
+          })
+        : null,
+      subscriptionId
+        ? this.prisma.work?.findFirst({ where: { customerId, subscriptionId }, orderBy: { scheduledDate: 'asc' } })
+        : null,
+    ]);
+    const money = (n?: number | null) => (n == null ? 'As per invoice' : `₹${Number(n).toLocaleString('en-IN')}`);
+    const paid = payment?.amount ?? sub?.paidAmount ?? null;
+    const total = payment?.totalAmount ?? sub?.customPrice ?? paid;
+    const company = (customer as any)?.companyName || (customer as any)?.name || 'your business';
+    const representative = (customer as any)?.assignedEmployeeRel;
+    const balance = total != null && paid != null ? Math.max(0, total - paid) : null;
+    return [
+      (customer as any)?.name || company,
+      input.planName,
+      await this.sellerName(WHATSAPP_EVENT_KEYS.PLAN_PURCHASE),
+      this.businessDate(payment?.createdAt || sub?.createdAt || new Date()),
+      this.businessDate(sub?.startDate),
+      this.businessDate(sub?.endDate),
+      this.businessDate((firstWork as any)?.scheduledDate || sub?.startDate),
+      this.businessDate((firstWork as any)?.scheduledDate),
+      money(total),
+      money(paid),
+      money(balance),
+      String(payment?.paymentMethod || 'Online').replace(/_/g, ' '),
+      balance && balance > 0 ? 'Partially Paid' : 'Paid',
+      [representative?.firstName, representative?.lastName].filter(Boolean).join(' ') || 'To be assigned',
+      String(subscriptionId ?? '-'),
+      'We look forward to working with you.',
+    ];
+  }
+
+  /**
+   * Sends one customer event with the template an admin assigned to it. One record per
+   * idempotency key, so a repeated webhook or job run cannot send the same message twice.
+   * Success means Meta returned a message id; there is no plain-text substitute.
+   */
+  async sendCustomerEvent(input: {
+    eventKey: string;
+    customerId: number;
+    idempotencyKey: string;
+    params: string[];
+    subscriptionId?: number;
+    workId?: number;
+    document?: { buffer: Buffer; filename: string };
+  }): Promise<WhatsAppSendResult> {
+    const table = this.prisma.customerWhatsAppDelivery;
+    let row: any;
+    try {
+      row = await table.create({
+        data: {
+          idempotencyKey: input.idempotencyKey,
+          eventKey: input.eventKey,
+          customerId: input.customerId,
+          subscriptionId: input.subscriptionId ?? null,
+          workId: input.workId ?? null,
+          params: input.params,
+        },
+      });
+    } catch (err: any) {
+      if (err?.code !== 'P2002') throw err;
+      row = await table.findUnique({ where: { idempotencyKey: input.idempotencyKey } });
+      // Only a failed delivery may be attempted again.
+      const claimed = await table.updateMany({ where: { id: row.id, status: 'FAILED' }, data: { status: 'PENDING' } });
+      if (!claimed.count) return { success: true, skippedDuplicate: true } as any;
+    }
+
+    const finish = async (data: Record<string, any>) => {
+      await table.update({ where: { id: row.id }, data: { ...data, attempts: { increment: 1 } } });
+    };
+    const fail = async (errorCode: string, error: string, retryable = false) => {
+      await finish({ status: 'FAILED', errorCode, error: error.slice(0, 1000), retryable });
+      this.logger.warn(`[WHATSAPP_EVENT] ${input.eventKey} customerId=${input.customerId} failed: ${errorCode}`);
+      return { success: false, reason: errorCode, error } as WhatsAppSendResult;
+    };
+
+    try {
+      const template = await this.prisma.metaTemplate.findFirst({
+        where: { key: input.eventKey, status: 'APPROVED', isLocalActive: true, deletedAt: null },
+        orderBy: { updatedAt: 'desc' },
+      });
+      if (!template) {
+        return await fail('TEMPLATE_NOT_ASSIGNED', `No approved WhatsApp template is assigned to ${input.eventKey}.`);
+      }
+      const expected = new Set(template.body.match(/\{\{\s*\w+\s*\}\}/g) || []).size;
+      if (expected !== input.params.length) {
+        return await fail(
+          'TEMPLATE_PARAMETER_MISMATCH',
+          `Template ${template.templateName} needs ${expected} values; this event supplies ${input.params.length}.`,
+        );
+      }
+      const wantsDocument = String(template.headerType || '').toUpperCase() === 'DOCUMENT';
+      if (wantsDocument !== Boolean(input.document)) {
+        return await fail('TEMPLATE_HEADER_MISMATCH', `Template ${template.templateName} header does not match this event.`);
+      }
+
+      const { phone } = await this.resolveCustomerPhone(input.customerId);
+      if (!phone) return await fail('INVALID_PHONE', 'Customer has no valid mobile number.');
+      const optedOut = await this.prisma.whatsAppConversation?.findFirst({
+        where: { phone: { endsWith: phone.slice(-10) }, optInStatus: false },
+        select: { id: true },
+      });
+      if (optedOut) return await fail('OPTED_OUT', 'Customer has opted out of WhatsApp messages.');
+
+      const components: Record<string, any>[] = [];
+      if (input.document) {
+        const media = await this.uploadMediaBuffer(input.document.buffer, input.document.filename);
+        if (!media.mediaId) return await fail('MEDIA_UPLOAD_FAILED', media.error || 'PDF upload failed', !media.skipped);
+        components.push({
+          type: 'header',
+          parameters: [{ type: 'document', document: { id: media.mediaId, filename: input.document.filename } }],
+        });
+      }
+      // Meta rejects empty values, new lines and tabs inside a body variable.
+      components.push({
+        type: 'body',
+        parameters: input.params.map((p) => ({ type: 'text', text: String(p).replace(/\s+/g, ' ').trim() || '-' })),
+      });
+
+      const result: any = await this.sendTemplate(
+        phone, template.templateName, [], template.language, undefined, undefined,
+        template.customerId ?? undefined, undefined, { components },
+      );
+      const messageId = result?.messageId || result?.providerMessageId;
+      await table.update({
+        where: { id: row.id },
+        data: { templateName: template.templateName, recipient: this.maskPhone(phone) },
+      });
+      if (!result?.success || !messageId) {
+        // Rate limits, Meta outages and network failures are worth retrying; rejections are not.
+        const transient =
+          result?.providerStatus === 429 || result?.providerStatus >= 500 ||
+          [4, 80007, 130429, 131000, 131016, 133004].includes(Number(result?.metaErrorCode));
+        return await fail(
+          String(result?.metaErrorCode || result?.reason || result?.errorCode || 'SEND_FAILED'),
+          result?.metaErrorMessage || result?.providerMessage || result?.message || result?.error || 'Meta did not accept the message',
+          transient && !result?.skipped,
+        );
+      }
+      await finish({ status: 'SENT', providerMessageId: String(messageId), sentAt: new Date(), errorCode: null, error: null, retryable: false });
+      return { ...result, messageId: String(messageId) };
+    } catch (err: any) {
+      // The request may or may not have reached Meta, so it is left for a manual retry.
+      return await fail('UNEXPECTED_ERROR', err?.message || 'Unknown error');
+    }
+  }
+
+  listCustomerDeliveries(filter: { customerId?: number; status?: string }) {
+    return this.prisma.customerWhatsAppDelivery.findMany({
+      where: { customerId: filter.customerId || undefined, status: filter.status || undefined },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+  }
+
+  /** Resends a FAILED delivery. Anything already accepted by Meta is never sent again. */
+  async retryCustomerDelivery(id: number): Promise<WhatsAppSendResult> {
+    const row = await this.prisma.customerWhatsAppDelivery.findUnique({ where: { id } });
+    if (!row || row.status !== 'FAILED') {
+      return { success: false, reason: 'NOT_RETRYABLE', error: 'Only a failed delivery can be retried.' } as WhatsAppSendResult;
+    }
+    let document: { buffer: Buffer; filename: string } | undefined;
+    if (row.eventKey === WHATSAPP_EVENT_KEYS.CALENDAR_PDF) {
+      const { CustomerService } = require('../customer/customer.service');
+      const customers: any = this.moduleRef!.get(CustomerService, { strict: false });
+      document = await customers.generateCustomerCalendarSchedulePdf(row.customerId);
+    }
+    return this.sendCustomerEvent({
+      eventKey: row.eventKey,
+      customerId: row.customerId,
+      idempotencyKey: row.idempotencyKey,
+      params: row.params as string[],
+      subscriptionId: row.subscriptionId ?? undefined,
+      workId: row.workId ?? undefined,
+      document,
+    });
+  }
+
+  /** Automatic retry of temporary failures only, at most three attempts each. */
+  async retryTransientCustomerDeliveries(): Promise<void> {
+    const rows = await this.prisma.customerWhatsAppDelivery.findMany({
+      where: {
+        status: 'FAILED',
+        retryable: true,
+        attempts: { lt: 3 },
+        createdAt: { gte: new Date(Date.now() - 24 * 60 * 60 * 1000) },
+      },
+      take: 25,
+    });
+    for (const row of rows) await this.retryCustomerDelivery(row.id);
+  }
+
   async resolveCustomerPhone(customerId: number): Promise<{ phone: string | null; customerName: string }> {
     try {
       const customer = await this.prisma.customer.findUnique({
@@ -1371,59 +1592,32 @@ export class WhatsappService {
       const maskedPhone = this.maskPhone(targetPhone);
       this.logger.log(`[WHATSAPP] Customer phone resolved: ${maskedPhone}`);
 
-      // 3. Format dynamic variables
-      const resolvedName = customerName || 'Customer';
-      const billingCycle = params.billingCycle || 'Monthly';
-      const startDateStr = params.startDate
-        ? new Date(params.startDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
-        : new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
-      const expiryDateStr = params.expiryDate
-        ? new Date(params.expiryDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })
-        : 'Ongoing';
+      // 3. Send the template assigned to this event, with real subscription and payment values
+      const result = await this.sendCustomerEvent({
+        eventKey: WHATSAPP_EVENT_KEYS.PLAN_PURCHASE,
+        customerId,
+        subscriptionId,
+        idempotencyKey: `PLAN_PURCHASE:${paymentId || subscriptionId}`,
+        params: await this.planPurchaseParams(params),
+      });
 
-      const templateName = 'plan_activation_success';
-      const templateParameters: Array<{ type: 'text'; text: string }> = [
-        { type: 'text', text: resolvedName },
-        { type: 'text', text: planName },
-        { type: 'text', text: billingCycle },
-        { type: 'text', text: startDateStr },
-        { type: 'text', text: expiryDateStr },
-      ];
-
-      const fallbackText = `Hi ${resolvedName} 👋\n\nYour ${planName} plan has been activated successfully.\n\nPlan: ${planName}\nBilling: ${billingCycle}\nValid From: ${startDateStr}\nValid Until: ${expiryDateStr}\n\nThank you for choosing QuikBoom! 🎉`;
-
-      // 4. Send template via Meta Cloud API
-      const result = await this.sendTemplate(
-        targetPhone,
-        templateName,
-        templateParameters,
-        'en_US',
-        fallbackText,
-      );
-
-      if (result.success) {
-        this.logger.log(`[WHATSAPP] Plan activation template sent successfully: messageId=${result.messageId || 'N/A'}`);
-
-        // Update notification DB record with WhatsApp delivery metadata for idempotency
-        if (params.notificationId) {
-          try {
-            const notif = await this.prisma.notification.findUnique({ where: { id: params.notificationId } });
-            const existingData = (notif?.data as any) || {};
-            await this.prisma.notification.update({
-              where: { id: params.notificationId },
+      if (result.success && params.notificationId) {
+        try {
+          const notif = await this.prisma.notification.findUnique({ where: { id: params.notificationId } });
+          await this.prisma.notification.update({
+            where: { id: params.notificationId },
+            data: {
               data: {
-                data: {
-                  ...existingData,
-                  whatsappSent: true,
-                  whatsappMessageId: result.messageId || 'SUCCESS',
-                  whatsappRecipient: maskedPhone,
-                  whatsappSentAt: new Date().toISOString(),
-                } as any,
-              },
-            });
-          } catch (updateErr: any) {
-            this.logger.warn(`Non-fatal: Failed updating notification data with WhatsApp status: ${updateErr?.message}`);
-          }
+                ...((notif?.data as any) || {}),
+                whatsappSent: true,
+                whatsappMessageId: result.messageId,
+                whatsappRecipient: maskedPhone,
+                whatsappSentAt: new Date().toISOString(),
+              } as any,
+            },
+          });
+        } catch (updateErr: any) {
+          this.logger.warn(`Non-fatal: Failed updating notification data with WhatsApp status: ${updateErr?.message}`);
         }
       }
 
@@ -1738,35 +1932,23 @@ export class WhatsappService {
     expiryDate: string | Date;
     daysRemaining?: number;
   }): Promise<WhatsAppSendResult> {
-    const { customerId, planName, expiryDate, daysRemaining } = params;
-    let targetPhone = this.normalizePhoneNumber(params.to);
-    let customerName = params.customerName;
-
-    if (!targetPhone) {
-      const resolved = await this.resolveCustomerPhone(customerId);
-      targetPhone = resolved.phone;
-      if (!customerName) customerName = resolved.customerName;
-    }
-
-    if (!targetPhone) {
-      return { success: false, skipped: true, reason: 'NO_PHONE' };
-    }
-
-    const resolvedName = customerName || 'Valued Customer';
-    const expiryDateStr = expiryDate instanceof Date ? expiryDate.toLocaleDateString('en-IN') : String(expiryDate);
-    const days = daysRemaining !== undefined ? daysRemaining : 3;
-
-    const templateName = 'plan_expiry_reminder';
-    const templateParameters: Array<{ type: 'text'; text: string }> = [
-      { type: 'text', text: resolvedName },
-      { type: 'text', text: planName },
-      { type: 'text', text: String(days) },
-      { type: 'text', text: expiryDateStr },
-    ];
-
-    const fallbackText = `Hi ${resolvedName} ⚠️\n\nYour ${planName} plan will expire in ${days} days on ${expiryDateStr}.\n\nPlease renew your subscription to maintain uninterrupted CRM services.\n\nThank you for choosing QuikBoom!`;
-
-    return this.sendTemplate(targetPhone, templateName, templateParameters, 'en_US', fallbackText);
+    const { customerId, planName, expiryDate } = params;
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: customerId },
+      select: { name: true, companyName: true },
+    });
+    const date = this.businessDate(expiryDate);
+    return this.sendCustomerEvent({
+      eventKey: WHATSAPP_EVENT_KEYS.PLAN_EXPIRY,
+      customerId,
+      idempotencyKey: `PLAN_EXPIRY:${customerId}:${date}`,
+      params: [
+        params.customerName || customer?.name || 'Customer',
+        planName,
+        date,
+        customer?.companyName || customer?.name || 'your business',
+      ],
+    });
   }
 
   /**
@@ -2869,6 +3051,15 @@ export class WhatsappService {
         await this.prisma.hrmNotificationDelivery.updateMany({
           where: { providerMessageId: messageId, channel: 'WHATSAPP' },
           data: { status: mapped, error: errorMessage || null },
+        });
+      }
+      if (mapped && this.prisma.customerWhatsAppDelivery?.updateMany) {
+        await this.prisma.customerWhatsAppDelivery.updateMany({
+          where: {
+            providerMessageId: messageId,
+            status: { notIn: mapped === 'SENT' ? ['DELIVERED', 'READ'] : mapped === 'DELIVERED' ? ['READ'] : [] },
+          },
+          data: { status: mapped, error: mapped === 'FAILED' ? errorMessage || 'WhatsApp delivery failed' : null },
         });
       }
       if (mapped && this.prisma.hopKidCouponDelivery?.updateMany) {

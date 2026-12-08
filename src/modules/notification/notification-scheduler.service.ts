@@ -1,6 +1,7 @@
-import { Injectable, Logger, OnModuleInit, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationService } from './notification.service';
+import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { SubscriptionStatus, WorkStatus } from '@prisma/client';
 
 /**
@@ -36,6 +37,7 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
   constructor(
     private readonly prisma: PrismaService,
     private readonly notificationService: NotificationService,
+    @Optional() private readonly whatsappService?: WhatsappService,
   ) {}
 
   onModuleInit() {
@@ -48,6 +50,9 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
 
     // Periodic check every 1 hour (3600000 ms) for general reminders & cleanup
     this.timer = setInterval(() => {
+      this.whatsappService?.retryTransientCustomerDeliveries().catch((err) => {
+        this.logger.warn(`WhatsApp retry error: ${err?.message}`);
+      });
       this.runAllScheduledChecks().catch((err) => {
         this.logger.error(`Periodic scheduled check error: ${err?.message}`, err?.stack);
       });
@@ -74,7 +79,7 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
 
   /**
    * Run all automated notifications:
-   * 1. 3-day subscription expiry reminders (Customer)
+   * 1. Day-before subscription expiry reminders (Customer)
    * 2. Tomorrow's calendar activity reminders (Customer + Employee)
    * 3. Pending scheduled offer notifications
    * 4. 7-day notification cleanup
@@ -82,7 +87,9 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
   async runAllScheduledChecks() {
     this.logger.log('Starting automated notification scheduler cycle...');
 
-    const subCount = await this.checkSubscriptionExpiries();
+    // The cycle runs hourly; hold reminders until 9 AM IST so nobody is woken at midnight.
+    const istHour = new Date(Date.now() + 5.5 * 60 * 60 * 1000).getUTCHours();
+    const subCount = istHour >= 9 ? await this.checkSubscriptionExpiries() : 0;
     const { customerCount, employeeCount } = await this.checkTomorrowCalendarSchedules();
     const scheduledOffersCount = await this.notificationService.processScheduledCampaigns();
     const cleanupCount = await this.cleanupOldNotifications();
@@ -119,9 +126,9 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
   }
 
   /**
-   * Check for active subscriptions expiring in exactly 3 days
+   * Reminds customers whose subscription ends tomorrow (IST), once per subscription and end date.
    */
-  async checkSubscriptionExpiries(dayOffset = 3): Promise<number> {
+  async checkSubscriptionExpiries(dayOffset = 1): Promise<number> {
     const { start, end } = getIstDayWindow(dayOffset);
     let notifiedCount = 0;
 
@@ -133,32 +140,44 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
           customer: { deletedAt: null, isDeleted: false, isActive: true },
           endDate: { gte: start, lte: end },
         },
-        include: {
-          customer: {
-            select: {
-              id: true,
-              name: true,
-              companyName: true,
-              users: { where: { deletedAt: null }, select: { id: true }, take: 1 },
-            },
-          },
-          plan: { select: { id: true, name: true } },
-        },
+        include: { plan: { select: { id: true, name: true } } },
       });
 
-      const sevenDaysAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000);
-
       for (const sub of expiringSubs) {
-        // Prevent duplicate notification within 7 days
-        const alreadyNotified = await this.prisma.notification.findFirst({
+        // Already renewed or extended: another subscription runs past this one.
+        const renewal = await this.prisma.customerSubscription.findFirst({
+          where: {
+            customerId: sub.customerId,
+            id: { not: sub.id },
+            deletedAt: null,
+            status: SubscriptionStatus.ACTIVE,
+            endDate: { gt: end },
+          },
+          select: { id: true },
+        });
+        if (renewal) continue;
+
+        const eventKey = `SUBSCRIPTION_EXPIRY:${sub.id}:${new Date(sub.endDate).toISOString().slice(0, 10)}`;
+        const sent: any = await this.prisma.notification.findFirst({
           where: {
             customerId: sub.customerId,
             type: 'SUBSCRIPTION_EXPIRING_SOON',
-            createdAt: { gte: sevenDaysAgo },
+            data: { path: ['eventKey'], equals: eventKey },
           },
         });
-
-        if (alreadyNotified) {
+        if (sent) {
+          // Retry only the push on the same row; never a second notification, email or WhatsApp.
+          if (sent.data?.deliveryStatus === 'FCM_DELIVERY_FAILED') {
+            await this.notificationService.sendPushNotification({
+              existingNotificationId: sent.id,
+              userId: sent.userId,
+              customerId: sent.customerId,
+              title: sent.title,
+              body: sent.message,
+              type: sent.type,
+              data: sent.data,
+            });
+          }
           continue;
         }
 
@@ -166,13 +185,11 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
           sub.customerId,
           sub,
           dayOffset,
+          eventKey,
         );
-
         if (res) {
           notifiedCount++;
-          this.logger.log(
-            `Sent 3-day subscription expiry notification to customer #${sub.customerId} for plan "${sub.plan?.name}"`,
-          );
+          this.logger.log(`Sent expiry reminder to customer #${sub.customerId} for subscription #${sub.id}`);
         }
       }
     } catch (err: any) {
