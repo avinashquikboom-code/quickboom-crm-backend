@@ -1158,29 +1158,48 @@ export class WhatsappInboxService {
       }
 
       // Enforce WABA separation when conversation is bound to a specific phoneNumberId
-      if (
-        approvedTemplate.wabaId &&
-        conv.phoneNumberId &&
-        (this.prisma as any).metaBillingWabaAccount?.findFirst
-      ) {
-        try {
-          const acc = await (this.prisma as any).metaBillingWabaAccount.findFirst({
-            where: { customerId: tenantId, phoneNumberId: conv.phoneNumberId },
-            select: { wabaId: true },
-          });
-          if (acc?.wabaId && acc.wabaId !== approvedTemplate.wabaId) {
-            throw new BadRequestException(
-              `Template "${approvedTemplate.name}" belongs to WABA ${approvedTemplate.wabaId}, which does not match this conversation's WhatsApp number.`,
-            );
+      if (approvedTemplate.wabaId && conv.phoneNumberId) {
+        const resolvedWaba = await this.resolveWabaIdForPhoneNumberId(tenantId, conv.phoneNumberId);
+        if (resolvedWaba && resolvedWaba !== approvedTemplate.wabaId) {
+          throw new BadRequestException(
+            `Template "${approvedTemplate.name}" belongs to WABA ${approvedTemplate.wabaId}, which does not match this conversation's WhatsApp number.`,
+          );
+        }
+      }
+
+      const hdrType = String(approvedTemplate.headerType || 'NONE').toUpperCase();
+      if (['IMAGE', 'DOCUMENT', 'VIDEO'].includes(hdrType) && !String(dto.headerMediaUrl || '').trim()) {
+        throw new BadRequestException(`Header ${hdrType.toLowerCase()} URL is required for template "${approvedTemplate.name}".`);
+      }
+
+      if (hdrType === 'TEXT' && approvedTemplate.headerContent) {
+        const hdrMatches = [...String(approvedTemplate.headerContent).matchAll(/\{\{(\d+)\}\}/g)].map((m) => Number(m[1]));
+        const maxHdrIdx = hdrMatches.length ? Math.max(...hdrMatches) : 0;
+        const hdrParams = Array.isArray(dto.headerParameters) ? dto.headerParameters : [];
+        for (let i = 0; i < maxHdrIdx; i++) {
+          const val = String(hdrParams[i] ?? '').trim();
+          if (!val || /\{\{\d+\}\}/.test(val)) {
+            throw new BadRequestException(`Header variable {{${i + 1}}} is missing or unresolved.`);
           }
-        } catch (err) {
-          if (err instanceof BadRequestException) throw err;
+        }
+      }
+
+      const bodyMatches = [...String(approvedTemplate.body || '').matchAll(/\{\{(\d+)\}\}/g)].map((m) => Number(m[1]));
+      const maxBodyIdx = Math.max(
+        bodyMatches.length ? Math.max(...bodyMatches) : 0,
+        Array.isArray(approvedTemplate.variables) ? approvedTemplate.variables.length : 0,
+      );
+      const bodyParams = Array.isArray(dto.templateParameters) ? dto.templateParameters : [];
+      for (let i = 0; i < maxBodyIdx; i++) {
+        const val = String(bodyParams[i] ?? '').trim();
+        if (!val || /\{\{\d+\}\}/.test(val)) {
+          throw new BadRequestException(`Template variable {{${i + 1}}} is missing or unresolved.`);
         }
       }
 
       let renderedBody = this.sanitizeText(approvedTemplate.body);
-      if (Array.isArray(dto.templateParameters) && dto.templateParameters.length > 0) {
-        dto.templateParameters.forEach((val: any, idx: number) => {
+      if (bodyParams.length > 0) {
+        bodyParams.forEach((val: any, idx: number) => {
           renderedBody = renderedBody.replaceAll(`{{${idx + 1}}}`, String(val ?? ''));
         });
       }
@@ -1707,18 +1726,32 @@ export class WhatsappInboxService {
     });
   }
 
+  private async resolveWabaIdForPhoneNumberId(tenantId: number, phoneNumberId?: string): Promise<string | undefined> {
+    const targetPhoneId = String(phoneNumberId || '').trim();
+    if (!targetPhoneId || !(this.prisma as any).metaBillingWabaAccount?.findMany) {
+      return undefined;
+    }
+    try {
+      const accounts = await (this.prisma as any).metaBillingWabaAccount.findMany({
+        where: { customerId: tenantId },
+        select: { wabaId: true, phoneNumbers: true },
+      });
+      for (const acc of accounts || []) {
+        const list = Array.isArray(acc?.phoneNumbers) ? acc.phoneNumbers : [];
+        if (list.some((p: any) => String(p?.id || '').trim() === targetPhoneId)) {
+          return acc.wabaId || undefined;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return undefined;
+  }
+
   async listApprovedTemplates(tenantId: number, wabaId?: string, phoneNumberId?: string) {
     let resolvedWabaId = wabaId?.trim() || undefined;
-    if (!resolvedWabaId && phoneNumberId && (this.prisma as any).metaBillingWabaAccount?.findFirst) {
-      try {
-        const acc = await (this.prisma as any).metaBillingWabaAccount.findFirst({
-          where: { customerId: tenantId, phoneNumberId: phoneNumberId.trim() },
-          select: { wabaId: true },
-        });
-        resolvedWabaId = acc?.wabaId || undefined;
-      } catch {
-        // ignore
-      }
+    if (!resolvedWabaId && phoneNumberId) {
+      resolvedWabaId = await this.resolveWabaIdForPhoneNumberId(tenantId, phoneNumberId);
     }
 
     const where: any = {
