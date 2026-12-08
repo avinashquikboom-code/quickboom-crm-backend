@@ -935,10 +935,16 @@ export class AuthService {
       throw new UnauthorizedException(inactiveEmployeeMessage);
     }
 
-    const isPasswordValid = await bcrypt.compare(password, user.passwordHash);
+    const hasHash = typeof user.passwordHash === 'string' && user.passwordHash.trim().length > 0;
+    const isPasswordValid = hasHash ? await bcrypt.compare(password, user.passwordHash) : false;
     if (!isPasswordValid) {
-      // A lead-converted login that was never verified has no password the customer chose.
-      if (isCustomerLogin && !user.employee && user.isActive && !user.isVerified && user.customer?.leadId) {
+      // A lead-converted login that was never verified or has no password hash yet.
+      if (
+        isCustomerLogin &&
+        !user.employee &&
+        user.isActive &&
+        (!hasHash || (!user.isVerified && user.customer?.leadId))
+      ) {
         await assertCustomerAccountActive(this.prisma, user);
         throw new UnauthorizedException({
           statusCode: 401,
@@ -2389,7 +2395,7 @@ export class AuthService {
     const passwordHash = await bcrypt.hash(dto.newPassword, 10);
     const updated = await this.prisma.user.updateMany({
       where: { id: user.id, customerPasswordResetAuthHash: user.customerPasswordResetAuthHash, customerPasswordResetAuthExpiresAt: { gt: now } },
-      data: { passwordHash, isVerified: true, customerPasswordResetOtpHash: null, customerPasswordResetOtpExpiresAt: null, customerPasswordResetOtpAttempts: 0, customerPasswordResetAuthHash: null, customerPasswordResetAuthExpiresAt: null },
+      data: { passwordHash, isVerified: true, mustChangePassword: false, customerPasswordResetOtpHash: null, customerPasswordResetOtpExpiresAt: null, customerPasswordResetOtpAttempts: 0, customerPasswordResetAuthHash: null, customerPasswordResetAuthExpiresAt: null },
     });
     if (!updated.count) throw new BadRequestException('Reset authorization has already been used or expired.');
     const fullName = `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.customer?.name || 'Customer';
