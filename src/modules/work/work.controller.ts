@@ -500,9 +500,8 @@ export class WorkController {
     return this.workService.getProductionFilterOptions(authEmpId);
   }
 
-  @Get('calendar')
-  @Get('customer/calendar')
-  @Get('admin/calendar')
+  // One decorator with an array: stacked @Get decorators overwrite each other, so only the top path was registered.
+  @Get(['calendar', 'customer/calendar', 'admin/calendar'])
   @UseGuards(JwtAuthGuard, CustomerGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Get scheduled calendar events' })
