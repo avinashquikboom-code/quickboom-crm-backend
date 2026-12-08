@@ -343,6 +343,7 @@ export class LeadController {
   ) {
     return this.leadService.bulkUpdateLeads(customerId, user, body, {
       status: body.status,
+      ...(body.stageId != null ? { stageId: Number(body.stageId) } : {}),
     });
   }
 

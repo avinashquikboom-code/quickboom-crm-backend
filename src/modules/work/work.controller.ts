@@ -21,6 +21,37 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CustomerGuard } from '../../common/guards/customer.guard';
 import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { isUserAdminOrStaff, isUserSuperAdmin } from '../../common/utils/role.util';
+import {
+  AdminCalendarEditInput,
+  CreateChangeRequestInput,
+  ReviewChangeRequestInput,
+  WorkChangeRequestService,
+} from './work-change-request.service';
+
+/** Platform admin / staff (not tied to one tenant), same rule as CustomerGuard's admin branch. */
+function isPlatformAdmin(user: any): boolean {
+  return isUserSuperAdmin(user) || (isUserAdminOrStaff(user) && (user?.customerId == null || Number(user.customerId) === 0));
+}
+
+/** Remove admin-only calendar fields before a response reaches a customer login. */
+function stripInternalNotes<T>(value: T, depth = 0): T {
+  if (!value || typeof value !== 'object' || depth > 5) return value;
+  if (Array.isArray(value)) return value.map((item) => stripInternalNotes(item, depth + 1)) as any;
+  if (value instanceof Date) return value;
+  const out: any = {};
+  for (const [key, item] of Object.entries(value as any)) {
+    if (key === 'internalNotes') continue;
+    out[key] = stripInternalNotes(item, depth + 1);
+  }
+  return out;
+}
+
+function forCaller<T>(req: any, result: T): T {
+  const user = req?.user;
+  if (isPlatformAdmin(user) || user?.employee != null || user?.employeeId) return result;
+  return stripInternalNotes(result);
+}
 
 function mapWorkTypeToModule(workType?: WorkType | string): string {
   if (!workType) return 'video_edit';
@@ -38,7 +69,26 @@ export class WorkController {
   constructor(
     private readonly workService: WorkService,
     private readonly workPermissionService: WorkPermissionService,
+    private readonly workChangeRequestService: WorkChangeRequestService,
   ) {}
+
+  private actorOf(user: any) {
+    const name = [user?.firstName, user?.lastName].filter(Boolean).join(' ') || user?.email || null;
+    const role = user?.role || (Array.isArray(user?.roles) ? user.roles.map((r: any) => (typeof r === 'string' ? r : r?.name)).join(',') : null);
+    return { userId: user?.id ? Number(user.id) : null, name, role };
+  }
+
+  private requirePlatformAdmin(req: any) {
+    if (!isPlatformAdmin(req?.user)) throw new ForbiddenException('Only QB Suite admins can manage customer calendars.');
+  }
+
+  private requireCustomerUser(req: any): number {
+    const customerId = Number(req?.user?.customerId);
+    if (!customerId || isPlatformAdmin(req?.user) || req?.user?.employee != null) {
+      throw new ForbiddenException('Only customer accounts can submit calendar change requests.');
+    }
+    return customerId;
+  }
 
   // ==========================================
   // WORK MODULE PERMISSIONS & ACCESS REQUESTS
@@ -284,6 +334,7 @@ export class WorkController {
   @ApiQuery({ name: 'limit', required: false })
   async findAll(
     @CurrentCustomer() customerId: string,
+    @Req() req: any,
     @Query('employeeId') employeeId?: string,
     @Query('editorId') editorId?: string,
     @Query('status') status?: WorkStatus,
@@ -292,7 +343,7 @@ export class WorkController {
     @Query('page') page?: string,
     @Query('limit') limit?: string,
   ) {
-    return this.workService.findAll(customerId, {
+    return forCaller(req, await this.workService.findAll(customerId, {
       status,
       workType,
       employeeId,
@@ -300,7 +351,7 @@ export class WorkController {
       search,
       page: page ? parseInt(page, 10) : 1,
       limit: limit ? parseInt(limit, 10) : 50,
-    });
+    }));
   }
 
   @Post('subscription/purchase')
@@ -349,12 +400,13 @@ export class WorkController {
     @CurrentCustomer() customerId: string,
     @Query('year') year: string,
     @Query('month') month: string,
+    @Req() req: any,
   ) {
-    return this.workService.getMonthCalendar(
+    return forCaller(req, await this.workService.getMonthCalendar(
       customerId,
       parseInt(year, 10),
       parseInt(month, 10),
-    );
+    ));
   }
 
   @Get('employee/calendar')
@@ -499,10 +551,14 @@ export class WorkController {
       }
     }
 
-    // Strict customer isolation: Normal customer users are bound to their authenticated customerId
-    const effectiveCustomerId = (authCustId && Number(authCustId) > 0)
-      ? Number(authCustId)
-      : (customerId || headerCustId || req?.customerId);
+    // Strict customer isolation: Normal customer users are bound to their authenticated customerId.
+    // Platform admins may inspect a specific customer's calendar via ?customerId=.
+    const requestedNumericCustomerId = req?.query?.customerId ? Number(req.query.customerId) : undefined;
+    const effectiveCustomerId = isPlatformAdmin(req?.user)
+      ? (requestedNumericCustomerId || customerId || headerCustId || req?.customerId || authCustId)
+      : ((authCustId && Number(authCustId) > 0)
+        ? Number(authCustId)
+        : (customerId || headerCustId || req?.customerId));
 
     logger.log(`[CALENDAR_AUTH_DEBUG]
 authenticatedUser: ${authUserId}
@@ -536,7 +592,7 @@ resultCount: ${Array.isArray(result) ? result.length : 0}`);
         `[CALENDAR_RESULT]\ncount: ${Array.isArray(result) ? result.length : 0}\ndata: ${JSON.stringify(result)}`,
       );
 
-      return result;
+      return forCaller(req, result);
     } catch (err: any) {
       logger.error(`[CALENDAR_API] ERROR: ${err?.message}`, err?.stack);
       throw err;
@@ -562,6 +618,79 @@ resultCount: ${Array.isArray(result) ? result.length : 0}`);
     return this.workService.generatePlanSchedules(customerIdQuery);
   }
 
+  // ==========================================
+  // CONTENT CALENDAR CUSTOMIZATION
+  // ==========================================
+
+  @Get('change-requests/mine')
+  @UseGuards(JwtAuthGuard, CustomerGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Customer: list own calendar change requests' })
+  @ApiQuery({ name: 'status', required: false })
+  @ApiQuery({ name: 'workId', required: false })
+  async listMyChangeRequests(@Req() req: any, @Query('status') status?: string, @Query('workId') workId?: string) {
+    const customerId = this.requireCustomerUser(req);
+    return this.workChangeRequestService.listForCustomer(customerId, { status, workId: workId ? Number(workId) : undefined });
+  }
+
+  @Get('admin/calendar-customers')
+  @UseGuards(JwtAuthGuard, CustomerGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Admin: customers with an active subscription and open change requests' })
+  @ApiQuery({ name: 'search', required: false })
+  async listCalendarCustomers(@Req() req: any, @Query('search') search?: string) {
+    this.requirePlatformAdmin(req);
+    return this.workChangeRequestService.listSubscribedCustomers(search);
+  }
+
+  @Get('admin/change-requests')
+  @UseGuards(JwtAuthGuard, CustomerGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Admin: list calendar change requests' })
+  @ApiQuery({ name: 'customerId', required: false })
+  @ApiQuery({ name: 'status', required: false })
+  @ApiQuery({ name: 'workId', required: false })
+  async listChangeRequests(
+    @Req() req: any,
+    @Query('customerId') queryCustomerId?: string,
+    @Query('status') status?: string,
+    @Query('workId') workId?: string,
+  ) {
+    this.requirePlatformAdmin(req);
+    const customerId = queryCustomerId
+      ? Number(queryCustomerId)
+      : (req?.customerId ? Number(req.customerId) : undefined);
+    return this.workChangeRequestService.listForAdmin({ customerId, status, workId: workId ? Number(workId) : undefined });
+  }
+
+  @Patch('admin/change-requests/:requestId')
+  @UseGuards(JwtAuthGuard, CustomerGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Admin: review a change request (UNDER_REVIEW / APPROVED / REJECTED / COMPLETED)' })
+  async reviewChangeRequest(@Req() req: any, @Param('requestId') requestId: string, @Body() body: ReviewChangeRequestInput) {
+    this.requirePlatformAdmin(req);
+    return this.workChangeRequestService.reviewRequest(Number(requestId), body || ({} as any), this.actorOf(req.user));
+  }
+
+  @Patch('admin/:id/calendar-item')
+  @UseGuards(JwtAuthGuard, CustomerGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Admin: edit a calendar item (date, content, assignee, status, notes, remarks)' })
+  async adminEditCalendarItem(@Req() req: any, @Param('id') id: string, @Body() body: AdminCalendarEditInput) {
+    this.requirePlatformAdmin(req);
+    const customerId = req?.customerId ? Number(req.customerId) : undefined;
+    return this.workChangeRequestService.adminEditWork(customerId, Number(id), body || {}, this.actorOf(req.user));
+  }
+
+  @Post(':id/change-requests')
+  @UseGuards(JwtAuthGuard, CustomerGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Customer: request a change to a calendar item (date, type, topic, caption, creative)' })
+  async createChangeRequest(@Req() req: any, @Param('id') id: string, @Body() body: CreateChangeRequestInput) {
+    const customerId = this.requireCustomerUser(req);
+    return this.workChangeRequestService.createRequest(customerId, Number(id), body || ({} as any), this.actorOf(req.user));
+  }
+
   @Get(':id')
   @UseGuards(JwtAuthGuard, CustomerGuard)
   @ApiBearerAuth()
@@ -569,8 +698,9 @@ resultCount: ${Array.isArray(result) ? result.length : 0}`);
   async findOne(
     @Param('id') id: string,
     @CurrentCustomer() customerId: string,
+    @Req() req: any,
   ) {
-    return this.workService.findOne(customerId, id);
+    return forCaller(req, await this.workService.findOne(customerId, id));
   }
 
   @Post()

@@ -242,6 +242,18 @@ export class PlanScheduleGateway implements OnGatewayConnection, OnGatewayDiscon
         this.server.to(`customer-${customerId.trim()}`).emit('plan.schedule.event', finalPayload);
         this.server.to(`customer-${customerId.trim()}`).emit(finalPayload.event, finalPayload);
       }
+
+      const employeeIds = Array.isArray(finalPayload.data?.employeeIds)
+        ? finalPayload.data.employeeIds
+        : finalPayload.data?.employeeId
+          ? [finalPayload.data.employeeId]
+          : [];
+      for (const empId of employeeIds) {
+        if (empId) {
+          this.server.to(`employee-${empId}`).emit('plan.schedule.event', finalPayload);
+          this.server.to(`employee-${empId}`).emit(finalPayload.event, finalPayload);
+        }
+      }
     }
   }
 

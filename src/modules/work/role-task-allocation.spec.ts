@@ -52,6 +52,7 @@ describe('activityTypeForStep', () => {
     ['Customer Review & Approval', null],
     ['Captions & Hashtags', null],
     ['1. Asset & Content Preparation', null],
+    ['2. Execute Rework / Re-edit / Redesign', null],
   ])('maps "%s" to %s', (title, expected) => {
     expect(activityTypeForStep(title)).toBe(expected);
   });

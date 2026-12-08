@@ -473,7 +473,8 @@ export class SubscriptionController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Create new subscription plan (Admin)' })
-  async createPlanAdmin(@Body() dto: any) {
+  async createPlanAdmin(@Body() dto: any, @CurrentUser() user: any) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
     return this.subscriptionService.createPlan(dto);
   }
 
@@ -481,34 +482,62 @@ export class SubscriptionController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Create new subscription plan (Admin Alias)' })
-  async createSubscriptionPlanAdmin(@Body() dto: any) {
+  async createSubscriptionPlanAdmin(@Body() dto: any, @CurrentUser() user: any) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
     return this.subscriptionService.createPlan(dto);
   }
 
-  @Put('admin/plans/:id')
   @Patch('admin/plans/:id')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
+  @ApiOperation({ summary: 'Partially update existing subscription plan (Admin)' })
+  async patchPlanAdmin(@Param('id') id: string, @Body() dto: any, @CurrentUser() user: any) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
+    return this.subscriptionService.updatePlan(id, dto);
+  }
+
+  @Put('admin/plans/:id')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
   @ApiOperation({ summary: 'Update existing subscription plan (Admin)' })
-  async updatePlanAdmin(@Param('id') id: string, @Body() dto: any) {
+  async updatePlanAdmin(@Param('id') id: string, @Body() dto: any, @CurrentUser() user: any) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
+    return this.subscriptionService.updatePlan(id, dto);
+  }
+
+  @Patch('admin/subscription-plans/:id')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Partially update existing subscription plan (Admin Alias)' })
+  async patchSubscriptionPlanAdmin(@Param('id') id: string, @Body() dto: any, @CurrentUser() user: any) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
     return this.subscriptionService.updatePlan(id, dto);
   }
 
   @Put('admin/subscription-plans/:id')
-  @Patch('admin/subscription-plans/:id')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Update existing subscription plan (Admin Alias)' })
-  async updateSubscriptionPlanAdmin(@Param('id') id: string, @Body() dto: any) {
+  async updateSubscriptionPlanAdmin(@Param('id') id: string, @Body() dto: any, @CurrentUser() user: any) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
     return this.subscriptionService.updatePlan(id, dto);
   }
 
   @Patch('admin/plans/:id/status')
-  @Patch('admin/subscription-plans/:id/status')
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Toggle plan active status (Admin)' })
-  async updatePlanStatusAdmin(@Param('id') id: string, @Body() body: { isActive: boolean }) {
+  async updatePlanStatusAdmin(@Param('id') id: string, @Body() body: { isActive: boolean }, @CurrentUser() user: any) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
+    return this.subscriptionService.updatePlanStatus(id, body.isActive);
+  }
+
+  @Patch('admin/subscription-plans/:id/status')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Toggle plan active status (Admin Alias)' })
+  async updateSubscriptionPlanStatusAdmin(@Param('id') id: string, @Body() body: { isActive: boolean }, @CurrentUser() user: any) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
     return this.subscriptionService.updatePlanStatus(id, body.isActive);
   }
 
@@ -516,7 +545,8 @@ export class SubscriptionController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Deactivate subscription plan (Admin)' })
-  async deletePlanAdmin(@Param('id') id: string) {
+  async deletePlanAdmin(@Param('id') id: string, @CurrentUser() user: any) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
     return this.subscriptionService.deletePlan(id);
   }
 
@@ -524,7 +554,8 @@ export class SubscriptionController {
   @UseGuards(JwtAuthGuard)
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Deactivate subscription plan (Admin Alias)' })
-  async deleteSubscriptionPlanAdmin(@Param('id') id: string) {
+  async deleteSubscriptionPlanAdmin(@Param('id') id: string, @CurrentUser() user: any) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
     return this.subscriptionService.deletePlan(id);
   }
 

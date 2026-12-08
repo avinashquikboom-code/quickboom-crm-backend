@@ -13,7 +13,8 @@ import {
   extractDeliverableQuotas,
   extractReelCount,
   generateReelWorkflowActivities,
-  generateAllPlanWorkflowActivities,
+  generateCyclePlanWorkflowActivities,
+  subscriptionQuotaMonths,
 } from '../../common/utils/plan-deliverable.util';
 import { calculateSubscriptionDates } from '../../common/utils/subscription-date.util';
 import {
@@ -2629,6 +2630,18 @@ assignedEmployee: ${item.assignedEmployee}`);
       };
     }
 
+    // Only paid (ACTIVE) subscriptions get a content calendar. TRIAL / PENDING / PAST_DUE are
+    // unpaid or failed purchases; activation paths set ACTIVE before calling this.
+    if (targetSub.status !== SubscriptionStatus.ACTIVE) {
+      this.logger.log(`[PLAN_SCHEDULE] skipped subscriptionId=${targetSub.id} status=${targetSub.status} reason=not_active`);
+      return {
+        success: false,
+        message: 'Cannot generate schedules until the subscription is paid and active.',
+        createdCount: 0,
+        schedules: [],
+      };
+    }
+
     const now = new Date();
     const isExpired = targetSub.status === SubscriptionStatus.EXPIRED || (targetSub.endDate ? now > new Date(targetSub.endDate) : false);
     if (isExpired && targetSub.status !== SubscriptionStatus.ACTIVE) {
@@ -2703,7 +2716,10 @@ assignedEmployee: ${item.assignedEmployee}`);
     const endDateStr = `${endDate.getUTCFullYear()}-${String(endDate.getUTCMonth() + 1).padStart(2, '0')}-${String(endDate.getUTCDate()).padStart(2, '0')}`;
 
     // 3. Generate the plan activities starting from scheduleStartDate
-    const planActivities = generateAllPlanWorkflowActivities(scheduleStartDate, endDate, deliverableQuotas);
+    // Plan feature quantities are monthly quotas: Quarterly / Half-Yearly / Yearly schedule
+    // each month's quota inside its own month window (Monthly output is unchanged).
+    const quotaMonths = subscriptionQuotaMonths(targetSub.billingCycle, scheduleStartDate, endDate);
+    const planActivities = generateCyclePlanWorkflowActivities(scheduleStartDate, endDate, deliverableQuotas, quotaMonths);
 
     this.logger.log(
       `[PLAN_SCHEDULE]\npurchaseDate: ${purchaseDateStr}\nscheduleStartDate: ${scheduleStartDateStr}\nactivePlanId: ${targetSub.planId || targetSub.id}\ngeneratedActivities: ${planActivities.length}`,
@@ -2752,7 +2768,7 @@ assignedEmployee: ${item.assignedEmployee}`);
             where: { id: entitlement.id },
             data: {
               planId: targetSub.planId,
-              totalQty: q.totalQty,
+              totalQty: q.totalQty * quotaMonths,
               validUntil: endDate,
             },
           });
@@ -2762,7 +2778,7 @@ assignedEmployee: ${item.assignedEmployee}`);
               customerId: numCustomerId,
               planId: targetSub.planId,
               serviceName: q.serviceName,
-              totalQty: q.totalQty,
+              totalQty: q.totalQty * quotaMonths,
               usedQty: 0,
               scheduledQty: 0,
               validUntil: endDate,
@@ -2889,7 +2905,7 @@ assignedEmployee: ${item.assignedEmployee}`);
 
           await tx.planEntitlement.update({
             where: { id: entId },
-            data: { scheduledQty: Math.min(activeCount, q.totalQty) },
+            data: { scheduledQty: Math.min(activeCount, q.totalQty * quotaMonths) },
           });
         }
       }

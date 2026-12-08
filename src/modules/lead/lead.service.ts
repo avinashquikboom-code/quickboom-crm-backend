@@ -3497,8 +3497,9 @@ export class LeadService {
     const key = norm(stageKey);
     const name = norm(stageName);
     const status = norm(resolvedStatus);
-    if (key === "WON" || name === "WON") return true;
-    return !key && !name && status === "WON";
+    const wonTokens = new Set(["WON", "CLOSED_WON"]);
+    if (wonTokens.has(key) || wonTokens.has(name)) return true;
+    return !key && !name && wonTokens.has(status);
   }
 
   isVisitDoneStage(
@@ -3822,39 +3823,67 @@ export class LeadService {
           "Customer"
         ).trim();
 
-        customer = await this.prisma.customer.create({
-          data: {
-            name: customerName,
-            companyName: updatedLead.companyName || customerName,
-            domain: updatedLead.website
-              ? updatedLead.website.replace(/^https?:\/\//, "")
-              : undefined,
-            industry: (updatedLead as any).category || null,
-            email: validLoginEmail,
-            phone: normalizedPhone,
-            alternatePhone: updatedLead.alternatePhone || null,
-            address: updatedLead.address || null,
-            city: updatedLead.city || null,
-            state: updatedLead.state || null,
-            country: updatedLead.country || "India",
-            pincode: updatedLead.pincode || null,
-            customerType: "ENTERPRISE",
-            source: updatedLead.source || "LEAD_CONVERSION",
-            leadId,
-            assignedEmployeeId: ownerEmpId,
-            assignedEmployee: ownerEmpName,
-            assignedTeamId: resolvedTeamId,
-            createdByEmployeeId: createdByEmpId,
-            department: resolvedDepartment,
-            notes: `Converted automatically from Lead #${leadId} upon transition to WON.`,
-            userLimit: 15,
-            leadLimit: 1000,
-          },
-          include: { originLead: true },
-        });
-        isNewCustomer = true;
+        const createData: any = {
+          name: customerName,
+          companyName: updatedLead.companyName || customerName,
+          domain: updatedLead.website
+            ? updatedLead.website.replace(/^https?:\/\//, "")
+            : undefined,
+          industry: (updatedLead as any).category || null,
+          email: validLoginEmail,
+          phone: normalizedPhone,
+          alternatePhone: updatedLead.alternatePhone || null,
+          address: updatedLead.address || null,
+          city: updatedLead.city || null,
+          state: updatedLead.state || null,
+          country: updatedLead.country || "India",
+          pincode: updatedLead.pincode || null,
+          customerType: "ENTERPRISE",
+          source: updatedLead.source || "LEAD_CONVERSION",
+          leadId,
+          assignedEmployeeId: ownerEmpId,
+          assignedEmployee: ownerEmpName,
+          assignedTeamId: resolvedTeamId,
+          createdByEmployeeId: createdByEmpId,
+          department: resolvedDepartment,
+          notes: `Converted automatically from Lead #${leadId} upon transition to WON.`,
+          userLimit: 15,
+          leadLimit: 1000,
+        };
+        const isUniqueOn = (err: any, field: string) =>
+          err?.code === "P2002" &&
+          [].concat(err?.meta?.target || []).some((t: any) =>
+            String(t).includes(field),
+          );
+        try {
+          customer = await this.prisma.customer.create({
+            data: createData,
+            include: { originLead: true },
+          });
+          isNewCustomer = true;
+        } catch (createErr: any) {
+          if (isUniqueOn(createErr, "leadId")) {
+            // A concurrent WON update converted this lead first: link that customer.
+            customer = await this.prisma.customer.findFirst({
+              where: { leadId },
+              include: { originLead: true },
+            });
+            if (!customer || customer.deletedAt != null) throw createErr;
+          } else if (isUniqueOn(createErr, "domain") && createData.domain) {
+            // The website domain already belongs to another customer; it is optional,
+            // so convert without it instead of failing the conversion.
+            const { domain: _domain, ...withoutDomain } = createData;
+            customer = await this.prisma.customer.create({
+              data: withoutDomain,
+              include: { originLead: true },
+            });
+            isNewCustomer = true;
+          } else {
+            throw createErr;
+          }
+        }
         this.logger.log(
-          `[LEAD_WON_CONVERSION] Created new customer: #${customer.id} (${customer.name})`,
+          `[LEAD_WON_CONVERSION] ${isNewCustomer ? "Created new" : "Linked concurrently created"} customer: #${customer!.id} (${customer!.name})`,
         );
       }
 

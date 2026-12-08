@@ -180,10 +180,12 @@ model Customer {
 
 model Plan {
   id                Int                    @id @default(autoincrement())
-  name              String                 @unique
+  name              String
   code              String                 @unique
   description       String?
   monthlyPrice      Float
+  quarterlyPrice    Float?
+  halfYearlyPrice   Float?
   yearlyPrice       Float
   userLimit         Int?
   leadLimit         Int?
@@ -2476,8 +2478,17 @@ model Work {
   /// A partial unique index (raw SQL migration 20261205120100_work_generation_key_unique) allows one
   /// non-cancelled row per (subscriptionId, generationKey). Manual and rework items leave it null.
   generationKey  String?
+  /// Calendar customization: first date ever scheduled (set on the first admin/approved date change).
+  originalScheduledDate DateTime?
+  topic                 String?
+  caption               String?
+  /// Admin-only notes; never returned to the customer app.
+  internalNotes         String?
+  /// Admin remarks visible to the customer.
+  customerRemarks       String?
   createdAt      DateTime              @default(now())
   updatedAt      DateTime              @updatedAt
+  changeRequests WorkChangeRequest[]
   assignedTo     Employee?             @relation("AssignedEmployeeWorks", fields: [assignedToId], references: [id])
   editor         Employee?             @relation("AssignedEditorWorks", fields: [editorId], references: [id])
   customer       Customer              @relation(fields: [customerId], references: [id], onDelete: Cascade)
@@ -2495,6 +2506,52 @@ model Work {
   @@index([status])
   @@index([customerId, scheduledDate])
   @@index([customerId, status])
+}
+
+/// Customer content-calendar customization request against one calendar item (Work).
+model WorkChangeRequest {
+  id                Int                     @id @default(autoincrement())
+  customerId        Int
+  workId            Int
+  subscriptionId    Int?
+  requestedByUserId Int?
+  /// RESCHEDULE | CONTENT_TYPE | TOPIC | CAPTION | CREATIVE | OTHER
+  requestType       String
+  requestedDate     DateTime?
+  requestedTime     String?
+  requestedWorkType WorkType?
+  requestedTopic    String?
+  requestedCaption  String?
+  instructions      String?
+  referenceUrl      String?
+  status            WorkChangeRequestStatus @default(PENDING)
+  /// Visible to the customer (approval/rejection reason).
+  adminResponse     String?
+  /// Admin-only.
+  internalNote      String?
+  reviewedByUserId  Int?
+  reviewedAt        DateTime?
+  completedAt       DateTime?
+  /// Work values before an approved change was applied.
+  previousSnapshot  Json?
+  idempotencyKey    String?
+  createdAt         DateTime                @default(now())
+  updatedAt         DateTime                @updatedAt
+  work              Work                    @relation(fields: [workId], references: [id], onDelete: Cascade)
+
+  @@unique([customerId, idempotencyKey])
+  @@index([customerId, status])
+  @@index([workId])
+  @@index([subscriptionId])
+  @@map("work_change_requests")
+}
+
+enum WorkChangeRequestStatus {
+  PENDING
+  UNDER_REVIEW
+  APPROVED
+  REJECTED
+  COMPLETED
 }
 
 model WorkTask {
@@ -2730,6 +2787,8 @@ enum SubscriptionStatus {
 
 enum SubscriptionBillingCycle {
   MONTHLY
+  QUARTERLY
+  HALF_YEARLY
   YEARLY
 }
 

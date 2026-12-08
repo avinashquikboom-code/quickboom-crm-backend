@@ -2396,6 +2396,39 @@ export class DataCaptureService implements OnModuleInit {
       `hasPhotoUrl: ${placeGP.some((gp) => Boolean(gp.url)) || placePhotoUrls.length > 0}`
     );
 
+    const mergedRawData = this.isGoogleReference(place)
+      ? {
+          ...(place.rawData && typeof place.rawData === 'object' ? (place.rawData as Record<string, any>) : {}),
+          ...(preview.rawData && typeof preview.rawData === 'object' ? (preview.rawData as Record<string, any>) : {}),
+          userProvidedFields: this.userProvidedFieldNames(place),
+        }
+      : ((place.rawData && typeof place.rawData === 'object' ? place.rawData : undefined) as Record<string, any> | undefined);
+
+    const parsedAddressParts = Array.isArray(mergedRawData?.addressComponents)
+      ? this.addressParts(mergedRawData.addressComponents)
+      : { city: undefined, state: undefined, country: undefined, pincode: undefined };
+
+    const descriptionText =
+      (typeof mergedRawData?.description === 'string' && mergedRawData.description.trim()) ||
+      (typeof mergedRawData?.editorialSummary === 'string' && mergedRawData.editorialSummary.trim()) ||
+      (typeof mergedRawData?.editorialSummary?.text === 'string' && mergedRawData.editorialSummary.text.trim()) ||
+      undefined;
+
+    const primaryPhone = place.phone || preview.phone || undefined;
+    const altPhoneCandidate =
+      (typeof mergedRawData?.alternatePhone === 'string' && mergedRawData.alternatePhone.trim()) ||
+      (typeof mergedRawData?.internationalPhoneNumber === 'string' && mergedRawData.internationalPhoneNumber.trim()) ||
+      (typeof mergedRawData?.nationalPhoneNumber === 'string' && mergedRawData.nationalPhoneNumber.trim()) ||
+      undefined;
+    const alternatePhone =
+      altPhoneCandidate && altPhoneCandidate !== primaryPhone ? altPhoneCandidate : undefined;
+
+    const logoUrl =
+      (typeof mergedRawData?.logoUrl === 'string' && mergedRawData.logoUrl.trim()) ||
+      (typeof mergedRawData?.businessLogo === 'string' && mergedRawData.businessLogo.trim()) ||
+      (typeof mergedRawData?.logo === 'string' && mergedRawData.logo.trim()) ||
+      undefined;
+
     return {
       id: place.id,
       provider: place.source || 'GOOGLE_PLACES',
@@ -2404,10 +2437,21 @@ export class DataCaptureService implements OnModuleInit {
         ? (place.businessName?.trim() || preview.businessName || '')
         : place.businessName,
       category: this.isGoogleReference(place) && !this.hasUserProvidedField(place, 'category') ? preview.category : (place.category || undefined),
+      description: descriptionText,
       address: this.isGoogleReference(place) && !this.hasUserProvidedField(place, 'address') ? preview.address : (place.address || undefined),
-      phone: place.phone || preview.phone || undefined,
+      city: (typeof mergedRawData?.city === 'string' && mergedRawData.city.trim()) || parsedAddressParts.city || undefined,
+      state: (typeof mergedRawData?.state === 'string' && mergedRawData.state.trim()) || parsedAddressParts.state || undefined,
+      country: (typeof mergedRawData?.country === 'string' && mergedRawData.country.trim()) || parsedAddressParts.country || undefined,
+      postalCode:
+        (typeof mergedRawData?.postalCode === 'string' && mergedRawData.postalCode.trim()) ||
+        (typeof mergedRawData?.pincode === 'string' && mergedRawData.pincode.trim()) ||
+        parsedAddressParts.pincode ||
+        undefined,
+      phone: primaryPhone,
+      alternatePhone,
       email: place.email || preview.email || undefined,
       website: place.website || preview.website || undefined,
+      logoUrl,
       rating: this.isGoogleReference(place) ? preview.rating : (place.rating || undefined),
       reviewCount: this.isGoogleReference(place) ? preview.reviewCount : (place.reviewCount || undefined),
       latitude: place.latitude ?? preview.latitude ?? undefined,
@@ -2418,9 +2462,7 @@ export class DataCaptureService implements OnModuleInit {
       createdFrom: place.createdFrom || undefined,
       status: place.status || 'CAPTURED',
       notes: place.notes || undefined,
-      rawData: this.isGoogleReference(place)
-        ? { ...(place.rawData && typeof place.rawData === 'object' ? place.rawData as object : {}), ...(preview.rawData && typeof preview.rawData === 'object' ? preview.rawData : {}), userProvidedFields: this.userProvidedFieldNames(place) }
-        : (place.rawData || undefined),
+      rawData: mergedRawData,
       isImported: place.isImported,
       importedLeadId: place.importedLeadId || undefined,
       capturedAt: this.captureTimestamp(place),
@@ -2628,29 +2670,48 @@ export class DataCaptureService implements OnModuleInit {
       };
     }
 
+    const nonEmptyStr = (val: unknown) =>
+      typeof val === 'string' && val.trim() ? val.trim() : undefined;
+
+    const mergedSocialMedia =
+      dto.socialMedia !== undefined
+        ? this.validateUserSocialProfiles({
+            ...(existing.socialMedia && typeof existing.socialMedia === 'object' && !Array.isArray(existing.socialMedia)
+              ? (existing.socialMedia as Record<string, any>)
+              : {}),
+            ...(dto.socialMedia && typeof dto.socialMedia === 'object'
+              ? Object.fromEntries(
+                  Object.entries(dto.socialMedia).filter(
+                    ([, v]) => v !== null && v !== undefined && String(v).trim() !== '',
+                  ),
+                )
+              : {}),
+          })
+        : undefined;
+
     const updated = await this.prisma.dataCapturePlace.update({
       where: { id: numId },
       data: {
-        businessName: dto.businessName !== undefined ? dto.businessName.trim() : undefined,
-        category: dto.category !== undefined ? dto.category?.trim() : undefined,
-        address: dto.address !== undefined ? dto.address?.trim() : undefined,
-        phone: dto.phone !== undefined ? dto.phone?.trim() : undefined,
-        email: dto.email !== undefined ? dto.email?.trim() : undefined,
-        website: dto.website !== undefined ? this.normalizeWebsiteUrl(dto.website) : undefined,
-        googlePlaceId: dto.googlePlaceId !== undefined ? dto.googlePlaceId?.trim() : undefined,
-        rating: dto.rating !== undefined ? dto.rating : undefined,
-        reviewCount: dto.reviewCount !== undefined ? dto.reviewCount : undefined,
-        latitude: dto.latitude !== undefined ? dto.latitude : undefined,
-        longitude: dto.longitude !== undefined ? dto.longitude : undefined,
-        googleMapsUrl: dto.googleMapsUrl !== undefined ? dto.googleMapsUrl : undefined,
-        businessStatus: dto.businessStatus !== undefined ? dto.businessStatus : undefined,
-        source: dto.source !== undefined ? dto.source : undefined,
-        status: dto.status !== undefined ? dto.status.toUpperCase() : undefined,
+        businessName: nonEmptyStr(dto.businessName),
+        category: nonEmptyStr(dto.category),
+        address: nonEmptyStr(dto.address),
+        phone: nonEmptyStr(dto.phone),
+        email: nonEmptyStr(dto.email),
+        website: nonEmptyStr(dto.website) ? this.normalizeWebsiteUrl(dto.website) : undefined,
+        googlePlaceId: nonEmptyStr(dto.googlePlaceId),
+        rating: dto.rating !== undefined && dto.rating !== null ? dto.rating : undefined,
+        reviewCount: dto.reviewCount !== undefined && dto.reviewCount !== null ? dto.reviewCount : undefined,
+        latitude: dto.latitude !== undefined && dto.latitude !== null ? dto.latitude : undefined,
+        longitude: dto.longitude !== undefined && dto.longitude !== null ? dto.longitude : undefined,
+        googleMapsUrl: nonEmptyStr(dto.googleMapsUrl),
+        businessStatus: nonEmptyStr(dto.businessStatus),
+        source: nonEmptyStr(dto.source),
+        status: nonEmptyStr(dto.status)?.toUpperCase(),
         notes: dto.notes !== undefined ? dto.notes : undefined,
         isImported: dto.isImported !== undefined ? dto.isImported : undefined,
         rawData: rawDataPatch,
         photos: updatedPhotosField as any,
-        socialMedia: (dto.socialMedia !== undefined ? this.validateUserSocialProfiles(dto.socialMedia) : undefined) as any,
+        socialMedia: mergedSocialMedia as any,
       },
     });
 
@@ -4934,6 +4995,86 @@ export class DataCaptureService implements OnModuleInit {
       doc.end();
     });
     return { filename: 'capture-history.pdf', contentType: 'application/pdf', body: buffer };
+  }
+
+  /**
+   * Backfill business images on previously imported CRM leads that have no
+   * LeadImage rows, copying the photos already stored on the same-tenant Data
+   * Capture record. Matching: importedLeadId, then googlePlaceId, then
+   * sourceRecordId; a googlePlaceId/sourceRecordId that matches more than one
+   * lead is reported as ambiguous and skipped (never matched by name). Leads
+   * that already have any image are never touched. No Google API calls.
+   */
+  async backfillImportedLeadImages(
+    customerId: string | number,
+    dryRun: boolean = true,
+  ): Promise<{
+    success: boolean;
+    dryRun: boolean;
+    scannedCaptureCount: number;
+    updatedLeadCount: number;
+    updated: Array<{ leadId: number; captureId: number; matchedBy: string; imageCount: number }>;
+    skipped: Array<{ captureId: number; leadId?: number; reason: string }>;
+  }> {
+    const numCustomerId = this.requireTenant(customerId);
+    const places = await this.prisma.dataCapturePlace.findMany({
+      where: {
+        customerId: numCustomerId,
+        deletedAt: null,
+        OR: [{ isImported: true }, { importedLeadId: { not: null } }],
+      },
+      select: { id: true, importedLeadId: true, googlePlaceId: true, sourceRecordId: true, photos: true, rawData: true },
+      orderBy: { id: 'asc' },
+    });
+
+    const updated: Array<{ leadId: number; captureId: number; matchedBy: string; imageCount: number }> = [];
+    const skipped: Array<{ captureId: number; leadId?: number; reason: string }> = [];
+    const handledLeadIds = new Set<number>();
+    const leadScope = { customerId: numCustomerId, deletedAt: null };
+
+    for (const place of places) {
+      const urls = this.capturePhotoUrls(place);
+      if (!urls.length) {
+        skipped.push({ captureId: place.id, reason: 'no_photos_on_capture' });
+        continue;
+      }
+
+      let leadId: number | null = null;
+      let matchedBy = '';
+      if (place.importedLeadId) {
+        const lead = await this.prisma.lead.findFirst({ where: { id: place.importedLeadId, ...leadScope }, select: { id: true } });
+        if (lead) { leadId = lead.id; matchedBy = 'importedLeadId'; }
+      }
+      let ambiguous = false;
+      for (const field of ['googlePlaceId', 'sourceRecordId'] as const) {
+        if (leadId || ambiguous || !place[field]) continue;
+        const matches = await this.prisma.lead.findMany({ where: { [field]: place[field], ...leadScope }, select: { id: true }, take: 2 });
+        if (matches.length > 1) ambiguous = true;
+        else if (matches.length === 1) { leadId = matches[0].id; matchedBy = field; }
+      }
+      if (!leadId) {
+        skipped.push({ captureId: place.id, reason: ambiguous ? 'ambiguous_match' : 'lead_not_found' });
+        continue;
+      }
+      if (handledLeadIds.has(leadId)) {
+        skipped.push({ captureId: place.id, leadId, reason: 'lead_already_processed' });
+        continue;
+      }
+      handledLeadIds.add(leadId);
+
+      const existingCount = await this.prisma.leadImage.count({ where: { leadId } });
+      if (existingCount > 0) {
+        skipped.push({ captureId: place.id, leadId, reason: 'lead_already_has_images' });
+        continue;
+      }
+      if (!dryRun) await this.syncCapturePhotosToLead(leadId, place);
+      updated.push({ leadId, captureId: place.id, matchedBy, imageCount: urls.length });
+    }
+
+    this.logger.log(
+      `[DATA_CAPTURE_IMAGE_BACKFILL] customerId=${numCustomerId} dryRun=${dryRun} scanned=${places.length} updated=${updated.length} skipped=${skipped.length}`,
+    );
+    return { success: true, dryRun, scannedCaptureCount: places.length, updatedLeadCount: updated.length, updated, skipped };
   }
 
   /**

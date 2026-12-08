@@ -29,6 +29,11 @@ import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-noti
 import { extractDeliverableQuotas } from '../../common/utils/plan-deliverable.util';
 import { cancelUnstartedWorkForSubscriptions } from '../../common/utils/subscription-work-lifecycle.util';
 import {
+  billingCycleDurationMonths,
+  normalizeBillingCycle,
+  resolvePlanPriceForCycle,
+} from './billing-cycle.util';
+import {
   calculatePlanExpiry,
   calculateSubscriptionStartDate,
   calculateSubscriptionDates,
@@ -174,6 +179,8 @@ export class SubscriptionService {
         subtitle,
         description: p.description,
         monthlyPrice: Number(p.monthlyPrice),
+        quarterlyPrice: p.quarterlyPrice != null ? Number(p.quarterlyPrice) : null,
+        halfYearlyPrice: p.halfYearlyPrice != null ? Number(p.halfYearlyPrice) : null,
         yearlyPrice: Number(p.yearlyPrice),
         userLimit: p.userLimit ?? null,
         leadLimit: p.leadLimit ?? null,
@@ -198,7 +205,11 @@ export class SubscriptionService {
     });
     const normalized = all.map((plan) => ({
       id: plan.id, name: plan.name, code: plan.code, description: plan.description,
-      monthlyPrice: plan.monthlyPrice, yearlyPrice: plan.yearlyPrice, userLimit: plan.userLimit ?? null,
+      monthlyPrice: plan.monthlyPrice,
+      quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
+      halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
+      yearlyPrice: plan.yearlyPrice,
+      userLimit: plan.userLimit ?? null,
       leadLimit: plan.leadLimit ?? null, storageLimitBytes: plan.storageLimit != null ? plan.storageLimit.toString() : null, features: plan.features,
       isActive: plan.isActive, deletedAt: plan.deletedAt, createdAt: plan.createdAt, updatedAt: plan.updatedAt,
       subscriberCount: plan._count.subscriptions,
@@ -257,6 +268,8 @@ export class SubscriptionService {
       subtitle,
       description: plan.description,
       monthlyPrice: Number(plan.monthlyPrice),
+      quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
+      halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
       yearlyPrice: Number(plan.yearlyPrice),
       userLimit: plan.userLimit ?? null,
       leadLimit: plan.leadLimit ?? null,
@@ -321,7 +334,7 @@ export class SubscriptionService {
       ? Number(sub.customPrice)
       : (latestCustomOrder?.totalAmount !== undefined
           ? Number(latestCustomOrder.totalAmount)
-          : (sub.billingCycle === SubscriptionBillingCycle.YEARLY ? planYearlyPrice : planMonthlyPrice));
+          : (sub.plan ? resolvePlanPriceForCycle(sub.plan, sub.billingCycle, { allowFallback: true }) : planMonthlyPrice));
 
     const effectiveUserLimit = sub.customUserLimit !== null && sub.customUserLimit !== undefined
       ? sub.customUserLimit
@@ -894,12 +907,12 @@ export class SubscriptionService {
       throw new BadRequestException('This subscription plan is no longer available. Please refresh the plans.');
     }
 
-    const cycle = dto.billingCycle || SubscriptionBillingCycle.MONTHLY;
-    const basePrice = cycle === SubscriptionBillingCycle.MONTHLY ? Number(plan.monthlyPrice) : Number(plan.yearlyPrice);
+    const cycle = normalizeBillingCycle(dto.billingCycle);
+    const basePrice = resolvePlanPriceForCycle(plan, cycle);
     const tax = basePrice * 0.18;
     const total = basePrice + tax;
 
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const durationMonths = billingCycleDurationMonths(cycle);
     const purchaseDate = new Date();
     const subscriptionDates = resolvePlanSubscriptionDates(purchaseDate, durationMonths, null);
     const startDate = subscriptionDates.startDate;
@@ -1249,11 +1262,50 @@ export class SubscriptionService {
     return BigInt(num);
   }
 
+  private normalizePlanCode(raw: string): string {
+    const cleaned = String(raw || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9]+/g, '_')
+      .replace(/^_+|_+$/g, '');
+    return cleaned || 'PLAN';
+  }
+
+  /**
+   * True when a Prisma P2002 was raised by the unique index on `field`.
+   * Only `code` is unique on Plan now (Plan_name_key was dropped), but checking the target keeps a
+   * future unique column from being mistaken for a code clash and retried forever.
+   */
+  private isUniqueConflictOn(err: any, field: 'name' | 'code'): boolean {
+    if (err?.code !== 'P2002') return false;
+    const target = err?.meta?.target;
+    const targets: string[] = Array.isArray(target) ? target.map(String) : target ? [String(target)] : [];
+    if (targets.length > 0) {
+      return targets.some((t) => t === field || t === `Plan_${field}_key` || t.endsWith(`_${field}_key`));
+    }
+    return String(err?.message || '').includes(`(\`${field}\`)`);
+  }
+
+  private isUniqueCodeConflict(err: any): boolean {
+    return this.isUniqueConflictOn(err, 'code');
+  }
+
+  private parseOptionalPrice(value: unknown, fieldLabel: string): number | null {
+    if (value === undefined || value === null || value === '') return null;
+    const num = Number(value);
+    if (!Number.isFinite(num) || num < 0) {
+      throw new BadRequestException(`${fieldLabel} must be a non-negative number.`);
+    }
+    return num;
+  }
+
   async createPlan(dto: {
     name: string;
     code?: string;
     description?: string;
     monthlyPrice: number;
+    quarterlyPrice?: number | null;
+    halfYearlyPrice?: number | null;
     yearlyPrice?: number;
     userLimit?: number | null;
     leadLimit?: number | null;
@@ -1261,36 +1313,120 @@ export class SubscriptionService {
     storageLimit?: number | null;
     features?: string[];
   }) {
-    const code = dto.code || dto.name.toUpperCase().replace(/[^A-Z0-9]/g, '_');
+    const name = String(dto.name || '').trim();
+    if (!name) {
+      throw new BadRequestException('Plan name is required.');
+    }
+    const hasManualCode = typeof dto.code === 'string' && dto.code.trim().length > 0;
+    const baseCode = this.normalizePlanCode(hasManualCode ? dto.code! : name);
     const monthlyPrice = Number(dto.monthlyPrice) || 0;
-    const yearlyPrice = dto.yearlyPrice ? Number(dto.yearlyPrice) : monthlyPrice * 10;
+    const quarterlyPrice = this.parseOptionalPrice(dto.quarterlyPrice, 'Quarterly Price');
+    const halfYearlyPrice = this.parseOptionalPrice(dto.halfYearlyPrice, 'Half-Yearly Price');
+    const yearlyPrice = dto.yearlyPrice !== undefined && dto.yearlyPrice !== null && String(dto.yearlyPrice) !== ''
+      ? Number(dto.yearlyPrice)
+      : monthlyPrice * 10;
     const userLimit = this.parseOptionalLimit(dto.userLimit, 'Seat Capacity');
     const leadLimit = this.parseOptionalLimit(dto.leadLimit, 'Lead Limit');
     const rawStorage = dto.storageLimitBytes !== undefined ? dto.storageLimitBytes : dto.storageLimit;
     const storageLimit = this.parseOptionalStorageLimit(rawStorage);
     const features = Array.isArray(dto.features) ? dto.features : ['CRM', 'HRM', 'Payroll Automation'];
 
-    const plan = await this.prisma.plan.create({
-      data: {
-        name: dto.name,
-        code,
-        description: dto.description || '',
-        monthlyPrice,
-        yearlyPrice,
-        userLimit,
-        leadLimit,
-        storageLimit,
-        features,
-        isActive: true,
-      },
-    });
+    const data = {
+      name,
+      description: dto.description || '',
+      monthlyPrice,
+      quarterlyPrice,
+      halfYearlyPrice,
+      yearlyPrice,
+      userLimit,
+      leadLimit,
+      storageLimit,
+      features,
+      isActive: true,
+    };
 
+    if (hasManualCode) {
+      if ((await this.findPlanCodesLike(baseCode, false)).length > 0) {
+        throw new BadRequestException(
+          `Plan code "${baseCode}" is already in use. Choose another code or leave it blank to auto-generate.`,
+        );
+      }
+      try {
+        const plan = await this.prisma.plan.create({ data: { ...data, code: baseCode } });
+        return this.toCreatedPlanResponse(plan);
+      } catch (err: any) {
+        if (this.isUniqueCodeConflict(err)) {
+          throw new BadRequestException(
+            `Plan code "${baseCode}" is already in use. Choose another code or leave it blank to auto-generate.`,
+          );
+        }
+        throw err;
+      }
+    }
+
+    // Auto-generate: BASE, BASE_2, BASE_3, ... using the next free suffix after the highest one in use.
+    // A P2002 on `code` only happens when a concurrent request just took the candidate, so each retry
+    // re-reads the taken codes and moves past it; there is no fixed attempt limit.
+    const autoBase = this.planCodeBaseFromName(name);
+    const conflicted = new Set<string>();
+    for (;;) {
+      const taken = [...(await this.findPlanCodesLike(autoBase, true)), ...conflicted];
+      const candidate = this.nextFreePlanCode(autoBase, taken);
+      try {
+        const plan = await this.prisma.plan.create({ data: { ...data, code: candidate } });
+        return this.toCreatedPlanResponse(plan);
+      } catch (err: any) {
+        if (this.isUniqueCodeConflict(err)) {
+          conflicted.add(candidate); // never retry the same candidate
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  /** Auto-generated code base from a plan name: "Premium Growth Plan" -> "PREMIUM_GROWTH". */
+  private planCodeBaseFromName(name: string): string {
+    const normalized = this.normalizePlanCode(name);
+    const withoutSuffix = normalized.replace(/_PLAN$/, '');
+    return withoutSuffix || normalized;
+  }
+
+  /**
+   * Existing codes (case-insensitive, soft-deleted plans included, since the unique index covers them)
+   * equal to `base` or, when `withSuffixes`, starting with `base_`.
+   */
+  private async findPlanCodesLike(base: string, withSuffixes: boolean): Promise<string[]> {
+    const rows = await this.prisma.plan.findMany({
+      where: {
+        OR: [
+          { code: { equals: base, mode: 'insensitive' } },
+          ...(withSuffixes ? [{ code: { startsWith: `${base}_`, mode: 'insensitive' as const } }] : []),
+        ],
+      },
+      select: { code: true },
+    });
+    return rows.map((r: any) => String(r.code || '').toUpperCase());
+  }
+
+  /** BASE if free, otherwise the smallest free BASE_n (n >= 2). */
+  private nextFreePlanCode(base: string, takenCodes: Iterable<string>): string {
+    const taken = new Set(takenCodes);
+    if (!taken.has(base)) return base;
+    let n = 2;
+    while (taken.has(`${base}_${n}`)) n++;
+    return `${base}_${n}`;
+  }
+
+  private toCreatedPlanResponse(plan: any) {
     return {
       id: plan.id,
       name: plan.name,
       code: plan.code,
       description: plan.description,
       monthlyPrice: Number(plan.monthlyPrice),
+      quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
+      halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
       yearlyPrice: Number(plan.yearlyPrice),
       userLimit: plan.userLimit ?? null,
       leadLimit: plan.leadLimit ?? null,
@@ -1308,25 +1444,53 @@ export class SubscriptionService {
     const existing = await this.prisma.plan.findUnique({
       where: { id: planId },
     });
-    if (!existing) {
+    if (!existing || existing.deletedAt) {
       throw new NotFoundException(`Plan with ID ${planId} not found`);
     }
 
     const updateData: any = {};
-    if (dto.name !== undefined && typeof dto.name === 'string' && dto.name.trim().length > 0) {
-      updateData.name = dto.name.trim();
+    if (dto.name !== undefined) {
+      const trimmed = typeof dto.name === 'string' ? dto.name.trim() : '';
+      if (!trimmed) throw new BadRequestException('Plan name cannot be empty.');
+      updateData.name = trimmed;
     }
-    if (dto.code !== undefined && typeof dto.code === 'string' && dto.code.trim().length > 0) {
-      updateData.code = dto.code.trim().toUpperCase();
+    if (dto.code !== undefined) {
+      const rawCode = typeof dto.code === 'string' ? dto.code.trim() : '';
+      if (!rawCode) throw new BadRequestException('Plan code cannot be empty.');
+      const normalizedCode = this.normalizePlanCode(rawCode);
+      if (normalizedCode !== existing.code) {
+        const conflict =
+          typeof this.prisma.plan.findUnique === 'function'
+            ? await this.prisma.plan.findUnique({ where: { code: normalizedCode } }).catch(() => null)
+            : null;
+        if (conflict && Number(conflict.id) !== planId) {
+          throw new BadRequestException(`Plan code "${normalizedCode}" is already in use by another plan.`);
+        }
+      }
+      updateData.code = normalizedCode;
     }
     if (dto.description !== undefined) {
       updateData.description = typeof dto.description === 'string' ? dto.description.trim() : '';
     }
-    if (dto.monthlyPrice !== undefined && !isNaN(Number(dto.monthlyPrice))) {
-      updateData.monthlyPrice = Number(dto.monthlyPrice);
+    if (dto.monthlyPrice !== undefined) {
+      const val = Number(dto.monthlyPrice);
+      if (!Number.isFinite(val) || val < 0) {
+        throw new BadRequestException('Monthly price must be a non-negative number.');
+      }
+      updateData.monthlyPrice = val;
     }
-    if (dto.yearlyPrice !== undefined && !isNaN(Number(dto.yearlyPrice))) {
-      updateData.yearlyPrice = Number(dto.yearlyPrice);
+    if (dto.quarterlyPrice !== undefined) {
+      updateData.quarterlyPrice = this.parseOptionalPrice(dto.quarterlyPrice, 'Quarterly Price');
+    }
+    if (dto.halfYearlyPrice !== undefined) {
+      updateData.halfYearlyPrice = this.parseOptionalPrice(dto.halfYearlyPrice, 'Half-Yearly Price');
+    }
+    if (dto.yearlyPrice !== undefined) {
+      const val = Number(dto.yearlyPrice);
+      if (!Number.isFinite(val) || val < 0) {
+        throw new BadRequestException('Yearly price must be a non-negative number.');
+      }
+      updateData.yearlyPrice = val;
     }
     if (dto.userLimit !== undefined) {
       updateData.userLimit = this.parseOptionalLimit(dto.userLimit, 'Seat Capacity');
@@ -1354,10 +1518,20 @@ export class SubscriptionService {
       updateData.isActive = Boolean(dto.isActive);
     }
 
-    const plan = await this.prisma.plan.update({
-      where: { id: planId },
-      data: updateData,
-    });
+    let plan: any;
+    try {
+      plan = await this.prisma.plan.update({
+        where: { id: planId },
+        data: updateData,
+      });
+    } catch (err: any) {
+      if (this.isUniqueCodeConflict(err)) {
+        throw new BadRequestException(
+          `Plan code "${updateData.code || ''}" is already in use by another plan.`,
+        );
+      }
+      throw err;
+    }
 
     return {
       id: plan.id,
@@ -1365,6 +1539,8 @@ export class SubscriptionService {
       code: plan.code,
       description: plan.description,
       monthlyPrice: Number(plan.monthlyPrice),
+      quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
+      halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
       yearlyPrice: Number(plan.yearlyPrice),
       userLimit: plan.userLimit ?? null,
       leadLimit: plan.leadLimit ?? null,
@@ -1882,7 +2058,7 @@ export class SubscriptionService {
         ? Number(sub.customPrice)
         : (customOrder?.totalAmount !== undefined
             ? Number(customOrder.totalAmount)
-            : (sub.billingCycle === SubscriptionBillingCycle.YEARLY ? planYearlyPrice : planMonthlyPrice));
+            : (sub.plan ? resolvePlanPriceForCycle(sub.plan, sub.billingCycle, { allowFallback: true }) : 0));
 
       const gst = Math.round(basePrice * 0.18);
       const totalAmount = basePrice + gst;
@@ -2030,12 +2206,8 @@ export class SubscriptionService {
       throw new NotFoundException(`Plan #${dto.planId} not found`);
     }
 
-    const cycle =
-      dto.billingCycle === 'YEARLY'
-        ? SubscriptionBillingCycle.YEARLY
-        : SubscriptionBillingCycle.MONTHLY;
-
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const cycle = normalizeBillingCycle(dto.billingCycle);
+    const durationMonths = billingCycleDurationMonths(cycle);
     const startDate = dto.startDate ? new Date(dto.startDate) : calculateSubscriptionStartDate(new Date());
     const endDate = dto.endDate
       ? new Date(dto.endDate)
@@ -2044,9 +2216,7 @@ export class SubscriptionService {
     const basePrice =
       dto.customPrice !== undefined && dto.customPrice !== null
         ? Number(dto.customPrice)
-        : cycle === SubscriptionBillingCycle.YEARLY
-        ? Number(plan.yearlyPrice)
-        : Number(plan.monthlyPrice);
+        : resolvePlanPriceForCycle(plan, cycle);
 
     const gst = Math.round(basePrice * 0.18);
     const totalAmount = basePrice + gst;
@@ -2211,23 +2381,18 @@ export class SubscriptionService {
       throw new NotFoundException(`New Plan #${dto.newPlanId} not found`);
     }
 
-    const cycle =
-      dto.billingCycle === 'YEARLY'
-        ? SubscriptionBillingCycle.YEARLY
-        : dto.billingCycle === 'MONTHLY'
-        ? SubscriptionBillingCycle.MONTHLY
-        : oldSub.billingCycle || SubscriptionBillingCycle.MONTHLY;
+    const cycle = dto.billingCycle
+      ? normalizeBillingCycle(dto.billingCycle)
+      : oldSub.billingCycle || SubscriptionBillingCycle.MONTHLY;
 
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const durationMonths = billingCycleDurationMonths(cycle);
     const startDate = dto.startDate ? new Date(dto.startDate) : calculateSubscriptionStartDate(new Date());
     const endDate = calculatePlanExpiry(startDate, durationMonths);
 
     const basePrice =
       dto.customPrice !== undefined && dto.customPrice !== null
         ? Number(dto.customPrice)
-        : cycle === SubscriptionBillingCycle.YEARLY
-        ? Number(newPlan.yearlyPrice)
-        : Number(newPlan.monthlyPrice);
+        : resolvePlanPriceForCycle(newPlan, cycle);
 
     const gst = Math.round(basePrice * 0.18);
     const totalAmount = basePrice + gst;
@@ -2352,14 +2517,11 @@ export class SubscriptionService {
       throw new BadRequestException('Cannot renew an archived or inactive customer subscription.');
     }
 
-    const cycle =
-      dto.billingCycle === 'YEARLY'
-        ? SubscriptionBillingCycle.YEARLY
-        : dto.billingCycle === 'MONTHLY'
-        ? SubscriptionBillingCycle.MONTHLY
-        : sub.billingCycle || SubscriptionBillingCycle.MONTHLY;
+    const cycle = dto.billingCycle
+      ? normalizeBillingCycle(dto.billingCycle)
+      : sub.billingCycle || SubscriptionBillingCycle.MONTHLY;
 
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const durationMonths = billingCycleDurationMonths(cycle);
     const now = new Date();
 
     // If currently expired, start from today. If currently active, extend from existing endDate.
@@ -2372,9 +2534,7 @@ export class SubscriptionService {
     const basePrice =
       dto.customPrice !== undefined && dto.customPrice !== null
         ? Number(dto.customPrice)
-        : cycle === SubscriptionBillingCycle.YEARLY
-        ? Number(sub.plan.yearlyPrice)
-        : Number(sub.plan.monthlyPrice);
+        : resolvePlanPriceForCycle(sub.plan, cycle);
 
     const gst = Math.round(basePrice * 0.18);
     const totalAmount = basePrice + gst;
@@ -2476,7 +2636,7 @@ export class SubscriptionService {
     }
 
     const now = new Date();
-    const durationMonths = sub.duration || (sub.billingCycle === SubscriptionBillingCycle.YEARLY ? 12 : 1);
+    const durationMonths = sub.duration || billingCycleDurationMonths(sub.billingCycle);
     let startDate = sub.startDate;
     let endDate = sub.endDate;
 
@@ -2993,14 +3153,14 @@ export class SubscriptionService {
     }
 
     const cycle = sub.billingCycle || SubscriptionBillingCycle.MONTHLY;
-    const durationMonths = sub.duration || (cycle === 'YEARLY' ? 12 : 1);
+    const durationMonths = sub.duration || billingCycleDurationMonths(cycle);
     const purchaseDate = payment.createdAt || new Date();
     const startDate = sub.startDate
       ? new Date(sub.startDate)
       : resolvePlanSubscriptionDates(purchaseDate, durationMonths, null).startDate;
     const endDate = calculatePlanExpiry(startDate, durationMonths);
 
-    const fullBaseAmount = cycle === 'YEARLY' ? Number(plan.yearlyPrice) : Number(plan.monthlyPrice);
+    const fullBaseAmount = resolvePlanPriceForCycle(plan, cycle, { allowFallback: true });
     const fullGstAmount = Math.round(fullBaseAmount * 0.18);
     const fullTotalAmount = fullBaseAmount + fullGstAmount;
 

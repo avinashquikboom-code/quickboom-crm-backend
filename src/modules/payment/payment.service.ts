@@ -23,6 +23,11 @@ import {
   maskKeyId,
 } from '../integration-settings/integration-settings.service';
 import { PaymentMethod, SubscriptionStatus, InvoiceStatus, InstallmentStatus } from '@prisma/client';
+import {
+  billingCycleDurationMonths,
+  normalizeBillingCycle,
+  resolvePlanPriceForCycle,
+} from '../subscription/billing-cycle.util';
 import { extractDeliverableQuotas } from '../../common/utils/plan-deliverable.util';
 import {
   calculatePlanExpiry,
@@ -37,6 +42,15 @@ import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { InvoiceService } from '../invoice/invoice.service';
 import { CommissionService } from '../commission/commission.service';
 import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-notifications.service';
+
+/**
+ * Transaction-scoped lock per gateway payment id (released on commit/rollback). Verify and
+ * webhook for one payment run one after the other, so a payment activates exactly once.
+ */
+async function lockPaymentForActivation(tx: any, paymentId?: string | null) {
+  if (!paymentId || typeof tx?.$executeRaw !== 'function') return;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`payment-activation:${paymentId}`}))`;
+}
 
 @Injectable()
 export class PaymentService {
@@ -160,12 +174,10 @@ export class PaymentService {
       throw new BadRequestException('This subscription plan is no longer available. Please refresh the plans.');
     }
 
-    const cycle = proposalCtx?.billingCycle || dto.billingCycle || SubscriptionBillingCycle.MONTHLY;
+    const cycle = normalizeBillingCycle(proposalCtx?.billingCycle || dto.billingCycle);
     const fullBasePrice = proposalCtx
       ? proposalCtx.agreedPrice
-      : cycle === SubscriptionBillingCycle.YEARLY
-        ? Number(plan.yearlyPrice)
-        : Number(plan.monthlyPrice);
+      : resolvePlanPriceForCycle(plan, cycle);
 
     const fullTaxAmount = Math.round(fullBasePrice * 0.18);
     const fullTotalAmount = fullBasePrice + fullTaxAmount;
@@ -404,12 +416,10 @@ export class PaymentService {
 
     this.logger.log(`[SUBSCRIPTION_ACTIVATE] customerId=${customerId}, planId=${plan.id}`);
 
-    const cycle = proposalCtx?.billingCycle || dto.billingCycle || SubscriptionBillingCycle.MONTHLY;
+    const cycle = normalizeBillingCycle(proposalCtx?.billingCycle || dto.billingCycle);
     const fullBasePrice = proposalCtx
       ? proposalCtx.agreedPrice
-      : cycle === SubscriptionBillingCycle.YEARLY
-        ? Number(plan.yearlyPrice)
-        : Number(plan.monthlyPrice);
+      : resolvePlanPriceForCycle(plan, cycle);
     const fullTaxAmount = Math.round(fullBasePrice * 0.18);
     const fullTotalAmount = fullBasePrice + fullTaxAmount;
 
@@ -433,7 +443,7 @@ export class PaymentService {
       chargedBase = chargedTotal - chargedTax;
     }
 
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const durationMonths = billingCycleDurationMonths(cycle);
     const requestedActivation = dto.activationDate ?? (dto as any).startDate;
     let startDate: Date;
     let expiryDate: Date;
@@ -443,6 +453,9 @@ export class PaymentService {
 
     // Execute atomic transaction for payment, subscription, and entitlements
     const result = await this.prisma.$transaction(async (tx) => {
+      // Serialize client verify and gateway webhook for the same payment so both cannot pass
+      // the idempotency check below before the other commits.
+      await lockPaymentForActivation(tx, dto.razorpay_payment_id);
       // 1. Create or verify PaymentHistory record (Idempotent check)
       let payment = await tx.paymentHistory.findFirst({
         where: {
@@ -1086,17 +1099,18 @@ export class PaymentService {
       throw new NotFoundException(`Plan with ID ${planId} not found`);
     }
 
-    const cycle = (billingCycle as SubscriptionBillingCycle) || SubscriptionBillingCycle.MONTHLY;
-    const basePrice = cycle === SubscriptionBillingCycle.YEARLY ? Number(plan.yearlyPrice) : Number(plan.monthlyPrice);
+    const cycle = normalizeBillingCycle(billingCycle);
+    const basePrice = resolvePlanPriceForCycle(plan, cycle);
     const tax = Math.round(basePrice * 0.18);
     const total = basePrice + tax;
 
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const durationMonths = billingCycleDurationMonths(cycle);
     const orderNumber = `#QB-WH-${Date.now().toString(36).toUpperCase()}`;
     const transactionId = `TXN-${paymentId}`;
 
     let activationSkippedForArchivedCustomer = false;
     await this.prisma.$transaction(async (tx) => {
+      await lockPaymentForActivation(tx, paymentId);
       // Idempotency: skip if payment already processed
       const existing = await tx.paymentHistory.findFirst({
         where: { paymentId, customerId },
@@ -1543,8 +1557,8 @@ export class PaymentService {
       throw new BadRequestException('This subscription plan is no longer available. Please refresh the plans.');
     }
 
-    const cycle = dto.billingCycle || SubscriptionBillingCycle.MONTHLY;
-    const fullBasePrice = cycle === SubscriptionBillingCycle.YEARLY ? Number(plan.yearlyPrice) : Number(plan.monthlyPrice);
+    const cycle = normalizeBillingCycle(dto.billingCycle);
+    const fullBasePrice = resolvePlanPriceForCycle(plan, cycle);
     const fullTaxAmount = Math.round(fullBasePrice * 0.18);
     const fullTotalAmount = fullBasePrice + fullTaxAmount;
 
@@ -2038,11 +2052,13 @@ export class PaymentService {
       throw new BadRequestException('Matching subscription plan not found for Apple product.');
     }
 
-    const cycle = dto.billingCycle || (verifiedProductId.endsWith('.yearly') ? SubscriptionBillingCycle.YEARLY : SubscriptionBillingCycle.MONTHLY);
-    const fullBasePrice = cycle === SubscriptionBillingCycle.YEARLY ? Number(plan.yearlyPrice) : Number(plan.monthlyPrice);
+    const cycle = normalizeBillingCycle(
+      dto.billingCycle || (verifiedProductId.endsWith('.yearly') ? SubscriptionBillingCycle.YEARLY : SubscriptionBillingCycle.MONTHLY),
+    );
+    const fullBasePrice = resolvePlanPriceForCycle(plan, cycle);
     const fullTaxAmount = Math.round(fullBasePrice * 0.18);
     const fullTotalAmount = fullBasePrice + fullTaxAmount;
-    const durationMonths = cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+    const durationMonths = billingCycleDurationMonths(cycle);
     const orderNumber = `#QBIAP-${Date.now().toString(36).toUpperCase()}`;
     const txnRef = `APPLE-${verifiedOriginalTxId}-${verifiedTxId}`;
 
