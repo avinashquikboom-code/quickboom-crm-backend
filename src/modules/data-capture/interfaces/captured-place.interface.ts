@@ -11,11 +11,18 @@ export interface CapturedPlace {
   googlePlaceId?: string;
   businessName: string;
   category?: string;
+  description?: string;
   businessTypes?: string[];
   address?: string;
+  city?: string;
+  state?: string;
+  country?: string;
+  postalCode?: string;
   phone?: string;
+  alternatePhone?: string;
   email?: string;
   website?: string;
+  logoUrl?: string;
   rating?: number;
   reviewCount?: number;
   latitude?: number;
