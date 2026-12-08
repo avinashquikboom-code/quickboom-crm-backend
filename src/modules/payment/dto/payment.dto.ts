@@ -23,6 +23,10 @@ export class CreateRazorpayOrderDto {
   @IsOptional()
   proposalId?: number | string;
 
+  @ApiPropertyOptional({ example: 7, description: 'Optional Admin POS proposal ID: pays the saved proposal snapshot' })
+  @IsOptional()
+  posProposalId?: number | string;
+
   @ApiPropertyOptional({ enum: SubscriptionBillingCycle, default: SubscriptionBillingCycle.MONTHLY })
   @IsOptional()
   @IsEnum(SubscriptionBillingCycle)
@@ -74,6 +78,10 @@ export class VerifyRazorpayPaymentDto {
   @ApiPropertyOptional({ example: 12, description: 'Optional LeadPlanProposal ID purchased' })
   @IsOptional()
   proposalId?: number | string;
+
+  @ApiPropertyOptional({ example: 7, description: 'Optional Admin POS proposal ID purchased' })
+  @IsOptional()
+  posProposalId?: number | string;
 
   @ApiPropertyOptional({ enum: SubscriptionBillingCycle, default: SubscriptionBillingCycle.MONTHLY })
   @IsOptional()

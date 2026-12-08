@@ -1,3 +1,4 @@
+import { buildPosProposalOffer, findCustomerPosProposal, pickPosProposal } from '../pos/pos-proposal-offer';
 import {
   Injectable,
   NotFoundException,
@@ -2421,6 +2422,100 @@ export class CustomerService {
           completed: completedCount,
         },
       },
+    };
+  }
+
+  /**
+   * Converted customers vs. their CRM lead's Admin POS proposals. Matches only by
+   * Customer.leadId === PosProposal.leadId (never by name). Dry run by default;
+   * applying links unlinked proposals and accepts the current sent proposal for
+   * customers without an active subscription. Never creates proposals, customers,
+   * subscriptions or payments, and never relinks a proposal owned by another customer.
+   */
+  async reconcilePosProposalLinks(user: any, dryRun = true) {
+    if (!isUserSuperAdmin(user) && !isUserAdmin(user)) {
+      throw new ForbiddenException('Only admins can reconcile POS proposals.');
+    }
+    const tenantId = isUserSuperAdmin(user) ? null : Number(user?.customerId) || null;
+    const proposals = await this.prisma.posProposal.findMany({
+      where: { deletedAt: null, status: { not: 'DRAFT' }, ...(tenantId ? { tenantId } : {}) },
+      select: { id: true, proposalNumber: true, leadId: true, linkedCustomerId: true, status: true, netTotal: true, createdAt: true, updatedAt: true },
+    });
+    const byLead = new Map<number, any[]>();
+    for (const p of proposals) byLead.set(p.leadId, [...(byLead.get(p.leadId) || []), p]);
+    const customers = byLead.size
+      ? await this.prisma.customer.findMany({
+          where: { leadId: { in: [...byLead.keys()] }, deletedAt: null },
+          select: { id: true, name: true, leadId: true },
+        })
+      : [];
+
+    const results: any[] = [];
+    for (const customer of customers) {
+      const rows = byLead.get(Number(customer.leadId)) || [];
+      const issues: string[] = [];
+      const foreign = rows.filter((r) => r.linkedCustomerId != null && r.linkedCustomerId !== customer.id);
+      if (foreign.length) issues.push('LINKED_TO_OTHER_CUSTOMER');
+      const own = rows.filter((r) => r.linkedCustomerId == null || r.linkedCustomerId === customer.id);
+      const toLink = own.filter((r) => r.linkedCustomerId == null).map((r) => r.id);
+      if (toLink.length) issues.push('PROPOSAL_NOT_LINKED');
+      const current = pickPosProposal(own);
+      const currentStatus = String(current?.status || '').toUpperCase();
+      const [activeSub, loginUsers] = await Promise.all([
+        this.prisma.customerSubscription.findFirst({
+          where: { customerId: customer.id, deletedAt: null, status: SubscriptionStatus.ACTIVE },
+          select: { id: true },
+        }),
+        this.prisma.user.count({ where: { customerId: customer.id, deletedAt: null } }),
+      ]);
+      const accept = Boolean(current && ['SENT', 'PENDING'].includes(currentStatus) && !activeSub);
+      if (accept) issues.push('ACCEPTED_PROPOSAL_MISSING');
+      if (current && !(Number(current.netTotal) > 0)) issues.push('ZERO_AMOUNT_PROPOSAL');
+      if (!loginUsers) issues.push('NO_LOGIN_USER');
+      if (!issues.length) continue;
+
+      if (!dryRun) {
+        await this.prisma.$transaction(async (tx) => {
+          if (toLink.length) {
+            await tx.posProposal.updateMany({ where: { id: { in: toLink }, linkedCustomerId: null }, data: { linkedCustomerId: customer.id } });
+          }
+          if (accept) {
+            const updated = await tx.posProposal.updateMany({
+              where: { id: current.id, status: { in: ['SENT', 'PENDING'] } },
+              data: { status: 'ACCEPTED' },
+            });
+            if (updated.count) {
+              await tx.leadActivityTimeline.create({
+                data: {
+                  leadId: Number(customer.leadId),
+                  action: 'POS_PROPOSAL_ACCEPTED',
+                  description: `POS Proposal ${current.proposalNumber} accepted by reconciliation and linked to customer #${customer.id}`,
+                  metadata: { posProposalId: current.id, proposalNumber: current.proposalNumber, customerId: customer.id, source: 'RECONCILIATION' },
+                },
+              });
+            }
+          }
+        });
+      }
+      results.push({
+        customerId: customer.id,
+        customerName: customer.name,
+        leadId: customer.leadId,
+        issues,
+        currentProposal: current ? { id: current.id, proposalNumber: current.proposalNumber, status: currentStatus, netTotal: current.netTotal } : null,
+        actions: dryRun
+          ? [...(toLink.length ? [`WOULD_LINK ${toLink.join(',')}`] : []), ...(accept ? [`WOULD_ACCEPT ${current.id}`] : [])]
+          : [...(toLink.length ? [`LINKED ${toLink.join(',')}`] : []), ...(accept ? [`ACCEPTED ${current.id}`] : [])],
+        otherCustomerProposalIds: foreign.map((r) => r.id),
+      });
+    }
+    const convertedLeadIds = new Set(customers.map((c) => Number(c.leadId)));
+    return {
+      dryRun,
+      scannedProposals: proposals.length,
+      convertedCustomers: customers.length,
+      leadsNotConverted: [...byLead.keys()].filter((id) => !convertedLeadIds.has(id)).length,
+      results,
     };
   }
 
@@ -5627,6 +5722,21 @@ export class CustomerService {
           : 'Sales Team',
       };
     });
+  }
+
+  /**
+   * The customer's own Admin POS proposal (linked customer or origin lead), as
+   * saved when it was sent. Null when there is none.
+   */
+  async getCustomerPosProposalOffer(customerId: number) {
+    const proposal = await findCustomerPosProposal(this.prisma, customerId);
+    if (!proposal) return { success: true, data: null };
+    const subscription = await this.prisma.customerSubscription.findFirst({
+      where: { customerId, deletedAt: null },
+      orderBy: { createdAt: 'desc' },
+      select: { status: true },
+    });
+    return { success: true, data: buildPosProposalOffer(proposal, subscription) };
   }
 
   async getCustomerProposalPdf(customerId: number, proposalId: number): Promise<Buffer> {

@@ -1,3 +1,4 @@
+import { buildPosProposalOffer, findCustomerPosProposal } from '../pos/pos-proposal-offer';
 import {
   Injectable,
   Logger,
@@ -1281,6 +1282,38 @@ isInBuffer: ${summary ? summary.isInBuffer : false}`);
 renewalStatus: ${summary ? summary.planStatus : (sub ? sub.status : 'NO_SUBSCRIPTION')}`);
 
     if (!sub) {
+      // No subscription yet (e.g. a just-converted CLOSED_WON customer): there is no
+      // renewal context. Surface an Admin POS proposal awaiting payment instead of a
+      // "renewal failed" state with a fabricated ₹0 value.
+      const proposal = await findCustomerPosProposal(this.prisma, numCustomerId).catch(() => null);
+      const offer = proposal ? buildPosProposalOffer(proposal) : null;
+      if (offer?.payable) {
+        return {
+          success: true,
+          data: {
+            subscriptionId: null,
+            posProposalId: offer.proposalId,
+            proposalNumber: offer.proposalNumber,
+            planName: offer.planName,
+            billingCycle: offer.billingCycle,
+            subscriptionStatus: 'AWAITING_PAYMENT',
+            status: 'PENDING_PAYMENT',
+            canRenew: false,
+            bufferPeriodActive: false,
+            bufferStartDate: null,
+            bufferEndDate: null,
+            daysRemaining: 0,
+            originalPlanValue: offer.finalPayableAmount,
+            totalAmount: offer.totalWithTax,
+            paidAmount: 0,
+            pendingAmount: offer.totalWithTax,
+            paymentStatus: 'PENDING',
+            dueDate: null,
+            nextInstallment: null,
+            newPlanRequired: false,
+          },
+        };
+      }
       return {
         success: true,
         data: {
@@ -1291,9 +1324,9 @@ renewalStatus: ${summary ? summary.planStatus : (sub ? sub.status : 'NO_SUBSCRIP
           bufferStartDate: null,
           bufferEndDate: null,
           daysRemaining: 0,
-          originalPlanValue: 0,
+          originalPlanValue: null,
           nextInstallment: null,
-          newPlanRequired: true,
+          newPlanRequired: false,
         },
       };
     }
@@ -1365,7 +1398,8 @@ renewalStatus: ${summary ? summary.planStatus : (sub ? sub.status : 'NO_SUBSCRIP
           ? new Date(summary.bufferEndDate).toISOString().split('T')[0]
           : null,
         daysRemaining,
-        originalPlanValue: summary.originalPlanValue,
+        // Never report a zero plan value: null means the amount is unavailable.
+        originalPlanValue: Number(summary.originalPlanValue) > 0 ? summary.originalPlanValue : null,
         nextInstallment: nextInst
           ? {
               number: nextInst.installmentNumber,
