@@ -2429,6 +2429,10 @@ export class DataCaptureService implements OnModuleInit {
       (typeof mergedRawData?.logo === 'string' && mergedRawData.logo.trim()) ||
       undefined;
 
+    const linkedCustomer = place.importedLeadId && typeof (this.prisma as any).customer?.findFirst === 'function'
+      ? await this.prisma.customer.findFirst({ where: { leadId: place.importedLeadId }, select: { id: true } }).catch(() => null)
+      : null;
+
     return {
       id: place.id,
       provider: place.source || 'GOOGLE_PLACES',
@@ -2465,6 +2469,7 @@ export class DataCaptureService implements OnModuleInit {
       rawData: mergedRawData,
       isImported: place.isImported,
       importedLeadId: place.importedLeadId || undefined,
+      linkedCustomerId: linkedCustomer?.id || undefined,
       capturedAt: this.captureTimestamp(place),
       updatedAt: place.updatedAt,
       customerId: String(place.customerId),
@@ -2483,6 +2488,112 @@ export class DataCaptureService implements OnModuleInit {
     const rawData = place.rawData as { capturedAt?: unknown } | null;
     const value = typeof rawData?.capturedAt === 'string' ? Date.parse(rawData.capturedAt) : NaN;
     return Number.isFinite(value) ? new Date(value) : place.createdAt;
+  }
+
+  /**
+   * Validates a Custom Business Entry and returns the extended fields stored in
+   * rawData. Rejects invalid contact data and exact duplicates in the tenant.
+   */
+  private async prepareCustomBusinessEntry(
+    tenantId: number,
+    dto: CreateDataCaptureDto,
+    phone: string | undefined,
+    email: string | undefined,
+  ): Promise<Record<string, any>> {
+    const raw: Record<string, any> = dto.rawData && typeof dto.rawData === 'object' ? dto.rawData : {};
+    const text = (value: unknown, max = 500) => {
+      if (value == null || value === '') return undefined;
+      if (typeof value !== 'string' || value.length > max) throw new BadRequestException('Invalid custom business field.');
+      return value.trim() || undefined;
+    };
+    if (!dto.category?.trim()) throw new BadRequestException('Category is required.');
+    const fields = this.validateIndependentLeadFields({
+      businessName: dto.businessName,
+      category: dto.category,
+      phone,
+      email,
+      address: dto.address,
+      city: raw.city,
+      state: raw.state,
+      country: raw.country,
+      pincode: raw.postalCode ?? raw.pincode,
+    });
+    if (dto.website?.trim() && !this.normalizeWebsiteUrl(dto.website)) throw new BadRequestException('Invalid website URL.');
+    const alternatePhone = text(raw.alternatePhone, 40);
+    if (alternatePhone) {
+      const digits = alternatePhone.replace(/\D/g, '');
+      if (!/^\+?[\d\s().-]{8,25}$/.test(alternatePhone) || digits.length < 8 || digits.length > 15) {
+        throw new BadRequestException('Invalid alternate phone.');
+      }
+    }
+    if (dto.latitude != null && (!Number.isFinite(dto.latitude) || dto.latitude < -90 || dto.latitude > 90)) {
+      throw new BadRequestException('Latitude must be between -90 and 90.');
+    }
+    if (dto.longitude != null && (!Number.isFinite(dto.longitude) || dto.longitude < -180 || dto.longitude > 180)) {
+      throw new BadRequestException('Longitude must be between -180 and 180.');
+    }
+    const imageUrl = (value: unknown, label: string) => {
+      const url = text(value, 2048);
+      if (url && !/^https?:\/\/\S+$/i.test(url) && !/^\/uploads\/\S+$/.test(url)) throw new BadRequestException(`Invalid ${label} URL.`);
+      return url;
+    };
+    const logoUrl = imageUrl(raw.logoUrl, 'logo');
+    const profileImageUrl = imageUrl(raw.profileImageUrl, 'profile image');
+    const photoList = Array.isArray(dto.photos) ? dto.photos : [];
+    if (photoList.length > 20) throw new BadRequestException('At most 20 photos are allowed.');
+    photoList.forEach((photo: unknown) => imageUrl(typeof photo === 'string' ? photo : (photo as any)?.url, 'photo'));
+
+    // Duplicate protection within this tenant's Data Capture records.
+    const phoneDigits = (fields.phone || '').replace(/\D/g, '');
+    const or: any[] = [{ businessName: { equals: fields.businessName, mode: 'insensitive' } }];
+    if (phoneDigits.length >= 10) {
+      // Stored phones keep their formatting; compare on the last 10 digits.
+      const phoneRows: Array<{ id: number }> = typeof (this.prisma as any).$queryRaw === 'function'
+        ? await this.prisma.$queryRaw`
+            SELECT id FROM "DataCapturePlace" WHERE "customerId" = ${tenantId} AND "deletedAt" IS NULL
+              AND right(regexp_replace(phone, '[^0-9]', '', 'g'), 10) = ${phoneDigits.slice(-10)} LIMIT 5`
+        : [];
+      if (phoneRows.length) or.push({ id: { in: phoneRows.map((row) => Number(row.id)) } });
+    }
+    if (fields.email) or.push({ email: { equals: fields.email, mode: 'insensitive' } });
+    const candidates = await this.prisma.dataCapturePlace.findMany({
+      where: { customerId: tenantId, deletedAt: null, OR: or },
+      select: { id: true, businessName: true, phone: true, email: true, rawData: true },
+      take: 25,
+    });
+    const sameCity = (row: any) => {
+      const rowCity = String((row.rawData as any)?.city || '').trim().toLowerCase();
+      return !fields.city || !rowCity || rowCity === fields.city.toLowerCase();
+    };
+    const duplicate = candidates.find((row: any) =>
+      (phoneDigits.length >= 10 && String(row.phone || '').replace(/\D/g, '').slice(-10) === phoneDigits.slice(-10)) ||
+      (fields.email && String(row.email || '').toLowerCase() === fields.email.toLowerCase()) ||
+      (String(row.businessName || '').trim().toLowerCase() === fields.businessName.toLowerCase() && sameCity(row)),
+    );
+    if (duplicate) {
+      throw new HttpException(
+        `A business matching these details already exists in Data Capture (record #${duplicate.id}, "${duplicate.businessName}").`,
+        HttpStatus.CONFLICT,
+      );
+    }
+
+    const contactPerson = text(raw.contactPerson, 200);
+    const description = text(raw.description, 5000);
+    const entry: Record<string, any> = {
+      customEntry: true,
+      city: fields.city,
+      state: fields.state,
+      country: fields.country,
+      postalCode: fields.pincode,
+      pincode: fields.pincode,
+      alternatePhone,
+      contactPerson,
+      description,
+      logoUrl,
+      profileImageUrl,
+    };
+    for (const key of Object.keys(entry)) if (entry[key] === undefined) delete entry[key];
+    return entry;
   }
 
   async uploadCapturePhoto(customerId: string, file?: Express.Multer.File) {
@@ -2518,6 +2629,12 @@ export class DataCaptureService implements OnModuleInit {
 
     const resolvedEmail = dto.email?.trim() || dto.emailAddress?.trim() || undefined;
 
+    // Custom Business Entry (Admin Panel): validated, duplicate-checked, never a Google record.
+    const isCustomEntry = String(dto.source || '').trim().toUpperCase() === 'CUSTOM';
+    const customRawData = isCustomEntry
+      ? await this.prepareCustomBusinessEntry(numCustomerId, dto, resolvedPhone, resolvedEmail)
+      : {};
+
     const suppliedCaptureTime = dto.rawData?.capturedAt;
     const captureTime = typeof suppliedCaptureTime === 'string' ? new Date(suppliedCaptureTime) : null;
     const capturedAt = captureTime && Number.isFinite(captureTime.getTime()) && captureTime.getTime() <= Date.now()
@@ -2543,6 +2660,7 @@ export class DataCaptureService implements OnModuleInit {
       ...(dto.name ? { name: dto.name.trim() } : {}),
       ...(resolvedPhone ? { phone: resolvedPhone, mobile: resolvedPhone } : {}),
       ...(resolvedEmail ? { email: resolvedEmail } : {}),
+      ...customRawData,
     };
 
     const place = await this.prisma.dataCapturePlace.create({
@@ -2554,14 +2672,14 @@ export class DataCaptureService implements OnModuleInit {
         phone: resolvedPhone,
         email: resolvedEmail,
         website: this.normalizeWebsiteUrl(dto.website),
-        googlePlaceId: dto.googlePlaceId?.trim() || undefined,
+        googlePlaceId: isCustomEntry ? undefined : (dto.googlePlaceId?.trim() || undefined),
         rating: dto.rating,
         reviewCount: dto.reviewCount,
         latitude: dto.latitude,
         longitude: dto.longitude,
         googleMapsUrl: dto.googleMapsUrl,
         businessStatus: dto.businessStatus || 'OPERATIONAL',
-        source: dto.source || 'MANUAL',
+        source: isCustomEntry ? 'CUSTOM' : (dto.source || 'MANUAL'),
         createdFrom: resolvedCreatedFrom,
         status: dto.status || 'CAPTURED',
         notes: dto.notes,
@@ -3547,7 +3665,12 @@ export class DataCaptureService implements OnModuleInit {
         pincode: fields.pincode || (captureLocation as any).pincode || parsedAddr.pincode || null,
       };
       const resolvedCountry = fields.country || (captureLocation as any).country || (parsedAddress.state || parsedAddress.city ? 'India' : null);
-      const resolvedDescription = fields.description || dbPlace.notes || (dbPlace.rawData as any)?.description || (dbPlace.rawData as any)?.notes || null;
+      const baseDescription = fields.description || dbPlace.notes || (dbPlace.rawData as any)?.description || (dbPlace.rawData as any)?.notes || null;
+      // Lead has no alternate-phone column: keep a custom entry's alternate number visible on the lead.
+      const capturedAltPhone = typeof (dbPlace.rawData as any)?.alternatePhone === 'string' ? (dbPlace.rawData as any).alternatePhone.trim() : '';
+      const resolvedDescription = capturedAltPhone && !String(baseDescription || '').includes(capturedAltPhone)
+        ? [baseDescription, `Alternate phone: ${capturedAltPhone}`].filter(Boolean).join('\n')
+        : baseDescription;
       const contact = this.extractContactFromPlace(dbPlace);
       const genuineFirstName = contact.firstName;
       const genuineLastName = contact.lastName;
