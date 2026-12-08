@@ -1,3 +1,4 @@
+import { pickPosProposal } from "../pos/pos-proposal-offer";
 import {
   BadRequestException,
   ForbiddenException,
@@ -3593,6 +3594,7 @@ export class LeadService {
     wonByName?: string | null;
     planAssignment?: any;
     assignedPlan?: any;
+    posProposalLink?: any;
     conversionCompleted?: boolean;
     customerCreated?: boolean;
     error?: string;
@@ -4186,10 +4188,23 @@ export class LeadService {
         customer.id,
       );
 
+      // 6b. Link the lead's Admin POS proposals to this customer (no subscription is created here).
+      let posProposalLink: any = null;
+      try {
+        posProposalLink = await this.linkPosProposalsToConvertedCustomer(
+          leadId,
+          customer.id,
+        );
+      } catch (posErr: any) {
+        this.logger.warn(
+          `[LEAD_WON_POS_PROPOSAL] Could not link POS proposals for Lead #${leadId}: ${posErr?.message}`,
+        );
+      }
+
       this.logger.log(
         `[LEAD_WON_CONVERSION] Completed successfully. Lead #${leadId} -> Customer #${customer.id}. ` +
           `AssignedEmp: ${ownerEmpId}, WonByEmp: ${convertingEmpId || ownerEmpId}, UserCreated: ${userCreated}, UserExisted: ${userExisted}, ` +
-          `PlanAssignment: ${planAssignment?.status || "SKIPPED"}`,
+          `PlanAssignment: ${planAssignment?.status || "SKIPPED"}, POSProposal: ${posProposalLink?.status || "SKIPPED"}`,
       );
 
       const loginStatus = !validLoginEmail
@@ -4242,6 +4257,7 @@ export class LeadService {
         wonByName:
           convertingEmpName || customer.assignedEmployee || ownerEmpName,
         planAssignment,
+        posProposalLink,
         assignedPlan: planAssignment?.planId
           ? {
               planId: planAssignment.planId,
@@ -4265,6 +4281,83 @@ export class LeadService {
         error: err?.message || "Conversion failed",
       };
     }
+  }
+
+  /**
+   * Link a CLOSED_WON lead's Admin POS proposals to the converted customer and mark
+   * the proposal the customer agreed to (the latest one sent) ACCEPTED. An already
+   * ACCEPTED proposal is kept. Never creates a subscription or a payment.
+   */
+  async linkPosProposalsToConvertedCustomer(
+    leadId: number,
+    customerId: number,
+  ): Promise<any> {
+    const pos = (this.prisma as any).posProposal;
+    if (typeof pos?.findMany !== "function") return null;
+    const rows = await pos.findMany({
+      where: { leadId, deletedAt: null, status: { not: "DRAFT" } },
+      select: {
+        id: true,
+        proposalNumber: true,
+        status: true,
+        linkedCustomerId: true,
+        createdAt: true,
+        updatedAt: true,
+      },
+    });
+    if (!rows.length) return { status: "NO_POS_PROPOSAL" };
+
+    const own = rows.filter(
+      (r: any) =>
+        r.linkedCustomerId == null || Number(r.linkedCustomerId) === customerId,
+    );
+    const toLink = own
+      .filter((r: any) => r.linkedCustomerId == null)
+      .map((r: any) => r.id);
+    if (toLink.length) {
+      await pos.updateMany({
+        where: { id: { in: toLink }, linkedCustomerId: null },
+        data: { linkedCustomerId: customerId },
+      });
+    }
+
+    const current = pickPosProposal(own);
+    const currentStatus = String(current?.status || "").toUpperCase();
+    let acceptedNow = false;
+    if (current && ["SENT", "PENDING"].includes(currentStatus)) {
+      const updated = await pos.updateMany({
+        where: { id: current.id, status: { in: ["SENT", "PENDING"] } },
+        data: { status: "ACCEPTED" },
+      });
+      acceptedNow = Boolean(updated?.count);
+      if (acceptedNow) {
+        await this.prisma.leadActivityTimeline
+          ?.create?.({
+            data: {
+              leadId,
+              action: "POS_PROPOSAL_ACCEPTED",
+              description: `POS Proposal ${current.proposalNumber} accepted on CLOSED_WON and linked to customer #${customerId}`,
+              metadata: {
+                posProposalId: current.id,
+                proposalNumber: current.proposalNumber,
+                customerId,
+              },
+            },
+          })
+          .catch(() => undefined);
+      }
+    }
+
+    return {
+      status: !current
+        ? "NO_OPEN_POS_PROPOSAL"
+        : acceptedNow
+          ? "ACCEPTED"
+          : currentStatus,
+      posProposalId: current?.id ?? null,
+      proposalNumber: current?.proposalNumber ?? null,
+      linkedProposalIds: toLink,
+    };
   }
 
   /**

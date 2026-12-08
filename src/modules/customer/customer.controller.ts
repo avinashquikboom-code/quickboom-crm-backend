@@ -163,6 +163,16 @@ export class CustomerController {
     return this.customerService.getCustomerProposals(cid);
   }
 
+  @Get(['pos-proposal', '/customer/pos-proposal'])
+  @ApiOperation({ summary: 'Admin POS proposal offered to the authenticated customer (saved snapshot)' })
+  async getMyPosProposal(@CurrentUser() user: any) {
+    const cid = Number(user?.customerId);
+    if (!cid || isNaN(cid)) {
+      throw new ForbiddenException('Valid customer context required');
+    }
+    return this.customerService.getCustomerPosProposalOffer(cid);
+  }
+
   @Get(['proposals/:proposalId/pdf', '/customer/proposals/:proposalId/pdf'])
   @ApiOperation({ summary: 'Download proposal PDF for authenticated customer' })
   async getMyProposalPdf(
@@ -250,6 +260,15 @@ export class CustomerController {
     @Body() body?: { dryRun?: boolean; tenantId?: number },
   ) {
     return this.customerService.backfillWonLeads(user, body);
+  }
+
+  @Post('reconcile-pos-proposals')
+  @ApiOperation({ summary: 'Audit (dryRun, default) or link Admin POS proposals to customers converted from CLOSED_WON leads' })
+  async reconcilePosProposals(
+    @CurrentUser() user: any,
+    @Body() body?: { dryRun?: boolean },
+  ) {
+    return this.customerService.reconcilePosProposalLinks(user, body?.dryRun !== false);
   }
 
   @Get(['resource-consumption', 'usage', 'admin/customers/usage', 'admin/customer/usage'])

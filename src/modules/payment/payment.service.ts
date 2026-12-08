@@ -1,3 +1,4 @@
+import { POS_PAID_STATUS, POS_PAYABLE_STATUSES, PosProposalPaymentContext, resolvePosProposalPaymentContext } from '../pos/pos-proposal-offer';
 import {
   Injectable,
   BadRequestException,
@@ -136,15 +137,15 @@ export class PaymentService {
 
     this.logger.log(`[PLAN_API_DEBUG]\nendpoint: /payments/razorpay/order\ncustomerId: ${customerId}\nrequestedPlanId: ${dto.planId}`);
 
-    const proposalCtx = dto.proposalId
-      ? await this.resolveProposalForPayment(customerId, dto.proposalId)
-      : null;
+    const proposalCtx = await this.resolveCheckoutProposal(customerId, dto, false);
+    const posCtx = this.posContext(proposalCtx);
+    this.assertPosPaymentOption(posCtx, dto.paymentOption);
 
     // Resolve plan by numeric ID or code (e.g. BASIC, STANDARD, PREMIUM)
-    let plan: any = null;
+    let plan: any = posCtx ? await this.resolvePosProposalPlan(posCtx) : null;
     const requestedPlanRef = proposalCtx?.planId ?? dto.planId;
     const numPlanId = Number(requestedPlanRef);
-    if (!isNaN(numPlanId) && numPlanId > 0) {
+    if (!plan && !isNaN(numPlanId) && numPlanId > 0) {
       plan = await this.prisma.plan.findFirst({
         where: { id: numPlanId, deletedAt: null, isActive: true },
       });
@@ -161,7 +162,7 @@ export class PaymentService {
       });
     }
 
-    if (!plan && proposalCtx) {
+    if (!plan && proposalCtx && !posCtx) {
       plan = await this.prisma.plan.findFirst({
         where: { deletedAt: null, isActive: true },
         orderBy: { id: 'asc' },
@@ -218,7 +219,8 @@ export class PaymentService {
         planName: proposalCtx?.planName || plan.name,
         billingCycle: cycle,
         paymentOption,
-        ...(proposalCtx ? { proposalId: String(proposalCtx.proposalId) } : {}),
+        ...(proposalCtx && !posCtx ? { proposalId: String(proposalCtx.proposalId) } : {}),
+        ...(posCtx ? { posProposalId: String(posCtx.posProposalId) } : {}),
         ...(dto.activationDate ? { activationDate: String(dto.activationDate) } : {}),
       },
     };
@@ -291,9 +293,10 @@ export class PaymentService {
       currency: dto.currency || 'INR',
       razorpayKeyId: rzpConfig.keyId,
       planId: plan.id,
-      planName: plan.name,
+      planName: posCtx?.planName || plan.name,
       planCode: plan.code,
       billingCycle: cycle,
+      ...(posCtx ? { posProposalId: posCtx.posProposalId, proposalNumber: posCtx.proposalNumber } : {}),
       customer: {
         id: customer.id,
         name: customer.companyName || customer.name || 'QuikBoom Customer',
@@ -334,15 +337,15 @@ export class PaymentService {
 
     this.logger.log(`[PLAN_API_DEBUG]\nendpoint: /payments/razorpay/verify\ncustomerId: ${customerId}\nplanId: ${dto.planId}\nproposalId: ${dto.proposalId ?? 'NONE'}`);
 
-    const proposalCtx = dto.proposalId
-      ? await this.resolveProposalForPayment(customerId, dto.proposalId, true)
-      : null;
+    const proposalCtx = await this.resolveCheckoutProposal(customerId, dto, true);
+    const posCtx = this.posContext(proposalCtx);
+    this.assertPosPaymentOption(posCtx, dto.paymentOption);
 
     // Resolve plan by numeric ID or code
-    let plan: any = null;
+    let plan: any = posCtx ? await this.resolvePosProposalPlan(posCtx) : null;
     const requestedPlanRef = proposalCtx?.planId ?? dto.planId;
     const numPlanId = Number(requestedPlanRef);
-    if (!isNaN(numPlanId) && numPlanId > 0) {
+    if (!plan && !isNaN(numPlanId) && numPlanId > 0) {
       plan = await this.prisma.plan.findFirst({
         where: { id: numPlanId, deletedAt: null, isActive: true },
       });
@@ -359,7 +362,7 @@ export class PaymentService {
       });
     }
 
-    if (!plan && proposalCtx) {
+    if (!plan && proposalCtx && !posCtx) {
       plan = await this.prisma.plan.findFirst({
         where: { deletedAt: null, isActive: true },
         orderBy: { id: 'asc' },
@@ -443,7 +446,12 @@ export class PaymentService {
       chargedBase = chargedTotal - chargedTax;
     }
 
-    const durationMonths = billingCycleDurationMonths(cycle);
+    if (posCtx) {
+      // The client-sent proposal must match the order the customer actually paid.
+      await this.assertPosOrderMatches(dto.razorpay_order_id, customerId, posCtx, chargedTotal);
+    }
+
+    const durationMonths = posCtx?.durationMonths || billingCycleDurationMonths(cycle);
     const requestedActivation = dto.activationDate ?? (dto as any).startDate;
     let startDate: Date;
     let expiryDate: Date;
@@ -507,7 +515,7 @@ export class PaymentService {
             billingCycle: cycle as any,
             startDate,
             endDate: expiryDate,
-            duration: cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1,
+            duration: posCtx ? durationMonths : cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1,
             durationUnit: 'MONTH',
             autoRenew: true,
             customPrice: proposalCtx ? proposalCtx.agreedPrice : null,
@@ -527,7 +535,7 @@ export class PaymentService {
             billingCycle: cycle as any,
             startDate,
             endDate: expiryDate,
-            duration: cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1,
+            duration: posCtx ? durationMonths : cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1,
             durationUnit: 'MONTH',
             autoRenew: true,
             customPrice: proposalCtx ? proposalCtx.agreedPrice : null,
@@ -789,10 +797,18 @@ export class PaymentService {
       // 6. Provision Plan Entitlements strictly from purchased plan / proposal features
       const serviceQuotas = extractDeliverableQuotas(proposalCtx?.effectiveFeatures || plan.features);
 
-      if (proposalCtx && (tx as any).leadPlanProposal?.update) {
+      if (proposalCtx && !posCtx && (tx as any).leadPlanProposal?.update) {
         await (tx as any).leadPlanProposal.update({
           where: { id: proposalCtx.proposalId },
           data: { status: 'ACCEPTED' },
+        });
+      }
+      if (posCtx) {
+        await this.markPosProposalPaid(tx, posCtx, customerId, {
+          paymentId: dto.razorpay_payment_id,
+          paymentHistoryId: payment.id,
+          subscriptionId: sub.id,
+          amount: chargedTotal,
         });
       }
 
@@ -1064,6 +1080,8 @@ export class PaymentService {
             paymentId,
             billingCycle,
             activationDate: notes.activationDate ? String(notes.activationDate) : undefined,
+            posProposalId: notes.posProposalId ? String(notes.posProposalId) : undefined,
+            paidAmountPaise: paymentEntity?.amount != null ? Number(paymentEntity.amount) : undefined,
           });
           this.logger.log(`[WEBHOOK_ACTIVATION_SUCCESS] customerId=${customerId} planId=${planId} paymentId=${paymentId}`);
         } catch (err: any) {
@@ -1089,22 +1107,43 @@ export class PaymentService {
     paymentId: string;
     billingCycle: string;
     activationDate?: string;
+    posProposalId?: string;
+    paidAmountPaise?: number;
   }) {
     const { customerId, planId, orderId, paymentId, billingCycle, activationDate } = params;
 
+    // Orders for an Admin POS proposal are priced from the saved proposal snapshot.
+    const posCtx = params.posProposalId
+      ? await resolvePosProposalPaymentContext(this.prisma, customerId, params.posProposalId, true)
+      : null;
+
     const plan = await this.prisma.plan.findUnique({
-      where: { id: planId, deletedAt: null },
+      where: { id: posCtx ? Number(posCtx.planId) : planId, deletedAt: null },
     });
     if (!plan) {
       throw new NotFoundException(`Plan with ID ${planId} not found`);
     }
 
-    const cycle = normalizeBillingCycle(billingCycle);
-    const basePrice = resolvePlanPriceForCycle(plan, cycle);
+    const cycle = normalizeBillingCycle(posCtx?.billingCycle || billingCycle);
+    const basePrice = posCtx ? posCtx.agreedPrice : resolvePlanPriceForCycle(plan, cycle);
     const tax = Math.round(basePrice * 0.18);
     const total = basePrice + tax;
+    if (posCtx && params.paidAmountPaise != null && params.paidAmountPaise !== Math.round(total * 100)) {
+      throw new BadRequestException(
+        `Paid amount ${params.paidAmountPaise} does not match proposal ${posCtx.proposalNumber} amount ${Math.round(total * 100)}.`,
+      );
+    }
 
-    const durationMonths = billingCycleDurationMonths(cycle);
+    const durationMonths = posCtx?.durationMonths || billingCycleDurationMonths(cycle);
+    const posSubscriptionFields = posCtx
+      ? {
+          duration: durationMonths,
+          customPrice: posCtx.agreedPrice,
+          customFeatures: posCtx.effectiveFeatures as any,
+          customUserLimit: posCtx.userLimit,
+          customLeadLimit: posCtx.leadLimit,
+        }
+      : {};
     const orderNumber = `#QB-WH-${Date.now().toString(36).toUpperCase()}`;
     const transactionId = `TXN-${paymentId}`;
 
@@ -1131,7 +1170,7 @@ export class PaymentService {
           data: {
             customerId,
             planId: plan.id,
-            planName: plan.name,
+            planName: posCtx?.planName || plan.name,
             orderNumber,
             orderId,
             paymentId,
@@ -1191,6 +1230,7 @@ export class PaymentService {
             duration: cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1,
             durationUnit: 'MONTH',
             autoRenew: true,
+            ...posSubscriptionFields,
           },
           include: { plan: true },
         });
@@ -1206,12 +1246,21 @@ export class PaymentService {
             duration: cycle === SubscriptionBillingCycle.YEARLY ? 12 : 1,
             durationUnit: 'MONTH',
             autoRenew: true,
+            ...posSubscriptionFields,
           },
           include: { plan: true },
         });
       }
 
       await tx.paymentHistory.update({ where: { id: payment.id }, data: { subscriptionId: sub.id } });
+      if (posCtx) {
+        await this.markPosProposalPaid(tx, posCtx, customerId, {
+          paymentId,
+          paymentHistoryId: payment.id,
+          subscriptionId: sub.id,
+          amount: total,
+        });
+      }
     });
 
     if (activationSkippedForArchivedCustomer) {
@@ -2201,6 +2250,103 @@ export class PaymentService {
           }
         : { found: false, status: 'PENDING' },
     };
+  }
+
+  /** LeadPlanProposal (proposalId) or Admin POS proposal (posProposalId) checkout context. */
+  private async resolveCheckoutProposal(
+    customerId: number,
+    dto: { proposalId?: number | string; posProposalId?: number | string },
+    allowAlreadyPaid: boolean,
+  ) {
+    const posProposalId = dto?.posProposalId;
+    if (posProposalId != null && String(posProposalId).trim() !== '') {
+      if (dto.proposalId != null && String(dto.proposalId).trim() !== '') {
+        throw new BadRequestException('Send either proposalId or posProposalId, not both.');
+      }
+      return resolvePosProposalPaymentContext(this.prisma, customerId, posProposalId, allowAlreadyPaid);
+    }
+    return dto?.proposalId ? this.resolveProposalForPayment(customerId, dto.proposalId, allowAlreadyPaid) : null;
+  }
+
+  private posContext(ctx: any): PosProposalPaymentContext | null {
+    return ctx && ctx.source === 'POS' ? (ctx as PosProposalPaymentContext) : null;
+  }
+
+  /** A POS proposal is paid as one full payment of its saved amount. */
+  private assertPosPaymentOption(posCtx: PosProposalPaymentContext | null, option?: string) {
+    if (posCtx && String(option || 'FULL').toUpperCase() !== 'FULL') {
+      throw new BadRequestException('Proposal payments must be made in full.');
+    }
+  }
+
+  /** The proposal's own plan (even if later hidden from the catalog); never a substitute plan. */
+  private async resolvePosProposalPlan(posCtx: PosProposalPaymentContext) {
+    const plan = await this.prisma.plan.findFirst({ where: { id: Number(posCtx.planId), deletedAt: null } });
+    if (!plan) {
+      throw new BadRequestException('The plan in this proposal is no longer available. Please contact your account manager for a new proposal.');
+    }
+    return plan;
+  }
+
+  /** The paid Razorpay order must be this customer's order for this proposal and amount. */
+  private async assertPosOrderMatches(
+    orderId: string,
+    customerId: number,
+    posCtx: PosProposalPaymentContext,
+    expectedTotal: number,
+  ) {
+    let order: any;
+    try {
+      const { instance } = await this.getRazorpayClient();
+      order = await instance.orders.fetch(orderId);
+    } catch (err: any) {
+      this.logger.error(`[POS_PROPOSAL_PAYMENT] Could not fetch Razorpay order ${orderId}: ${err?.message}`);
+      throw new BadRequestException('Payment received, but the order could not be confirmed yet. It will be activated automatically once confirmed.');
+    }
+    const notes = order?.notes || {};
+    const matches =
+      String(notes.customerId) === String(customerId) &&
+      String(notes.posProposalId) === String(posCtx.posProposalId) &&
+      Number(order?.amount) === Math.round(expectedTotal * 100);
+    if (!matches) {
+      this.logger.error(
+        `[POS_PROPOSAL_PAYMENT_MISMATCH] order=${orderId} customer=${customerId} proposal=${posCtx.posProposalId} orderAmount=${order?.amount} expected=${Math.round(expectedTotal * 100)}`,
+      );
+      throw new BadRequestException('The payment does not match this proposal. Please contact support.');
+    }
+  }
+
+  /** Inside the activation transaction: proposal -> PAID, linked to the customer, with an audit trail on the lead. */
+  private async markPosProposalPaid(
+    tx: any,
+    posCtx: PosProposalPaymentContext,
+    customerId: number,
+    ref: { paymentId: string; paymentHistoryId: number; subscriptionId: number; amount: number },
+  ) {
+    if (typeof tx.posProposal?.updateMany !== 'function') return;
+    const updated = await tx.posProposal.updateMany({
+      where: { id: posCtx.posProposalId, status: { in: POS_PAYABLE_STATUSES } },
+      data: { status: POS_PAID_STATUS, linkedCustomerId: customerId },
+    });
+    if (!updated?.count) return;
+    await tx.leadActivityTimeline?.create?.({
+      data: {
+        leadId: posCtx.leadId,
+        action: 'POS_PROPOSAL_PAID',
+        description: `POS Proposal ${posCtx.proposalNumber} paid online (INR ${ref.amount}); subscription #${ref.subscriptionId} activated`,
+        metadata: {
+          posProposalId: posCtx.posProposalId,
+          proposalNumber: posCtx.proposalNumber,
+          customerId,
+          subscriptionId: ref.subscriptionId,
+          paymentHistoryId: ref.paymentHistoryId,
+          gatewayPaymentId: ref.paymentId,
+          planId: posCtx.planId,
+          billingCycle: posCtx.billingCycle,
+          amount: ref.amount,
+        },
+      },
+    });
   }
 
   private async resolveProposalForPayment(
