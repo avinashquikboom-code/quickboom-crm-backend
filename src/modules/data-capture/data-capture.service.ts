@@ -1041,6 +1041,15 @@ export class DataCaptureService implements OnModuleInit {
     const categoryList = Array.isArray(dto.categories)
       ? dto.categories.map((item) => String(item).trim()).filter(Boolean)
       : [];
+    if (
+      categoryList.some((item) => item.toLowerCase() === 'custom business') ||
+      String(dto.category || '').trim().toLowerCase() === 'custom business' ||
+      String(dto.keyword || '').trim().toLowerCase() === 'custom business'
+    ) {
+      throw new BadRequestException(
+        'Custom Business entries must be added manually instead of searching Google Places.',
+      );
+    }
     let keyword = (categoryList.join(', ') || dto.keyword || dto.category || dto.search || '').trim();
     let location = (dto.location || dto.city || '').trim();
 
