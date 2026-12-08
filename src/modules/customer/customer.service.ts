@@ -31,6 +31,7 @@ import { BUSINESS_TIMEZONE } from '../../common/utils/timezone.util';
 import { loadProposalDocument, proposalDocumentFromRecord } from '../../common/utils/plan-proposal-document.util';
 import { calculatePlanExpiry, calculateSubscriptionStartDate } from '../../common/utils/subscription-date.util';
 import { isUserSuperAdmin, isUserAdmin, isUserAdminOrStaff } from '../../common/utils/role.util';
+import { resolvePlanPriceForCycle } from '../subscription/billing-cycle.util';
 import { ResetCustomerDataDto } from './dto/reset-customer.dto';
 
 /**
@@ -1318,12 +1319,20 @@ export class CustomerService {
     const billingCycle = selectedSub.billingCycle || 'MONTHLY';
     const planMonthlyPrice = selectedSub.plan ? Number(selectedSub.plan.monthlyPrice || 0) : 0;
     const planYearlyPrice = selectedSub.plan ? Number(selectedSub.plan.yearlyPrice || 0) : 0;
+    // Quarterly / Half-Yearly use their own configured plan price; when that price is not
+    // configured the previous behaviour (monthly price) is kept rather than inventing one.
+    let cyclePlanPrice = billingCycle === 'YEARLY' ? planYearlyPrice : planMonthlyPrice;
+    if (selectedSub.plan && (billingCycle === 'QUARTERLY' || billingCycle === 'HALF_YEARLY')) {
+      try {
+        cyclePlanPrice = resolvePlanPriceForCycle(selectedSub.plan, billingCycle);
+      } catch {
+        cyclePlanPrice = planMonthlyPrice;
+      }
+    }
     const basePrice =
       selectedSub.customPrice !== null && selectedSub.customPrice !== undefined
         ? Number(selectedSub.customPrice)
-        : billingCycle === 'YEARLY'
-        ? planYearlyPrice
-        : planMonthlyPrice;
+        : cyclePlanPrice;
 
     const gst = Math.round(basePrice * 0.18);
     const totalAmount = basePrice + gst;
@@ -2459,6 +2468,8 @@ export class CustomerService {
     let createdCount = 0;
     let linkedCount = 0;
     let skippedDeletedCount = 0;
+    const reconciled: Array<{ leadId: number; customerId: number | null; action: 'CREATED' | 'LINKED' | 'WOULD_CREATE' | 'WOULD_LINK' }> = [];
+    const failed: Array<{ leadId: number; reason: string }> = [];
     const duplicatesForReview: Array<{
       leadId: number;
       leadName: string;
@@ -2526,7 +2537,7 @@ export class CustomerService {
             NOT: SYSTEM_CUSTOMER_EXCLUSIONS,
             OR: orMatches,
           },
-          select: { id: true, name: true, email: true, phone: true },
+          select: { id: true, name: true, email: true, phone: true, assignedEmployeeId: true, assignedTeamId: true },
         });
       }
 
@@ -2540,7 +2551,10 @@ export class CustomerService {
         continue;
       }
 
-      if (options?.dryRun) continue;
+      if (options?.dryRun) {
+        reconciled.push({ leadId: lead.id, customerId: matches[0]?.id ?? null, action: matches.length === 1 ? 'WOULD_LINK' : 'WOULD_CREATE' });
+        continue;
+      }
 
       const ownerEmp = lead.convertedByEmployee || lead.employee;
       const ownerEmpId = lead.convertedByEmployeeId || lead.employeeId || null;
@@ -2548,24 +2562,26 @@ export class CustomerService {
         ? `${ownerEmp.firstName || ''} ${ownerEmp.lastName || ''}`.trim() || null
         : null;
 
+      try {
       if (matches.length === 1) {
         const target = matches[0];
+        // Link only: fill empty fields, never overwrite an existing assignment.
         await this.prisma.customer.update({
           where: { id: target.id },
           data: {
             leadId: lead.id,
             ...(!target.email && lead.email ? { email: lead.email.trim() } : {}),
             ...(!target.phone && lead.phone ? { phone: lead.phone.trim() } : {}),
-            ...(ownerEmpId ? { assignedEmployeeId: ownerEmpId, assignedEmployee: ownerEmpName } : {}),
-            ...((lead as any).assignedTeamId ? { assignedTeamId: (lead as any).assignedTeamId } : {}),
+            ...(!target.assignedEmployeeId && ownerEmpId ? { assignedEmployeeId: ownerEmpId, assignedEmployee: ownerEmpName } : {}),
+            ...(!target.assignedTeamId && (lead as any).assignedTeamId ? { assignedTeamId: (lead as any).assignedTeamId } : {}),
           },
         });
         linkedCount++;
+        reconciled.push({ leadId: lead.id, customerId: target.id, action: 'LINKED' });
       } else {
         const fullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ').trim();
         const customerName = (lead.companyName || lead.title || fullName || `Customer #${lead.id}`).trim();
-        await this.prisma.customer.create({
-          data: {
+        const createData: any = {
             name: customerName,
             companyName: lead.companyName || customerName,
             domain: lead.website ? lead.website.replace(/^https?:\/\//, '') : undefined,
@@ -2589,9 +2605,23 @@ export class CustomerService {
             notes: `Backfilled from WON Lead #${lead.id}.`,
             userLimit: 15,
             leadLimit: 1000,
-          },
-        });
+        };
+        let created: { id: number };
+        try {
+          created = await this.prisma.customer.create({ data: createData, select: { id: true } });
+        } catch (err: any) {
+          const target = [].concat(err?.meta?.target || []).map(String).join(',');
+          if (err?.code !== 'P2002' || !target.includes('domain') || !createData.domain) throw err;
+          // Website domain already used by another customer: it is optional, create without it.
+          const { domain: _domain, ...withoutDomain } = createData;
+          created = await this.prisma.customer.create({ data: withoutDomain, select: { id: true } });
+        }
         createdCount++;
+        reconciled.push({ leadId: lead.id, customerId: created.id, action: 'CREATED' });
+      }
+      } catch (err: any) {
+        // One bad record must not abort the run; it is reported for manual review.
+        failed.push({ leadId: lead.id, reason: err?.code === 'P2002' ? `Duplicate value (${[].concat(err?.meta?.target || []).join(',')})` : err?.message || 'Failed' });
       }
     }
 
@@ -2603,6 +2633,11 @@ export class CustomerService {
       linkedCount,
       skippedDeletedCount,
       duplicatesForReview,
+      // Customer status is derived from verified subscriptions, so reconciled customers without
+      // a paid ACTIVE subscription are listed as INACTIVE; no status is written here.
+      reconciled,
+      failed,
+      dryRun: Boolean(options?.dryRun),
     };
   }
 

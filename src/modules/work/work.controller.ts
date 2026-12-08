@@ -551,10 +551,14 @@ export class WorkController {
       }
     }
 
-    // Strict customer isolation: Normal customer users are bound to their authenticated customerId
-    const effectiveCustomerId = (authCustId && Number(authCustId) > 0)
-      ? Number(authCustId)
-      : (customerId || headerCustId || req?.customerId);
+    // Strict customer isolation: Normal customer users are bound to their authenticated customerId.
+    // Platform admins may inspect a specific customer's calendar via ?customerId=.
+    const requestedNumericCustomerId = req?.query?.customerId ? Number(req.query.customerId) : undefined;
+    const effectiveCustomerId = isPlatformAdmin(req?.user)
+      ? (requestedNumericCustomerId || customerId || headerCustId || req?.customerId || authCustId)
+      : ((authCustId && Number(authCustId) > 0)
+        ? Number(authCustId)
+        : (customerId || headerCustId || req?.customerId));
 
     logger.log(`[CALENDAR_AUTH_DEBUG]
 authenticatedUser: ${authUserId}
@@ -646,9 +650,16 @@ resultCount: ${Array.isArray(result) ? result.length : 0}`);
   @ApiQuery({ name: 'customerId', required: false })
   @ApiQuery({ name: 'status', required: false })
   @ApiQuery({ name: 'workId', required: false })
-  async listChangeRequests(@Req() req: any, @Query('status') status?: string, @Query('workId') workId?: string) {
+  async listChangeRequests(
+    @Req() req: any,
+    @Query('customerId') queryCustomerId?: string,
+    @Query('status') status?: string,
+    @Query('workId') workId?: string,
+  ) {
     this.requirePlatformAdmin(req);
-    const customerId = req?.customerId ? Number(req.customerId) : undefined;
+    const customerId = queryCustomerId
+      ? Number(queryCustomerId)
+      : (req?.customerId ? Number(req.customerId) : undefined);
     return this.workChangeRequestService.listForAdmin({ customerId, status, workId: workId ? Number(workId) : undefined });
   }
 

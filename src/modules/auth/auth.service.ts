@@ -1246,11 +1246,15 @@ export class AuthService {
           );
 
           if (!hasActiveSub) {
+            // A PENDING subscription was never paid (e.g. a proposed plan from lead
+            // conversion): the customer is simply INACTIVE and must still be able to log
+            // in and buy it. Only a subscription that was actually running can expire.
             const hasExpiredSub = customerSubscriptions.some(
               (s) =>
-                s.status === SubscriptionStatus.EXPIRED ||
-                (s.endDate && new Date(s.endDate) < now) ||
-                s.status === SubscriptionStatus.PAST_DUE,
+                s.status !== SubscriptionStatus.PENDING &&
+                (s.status === SubscriptionStatus.EXPIRED ||
+                  (s.endDate && new Date(s.endDate) < now) ||
+                  s.status === SubscriptionStatus.PAST_DUE),
             );
             if (hasExpiredSub) {
               throw new UnauthorizedException({

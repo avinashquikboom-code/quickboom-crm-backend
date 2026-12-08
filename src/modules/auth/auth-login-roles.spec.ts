@@ -440,6 +440,35 @@ describe('Customer Mobile Login Role Validation', () => {
     }
   });
 
+  it('5b-2. Lets an INACTIVE converted customer log in when the only subscription is an unpaid PENDING proposal (even past its end date)', async () => {
+    prisma.user.findFirst.mockResolvedValue({
+      id: 10,
+      customerId: 11,
+      email: 'won_lead@gmail.com',
+      phone: null,
+      firstName: 'Won',
+      lastName: 'Lead',
+      passwordHash: mockHashedPassword,
+      isActive: true,
+      isVerified: true,
+      deletedAt: null,
+      customer: { id: 11, name: 'Converted Lead Workspace', isActive: true, deletedAt: null, source: 'LEAD_CONVERSION', leadId: 651 },
+      userRoles: [{ roleId: 7, role: { id: 7, customerId: 11, name: 'Customer Administrator', type: RoleType.CUSTOMER_ADMIN } }],
+    });
+    prisma.customerSubscription = {
+      findMany: jest.fn().mockResolvedValue([
+        { id: 1, customerId: 11, status: SubscriptionStatus.PENDING, endDate: new Date(Date.now() - 86400000) },
+      ]),
+    };
+
+    const response = await mobileAuthController.loginCustomer({
+      email: 'won_lead@gmail.com',
+      password: 'validPassword123',
+    });
+    expect(response.success).toBe(true);
+    expect(response.user.customerId).toBe(11);
+  });
+
   it('5c. Rejects login with invalid password with INVALID_CREDENTIALS code', async () => {
     const mockCustomerUser = {
       id: 10,

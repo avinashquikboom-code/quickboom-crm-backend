@@ -340,6 +340,9 @@ export class WorkChangeRequestService {
       changeRequestId: request.id,
       changeRequestStatus: target,
       date: dayStr(result.workChange?.after?.scheduledDate as any) || undefined,
+      data: {
+        employeeIds: [(request as any).work?.assignedToId, result.workChange?.work?.assignedToId].filter(Boolean),
+      },
     });
     return { success: true, request: result.request, work: result.workChange?.work ?? null };
   }
@@ -360,7 +363,19 @@ export class WorkChangeRequestService {
     }, { maxWait: 10000, timeout: 30000 });
     if (result.changed) {
       await this.sendNotifications(this.dedupeNotifications(result.notifications));
-      this.emit(scope.customerId, 'PLAN_SCHEDULE_UPDATED', { scheduleId: workId, date: dayStr(result.work.scheduledDate) || undefined });
+      const employeeIds = [
+        ...new Set(
+          [
+            result.work.assignedToId,
+            (result.before as any)?.assignedToId,
+          ].filter(Boolean),
+        ),
+      ];
+      this.emit(scope.customerId, 'PLAN_SCHEDULE_UPDATED', {
+        scheduleId: workId,
+        date: dayStr(result.work.scheduledDate) || undefined,
+        data: { employeeIds },
+      });
     }
     return { success: true, changed: result.changed, work: result.work };
   }

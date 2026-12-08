@@ -43,6 +43,15 @@ import { InvoiceService } from '../invoice/invoice.service';
 import { CommissionService } from '../commission/commission.service';
 import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-notifications.service';
 
+/**
+ * Transaction-scoped lock per gateway payment id (released on commit/rollback). Verify and
+ * webhook for one payment run one after the other, so a payment activates exactly once.
+ */
+async function lockPaymentForActivation(tx: any, paymentId?: string | null) {
+  if (!paymentId || typeof tx?.$executeRaw !== 'function') return;
+  await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${`payment-activation:${paymentId}`}))`;
+}
+
 @Injectable()
 export class PaymentService {
   private readonly logger = new Logger(PaymentService.name);
@@ -444,6 +453,9 @@ export class PaymentService {
 
     // Execute atomic transaction for payment, subscription, and entitlements
     const result = await this.prisma.$transaction(async (tx) => {
+      // Serialize client verify and gateway webhook for the same payment so both cannot pass
+      // the idempotency check below before the other commits.
+      await lockPaymentForActivation(tx, dto.razorpay_payment_id);
       // 1. Create or verify PaymentHistory record (Idempotent check)
       let payment = await tx.paymentHistory.findFirst({
         where: {
@@ -1098,6 +1110,7 @@ export class PaymentService {
 
     let activationSkippedForArchivedCustomer = false;
     await this.prisma.$transaction(async (tx) => {
+      await lockPaymentForActivation(tx, paymentId);
       // Idempotency: skip if payment already processed
       const existing = await tx.paymentHistory.findFirst({
         where: { paymentId, customerId },
