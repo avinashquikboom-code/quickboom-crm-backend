@@ -117,7 +117,8 @@ export class AuthController {
   @ApiOperation({ summary: 'User login with email and password' })
   @ApiResponse({ status: 200, description: 'Logged in successfully' })
   async login(@Body() dto: LoginDto, @Headers('x-client-type') clientType?: string, @Headers('x-app') app?: string) {
-    return this.authService.login(dto, clientType, undefined, String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.login(dto, clientType, undefined, appName === 'crm', appName === 'customer');
   }
 
   @Public()
