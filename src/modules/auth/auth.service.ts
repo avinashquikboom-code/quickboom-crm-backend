@@ -667,6 +667,7 @@ export class AuthService {
     passwordOrApp?: string,
     targetApp?: string,
     crmApp = false,
+    customerApp = false,
   ) {
     let email: string;
     let password = '';
@@ -686,6 +687,11 @@ export class AuthService {
     const isEmployeeLogin = ['EMPLOYEE', 'EMPLOYEE_MOBILE', 'MOBILE_EMPLOYEE'].includes(upperExpectedRole);
     const inactiveEmployeeMessage =
       'Your employee account is inactive or has been deleted. Please contact your administrator.';
+
+    // Only customer logins get the specific first-time-setup / not-found errors.
+    const isCustomerLogin =
+      !isEmployeeLogin &&
+      (customerApp || ['CUSTOMER', 'CUSTOMER_MOBILE', 'CUSTOMER_ADMIN'].includes(upperExpectedRole));
 
     const rawInput = (email || '').trim();
     const normalizedEmail = rawInput.toLowerCase();
@@ -884,6 +890,14 @@ export class AuthService {
       throw new UnauthorizedException(inactiveEmployeeMessage);
     }
 
+    if (isCustomerLogin && !rawInput.includes('@') && phoneDigits.length >= 10) {
+      user = await this.resolveCustomerPhoneAccount(user, phoneDigits, password);
+    }
+
+    if (!user && isCustomerLogin) {
+      throw await this.customerLoginMissingException(rawInput);
+    }
+
     if (!user) {
       throw new UnauthorizedException({
         statusCode: 401,
@@ -923,6 +937,16 @@ export class AuthService {
 
     const isPasswordValid = await bcrypt.compare(password, user.passwordHash);
     if (!isPasswordValid) {
+      // A lead-converted login that was never verified has no password the customer chose.
+      if (isCustomerLogin && !user.employee && user.isActive && !user.isVerified && user.customer?.leadId) {
+        await assertCustomerAccountActive(this.prisma, user);
+        throw new UnauthorizedException({
+          statusCode: 401,
+          message: 'Your password has not been set up yet. Use Forgot Password to create it.',
+          code: 'PASSWORD_NOT_SET',
+          error: 'Unauthorized',
+        });
+      }
       throw new UnauthorizedException({
         statusCode: 401,
         message: 'Invalid credentials',
@@ -937,7 +961,7 @@ export class AuthService {
     if (!user.isActive) {
       // Never auto-reactivate a credential during login. In particular, removed
       // employees retain a disabled User row so old credentials stay revoked.
-      if (['CUSTOMER', 'CUSTOMER_MOBILE', 'CUSTOMER_ADMIN'].includes(upperExpectedRole)) {
+      if (['CUSTOMER', 'CUSTOMER_MOBILE', 'CUSTOMER_ADMIN'].includes(upperExpectedRole) || (isCustomerLogin && !user.employee)) {
         throw new ForbiddenException({
           statusCode: 403,
           message: 'Your customer account has been deactivated.',
@@ -1894,6 +1918,61 @@ export class AuthService {
   private timingSafeDigestMatch(actual: string | null | undefined, expected: string): boolean {
     if (!actual || !/^[a-f0-9]{64}$/i.test(actual)) return false;
     return crypto.timingSafeEqual(Buffer.from(actual, 'hex'), Buffer.from(expected, 'hex'));
+  }
+
+  /**
+   * A converted customer can have no User.phone (the number was already taken by another user),
+   * so mobile login also has to look at Customer.phone. A different account than the one already
+   * resolved is only chosen when its password matches.
+   */
+  private async resolveCustomerPhoneAccount(user: any, phoneDigits: string, password: string) {
+    if (user && (await bcrypt.compare(password, user.passwordHash))) return user;
+    const candidates: any[] =
+      (await this.prisma.user.findMany?.({
+        where: {
+          deletedAt: null,
+          employee: { is: null },
+          customer: { phone: { in: this.customerPhoneVariants(phoneDigits) } },
+        },
+        include: {
+          customer: true,
+          employee: { include: { department: true, designation: true } },
+          userRoles: { include: { role: true } },
+        },
+        take: 5,
+      })) || [];
+    const matches: any[] = [];
+    for (const candidate of candidates) {
+      if (await bcrypt.compare(password, candidate.passwordHash)) matches.push(candidate);
+    }
+    if (matches.length === 1) return matches[0];
+    return user || (candidates.length === 1 ? candidates[0] : null);
+  }
+
+  private customerPhoneVariants(phoneDigits: string): string[] {
+    const last10 = phoneDigits.slice(-10);
+    return [last10, `91${last10}`, `+91${last10}`, `+91 ${last10}`];
+  }
+
+  /** Tells "no such customer" apart from "customer exists but has no app login". */
+  private async customerLoginMissingException(identifier: string) {
+    const digits = identifier.replace(/\D/g, '');
+    const contact = identifier.includes('@')
+      ? { email: { equals: identifier, mode: 'insensitive' as const } }
+      : digits.length >= 10
+        ? { phone: { in: this.customerPhoneVariants(digits) } }
+        : null;
+    const customer = contact
+      ? await this.prisma.customer?.findFirst?.({ where: { ...contact, deletedAt: null }, select: { id: true } })
+      : null;
+    return new UnauthorizedException({
+      statusCode: 401,
+      message: customer
+        ? 'App login has not been set up for this customer yet. Please contact your administrator.'
+        : 'No customer account was found for this email or mobile number.',
+      code: customer ? 'CUSTOMER_LOGIN_NOT_SET_UP' : 'CUSTOMER_ACCOUNT_NOT_FOUND',
+      error: 'Unauthorized',
+    });
   }
 
   private async findResetCustomer(identifier: string) {
