@@ -283,6 +283,22 @@ export class DataCaptureController {
   }
 
   /**
+   * POST /api/v1/data-capture/backfill-lead-images
+   * Copy stored capture photos to imported CRM leads that have no images (dry run by default)
+   */
+  @Post('backfill-lead-images')
+  @RequirePermissions({ module: 'DATA_CAPTURE', action: 'EDIT' }, { module: 'LEADS', action: 'EDIT' })
+  @ApiOperation({ summary: 'Backfill business images on imported CRM leads that have none (dry run unless dryRun=false)' })
+  async backfillLeadImages(
+    @CurrentCustomer() customerId: string,
+    @Body() dto?: { dryRun?: boolean },
+    @Query('dryRun') dryRunQuery?: string,
+  ) {
+    const isDryRun = dto?.dryRun !== undefined ? Boolean(dto.dryRun) : dryRunQuery === 'false' ? false : true;
+    return this.dataCaptureService.backfillImportedLeadImages(customerId, isDryRun);
+  }
+
+  /**
    * POST /api/v1/data-capture/backfill-imported-leads
    * Backfill missing contact fields on previously imported leads
    */
