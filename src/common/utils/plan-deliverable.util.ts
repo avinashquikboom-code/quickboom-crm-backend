@@ -358,6 +358,8 @@ export function generateAllPlanWorkflowActivities(
   startDate: Date,
   endDate: Date,
   quotas: DeliverableQuota[],
+  /** 0-based month window index; item numbers continue as (cycleIndex * qty) + n so titles stay unique per subscription. */
+  cycleIndex = 0,
 ): PlanActivityDefinition[] {
   const activities: PlanActivityDefinition[] = [];
   if (!quotas || quotas.length === 0) return activities;
@@ -377,13 +379,14 @@ export function generateAllPlanWorkflowActivities(
     const sName = quota.serviceName;
     const qty = quota.totalQty;
     if (qty <= 0) continue;
+    const itemBase = Math.max(0, Math.floor(cycleIndex)) * qty;
 
     const lower = sName.toLowerCase();
 
     if (lower.includes('reel')) {
       // 1. REEL WORKFLOW: Reel Shoot -> (2 Days Gap) -> Reel Edit -> (2 Days Gap) -> Reel Post
       for (let r = 0; r < qty; r++) {
-        const reelNumber = r + 1;
+        const reelNumber = itemBase + r + 1;
         const intervalDays = Math.max(1, Math.floor(durationDays / qty));
         const baseDayOffset = Math.min(Math.max(0, durationDays - 5), r * intervalDays);
 
@@ -434,7 +437,7 @@ export function generateAllPlanWorkflowActivities(
     } else if (lower.includes('story') || lower.includes('stories')) {
       // 2. STORY WORKFLOW: Story Design -> (1 Day Gap) -> Story Post
       for (let s = 0; s < qty; s++) {
-        const storyNumber = s + 1;
+        const storyNumber = itemBase + s + 1;
         const intervalDays = Math.max(1, Math.floor(durationDays / qty));
         const baseDayOffset = Math.min(Math.max(0, durationDays - 2), s * intervalDays + (1 % intervalDays));
 
@@ -471,7 +474,7 @@ export function generateAllPlanWorkflowActivities(
     } else if (lower.includes('post') || lower.includes('creative')) {
       // 3. CREATIVE POST WORKFLOW: Post Design -> (2 Days Gap) -> Post Publish
       for (let p = 0; p < qty; p++) {
-        const postNumber = p + 1;
+        const postNumber = itemBase + p + 1;
         const intervalDays = Math.max(1, Math.floor(durationDays / qty));
         const baseDayOffset = Math.min(Math.max(0, durationDays - 3), p * intervalDays + (2 % intervalDays));
 
@@ -514,7 +517,7 @@ export function generateAllPlanWorkflowActivities(
       else if (lower.includes('report')) staggerOffset = Math.max(1, durationDays - 3);
 
       for (let i = 0; i < qty; i++) {
-        const itemNumber = i + 1;
+        const itemNumber = itemBase + i + 1;
         const dayOffset = Math.min(
           durationDays - 1,
           Math.max(0, i * intervalDays + (staggerOffset % intervalDays)),
@@ -538,5 +541,46 @@ export function generateAllPlanWorkflowActivities(
     }
   }
 
+  return activities;
+}
+
+/** Months covered by each billing cycle. Plan feature quantities are monthly quotas. */
+export const BILLING_CYCLE_MONTHS: Record<string, number> = {
+  MONTHLY: 1,
+  QUARTERLY: 3,
+  HALF_YEARLY: 6,
+  YEARLY: 12,
+};
+
+/** Number of monthly quota windows for a subscription: from its billing cycle, else from its date span. */
+export function subscriptionQuotaMonths(billingCycle: string | null | undefined, startDate: Date, endDate: Date): number {
+  const fromCycle = BILLING_CYCLE_MONTHS[String(billingCycle || '').toUpperCase()];
+  if (fromCycle) return fromCycle;
+  const days = (new Date(endDate).getTime() - new Date(startDate).getTime()) / 86400000;
+  return Math.max(1, Math.round(days / 30));
+}
+
+/**
+ * Generate activities month by month: each monthly quota is scheduled inside its own
+ * month window, never past the subscription end. months = 1 is identical to
+ * generateAllPlanWorkflowActivities(startDate, endDate, quotas).
+ */
+export function generateCyclePlanWorkflowActivities(
+  startDate: Date,
+  endDate: Date,
+  quotas: DeliverableQuota[],
+  months: number,
+): PlanActivityDefinition[] {
+  const start = new Date(startDate);
+  const end = new Date(endDate);
+  const windows = Math.max(1, Math.floor(months || 1));
+  const activities: PlanActivityDefinition[] = [];
+  for (let i = 0; i < windows; i++) {
+    const windowStart = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + i, start.getUTCDate(), start.getUTCHours(), start.getUTCMinutes()));
+    if (windowStart >= end) break;
+    const nextStart = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + i + 1, start.getUTCDate(), start.getUTCHours(), start.getUTCMinutes()));
+    const windowEnd = i === windows - 1 || nextStart > end ? end : nextStart;
+    activities.push(...generateAllPlanWorkflowActivities(windowStart, windowEnd, quotas, i));
+  }
   return activities;
 }
