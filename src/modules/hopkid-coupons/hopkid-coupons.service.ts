@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  Optional,
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import * as ExcelJS from 'exceljs';
@@ -28,6 +29,7 @@ import {
   VerifyHopKidCouponDto,
 } from './dto/hopkid-coupon.dto';
 import { HopKidCouponPdfService } from './hopkid-coupon-pdf.service';
+import { HopKidChannel, HopKidCouponDeliveryService } from './hopkid-coupon-delivery.service';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -67,6 +69,7 @@ export class HopKidCouponsService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly pdfService: HopKidCouponPdfService,
+    @Optional() private readonly delivery?: HopKidCouponDeliveryService,
   ) {}
 
   private getActorLabel(user?: any, fallback = 'System'): string {
@@ -124,8 +127,12 @@ export class HopKidCouponsService {
     throw new ConflictException('Unable to allocate unique HopKid coupon code. Please retry.');
   }
 
-  private createRedemptionToken(): { rawToken: string; tokenHash: string } {
-    const rawToken = crypto.randomBytes(24).toString('hex');
+  private createRedemptionToken(publicId?: string): { rawToken: string; tokenHash: string } {
+    const secret = process.env.HOPKID_QR_SECRET || process.env.JWT_SECRET;
+    const rawToken =
+      publicId && secret
+        ? crypto.createHmac('sha256', secret).update(`hopkid-qr:${publicId}`).digest('hex').slice(0, 48)
+        : crypto.randomBytes(24).toString('hex');
     const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
     return { rawToken, tokenHash };
   }
@@ -396,6 +403,7 @@ export class HopKidCouponsService {
         auditLogs: { orderBy: { createdAt: 'asc' } },
         syncEvents: { orderBy: { createdAt: 'desc' } },
         hopkidMirror: true,
+        deliveries: { orderBy: { channel: 'asc' } },
       },
     });
     if (!coupon) throw new NotFoundException('HopKid gift coupon not found.');
@@ -490,6 +498,7 @@ export class HopKidCouponsService {
       return coupon;
     });
 
+    this.autoDeliver(created.publicId, user);
     return this.getCouponByPublicId(created.publicId, user);
   }
 
@@ -576,6 +585,7 @@ export class HopKidCouponsService {
       await this.upsertMirror(tx, updated);
     });
 
+    this.autoDeliver(publicId, user);
     return this.getCouponByPublicId(publicId, user);
   }
 
@@ -654,14 +664,37 @@ export class HopKidCouponsService {
     return this.getCouponByPublicId(publicId, user);
   }
 
+  /** Sends or retries the PDF for an existing coupon; never creates another coupon. */
+  async deliverCoupon(publicId: string, channels: HopKidChannel[], user?: any) {
+    const coupon = await this.prisma.hopKidGiftCoupon.findFirst({ where: { publicId, deletedAt: null } });
+    if (!coupon) throw new NotFoundException('HopKid gift coupon not found.');
+    if (coupon.status === 'DRAFT' || TERMINAL_STATUSES.has(coupon.status) || coupon.expiryDate < new Date()) {
+      throw new BadRequestException('This coupon cannot be sent in its current status.');
+    }
+    const pdf = await this.generatePdfBuffer(publicId, user);
+    await this.delivery?.deliver(coupon, pdf, channels, user);
+    return this.getCouponByPublicId(publicId, user);
+  }
+
+  /** Runs in the background so creation never waits for, or fails with, a provider. */
+  private autoDeliver(publicId: string, user?: any) {
+    if (!this.delivery) return;
+    void (async () => {
+      const coupon = await this.prisma.hopKidGiftCoupon.findFirst({ where: { publicId, deletedAt: null } });
+      if (!coupon || coupon.status !== 'ASSIGNED') return;
+      await this.deliverCoupon(publicId, ['WHATSAPP', 'EMAIL'], user);
+    })().catch((err) => this.logger.error(`[HOPKID_DELIVERY] ${publicId}: ${err?.message}`));
+  }
+
   async generatePdfBuffer(publicId: string, user?: any): Promise<{ filename: string; buffer: Buffer }> {
     const coupon = await this.prisma.hopKidGiftCoupon.findFirst({
       where: { publicId, deletedAt: null },
     });
     if (!coupon) throw new NotFoundException('HopKid gift coupon not found.');
 
-    // Rotate opaque QR token on PDF generation so no PII or sequential ID appears in QR
-    const { rawToken, tokenHash } = this.createRedemptionToken();
+    // Opaque QR token (no PII or sequential ID). It is stable per coupon so that copies
+    // already emailed, sent or printed stay valid when the PDF is generated again.
+    const { rawToken, tokenHash } = this.createRedemptionToken(coupon.publicId);
     await this.prisma.hopKidGiftCoupon.update({
       where: { id: coupon.id },
       data: { redemptionTokenHash: tokenHash },
@@ -679,6 +712,7 @@ export class HopKidCouponsService {
       activityType: coupon.activityType,
       activityName: coupon.activityName,
       redemptionUrl: this.buildRedemptionUrl(coupon.code, rawToken),
+      status: coupon.status,
     });
 
     await this.prisma.hopKidCouponAuditLog.create({

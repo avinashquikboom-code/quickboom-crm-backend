@@ -1,6 +1,8 @@
 import { Injectable } from '@nestjs/common';
 import PDFDocument = require('pdfkit');
 import * as QRCode from 'qrcode';
+import * as fs from 'fs';
+import * as path from 'path';
 
 export interface HopKidPdfCouponData {
   publicId: string;
@@ -14,6 +16,7 @@ export interface HopKidPdfCouponData {
   activityType: string;
   activityName?: string | null;
   redemptionUrl: string;
+  status?: string;
 }
 
 @Injectable()
@@ -57,6 +60,15 @@ export class HopKidCouponPdfService {
       doc.on('end', () => resolve(Buffer.concat(chunks)));
       doc.on('error', reject);
 
+      // The built-in PDF fonts have no rupee glyph, so embed Roboto.
+      const dir = [
+        path.resolve(__dirname, '../../assets/fonts'),
+        path.resolve(process.cwd(), 'src/assets/fonts'),
+        path.resolve(process.cwd(), 'dist/src/assets/fonts'),
+      ].find((d) => fs.existsSync(path.join(d, 'Roboto-Bold.ttf')));
+      doc.registerFont('HK', dir ? path.join(dir, 'Roboto-Regular.ttf') : 'Helvetica');
+      doc.registerFont('HK-Bold', dir ? path.join(dir, 'Roboto-Bold.ttf') : 'Helvetica-Bold');
+
       const pageWidth = doc.page.width - 72; // 523pt
       const brandTeal = '#3BA38B';
       const brandDark = '#133C33';
@@ -76,11 +88,11 @@ export class HopKidCouponPdfService {
 
       doc
         .fillColor('#FFFFFF')
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(24)
         .text('HopKid', 60, 56);
       doc
-        .font('Helvetica')
+        .font('HK')
         .fontSize(10.5)
         .fillColor('#E4F7F2')
         .text('KIDS WEAR • AUDITIONS • TALENT & REWARDS', 60, 86);
@@ -91,7 +103,7 @@ export class HopKidCouponPdfService {
         .fill('#FFFFFF');
       doc
         .fillColor(brandDark)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(12)
         .text('GIFT COUPON', pageWidth - 150, 65, {
           width: 160,
@@ -103,7 +115,7 @@ export class HopKidCouponPdfService {
         .fill('#FF8A65');
       doc
         .fillColor('#FFFFFF')
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(17)
         .text(`Worth ₹${Math.round(coupon.couponValue).toLocaleString('en-IN')}`, pageWidth - 150, 108, {
           width: 160,
@@ -119,12 +131,12 @@ export class HopKidCouponPdfService {
       // Left column: Recipient details
       doc
         .fillColor(mutedText)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(9)
         .text('RECIPIENT NAME', 74, infoTop + 18);
       doc
         .fillColor(brandDark)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(15)
         .text(coupon.recipientName || 'Valued HopKid Participant', 74, infoTop + 32, {
           width: 280,
@@ -132,18 +144,18 @@ export class HopKidCouponPdfService {
 
       doc
         .fillColor(mutedText)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(9)
         .text('GUARDIAN MOBILE NUMBER', 74, infoTop + 62);
       doc
         .fillColor(brandDark)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(12.5)
         .text(this.maskMobile(coupon.guardianMobile), 74, infoTop + 76);
 
       doc
         .fillColor(mutedText)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(9)
         .text('UNIQUE COUPON CODE', 74, infoTop + 106);
       doc
@@ -151,7 +163,7 @@ export class HopKidCouponPdfService {
         .fillAndStroke('#FFFFFF', brandTeal);
       doc
         .fillColor(brandDark)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(14)
         .text(coupon.code, 74, infoTop + 127, {
           width: 220,
@@ -165,7 +177,7 @@ export class HopKidCouponPdfService {
       });
       doc
         .fillColor(mutedText)
-        .font('Helvetica')
+        .font('HK')
         .fontSize(8.5)
         .text('Scan to Verify / Redeem', pageWidth - 132, infoTop + 122, {
           width: 124,
@@ -179,7 +191,7 @@ export class HopKidCouponPdfService {
         .fillAndStroke('#F8FAFC', '#E2E8F0');
       doc
         .fillColor(mutedText)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(8.5)
         .text('ISSUE DATE', 74, dateTop + 10)
         .text('EXPIRY DATE', 230, dateTop + 10)
@@ -187,7 +199,7 @@ export class HopKidCouponPdfService {
 
       doc
         .fillColor(brandDark)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(11)
         .text(this.formatDate(coupon.issueDate), 74, dateTop + 23)
         .text(this.formatDate(coupon.expiryDate), 230, dateTop + 23)
@@ -197,11 +209,22 @@ export class HopKidCouponPdfService {
           dateTop + 23,
         );
 
+      if (coupon.status) {
+        doc
+          .fillColor(brandDark)
+          .font('HK-Bold')
+          .fontSize(9)
+          .text(`STATUS AT ISSUE OF THIS COPY: ${coupon.status.replace(/_/g, ' ')}`, 56, 410, {
+            width: pageWidth - 40,
+            align: 'right',
+          });
+      }
+
       // Promotional Journey Sections (5 steps from HopKid design)
       const promoTop = 424;
       doc
         .fillColor(brandDark)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(12)
         .text('HOW YOUR HOPKID REWARD WORKS', 56, promoTop);
 
@@ -238,12 +261,12 @@ export class HopKidCouponPdfService {
         doc.roundedRect(56, y, pageWidth - 40, 36, 8).fill(step.bg);
         doc
           .fillColor(brandDark)
-          .font('Helvetica-Bold')
+          .font('HK-Bold')
           .fontSize(10)
           .text(step.title, 70, y + 7);
         doc
           .fillColor(mutedText)
-          .font('Helvetica')
+          .font('HK')
           .fontSize(9.5)
           .text(step.desc, 70, y + 20);
         y += 42;
@@ -253,7 +276,7 @@ export class HopKidCouponPdfService {
       const termsTop = y + 10;
       doc
         .fillColor(brandDark)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(10.5)
         .text('TERMS & CONDITIONS', 56, termsTop);
 
@@ -268,16 +291,16 @@ export class HopKidCouponPdfService {
       terms.forEach((line) => {
         doc
           .fillColor(mutedText)
-          .font('Helvetica')
+          .font('HK')
           .fontSize(8.5)
           .text(line, 56, ty, { width: pageWidth - 40 });
-        ty += 18;
+        ty += doc.heightOfString(line, { width: pageWidth - 40 }) + 6;
       });
 
       // Footer
       doc
         .fillColor(brandTeal)
-        .font('Helvetica-Bold')
+        .font('HK-Bold')
         .fontSize(9)
         .text(
           `HopKid Rewards • Ref: ${coupon.publicId} • support@hopkid.in`,

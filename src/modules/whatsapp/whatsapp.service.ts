@@ -2873,6 +2873,17 @@ export class WhatsappService {
           data: { status: mapped, error: errorMessage || null },
         });
       }
+      if (mapped && this.prisma.hopKidCouponDelivery?.updateMany) {
+        await this.prisma.hopKidCouponDelivery.updateMany({
+          where: {
+            providerMessageId: messageId,
+            channel: 'WHATSAPP',
+            // Webhooks can arrive out of order; never move a status backwards.
+            status: { notIn: mapped === 'SENT' ? ['DELIVERED', 'READ'] : mapped === 'DELIVERED' ? ['READ'] : [] },
+          },
+          data: { status: mapped, error: mapped === 'FAILED' ? errorMessage || 'WhatsApp delivery failed' : null },
+        });
+      }
       if (mapped && this.prisma.customerPasswordResetDelivery?.updateMany) {
         await this.prisma.customerPasswordResetDelivery.updateMany({
           where: { providerMessageId: messageId, channel: 'WHATSAPP' },
