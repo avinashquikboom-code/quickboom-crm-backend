@@ -405,6 +405,12 @@ model User {
   leadPlanProposals           LeadPlanProposal[]
   posProposalsCreated         PosProposal[]               @relation("PosProposalCreatedBy")
   accountDeletionRequests     CustomerDeletionRequest[]   @relation("AccountDeletionRequestedBy")
+  hopkidCouponsIssued         HopKidGiftCoupon[]          @relation("HopKidCouponIssuedBy")
+  hopkidCouponsApproved       HopKidGiftCoupon[]          @relation("HopKidCouponApprovedBy")
+  hopkidCouponsAssigned       HopKidGiftCoupon[]          @relation("HopKidCouponAssignedEmployee")
+  hopkidCashApproved          HopKidGiftCoupon[]          @relation("HopKidCashApprovedBy")
+  hopkidCashProcessed         HopKidGiftCoupon[]          @relation("HopKidCashProcessedBy")
+  hopkidCouponAuditLogs       HopKidCouponAuditLog[]      @relation("HopKidCouponAuditChangedBy")
 
   @@index([customerId])
   @@index([email])
@@ -5771,4 +5777,210 @@ model PosProposalDelivery {
   @@index([proposalId, channel])
   @@index([providerMessageId])
   @@map("pos_proposal_deliveries")
+}
+
+// ==========================================
+// HopKid ₹1,000 Gift Coupon & Reward System
+// ==========================================
+
+enum HopKidCouponType {
+  SHOPPING_GIFT
+  CASH_REWARD_ELIGIBLE
+}
+
+enum HopKidActivityType {
+  AUDITION
+  CLOTHING_SHOOT
+  INFLUENCER
+  CAMPAIGN
+  OTHER
+}
+
+enum HopKidDeliveryMethod {
+  PHYSICAL
+  WHATSAPP
+  EMAIL
+  OTHER
+}
+
+enum HopKidCouponStatus {
+  DRAFT
+  GENERATED
+  ASSIGNED
+  SENT
+  AVAILABLE
+  REDEMPTION_REQUESTED
+  SHOPPING_REDEEMED
+  CASH_REWARD_REQUESTED
+  CASH_REWARD_APPROVED
+  CASH_REWARD_PAID
+  EXPIRED
+  CANCELLED
+}
+
+enum HopKidRewardChoice {
+  SHOPPING
+  CASH
+}
+
+enum HopKidSyncDirection {
+  QUICKBOOM_TO_HOPKID
+  HOPKID_TO_QUICKBOOM
+}
+
+enum HopKidSyncStatus {
+  PENDING
+  PROCESSED
+  FAILED
+}
+
+model HopKidGiftCoupon {
+  id                      Int                   @id @default(autoincrement())
+  publicId                String                @unique @default(uuid())
+  code                    String                @unique
+  redemptionTokenHash     String                @unique
+  name                    String
+  couponValue             Float                 @default(1000)
+  currency                String                @default("INR")
+  couponType              HopKidCouponType      @default(CASH_REWARD_ELIGIBLE)
+  status                  HopKidCouponStatus    @default(GENERATED)
+  rewardChoice            HopKidRewardChoice?
+
+  // Recipient & Child Safety / Guardian Info
+  recipientName           String?
+  childName               String?
+  guardianName            String?
+  guardianMobile          String?
+  guardianEmail           String?
+  guardianConsentRecorded Boolean               @default(false)
+  guardianConsentAt       DateTime?
+  piiRetentionUntil       DateTime?
+
+  // Activity & Assignment
+  activityType            HopKidActivityType    @default(AUDITION)
+  activityName            String?
+  campaignReference       String?
+  issueDate               DateTime              @default(now())
+  expiryDate              DateTime
+  issuedById              Int?
+  approvedById            Int?
+  assignedEmployeeId      Int?
+  assignedAt              DateTime?
+  deliveryMethod          HopKidDeliveryMethod?
+  sentAt                  DateTime?
+  notes                   String?               @db.Text
+
+  // Shopping Redemption (HopKid Ecommerce)
+  hopkidRedemptionRef     String?               @unique
+  hopkidOrderId           String?               @unique
+  shoppingDiscountApplied Float?
+  shoppingRedeemedAt      DateTime?
+  orderReversedAt         DateTime?
+
+  // Cash Reward Workflow
+  cashRequestedAt         DateTime?
+  cashApprovedById        Int?
+  cashApprovedAt          DateTime?
+  cashPayoutAmount        Float?
+  cashPaymentRef          String?
+  cashTransactionId       String?
+  cashPaidAt              DateTime?
+  cashProcessedById       Int?
+
+  // Optimistic locking & multi-tenant scoping
+  version                 Int                   @default(1)
+  customerId              Int?
+  createdAt               DateTime              @default(now())
+  updatedAt               DateTime              @updatedAt
+  deletedAt               DateTime?
+
+  issuedBy                User?                 @relation("HopKidCouponIssuedBy", fields: [issuedById], references: [id], onDelete: SetNull)
+  approvedBy              User?                 @relation("HopKidCouponApprovedBy", fields: [approvedById], references: [id], onDelete: SetNull)
+  assignedEmployee        User?                 @relation("HopKidCouponAssignedEmployee", fields: [assignedEmployeeId], references: [id], onDelete: SetNull)
+  cashApprovedBy          User?                 @relation("HopKidCashApprovedBy", fields: [cashApprovedById], references: [id], onDelete: SetNull)
+  cashProcessedBy         User?                 @relation("HopKidCashProcessedBy", fields: [cashProcessedById], references: [id], onDelete: SetNull)
+
+  auditLogs               HopKidCouponAuditLog[]
+  syncEvents              HopKidCouponSyncEvent[]
+  hopkidMirror            HopKidCouponRecordMirror?
+
+  @@index([status])
+  @@index([activityType])
+  @@index([guardianMobile])
+  @@index([assignedEmployeeId])
+  @@index([issuedById])
+  @@index([issueDate])
+  @@index([expiryDate])
+  @@index([customerId])
+  @@index([deletedAt])
+  @@map("hopkid_gift_coupons")
+}
+
+model HopKidCouponAuditLog {
+  id              Int                 @id @default(autoincrement())
+  couponId        Int
+  previousStatus  HopKidCouponStatus?
+  newStatus       HopKidCouponStatus
+  changedById     Int?
+  changedByLabel  String
+  actionSource    String
+  referenceId     String?
+  notes           String?             @db.Text
+  metadata        Json?
+  createdAt       DateTime            @default(now())
+
+  coupon          HopKidGiftCoupon    @relation(fields: [couponId], references: [id], onDelete: Cascade)
+  changedBy       User?               @relation("HopKidCouponAuditChangedBy", fields: [changedById], references: [id], onDelete: SetNull)
+
+  @@index([couponId, createdAt])
+  @@index([actionSource])
+  @@map("hopkid_coupon_audit_logs")
+}
+
+model HopKidCouponSyncEvent {
+  id              Int                 @id @default(autoincrement())
+  idempotencyKey  String              @unique
+  couponId        Int
+  couponPublicId  String
+  direction       HopKidSyncDirection
+  eventType       String
+  payload         Json
+  status          HopKidSyncStatus    @default(PENDING)
+  attempts        Int                 @default(0)
+  lastError       String?             @db.Text
+  nextRetryAt     DateTime?
+  processedAt     DateTime?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  coupon          HopKidGiftCoupon    @relation(fields: [couponId], references: [id], onDelete: Cascade)
+
+  @@index([couponId, createdAt])
+  @@index([status, nextRetryAt])
+  @@map("hopkid_coupon_sync_events")
+}
+
+model HopKidCouponRecordMirror {
+  id                  Int                 @id @default(autoincrement())
+  couponId            Int                 @unique
+  couponPublicId      String              @unique
+  code                String              @unique
+  assignedRecipient   String?
+  couponValue         Float
+  validFrom           DateTime
+  validUntil          DateTime
+  redemptionType      HopKidRewardChoice?
+  redemptionTimestamp DateTime?
+  redeemedOrderId     String?
+  actualDiscount      Float?
+  cashPayoutDetails   Json?
+  verificationStatus  String              @default("ACTIVE")
+  lastSyncedAt        DateTime            @default(now())
+  createdAt           DateTime            @default(now())
+  updatedAt           DateTime            @updatedAt
+
+  coupon              HopKidGiftCoupon    @relation(fields: [couponId], references: [id], onDelete: Cascade)
+
+  @@index([code])
+  @@map("hopkid_coupon_record_mirrors")
 }

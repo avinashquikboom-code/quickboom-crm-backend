@@ -51,6 +51,7 @@ import { GoogleMapsUsageModule } from './modules/google-maps-usage/google-maps-u
 import { EmailModule } from './modules/email/email.module';
 import { TrendingModule } from './modules/trending/trending.module';
 import { MarketingModule } from './modules/marketing/marketing.module';
+import { HopKidCouponsModule } from './modules/hopkid-coupons/hopkid-coupons.module';
 import { S3Module } from './modules/s3/s3.module';
 import { Msg91Module } from './modules/msg91/msg91.module';
 import { WhatsappModule } from './modules/whatsapp/whatsapp.module';
@@ -129,6 +130,7 @@ import { AppController } from './app.controller';
     AnnouncementModule,
     TrendingModule,
     MarketingModule,
+    HopKidCouponsModule,
     SocialMediaHandlerModule,
     MarketplaceModule,
     AiStudioModule,
