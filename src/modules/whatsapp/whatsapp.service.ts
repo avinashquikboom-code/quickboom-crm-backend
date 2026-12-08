@@ -1351,12 +1351,19 @@ export class WhatsappService {
     }
   }
 
-  listCustomerDeliveries(filter: { customerId?: number; status?: string }) {
-    return this.prisma.customerWhatsAppDelivery.findMany({
+  async listCustomerDeliveries(filter: { customerId?: number; status?: string }) {
+    const rows = await this.prisma.customerWhatsAppDelivery.findMany({
       where: { customerId: filter.customerId || undefined, status: filter.status || undefined },
       orderBy: { createdAt: 'desc' },
       take: 100,
     });
+    const customers = await this.prisma.customer.findMany({
+      where: { id: { in: [...new Set(rows.map((r) => r.customerId))] } },
+      select: { id: true, name: true, companyName: true },
+    });
+    const names = new Map(customers.map((c) => [c.id, c.companyName || c.name]));
+    // params holds message values; the screen does not need them.
+    return rows.map(({ params, ...row }) => ({ ...row, customerName: names.get(row.customerId) || null }));
   }
 
   /** Resends a FAILED delivery. Anything already accepted by Meta is never sent again. */
