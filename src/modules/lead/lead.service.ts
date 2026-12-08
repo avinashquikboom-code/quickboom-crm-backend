@@ -3497,8 +3497,9 @@ export class LeadService {
     const key = norm(stageKey);
     const name = norm(stageName);
     const status = norm(resolvedStatus);
-    if (key === "WON" || name === "WON") return true;
-    return !key && !name && status === "WON";
+    const wonTokens = new Set(["WON", "CLOSED_WON"]);
+    if (wonTokens.has(key) || wonTokens.has(name)) return true;
+    return !key && !name && wonTokens.has(status);
   }
 
   isVisitDoneStage(

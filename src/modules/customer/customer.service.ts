@@ -178,13 +178,21 @@ export function formatCallTime(d: Date, originalTimeStr?: string | null): string
 /** Pipeline stage WON is the only stage that makes a lead eligible as an Inactive customer. */
 export function leadStageIsWon(lead: any): boolean {
   if (!lead || lead.deletedAt) return false;
-  const key = String(lead.stage?.key || '').trim().toUpperCase();
-  const name = String(lead.stage?.name || '').trim().toLowerCase();
-  const status = String(lead.status || '').trim().toUpperCase();
-  if (key === 'WON' || name === 'won') return true;
+  const norm = (v: unknown) =>
+    String(v || '')
+      .trim()
+      .toUpperCase()
+      .replace(/[\s-]+/g, '_');
+  const key = norm(lead.stage?.key);
+  const name = norm(lead.stage?.name);
+  const status = norm(lead.status);
+  const wonTokens = new Set(['WON', 'CLOSED_WON']);
+  if (wonTokens.has(key) || wonTokens.has(name)) return true;
   if (status === 'WON' || status === 'CONVERTED') {
     // Only treat as not-WON if explicitly moved to a different non-WON stage
-    if (lead.stage && key && key !== 'WON' && name !== 'won') return false;
+    if (lead.stage && key && !wonTokens.has(key) && !wonTokens.has(name)) {
+      return false;
+    }
     return true;
   }
   return false;
@@ -2424,8 +2432,8 @@ export class CustomerService {
     const leadWhere: any = {
       deletedAt: null,
       OR: [
-        { stage: { key: 'WON', deletedAt: null } },
-        { stage: { name: { equals: 'Won', mode: 'insensitive' }, deletedAt: null } },
+        { stage: { key: { in: ['WON', 'CLOSED_WON'] }, deletedAt: null } },
+        { stage: { name: { in: ['Won', 'Closed Won', 'CLOSED_WON'], mode: 'insensitive' }, deletedAt: null } },
         { status: { in: ['WON', 'CONVERTED'] } },
       ],
     };
