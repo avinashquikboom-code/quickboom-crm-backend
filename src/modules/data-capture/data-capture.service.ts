@@ -4998,6 +4998,86 @@ export class DataCaptureService implements OnModuleInit {
   }
 
   /**
+   * Backfill business images on previously imported CRM leads that have no
+   * LeadImage rows, copying the photos already stored on the same-tenant Data
+   * Capture record. Matching: importedLeadId, then googlePlaceId, then
+   * sourceRecordId; a googlePlaceId/sourceRecordId that matches more than one
+   * lead is reported as ambiguous and skipped (never matched by name). Leads
+   * that already have any image are never touched. No Google API calls.
+   */
+  async backfillImportedLeadImages(
+    customerId: string | number,
+    dryRun: boolean = true,
+  ): Promise<{
+    success: boolean;
+    dryRun: boolean;
+    scannedCaptureCount: number;
+    updatedLeadCount: number;
+    updated: Array<{ leadId: number; captureId: number; matchedBy: string; imageCount: number }>;
+    skipped: Array<{ captureId: number; leadId?: number; reason: string }>;
+  }> {
+    const numCustomerId = this.requireTenant(customerId);
+    const places = await this.prisma.dataCapturePlace.findMany({
+      where: {
+        customerId: numCustomerId,
+        deletedAt: null,
+        OR: [{ isImported: true }, { importedLeadId: { not: null } }],
+      },
+      select: { id: true, importedLeadId: true, googlePlaceId: true, sourceRecordId: true, photos: true, rawData: true },
+      orderBy: { id: 'asc' },
+    });
+
+    const updated: Array<{ leadId: number; captureId: number; matchedBy: string; imageCount: number }> = [];
+    const skipped: Array<{ captureId: number; leadId?: number; reason: string }> = [];
+    const handledLeadIds = new Set<number>();
+    const leadScope = { customerId: numCustomerId, deletedAt: null };
+
+    for (const place of places) {
+      const urls = this.capturePhotoUrls(place);
+      if (!urls.length) {
+        skipped.push({ captureId: place.id, reason: 'no_photos_on_capture' });
+        continue;
+      }
+
+      let leadId: number | null = null;
+      let matchedBy = '';
+      if (place.importedLeadId) {
+        const lead = await this.prisma.lead.findFirst({ where: { id: place.importedLeadId, ...leadScope }, select: { id: true } });
+        if (lead) { leadId = lead.id; matchedBy = 'importedLeadId'; }
+      }
+      let ambiguous = false;
+      for (const field of ['googlePlaceId', 'sourceRecordId'] as const) {
+        if (leadId || ambiguous || !place[field]) continue;
+        const matches = await this.prisma.lead.findMany({ where: { [field]: place[field], ...leadScope }, select: { id: true }, take: 2 });
+        if (matches.length > 1) ambiguous = true;
+        else if (matches.length === 1) { leadId = matches[0].id; matchedBy = field; }
+      }
+      if (!leadId) {
+        skipped.push({ captureId: place.id, reason: ambiguous ? 'ambiguous_match' : 'lead_not_found' });
+        continue;
+      }
+      if (handledLeadIds.has(leadId)) {
+        skipped.push({ captureId: place.id, leadId, reason: 'lead_already_processed' });
+        continue;
+      }
+      handledLeadIds.add(leadId);
+
+      const existingCount = await this.prisma.leadImage.count({ where: { leadId } });
+      if (existingCount > 0) {
+        skipped.push({ captureId: place.id, leadId, reason: 'lead_already_has_images' });
+        continue;
+      }
+      if (!dryRun) await this.syncCapturePhotosToLead(leadId, place);
+      updated.push({ leadId, captureId: place.id, matchedBy, imageCount: urls.length });
+    }
+
+    this.logger.log(
+      `[DATA_CAPTURE_IMAGE_BACKFILL] customerId=${numCustomerId} dryRun=${dryRun} scanned=${places.length} updated=${updated.length} skipped=${skipped.length}`,
+    );
+    return { success: true, dryRun, scannedCaptureCount: places.length, updatedLeadCount: updated.length, updated, skipped };
+  }
+
+  /**
    * Backfill missing contact fields (phone, email, website) on previously imported CRM leads
    * from same-tenant Data Capture records.
    */
