@@ -1081,8 +1081,8 @@ export class DataCaptureService implements OnModuleInit {
     }
 
     if (dto.strict) {
-      if (!categoryList.length) {
-        throw new BadRequestException('Select at least one business category.');
+      if (!categoryList.length && !keyword) {
+        throw new BadRequestException('Select at least one business category or enter a custom keyword.');
       }
       if (!location) {
         throw new BadRequestException('Select a location from the suggestions.');
@@ -4282,6 +4282,28 @@ export class DataCaptureService implements OnModuleInit {
   /**
    * Get customer extraction usage summary from PostgreSQL
    */
+  getCaptureConfig() {
+    return {
+      customBusinessCategory: 'Custom Business',
+      quickCities: [
+        'Vadodara',
+        'Mumbai',
+        'Pune',
+        'Navi Mumbai',
+        'Ahmedabad',
+        'Surat',
+        'Bengaluru',
+        'Delhi NCR',
+        'Hyderabad',
+        'Chennai',
+        'Indore',
+        'Jaipur',
+      ],
+      resultLimits: [1, 10, 20, 50, 60],
+      defaultLimit: 20,
+    };
+  }
+
   async getUsageSummary(customerId?: string | number, user?: any): Promise<ExtractionUsageSummary> {
     const numCustomerId = Number(customerId);
     const customerWhere: any = {};

@@ -88,6 +88,12 @@ export class DataCaptureController {
    * GET & POST /api/v1/data-capture/usage
    * Retrieves extraction quota and Google Places API consumption metrics
    */
+  @Get('config')
+  @ApiOperation({ summary: 'Get shared Data Capture categories, quick cities, and result limits' })
+  getCaptureConfig() {
+    return this.dataCaptureService.getCaptureConfig();
+  }
+
   @Get('usage')
   @RequirePermissions({ module: 'DATA_CAPTURE', action: 'VIEW' })
   @ApiOperation({ summary: 'Get customer extraction usage and remaining quota' })

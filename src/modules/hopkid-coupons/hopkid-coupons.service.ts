@@ -703,6 +703,22 @@ export class HopKidCouponsService {
   // PHASE 5: Cash Reward Workflow (Mutually Exclusive with Shopping)
   // ==========================================
 
+  async requestCashRewardByCodeOrToken(dto: {
+    code?: string;
+    token?: string;
+    guardianMobile: string;
+    notes?: string;
+  }) {
+    if (!dto.guardianMobile?.trim()) {
+      throw new BadRequestException('Guardian mobile number is required for cash reward request.');
+    }
+    const found = await this.findCouponByCodeOrToken(dto.code, dto.token);
+    return this.requestCashReward(found.publicId, {
+      guardianMobile: dto.guardianMobile,
+      notes: dto.notes,
+    });
+  }
+
   async requestCashReward(publicId: string, dto: CashRewardRequestDto, user?: any) {
     const coupon = await this.prisma.hopKidGiftCoupon.findFirst({
       where: { publicId, deletedAt: null },
