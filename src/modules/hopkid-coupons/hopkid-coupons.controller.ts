@@ -253,6 +253,14 @@ export class HopKidCouponsIntegrationController {
     return this.service.redeemForShopping(dto);
   }
 
+  @Post('cash-reward/request')
+  @ApiOperation({ summary: 'Recipient/guardian requests ₹1,000 cash reward instead of shopping' })
+  requestCashRewardFromHopKid(
+    @Body() dto: { code?: string; token?: string; guardianMobile: string; notes?: string },
+  ) {
+    return this.service.requestCashRewardByCodeOrToken(dto);
+  }
+
   @Post('orders/:orderId/reverse')
   @ApiOperation({ summary: 'Reverse coupon redemption if HopKid order is cancelled/refunded' })
   reverseOrder(
