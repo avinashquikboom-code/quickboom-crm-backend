@@ -20,6 +20,7 @@ import {
   UpdateCustomerProfileDto,
 } from './dto/customer.dto';
 import { AuditLogService } from '../audit-log/audit-log.service';
+import { S3Service } from '../s3/s3.service';
 import { ScheduleService } from '../schedule/schedule.service';
 import { WorkService } from '../work/work.service';
 import { QBIdGenerator } from '../auth/qb-id.generator';
@@ -558,6 +559,8 @@ export class CustomerService {
     private readonly workService?: WorkService,
     @Optional()
     private readonly auditLogService?: AuditLogService,
+    @Optional()
+    private readonly s3Service?: S3Service,
   ) {}
 
   /**
@@ -1960,6 +1963,10 @@ export class CustomerService {
           orderBy: { updatedAt: 'desc' },
           include: {
             stage: true,
+            images: {
+              orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+              take: 3,
+            },
             reminders: {
               where: { isCompleted: false },
               orderBy: { remindAt: 'asc' },
@@ -1972,6 +1979,10 @@ export class CustomerService {
         originLead: {
           include: {
             stage: true,
+            images: {
+              orderBy: [{ isPrimary: 'desc' }, { id: 'asc' }],
+              take: 3,
+            },
             convertedByEmployee: {
               select: { id: true, firstName: true, lastName: true, email: true },
             },
@@ -2068,6 +2079,13 @@ export class CustomerService {
         : (c.name || linkedLead?.title || 'Customer');
 
       const primaryDisplayName = resolvedCompanyName.length > 0 ? resolvedCompanyName : (c.name || resolvedCustomerName);
+      const rawCustomerImage =
+        [
+          c.logo,
+          linkedLead?.imageUrl,
+          Array.isArray(linkedLead?.images) ? linkedLead.images[0]?.url : null,
+          primaryUser?.avatar,
+        ].find((v) => typeof v === 'string' && v.trim().length > 0 && !/unsplash|pexels|placeholder|dummy/i.test(v)) || null;
 
       // Commission Resolution (Strict Employee Scoping & Single Source of Truth)
       const empCommissions = (c.commissions || []).filter((comm: any) => {
@@ -2132,6 +2150,10 @@ export class CustomerService {
         contactFullName: contactPerson || resolvedCustomerName,
         contactPerson: contactPerson || resolvedCustomerName,
         domain: c.domain,
+        logo: rawCustomerImage,
+        imageUrl: rawCustomerImage,
+        profileImage: rawCustomerImage,
+        avatar: primaryUser?.avatar || rawCustomerImage,
         email: c.email || primaryUser?.email || linkedLead?.email || 'N/A',
         phone: c.phone || primaryUser?.phone || linkedLead?.phone || 'N/A',
         alternatePhone: c.alternatePhone,
@@ -2397,6 +2419,25 @@ export class CustomerService {
     for (const c of finalItems) {
       this.logger.log(
         `[CUSTOMER_LEAD] customerId=${c.id} leadId=${c.leadId || 'none'} leadStageId=${(c as any).lead?.stage?.id || (c as any).leadStageId || 'none'} leadStageName=${c.leadStageName || 'none'} upcomingCall=${c.hasUpcomingCall ? `${c.upcomingCallType} @ ${c.upcomingCallDate} ${c.upcomingCallTime}` : 'none'}`,
+      );
+    }
+
+    if (this.s3Service) {
+      await Promise.all(
+        finalItems.map(async (item) => {
+          const candidate = item?.logo || item?.imageUrl;
+          if (!candidate || typeof candidate !== 'string') return;
+          try {
+            const signed = await this.s3Service!.getPresignedUrl(candidate);
+            if (signed) {
+              item.logo = signed;
+              item.imageUrl = signed;
+              item.profileImage = signed;
+            }
+          } catch {
+            // Keep original URL on presign failure
+          }
+        }),
       );
     }
 

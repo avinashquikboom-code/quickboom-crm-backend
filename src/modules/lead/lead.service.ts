@@ -3764,11 +3764,39 @@ export class LeadService {
         null;
 
       // 3. Create or Link Customer
+      let resolvedLeadLogo: string | null =
+        (typeof updatedLead.imageUrl === 'string' && updatedLead.imageUrl.trim()) ||
+        (Array.isArray((updatedLead as any).images) && (updatedLead as any).images[0]?.url) ||
+        null;
+      if (!resolvedLeadLogo && (this.prisma as any).dataCapturePlace?.findFirst) {
+        try {
+          const capture = await (this.prisma as any).dataCapturePlace.findFirst({
+            where: { importedLeadId: leadId },
+            select: { photos: true, rawData: true },
+          });
+          const rawData = capture?.rawData && typeof capture.rawData === 'object' ? capture.rawData : {};
+          const capturePhotos = Array.isArray(capture?.photos) ? capture.photos : [];
+          const firstPhoto = capturePhotos
+            .map((p: any) => (typeof p === 'string' ? p : p?.url))
+            .find((u: any) => typeof u === 'string' && u.trim());
+          resolvedLeadLogo =
+            (typeof rawData.logoUrl === 'string' && rawData.logoUrl.trim()) ||
+            (typeof rawData.profileImageUrl === 'string' && rawData.profileImageUrl.trim()) ||
+            firstPhoto ||
+            null;
+        } catch {
+          // Ignore optional capture lookup failure
+        }
+      }
+
       if (customer) {
         this.logger.log(
           `[LEAD_WON_CONVERSION] Existing customer found: #${customer.id} (${customer.name})`,
         );
         const updateData: any = {};
+        if (!customer.logo && resolvedLeadLogo) {
+          updateData.logo = resolvedLeadLogo;
+        }
         if (!customer.leadId) {
           updateData.leadId = leadId;
         }
@@ -3832,6 +3860,7 @@ export class LeadService {
             ? updatedLead.website.replace(/^https?:\/\//, "")
             : undefined,
           industry: (updatedLead as any).category || null,
+          logo: resolvedLeadLogo || undefined,
           email: validLoginEmail,
           phone: normalizedPhone,
           alternatePhone: updatedLead.alternatePhone || null,
