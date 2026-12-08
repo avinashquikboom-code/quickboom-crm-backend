@@ -4041,10 +4041,8 @@ export class EmployeeService {
       throw new BadRequestException('Invalid employee ID');
     }
 
-    const where: any = {
-      id: numericId,
-      deletedAt: null,
-    };
+    // Employee has no deletedAt column (employees are hard-deleted).
+    const where: any = { id: numericId };
     if (!params.isSuperAdmin && params.customerId) {
       where.customerId = Number(params.customerId);
     }

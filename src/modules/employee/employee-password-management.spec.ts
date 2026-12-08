@@ -69,6 +69,8 @@ describe('Admin Employee Password Management', () => {
       state,
       employee: {
         findFirst: jest.fn(async ({ where }: any) => {
+          // Employee has no deletedAt column; Prisma rejects unknown filters at runtime.
+          if ('deletedAt' in where) throw new Error('Unknown argument `deletedAt`');
           if (where.id !== state.employee.id) return null;
           if (where.customerId && Number(where.customerId) !== state.employee.customerId) return null;
           return { ...state.employee, user: { ...state.user } };
