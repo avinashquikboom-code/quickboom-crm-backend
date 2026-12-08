@@ -249,8 +249,8 @@ describe('Admin Customer Password Management', () => {
     ).rejects.toThrow(ForbiddenException);
   });
 
-  it.each(['123456', 'abcdef', 'ABCDEF', '111111', 'hello1', '123abc'])(
-    'accepts 6+ char password without complexity restrictions: %s',
+  it.each(['Cust@2026', 'QuickBoom#1', 'HopKid99!', 'Admin_Pass8'])(
+    'accepts 8+ char password meeting complexity requirements: %s',
     async (pwd) => {
       const prisma = createMockPrisma({ withAuthUser: true });
       const service = new CustomerService(prisma, {} as any, {} as any);
@@ -272,11 +272,15 @@ describe('Admin Customer Password Management', () => {
   );
 
   it.each([
-    ['12345', '12345'],
+    ['Ab1@567', 'Ab1@567'], // < 8 chars
+    ['abcdefgh', 'abcdefgh'], // no uppercase / digit / special
+    ['ABCDEFGH', 'ABCDEFGH'], // no lowercase / digit / special
+    ['Abcdefgh', 'Abcdefgh'], // no digit / special
+    ['12345678', '12345678'], // no letters
     ['', ''],
-    ['123456', '654321'],
+    ['Cust@2026', 'Cust@2027'], // mismatch
   ])(
-    'rejects invalid or mismatched customer password (%s / %s)',
+    'rejects invalid, weak, or mismatched customer password (%s / %s)',
     async (pwd, confirm) => {
       const prisma = createMockPrisma({ withAuthUser: true });
       const service = new CustomerService(prisma, {} as any, {} as any);
