@@ -5880,10 +5880,45 @@ export class CustomerService {
     }
 
     const portalUsers = (customer.users || []).filter((u: any) => !u.employee);
-    const authUser =
+    let authUser =
       portalUsers.find((u: any) =>
         (u.userRoles || []).some((ur: any) => ur.role?.type === RoleType.CUSTOMER_ADMIN),
       ) || portalUsers[0] || null;
+
+    if (!authUser && customer.email && this.prisma.user?.findFirst) {
+      const normalizedEmail = String(customer.email).trim().toLowerCase();
+      if (normalizedEmail) {
+        const emailMatchedUser = await this.prisma.user.findFirst({
+          where: {
+            email: { equals: normalizedEmail, mode: 'insensitive' },
+            deletedAt: null,
+            employee: null,
+          },
+          select: {
+            id: true,
+            customerId: true,
+            email: true,
+            phone: true,
+            firstName: true,
+            lastName: true,
+            isActive: true,
+            isVerified: true,
+            isPhoneVerified: true,
+            mustChangePassword: true,
+            updatedAt: true,
+            employee: { select: { id: true } },
+            userRoles: {
+              select: {
+                role: { select: { id: true, name: true, type: true } },
+              },
+            },
+          },
+        });
+        if (emailMatchedUser && (emailMatchedUser.customerId == null || emailMatchedUser.customerId === customer.id)) {
+          authUser = emailMatchedUser;
+        }
+      }
+    }
 
     return { customer, authUser };
   }
@@ -5963,6 +5998,9 @@ export class CustomerService {
             where: { id: authUser.id },
             data: {
               passwordHash,
+              isVerified: true,
+              ...(customer.isActive !== false ? { isActive: true } : {}),
+              ...((authUser as any).customerId == null ? { customerId: customer.id } : {}),
               mustChangePassword: forcePasswordChange,
             },
           });
