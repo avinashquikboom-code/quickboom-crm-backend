@@ -36,6 +36,7 @@ import { CrmEmployeeCategory, classifyCrmEmployee, isAuthorizedSalesTelecaller, 
 import { assertCrmAppEmployee, crmCategoryForEmployee } from '../../common/crm/crm-app-access';
 import { Msg91Service } from '../msg91/msg91.service';
 import { EmailService } from '../email/email.service';
+import { WHATSAPP_EVENT_KEYS } from '../../common/constants/whatsapp-events';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { NotificationService } from '../notification/notification.service';
 import { PlanScheduleGateway } from '../work/plan-schedule.gateway';
@@ -2015,54 +2016,29 @@ export class AuthService {
     return user;
   }
 
-  private async resolveWhatsAppResetTemplate(
-    eventType: 'OTP' | 'SUCCESS',
-    defaultTemplateName: string,
-    customerId: number,
-  ) {
-    if (!(this.prisma as any).metaTemplate?.findFirst) {
-      return { templateName: defaultTemplateName, language: undefined as string | undefined, dbTemplate: null as any };
-    }
-
-    const candidates =
-      eventType === 'OTP'
-        ? [defaultTemplateName]
-        : [defaultTemplateName, 'qb_password_reset_success_utility', 'customer_password_reset_success'];
-
-    const exact = await (this.prisma as any).metaTemplate.findFirst({
-      where: {
-        templateName: { in: candidates },
-        OR: [{ customerId }, { customerId: null }],
-      },
-      orderBy: [{ status: 'asc' }, { updatedAt: 'desc' }],
-    });
-
-    if (eventType === 'SUCCESS' && (!exact || exact.status !== 'APPROVED')) {
-      const approvedUtility = await (this.prisma as any).metaTemplate.findFirst({
+  /** The template an administrator assigned to this event; see WHATSAPP_EVENT_KEYS. */
+  private async resolveWhatsAppResetTemplate(eventType: 'OTP' | 'SUCCESS') {
+    const eventKey =
+      eventType === 'OTP' ? WHATSAPP_EVENT_KEYS.PASSWORD_RESET_OTP : WHATSAPP_EVENT_KEYS.PASSWORD_RESET_SUCCESS;
+    // Not filtered by the recipient's company: these are platform templates. An OTP may only
+    // use Meta's AUTHENTICATION category, which does not allow custom links or wording.
+    const find = (extra: any) =>
+      (this.prisma as any).metaTemplate?.findFirst({
         where: {
-          status: 'APPROVED',
-          category: 'UTILITY',
-          OR: [{ customerId }, { customerId: null }],
-          AND: [
-            { templateName: { contains: 'password', mode: 'insensitive' } },
-            { templateName: { contains: 'success', mode: 'insensitive' } },
-          ],
+          key: eventKey,
+          deletedAt: null,
+          isLocalActive: true,
+          ...(eventType === 'OTP' ? { category: 'AUTHENTICATION' } : {}),
+          ...extra,
         },
         orderBy: { updatedAt: 'desc' },
       });
-      if (approvedUtility) {
-        return {
-          templateName: approvedUtility.templateName,
-          language: approvedUtility.language || undefined,
-          dbTemplate: approvedUtility,
-        };
-      }
-    }
-
+    // An unapproved assignment is still returned so the delivery log can say why it was blocked.
+    const template = (await find({ status: 'APPROVED' })) || (await find({}));
     return {
-      templateName: exact?.templateName || defaultTemplateName,
-      language: exact?.language || undefined,
-      dbTemplate: exact || null,
+      templateName: (template?.templateName || eventKey) as string,
+      language: (template?.language || undefined) as string | undefined,
+      dbTemplate: (template || null) as any,
     };
   }
 
@@ -2140,28 +2116,19 @@ export class AuthService {
     email: string | undefined,
     phone: string | undefined,
     templateEmail: string,
-    templateWhatsapp: string,
     variables: Record<string, string>,
     user: any,
     eventType: 'OTP' | 'SUCCESS' = variables.otp ? 'OTP' : 'SUCCESS',
   ) {
     const resetRequestId = crypto.randomUUID();
-    const resolvedWhatsapp = await this.resolveWhatsAppResetTemplate(
-      eventType,
-      templateWhatsapp,
-      user.customerId,
-    );
+    const resolvedWhatsapp = await this.resolveWhatsAppResetTemplate(eventType);
 
-    const whatsappBlockedReason =
-      eventType === 'SUCCESS' &&
-      (!resolvedWhatsapp.dbTemplate || resolvedWhatsapp.dbTemplate.status !== 'APPROVED')
-        ? resolvedWhatsapp.dbTemplate
-          ? `WhatsApp template "${resolvedWhatsapp.templateName}" is ${resolvedWhatsapp.dbTemplate.status}${
-              resolvedWhatsapp.dbTemplate.rejectedReason
-                ? ` (${resolvedWhatsapp.dbTemplate.rejectedReason})`
-                : ''
-            }. Pending an approved Utility template.`
-          : `WhatsApp template "${resolvedWhatsapp.templateName}" is pending Meta Utility template approval.`
+    const assigned = resolvedWhatsapp.dbTemplate;
+    const rejection = assigned?.rejectionReason || assigned?.rejectedReason;
+    const whatsappBlockedReason = !assigned
+      ? `No WhatsApp template is assigned to ${resolvedWhatsapp.templateName}. Assign one in Admin → Meta Templates.`
+      : assigned.status !== 'APPROVED'
+        ? `WhatsApp template "${resolvedWhatsapp.templateName}" is ${assigned.status}${rejection ? ` (${rejection})` : ''}.`
         : null;
 
     const whatsappBodyParams: Array<{ type: 'text'; text: string }> =
@@ -2202,7 +2169,8 @@ export class AuthService {
               resolvedWhatsapp.language,
               undefined,
               undefined,
-              user.customerId,
+              // sendTemplate looks the template up within this company.
+              resolvedWhatsapp.dbTemplate?.customerId ?? user.customerId,
               user.id,
               variables.otp
                 ? this.buildWhatsAppOtpMetadata(variables.otp, resolvedWhatsapp.dbTemplate)
@@ -2325,7 +2293,6 @@ export class AuthService {
       user.email,
       registeredPhone,
       'CUSTOMER_PASSWORD_RESET_OTP',
-      'qb_password_reset_otp',
       variables,
       user,
       'OTP',
@@ -2404,7 +2371,6 @@ export class AuthService {
       user.email,
       registeredPhone,
       'CUSTOMER_PASSWORD_RESET_SUCCESS',
-      'qb_password_reset_success',
       { customerName: fullName, userName: fullName, companyName: 'QUIKBOOM' },
       user,
       'SUCCESS',

@@ -37,10 +37,10 @@ describe('Customer Password Reset — OTP & Success Notification Delivery', () =
         findFirst:
           overrides.metaTemplateFindFirst ||
           jest.fn(async ({ where }) => {
-            if (where?.templateName?.in?.includes('qb_password_reset_otp')) {
+            if (where?.key === 'CUSTOMER_PASSWORD_RESET_OTP') {
               return {
                 id: 1,
-                templateName: 'qb_password_reset_otp',
+                templateName: 'customer_password_reset_otp',
                 category: 'AUTHENTICATION',
                 language: 'en',
                 status: 'APPROVED',
@@ -52,7 +52,7 @@ describe('Customer Password Reset — OTP & Success Notification Delivery', () =
             }
             return {
               id: 2,
-              templateName: 'qb_password_reset_success',
+              templateName: 'qb_password_reset_success_v2',
               category: 'MARKETING',
               language: 'en',
               status: 'REJECTED',
@@ -129,7 +129,7 @@ describe('Customer Password Reset — OTP & Success Notification Delivery', () =
 
     expect(whatsappService.sendTemplate).toHaveBeenCalledWith(
       '919876543210',
-      'qb_password_reset_otp',
+      'customer_password_reset_otp',
       [],
       'en',
       undefined,

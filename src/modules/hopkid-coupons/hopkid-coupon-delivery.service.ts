@@ -3,6 +3,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { EmailService } from '../email/email.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { isSendableMetaTemplate } from '../whatsapp/whatsapp.util';
+import { WHATSAPP_EVENT_KEYS } from '../../common/constants/whatsapp-events';
 
 export type HopKidChannel = 'WHATSAPP' | 'EMAIL';
 
@@ -83,10 +84,12 @@ export class HopKidCouponDeliveryService {
     return {
       name: coupon.recipientName || 'HopKid Participant',
       value: `₹${Math.round(coupon.couponValue).toLocaleString('en-IN')}`,
-      expiry: new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }).format(
-        new Date(coupon.expiryDate),
-      ),
+      expiry: this.date(coupon.expiryDate),
     };
+  }
+
+  private date(value: Date) {
+    return new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }).format(new Date(value));
   }
 
   private async sendByEmail(coupon: any, pdf: { filename: string; buffer: Buffer }, to: string, user?: any) {
@@ -111,13 +114,14 @@ export class HopKidCouponDeliveryService {
   }
 
   private async sendByWhatsApp(coupon: any, pdf: { filename: string; buffer: Buffer }, to: string, user?: any) {
-    const templateName = process.env.HOPKID_COUPON_WA_TEMPLATE || 'hopkid_gift_coupon';
     const template = await this.prisma.metaTemplate.findFirst({
-      where: { templateName, status: 'APPROVED', deletedAt: null },
+      where: { key: WHATSAPP_EVENT_KEYS.HOPKID_COUPON, status: 'APPROVED', isLocalActive: true, deletedAt: null },
       orderBy: { updatedAt: 'desc' },
     });
     if (!template || !isSendableMetaTemplate(template)) {
-      throw new Error(`No approved Meta template "${templateName}" with a document header. Create it in Meta and sync templates.`);
+      throw new Error(
+        `No approved WhatsApp template is assigned to ${WHATSAPP_EVENT_KEYS.HOPKID_COUPON}. Assign one in Admin → Meta Templates.`,
+      );
     }
     const media = await this.whatsappService.uploadMediaBuffer(pdf.buffer, pdf.filename);
     if (!media.mediaId) throw new Error(media.error || 'WhatsApp PDF upload failed');
@@ -126,17 +130,21 @@ export class HopKidCouponDeliveryService {
     const text = (t: string) => ({ type: 'text', text: t });
     const result: any = await this.whatsappService.sendTemplate(
       to,
-      templateName,
+      template.templateName,
       [],
       template.language,
       undefined,
       undefined,
-      coupon.customerId || undefined,
+      template.customerId ?? undefined,
       user?.id,
       {
         components: [
           { type: 'header', parameters: [{ type: 'document', document: { id: media.mediaId, filename: pdf.filename } }] },
-          { type: 'body', parameters: [text(name), text(value), text(coupon.code), text(expiry)] },
+          // The approved template already prints the rupee sign before {{2}}.
+          {
+            type: 'body',
+            parameters: [name, value.replace('₹', ''), coupon.code, this.date(coupon.issueDate), expiry].map(text),
+          },
         ],
       },
     );
