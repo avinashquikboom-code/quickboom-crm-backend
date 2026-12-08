@@ -5792,17 +5792,8 @@ export class CustomerService {
     if (password !== confirm) {
       throw new BadRequestException('New password and confirm password do not match.');
     }
-    if (password.length < 8) {
-      throw new BadRequestException('Password must be at least 8 characters long.');
-    }
-    if (
-      !/[A-Z]/.test(password) ||
-      !/[a-z]/.test(password) ||
-      !/[0-9!@#$%^&*()_+\-=[\]{};':"\\|,.<>/?]/.test(password)
-    ) {
-      throw new BadRequestException(
-        'Password must include uppercase, lowercase, and a number or special character.',
-      );
+    if (password.length < 6) {
+      throw new BadRequestException('Password must be at least 6 characters long.');
     }
     if (Buffer.byteLength(password, 'utf8') > 72) {
       throw new BadRequestException('Password must not exceed 72 UTF-8 bytes.');
