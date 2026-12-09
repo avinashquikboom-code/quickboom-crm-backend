@@ -591,4 +591,15 @@ export class S3Service {
       throw err;
     }
   }
+
+  async deletePrivateObject(key: string): Promise<void> {
+    if (!key) return;
+    const { client, bucket } = await this.resolveS3Client(true);
+    try {
+      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }));
+    } catch (err: any) {
+      this.logger.warn(`[S3_DELETE_FAIL] bucket=${bucket} key=${key} msg="${err?.message}"`);
+      throw err;
+    }
+  }
 }
