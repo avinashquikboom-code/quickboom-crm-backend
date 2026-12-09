@@ -374,6 +374,63 @@ describe('WhatsappInboxService', () => {
     await expect(service.getConversationDetail(1, 51, superAdmin)).resolves.toMatchObject({ id: 51 });
   });
 
+  it('allows Telecaller access to assignedToId leads, unassigned inbound chats, and team-assigned customers while blocking cross-tenant', async () => {
+    const { prisma, service, conversations } = makeService();
+    prisma.teamMember = { findMany: jest.fn().mockResolvedValue([{ teamId: 77 }]) };
+    prisma.team = { findMany: jest.fn().mockResolvedValue([]) };
+    const telecaller = { id: 101, role: 'TELECALLER', employee: { id: 10 } };
+
+    // Unassigned inbound conversation in tenant 1
+    conversations.set(60, {
+      id: 60,
+      customerId: 1,
+      phone: '919800000060',
+      status: WhatsAppConversationStatus.OPEN,
+      assignedEmployeeId: null,
+      linkedLead: null,
+      linkedCustomer: null,
+      messages: [],
+    });
+    // Lead assigned via User assignedToId (employeeId null)
+    conversations.set(61, {
+      id: 61,
+      customerId: 1,
+      phone: '919800000061',
+      status: WhatsAppConversationStatus.OPEN,
+      assignedEmployeeId: null,
+      linkedLead: { id: 700, employeeId: null, assignedToId: 101, createdById: 999 },
+      linkedCustomer: null,
+      messages: [],
+    });
+    // Team-assigned customer
+    conversations.set(62, {
+      id: 62,
+      customerId: 1,
+      phone: '919800000062',
+      status: WhatsAppConversationStatus.OPEN,
+      assignedEmployeeId: null,
+      linkedLead: null,
+      linkedCustomer: { id: 800, assignedEmployeeId: null, assignedTeamId: 77, originLead: null },
+      messages: [],
+    });
+    // Cross-tenant conversation
+    conversations.set(63, {
+      id: 63,
+      customerId: 2,
+      phone: '919800000063',
+      status: WhatsAppConversationStatus.OPEN,
+      assignedEmployeeId: 10,
+      linkedLead: null,
+      linkedCustomer: null,
+      messages: [],
+    });
+
+    await expect(service.getConversationDetail(1, 60, telecaller)).resolves.toMatchObject({ id: 60 });
+    await expect(service.getConversationDetail(1, 61, telecaller)).resolves.toMatchObject({ id: 61 });
+    await expect(service.getConversationDetail(1, 62, telecaller)).resolves.toMatchObject({ id: 62 });
+    await expect(service.getConversationDetail(1, 63, telecaller)).rejects.toThrow(NotFoundException);
+  });
+
   it('extracts S3 keys from legacy S3 URLs, generates presigned URLs, and classifies NoSuchKey vs AccessDenied', async () => {
     const { prisma, whatsappService, conversations, messages } = makeService();
     conversations.set(1, { id: 1, customerId: 1, phone: '919876543210' });
