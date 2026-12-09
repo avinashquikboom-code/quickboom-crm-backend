@@ -301,4 +301,49 @@ describe('Customer Recycle Bin, Soft Delete, Restore, Permanent Delete & Auth Pr
     );
     await expect(service.permanentDeleteCustomer(999, superAdmin, 'reason')).rejects.toThrow(NotFoundException);
   });
+
+  it('rejects permanent deletion of active customers when requireSoftDeleted is enabled', async () => {
+    await expect(
+      service.permanentDeleteCustomer(101, superAdmin, 'Should fail for active', { requireSoftDeleted: true }),
+    ).rejects.toThrow(BadRequestException);
+    expect(customers.find((c) => c.id === 101)?.isDeleted).toBe(false);
+  });
+
+  it('bulk permanently deletes soft-deleted customers, deduplicates IDs, and handles partial failures', async () => {
+    customers.push(
+      { id: 103, name: 'Active C', email: 'c@example.com', phone: '9999999993', isActive: true, isDeleted: false, deletedAt: null, permanentlyDeletedAt: null },
+    );
+    await service.remove(101, superAdmin, 'Soft delete 101');
+    await service.remove(102, superAdmin, 'Soft delete 102');
+
+    // Non-Super Admin rejected
+    await expect(
+      service.bulkPermanentDeleteCustomers([101, 102], { id: 2, role: 'COMPANY_ADMIN' }, 'Bulk cleanup'),
+    ).rejects.toThrow(ForbiddenException);
+
+    // Empty array rejected
+    await expect(
+      service.bulkPermanentDeleteCustomers([], superAdmin, 'Bulk cleanup'),
+    ).rejects.toThrow(BadRequestException);
+
+    // Partial failure: 101 (soft-deleted), 101 (duplicate), 102 (soft-deleted), 103 (active), 'LEAD-999' (invalid), 999 (missing)
+    const bulkRes = await service.bulkPermanentDeleteCustomers(
+      [101, 101, 102, 103, 'LEAD-999', 999],
+      superAdmin,
+      'Bulk cleanup',
+    );
+
+    expect(bulkRes.deletedCount).toBe(2);
+    expect(bulkRes.failedCount).toBe(3);
+    expect(bulkRes.partialSuccess).toBe(true);
+    expect(bulkRes.deletedIds).toEqual([101, 102]);
+    expect(customers.find((c) => c.id === 101)).toBeUndefined();
+    expect(customers.find((c) => c.id === 102)).toBeUndefined();
+    // Active customer 103 must be preserved
+    expect(customers.find((c) => c.id === 103)?.isDeleted).toBe(false);
+    expect(bulkRes.results.find((r) => r.id === 103)?.success).toBe(false);
+    expect(bulkRes.results.find((r) => r.id === 103)?.reason).toContain('active');
+    expect(bulkRes.results.find((r) => r.id === 'LEAD-999')?.success).toBe(false);
+    expect(bulkRes.results.find((r) => r.id === 999)?.success).toBe(false);
+  });
 });

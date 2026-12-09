@@ -515,7 +515,18 @@ export class CustomerController {
     @CurrentUser() user: any,
     @Body() body?: { reason?: string },
   ) {
-    return this.customerService.permanentDeleteCustomer(id, user, body?.reason);
+    return this.customerService.permanentDeleteCustomer(id, user, body?.reason, {
+      requireSoftDeleted: true,
+    });
+  }
+
+  @Post(['recycle-bin/bulk-permanent-delete', '/admin/crm/customers/recycle-bin/bulk-permanent-delete'])
+  @ApiOperation({ summary: 'Permanently delete multiple soft-deleted customers from the Recycle Bin' })
+  async bulkPermanentDeleteCustomers(
+    @Body() body: { ids?: Array<number | string>; reason?: string },
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.bulkPermanentDeleteCustomers(body?.ids || [], user, body?.reason);
   }
 
   @Get([`${NUMERIC_CUSTOMER_ID}/reset-summary`, `admin/customers/${NUMERIC_CUSTOMER_ID}/reset-summary`])
