@@ -32,6 +32,7 @@ import {
   CreateProjectTaskDto,
   CreateResourceRequirementDto,
   CreateTechnologyDto,
+  ExtendProjectDeadlineDto,
   LogTaskHoursDto,
   QueryAvailableEmployeesDto,
   QueryProjectsDto,
@@ -75,6 +76,16 @@ export class HrmProjectsController {
     res.setHeader('Content-Type', file.contentType);
     res.setHeader('Content-Disposition', `attachment; filename="${file.filename}"`);
     res.send(file.buffer);
+  }
+
+  @Get('deadlines/summary')
+  getDeadlinesSummary(@CurrentCustomer() tenantId: number, @CurrentUser() user: any) {
+    return this.service.getDeadlineAlertsSummary(tenantId, user);
+  }
+
+  @Post('deadlines/run-reminders')
+  runDeadlineReminders(@CurrentUser() user: any) {
+    return this.service.triggerDeadlineReminders(user);
   }
 
   @Post('attachments')
@@ -221,6 +232,16 @@ export class HrmProjectsController {
     return this.service.createProject(tenantId, dto, user);
   }
 
+  @Get(':id/financials')
+  getProjectFinancials(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Query() query: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getProjectFinancialOverview(tenantId, id, query, user);
+  }
+
   @Get(':id')
   getProject(
     @CurrentCustomer() tenantId: number,
@@ -238,6 +259,16 @@ export class HrmProjectsController {
     @CurrentUser() user: any,
   ) {
     return this.service.updateProject(tenantId, id, dto, user);
+  }
+
+  @Post(':id/extend-deadline')
+  extendDeadline(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: ExtendProjectDeadlineDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.extendProjectDeadline(tenantId, id, dto, user);
   }
 
   // Project Technologies

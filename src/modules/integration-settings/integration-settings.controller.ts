@@ -79,6 +79,16 @@ export class IntegrationSettingsController {
     return this.integrationSettingsService.updatePaymentSettings(dto, adminUserId);
   }
 
+  @Get('audit-logs')
+  @ApiOperation({ summary: 'Get audit history for integration credential changes and connection tests' })
+  async getAuditLogs(
+    @CurrentUser() user: any,
+    @Param('provider') provider?: string,
+  ) {
+    this.checkAdminAccess(user);
+    return this.integrationSettingsService.getIntegrationAuditLogs(provider);
+  }
+
   @Get()
   @ApiOperation({
     summary: 'Get all integration settings with masked secret values for Admin UI',

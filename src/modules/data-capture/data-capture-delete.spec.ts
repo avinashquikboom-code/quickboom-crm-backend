@@ -10,18 +10,19 @@ describe('capture-only deletion', () => {
       $executeRaw: jest.fn(),
       dataCapturePlace: {
         findFirst: jest.fn(async ({ where }) => rows.find((row) => row.id === where.id && row.customerId === where.customerId && !row.deletedAt)),
-        updateMany: jest.fn(async ({ where, data }) => { const row = rows.find((r) => r.id === where.id && r.customerId === where.customerId && !r.isImported && !r.importedLeadId && !r.deletedAt); if (!row) return { count: 0 }; Object.assign(row, data); return { count: 1 }; }),
+        updateMany: jest.fn(async ({ where, data }) => { const row = rows.find((r) => r.id === where.id && r.customerId === where.customerId && !r.deletedAt); if (!row) return { count: 0 }; Object.assign(row, data); return { count: 1 }; }),
       },
       lead: { delete: jest.fn(), deleteMany: jest.fn(), update: jest.fn() },
     };
     db.$transaction = jest.fn((callback) => callback(db));
     service = new DataCaptureService({} as any, db, {} as any);
   });
-  it('deletes only selected tenant captures and returns accurate protected/failed counts', async () => {
+  it('deletes only selected tenant captures (including imported ones) while keeping CRM Leads untouched', async () => {
     const result = await service.deleteCapturedRecords(7, [1, 2, 3, 1]);
-    expect(result).toMatchObject({ totalSelected: 3, deleted: 1, skipped: 1, failed: 1 });
+    expect(result).toMatchObject({ totalSelected: 3, deleted: 2, skipped: 0, failed: 1 });
     expect(rows[0].deletedAt).toBeInstanceOf(Date);
-    expect(rows.slice(1).every((row) => !row.deletedAt)).toBe(true);
+    expect(rows[1].deletedAt).toBeInstanceOf(Date);
+    expect(rows.slice(2).every((row) => !row.deletedAt)).toBe(true);
     expect(db.lead.delete).not.toHaveBeenCalled();
     expect(db.lead.deleteMany).not.toHaveBeenCalled();
     expect(db.lead.update).not.toHaveBeenCalled();
@@ -31,8 +32,8 @@ describe('capture-only deletion', () => {
     await expect(service.deleteCapturedRecords(undefined, [1])).rejects.toThrow();
     expect(db.$transaction).not.toHaveBeenCalled();
   });
-  it('single deletion shares protection and repeat deletion is not reported as success', async () => {
-    expect(await service.deletePlace(7, 2)).toMatchObject({ skipped: 1, deleted: 0 });
+  it('single deletion removes imported capture without touching CRM Lead and repeat deletion fails safely', async () => {
+    expect(await service.deletePlace(7, 2)).toMatchObject({ deleted: 1, skipped: 0 });
     expect(await service.deletePlace(7, 1)).toMatchObject({ deleted: 1 });
     expect(await service.deletePlace(7, 1)).toMatchObject({ failed: 1, deleted: 0 });
   });

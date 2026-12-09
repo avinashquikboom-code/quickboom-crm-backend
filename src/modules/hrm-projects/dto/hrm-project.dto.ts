@@ -736,3 +736,18 @@ export class QueryAvailableEmployeesDto {
   @IsString()
   technology?: string;
 }
+
+export class ExtendProjectDeadlineDto {
+  @IsDateString()
+  newEndDate: string;
+
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(1000)
+  reason: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(1000)
+  delayReason?: string;
+}

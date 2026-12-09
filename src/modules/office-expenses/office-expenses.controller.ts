@@ -31,6 +31,7 @@ import {
   PayOfficeExpenseDto,
   QueryOfficeExpensesDto,
   RejectOfficeExpenseDto,
+  UpdateExpenseAllocationsDto,
   UpdateOfficeExpenseDto,
   UpdateRecurringOfficeExpenseDto,
 } from './dto/office-expense.dto';
@@ -150,6 +151,15 @@ export class OfficeExpensesController {
     return this.service.listExpenses(Number(tenantId), query, user);
   }
 
+  @Get('reconciliation')
+  @ApiOperation({ summary: 'Company-wide project vs common vs unallocated expense reconciliation' })
+  getReconciliation(
+    @CurrentCustomer() tenantId: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getCompanyReconciliationSummary(Number(tenantId), user);
+  }
+
   @Get(':id')
   @ApiOperation({ summary: 'Get office expense details and audit history' })
   getOne(
@@ -179,6 +189,17 @@ export class OfficeExpensesController {
     @CurrentUser() user: any,
   ) {
     return this.service.updateExpense(Number(tenantId), id, dto, user);
+  }
+
+  @Patch(':id/allocations')
+  @ApiOperation({ summary: 'Update project or common expense allocation (Admin only)' })
+  updateAllocations(
+    @CurrentCustomer() tenantId: string,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdateExpenseAllocationsDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.updateExpenseAllocations(Number(tenantId), id, dto, user);
   }
 
   @Post(':id/submit')

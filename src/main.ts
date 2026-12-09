@@ -7,6 +7,8 @@ import { GlobalExceptionFilter } from './common/filters/global-exception.filter'
 import { TransformInterceptor } from './common/interceptors/transform.interceptor';
 import { LoggingInterceptor } from './common/interceptors/logging.interceptor';
 import { blockPrivateUploads } from './common/utils/block-private-uploads.util';
+import { appLogger } from './common/logger/app-logger.service';
+import { generateCorrelationId, runWithRequestContext } from './common/logger/request-context';
 import helmet from 'helmet';
 import { join } from 'path';
 
@@ -14,9 +16,46 @@ import { join } from 'path';
   return Number(this);
 };
 
+process.on('unhandledRejection', (reason: any) => {
+  appLogger.fatal(
+    `Unhandled Promise Rejection: ${reason?.message || String(reason)}`,
+    reason?.stack,
+    'Process',
+  );
+});
+
+process.on('uncaughtException', (err: Error) => {
+  appLogger.fatal(
+    `Uncaught Exception: ${err.message}`,
+    err.stack,
+    'Process',
+  );
+});
+
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
-  const app = await NestFactory.create<NestExpressApplication>(AppModule, { rawBody: true });
+  const app = await NestFactory.create<NestExpressApplication>(AppModule, {
+    rawBody: true,
+    logger: appLogger,
+  });
+
+  // Correlation ID & AsyncLocalStorage Request Context Middleware
+  app.use((req: any, res: any, next: any) => {
+    const incomingId = req.headers['x-request-id'];
+    const requestId =
+      typeof incomingId === 'string' && incomingId.trim()
+        ? incomingId.trim()
+        : generateCorrelationId('req');
+    res.setHeader('x-request-id', requestId);
+    runWithRequestContext(
+      {
+        requestId,
+        method: req.method,
+        path: req.originalUrl || req.url,
+      },
+      () => next(),
+    );
+  });
 
   // Serve locally uploaded banner images (fallback when S3 is unavailable)
   // Files saved to <project_root>/uploads/ are reachable at /uploads/<path>

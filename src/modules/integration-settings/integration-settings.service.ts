@@ -2200,6 +2200,20 @@ export class IntegrationSettingsService {
           message,
         );
       }
+      try {
+        await this.prisma.auditLog.create({
+          data: {
+            action: "TEST_INTEGRATION",
+            module: "INTEGRATIONS",
+            entityType: "IntegrationSetting",
+            entityId: normProvider,
+            userId: adminUserId,
+            status: failed ? "FAILED" : "SUCCESS",
+            description: `Tested ${normProvider} connection: ${failed ? "FAILED" : "SUCCESS"}`,
+            details: { provider: normProvider, message: message.slice(0, 300) },
+          },
+        });
+      } catch {}
       return {
         ...payload,
         lastTestedAt: notConfigured
@@ -2221,6 +2235,25 @@ export class IntegrationSettingsService {
         await this.recordConnectionTest(normProvider, "FAILED", message);
       throw error;
     }
+  }
+
+  async getIntegrationAuditLogs(provider?: string) {
+    const logs = await this.prisma.auditLog.findMany({
+      where: {
+        module: "INTEGRATIONS",
+        ...(provider
+          ? {
+              OR: [
+                { entityId: normalizeProvider(provider) },
+                { details: { path: ["provider"], equals: normalizeProvider(provider) } },
+              ],
+            }
+          : {}),
+      },
+      orderBy: { id: "desc" },
+      take: 50,
+    });
+    return { success: true, data: logs };
   }
 
   private resolveGoogleMapsApiKey(creds: Record<string, any>): string {

@@ -1,4 +1,5 @@
 import { Injectable, BadRequestException, Logger } from '@nestjs/common';
+import { appLogger } from '../../common/logger/app-logger.service';
 import {
   S3Client,
   PutObjectCommand,
@@ -123,6 +124,12 @@ export class S3Service {
     this.logger.log(
       `[BANNER_S3_DEBUG]\nbucket: ${bucket}\nkey: ${imageKey}\nuploadStarted: true`,
     );
+    appLogger.event('info', 'S3', 'UPLOAD_STARTED', `Uploading ${imageKey}`, {
+      bucket,
+      key: imageKey,
+      sizeBytes: file.size,
+      contentType: file.mimetype,
+    });
 
     const imageUrl = this.formatS3Url(bucket, region, imageKey, customDomain);
 
@@ -139,11 +146,25 @@ export class S3Service {
       this.logger.log(
         `[BANNER_S3_DEBUG]\nbucket: ${bucket}\nkey: ${imageKey}\nuploadStarted: true\nuploadSuccess: true\ns3Url: ${imageUrl}`,
       );
+      appLogger.event('info', 'S3', 'UPLOAD_SUCCEEDED', `Uploaded ${imageKey}`, {
+        bucket,
+        key: imageKey,
+        sizeBytes: file.size,
+        contentType: file.mimetype,
+      });
 
       return { imageUrl, imageKey };
     } catch (err: any) {
       this.logger.error(
         `[S3_UPLOAD_FAILED]\nbucket: ${bucket}\nkey: ${imageKey}\nerror: ${err?.message || err}`,
+      );
+      appLogger.event(
+        'error',
+        'S3',
+        'UPLOAD_FAILED',
+        `S3 upload failed for ${imageKey}`,
+        { bucket, key: imageKey, error: err?.message },
+        { stack: err?.stack },
       );
       throw new Error(`S3 upload failed: ${err?.message || err}`);
     }

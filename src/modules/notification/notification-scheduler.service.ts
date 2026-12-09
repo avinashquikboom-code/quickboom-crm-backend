@@ -1,4 +1,7 @@
-import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Optional } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Optional, Inject, forwardRef } from '@nestjs/common';
+import { HrmProjectsService } from '../hrm-projects/hrm-projects.service';
+import { appLogger } from '../../common/logger/app-logger.service';
+import { generateCorrelationId, runWithRequestContext } from '../../common/logger/request-context';
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationService } from './notification.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
@@ -38,6 +41,7 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
     private readonly prisma: PrismaService,
     private readonly notificationService: NotificationService,
     @Optional() private readonly whatsappService?: WhatsappService,
+    @Optional() @Inject(forwardRef(() => HrmProjectsService)) private readonly hrmProjectsService?: HrmProjectsService,
   ) {}
 
   onModuleInit() {
@@ -85,26 +89,47 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
    * 4. 7-day notification cleanup
    */
   async runAllScheduledChecks() {
-    this.logger.log('Starting automated notification scheduler cycle...');
+    const executionId = generateCorrelationId('cron');
+    const startedAt = Date.now();
+    return runWithRequestContext({ requestId: executionId }, async () => {
+      appLogger.event('info', 'CRON', 'NOTIFICATION_SCHEDULER_STARTED', 'Notification scheduler cycle started', {
+        executionId,
+      });
 
-    // The cycle runs hourly; hold reminders until 9 AM IST so nobody is woken at midnight.
-    const istHour = new Date(Date.now() + 5.5 * 60 * 60 * 1000).getUTCHours();
-    const subCount = istHour >= 9 ? await this.checkSubscriptionExpiries() : 0;
-    const { customerCount, employeeCount } = await this.checkTomorrowCalendarSchedules();
-    const scheduledOffersCount = await this.notificationService.processScheduledCampaigns();
-    const cleanupCount = await this.cleanupOldNotifications();
+      // The cycle runs hourly; hold reminders until 9 AM IST so nobody is woken at midnight.
+      const istHour = new Date(Date.now() + 5.5 * 60 * 60 * 1000).getUTCHours();
+      const subCount = istHour >= 9 ? await this.checkSubscriptionExpiries() : 0;
+      const projectReminders = istHour >= 9 ? await this.hrmProjectsService?.runProjectDeadlineReminders() : null;
+      const { customerCount, employeeCount } = await this.checkTomorrowCalendarSchedules();
+      const scheduledOffersCount = await this.notificationService.processScheduledCampaigns();
+      const cleanupCount = await this.cleanupOldNotifications();
 
-    this.logger.log(
-      `[SCHEDULER_CYCLE_COMPLETE] Subscriptions: ${subCount} | Customer Calendar: ${customerCount} | Employee Calendar: ${employeeCount} | Scheduled Offers: ${scheduledOffersCount} | Notifications Cleaned: ${cleanupCount}`,
-    );
+      const durationMs = Date.now() - startedAt;
+      appLogger.event(
+        'info',
+        'CRON',
+        'NOTIFICATION_SCHEDULER_COMPLETED',
+        `Notification scheduler cycle completed in ${durationMs}ms`,
+        {
+          executionId,
+          subscriptionsNotified: subCount,
+          projectDeadlinesSent: (projectReminders as any)?.sent ?? 0,
+          customerCalendarNotified: customerCount,
+          employeeCalendarNotified: employeeCount,
+          scheduledOffersNotified: scheduledOffersCount,
+          notificationsCleaned: cleanupCount,
+        },
+        { durationMs },
+      );
 
-    return {
-      subscriptionsNotified: subCount,
-      customerCalendarNotified: customerCount,
-      employeeCalendarNotified: employeeCount,
-      scheduledOffersNotified: scheduledOffersCount,
-      notificationsCleaned: cleanupCount,
-    };
+      return {
+        subscriptionsNotified: subCount,
+        customerCalendarNotified: customerCount,
+        employeeCalendarNotified: employeeCount,
+        scheduledOffersNotified: scheduledOffersCount,
+        notificationsCleaned: cleanupCount,
+      };
+    });
   }
 
   /**
