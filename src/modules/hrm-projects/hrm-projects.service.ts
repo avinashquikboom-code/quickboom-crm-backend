@@ -9,6 +9,7 @@ import {
 import {
   HrmMilestoneStatus,
   HrmProficiencyLevel,
+  HrmProjectReminderType,
   HrmProjectStatus,
   HrmProjectTaskStatus,
   HrmTechCategory,
@@ -19,6 +20,8 @@ import * as ExcelJS from 'exceljs';
 import { PrismaService } from '../../prisma/prisma.service';
 import { S3Service } from '../s3/s3.service';
 import { NotificationService } from '../notification/notification.service';
+import { appLogger } from '../../common/logger/app-logger.service';
+import { generateCorrelationId, runWithRequestContext } from '../../common/logger/request-context';
 import { isUserSuperAdmin } from '../../common/utils/role.util';
 import {
   AddProjectTechnologyDto,
@@ -30,6 +33,7 @@ import {
   CreateProjectTaskDto,
   CreateResourceRequirementDto,
   CreateTechnologyDto,
+  ExtendProjectDeadlineDto,
   LogTaskHoursDto,
   QueryAvailableEmployeesDto,
   QueryProjectsDto,
@@ -320,37 +324,238 @@ export class HrmProjectsService {
   }
 
   private async computeProjectExpenseSummary(tenantId: number, projectId: number) {
-    const expenses = await this.prisma.officeExpense.findMany({
-      where: {
-        customerId: tenantId,
-        projectId,
-        deletedAt: null,
-        status: { notIn: [OfficeExpenseStatus.CANCELLED, OfficeExpenseStatus.REJECTED] },
-      },
-      include: { category: true },
-    });
+    const [directExpenses, allocations] = await Promise.all([
+      this.prisma.officeExpense.findMany({
+        where: {
+          customerId: tenantId,
+          projectId,
+          deletedAt: null,
+          status: { notIn: [OfficeExpenseStatus.CANCELLED, OfficeExpenseStatus.REJECTED] },
+        },
+        include: { category: true },
+      }),
+      this.prisma.officeExpenseProjectAllocation.findMany({
+        where: {
+          projectId,
+          expense: {
+            customerId: tenantId,
+            deletedAt: null,
+            status: { notIn: [OfficeExpenseStatus.CANCELLED, OfficeExpenseStatus.REJECTED] },
+          },
+        },
+        include: {
+          expense: { include: { category: true } },
+        },
+      }),
+    ]);
 
-    let fixedTotal = 0;
-    let regularTotal = 0;
-    let paidTotal = 0;
-    let pendingTotal = 0;
+    let fixedPaise = 0;
+    let regularPaise = 0;
+    let paidPaise = 0;
+    let approvedUnpaidPaise = 0;
+    let pendingPaise = 0;
+    let directPaise = 0;
+    let allocatedCommonPaise = 0;
 
-    for (const exp of expenses) {
-      const amt = this.toMoney(exp.paidAmount ?? exp.amount);
-      if (exp.expenseType === OfficeExpenseType.FIXED) fixedTotal += amt;
-      else regularTotal += amt;
-      if (exp.status === OfficeExpenseStatus.PAID) paidTotal += amt;
-      else pendingTotal += amt;
+    for (const exp of directExpenses) {
+      const paise = Math.round(this.toMoney(exp.paidAmount ?? exp.amount) * 100);
+      directPaise += paise;
+      if (exp.expenseType === OfficeExpenseType.FIXED) fixedPaise += paise;
+      else regularPaise += paise;
+      if (exp.status === OfficeExpenseStatus.PAID) paidPaise += paise;
+      else if (exp.status === OfficeExpenseStatus.APPROVED) approvedUnpaidPaise += paise;
+      else pendingPaise += paise;
     }
 
-    const totalExpenses = Math.round((fixedTotal + regularTotal) * 100) / 100;
+    for (const alloc of allocations) {
+      const paise = Math.round(this.toMoney(alloc.allocatedAmount) * 100);
+      allocatedCommonPaise += paise;
+      if (alloc.expense.expenseType === OfficeExpenseType.FIXED) fixedPaise += paise;
+      else regularPaise += paise;
+      if (alloc.expense.status === OfficeExpenseStatus.PAID) paidPaise += paise;
+      else if (alloc.expense.status === OfficeExpenseStatus.APPROVED) approvedUnpaidPaise += paise;
+      else pendingPaise += paise;
+    }
+
+    const totalPaise = directPaise + allocatedCommonPaise;
     return {
-      fixedExpenses: Math.round(fixedTotal * 100) / 100,
-      regularExpenses: Math.round(regularTotal * 100) / 100,
-      paidExpenses: Math.round(paidTotal * 100) / 100,
-      pendingExpenses: Math.round(pendingTotal * 100) / 100,
-      totalExpenses,
-      count: expenses.length,
+      fixedExpenses: fixedPaise / 100,
+      regularExpenses: regularPaise / 100,
+      directProjectExpenses: directPaise / 100,
+      allocatedCommonExpenses: allocatedCommonPaise / 100,
+      paidExpenses: paidPaise / 100,
+      approvedUnpaidExpenses: approvedUnpaidPaise / 100,
+      pendingExpenses: pendingPaise / 100,
+      totalExpenses: totalPaise / 100,
+      count: directExpenses.length + allocations.length,
+    };
+  }
+
+  async getProjectFinancialOverview(
+    tenantId: number,
+    projectId: number,
+    query: {
+      dateFrom?: string;
+      dateTo?: string;
+      categoryId?: number;
+      expenseType?: string;
+      status?: string;
+      vendor?: string;
+      search?: string;
+    },
+    user: any,
+  ) {
+    this.assertAdminOrManager(user);
+    const project = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+      select: { id: true, name: true, code: true, estimatedBudget: true, actualCost: true, status: true },
+    });
+    if (!project) throw new NotFoundException('Project not found.');
+
+    const expWhere: any = {
+      customerId: tenantId,
+      deletedAt: null,
+    };
+    if (query.dateFrom || query.dateTo) {
+      expWhere.expenseDate = {};
+      if (query.dateFrom) expWhere.expenseDate.gte = new Date(query.dateFrom);
+      if (query.dateTo) {
+        const end = new Date(query.dateTo);
+        end.setHours(23, 59, 59, 999);
+        expWhere.expenseDate.lte = end;
+      }
+    }
+    if (query.categoryId) expWhere.categoryId = Number(query.categoryId);
+    if (query.expenseType) expWhere.expenseType = query.expenseType;
+    if (query.status) expWhere.status = query.status;
+    if (query.vendor?.trim()) expWhere.vendorName = { contains: query.vendor.trim(), mode: 'insensitive' };
+    if (query.search?.trim()) {
+      const s = query.search.trim();
+      expWhere.OR = [
+        { title: { contains: s, mode: 'insensitive' } },
+        { vendorName: { contains: s, mode: 'insensitive' } },
+      ];
+    }
+
+    const [directRows, allocRows] = await Promise.all([
+      this.prisma.officeExpense.findMany({
+        where: { ...expWhere, projectId },
+        include: { category: true, auditLogs: { orderBy: { createdAt: 'desc' }, take: 5 } },
+        orderBy: { expenseDate: 'desc' },
+      }),
+      this.prisma.officeExpenseProjectAllocation.findMany({
+        where: { projectId, expense: expWhere },
+        include: {
+          expense: {
+            include: { category: true, auditLogs: { orderBy: { createdAt: 'desc' }, take: 5 } },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+    ]);
+
+    let directPaise = 0;
+    let allocatedCommonPaise = 0;
+    let actualPaidPaise = 0;
+    let approvedUnpaidPaise = 0;
+    let pendingApprovalPaise = 0;
+
+    const trendMap = new Map<string, { month: string; direct: number; common: number; total: number }>();
+    const categoryMap = new Map<string, { category: string; direct: number; common: number; total: number }>();
+
+    const isEligible = (status: OfficeExpenseStatus) =>
+      status !== OfficeExpenseStatus.CANCELLED && status !== OfficeExpenseStatus.REJECTED;
+
+    for (const exp of directRows) {
+      if (!isEligible(exp.status)) continue;
+      const paise = Math.round(this.toMoney(exp.paidAmount ?? exp.amount) * 100);
+      directPaise += paise;
+      if (exp.status === OfficeExpenseStatus.PAID) actualPaidPaise += paise;
+      else if (exp.status === OfficeExpenseStatus.APPROVED) approvedUnpaidPaise += paise;
+      else pendingApprovalPaise += paise;
+
+      const d = new Date(exp.expenseDate);
+      const mKey = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      const mEntry = trendMap.get(mKey) || { month: mKey, direct: 0, common: 0, total: 0 };
+      mEntry.direct = Math.round((mEntry.direct + paise / 100) * 100) / 100;
+      mEntry.total = Math.round((mEntry.total + paise / 100) * 100) / 100;
+      trendMap.set(mKey, mEntry);
+
+      const catName = exp.category?.name || 'Uncategorized';
+      const cEntry = categoryMap.get(catName) || { category: catName, direct: 0, common: 0, total: 0 };
+      cEntry.direct = Math.round((cEntry.direct + paise / 100) * 100) / 100;
+      cEntry.total = Math.round((cEntry.total + paise / 100) * 100) / 100;
+      categoryMap.set(catName, cEntry);
+    }
+
+    for (const alloc of allocRows) {
+      const exp = alloc.expense;
+      if (!isEligible(exp.status)) continue;
+      const paise = Math.round(this.toMoney(alloc.allocatedAmount) * 100);
+      allocatedCommonPaise += paise;
+      if (exp.status === OfficeExpenseStatus.PAID) actualPaidPaise += paise;
+      else if (exp.status === OfficeExpenseStatus.APPROVED) approvedUnpaidPaise += paise;
+      else pendingApprovalPaise += paise;
+
+      const d = new Date(exp.expenseDate);
+      const mKey = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      const mEntry = trendMap.get(mKey) || { month: mKey, direct: 0, common: 0, total: 0 };
+      mEntry.common = Math.round((mEntry.common + paise / 100) * 100) / 100;
+      mEntry.total = Math.round((mEntry.total + paise / 100) * 100) / 100;
+      trendMap.set(mKey, mEntry);
+
+      const catName = exp.category?.name || 'Uncategorized';
+      const cEntry = categoryMap.get(catName) || { category: catName, direct: 0, common: 0, total: 0 };
+      cEntry.common = Math.round((cEntry.common + paise / 100) * 100) / 100;
+      cEntry.total = Math.round((cEntry.total + paise / 100) * 100) / 100;
+      categoryMap.set(catName, cEntry);
+    }
+
+    const estimatedBudget = this.toMoney(project.estimatedBudget);
+    const totalPaise = directPaise + allocatedCommonPaise;
+    const totalProjectExpenses = totalPaise / 100;
+    const remainingBudget = Math.round((estimatedBudget - totalProjectExpenses) * 100) / 100;
+    const budgetUtilizationPercent =
+      estimatedBudget > 0 ? Math.round((totalProjectExpenses / estimatedBudget) * 10000) / 100 : 0;
+
+    return {
+      project: {
+        id: project.id,
+        name: project.name,
+        code: project.code,
+        status: project.status,
+      },
+      summary: {
+        estimatedBudget,
+        directProjectExpenses: directPaise / 100,
+        allocatedCommonExpenses: allocatedCommonPaise / 100,
+        totalProjectExpenses,
+        remainingBudget,
+        budgetUtilizationPercent,
+        actualPaidCost: actualPaidPaise / 100,
+        approvedUnpaidCost: approvedUnpaidPaise / 100,
+        pendingApprovalAmount: pendingApprovalPaise / 100,
+        totalAllocatedCost: totalProjectExpenses,
+      },
+      monthlyExpenseTrend: Array.from(trendMap.values()).sort((a, b) => a.month.localeCompare(b.month)),
+      categoryBreakdown: Array.from(categoryMap.values()).sort((a, b) => b.total - a.total),
+      directExpenses: directRows.map((e) => ({
+        ...e,
+        amount: this.toMoney(e.amount),
+        paidAmount: e.paidAmount != null ? this.toMoney(e.paidAmount) : null,
+      })),
+      commonAllocations: allocRows.map((a) => ({
+        id: a.id,
+        expenseId: a.expenseId,
+        projectId: a.projectId,
+        allocationPercent: a.allocationPercent != null ? Number(a.allocationPercent) : null,
+        allocatedAmount: this.toMoney(a.allocatedAmount),
+        expense: {
+          ...a.expense,
+          amount: this.toMoney(a.expense.amount),
+          paidAmount: a.expense.paidAmount != null ? this.toMoney(a.expense.paidAmount) : null,
+        },
+      })),
     };
   }
 
@@ -415,6 +620,7 @@ export class HrmProjectsService {
           estimatedBudget: this.toMoney(p.estimatedBudget),
           actualCost: this.toMoney(p.actualCost) || expSummary.totalExpenses,
           expenseSummary: expSummary,
+          deadlineMeta: this.computeDeadlineMeta(p),
         };
       }),
     );
@@ -472,6 +678,8 @@ export class HrmProjectsService {
         },
         documents: { orderBy: { createdAt: 'desc' } },
         auditLogs: { orderBy: { createdAt: 'desc' }, take: 30 },
+        deadlineExtensions: { orderBy: { createdAt: 'desc' } },
+        reminderLogs: { orderBy: { createdAt: 'desc' }, take: 20 },
       },
     });
     if (!project) throw new NotFoundException('Project not found.');
@@ -513,6 +721,7 @@ export class HrmProjectsService {
       remainingBudget: Math.round((estimatedBudget - totalProjectCost) * 100) / 100,
       resourceRequirements: requirementsWithShortage,
       expenseSummary,
+      deadlineMeta: this.computeDeadlineMeta(project),
       linkedExpenses: linkedExpenses.map((e) => ({
         ...e,
         amount: this.toMoney(e.amount),
@@ -1330,7 +1539,7 @@ export class HrmProjectsService {
     const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
     const monthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999));
 
-    const [projects, activeEmployees, activeAssignments, monthlyExpenses] = await Promise.all([
+    const [projects, activeEmployees, activeAssignments, allCompanyExpenses] = await Promise.all([
       this.prisma.hrmProject.findMany({
         where: { customerId: tenantId, deletedAt: null, isArchived: false },
         orderBy: { updatedAt: 'desc' },
@@ -1343,32 +1552,64 @@ export class HrmProjectsService {
       this.prisma.officeExpense.findMany({
         where: {
           customerId: tenantId,
-          projectId: { not: null },
           deletedAt: null,
           status: { notIn: [OfficeExpenseStatus.CANCELLED, OfficeExpenseStatus.REJECTED] },
-          expenseDate: { gte: monthStart, lte: monthEnd },
         },
+        include: { projectAllocations: true },
       }),
     ]);
 
-    const allProjectExpenses = await this.prisma.officeExpense.findMany({
-      where: {
-        customerId: tenantId,
-        projectId: { not: null },
-        deletedAt: null,
-        status: { notIn: [OfficeExpenseStatus.CANCELLED, OfficeExpenseStatus.REJECTED] },
-      },
-    });
-
     const assignedEmpSet = new Set(activeAssignments.map((a) => a.employeeId));
     const totalEstimatedProjectCost = projects.reduce((acc, p) => acc + this.toMoney(p.estimatedBudget), 0);
-    const expenseSum = allProjectExpenses.reduce((acc, e) => acc + this.toMoney(e.paidAmount ?? e.amount), 0);
-    const manualCostSum = projects.reduce((acc, p) => acc + this.toMoney(p.actualCost), 0);
-    const actualProjectCost = Math.round((manualCostSum > 0 ? manualCostSum : expenseSum) * 100) / 100;
-    const monthlyProjectExpenses = monthlyExpenses.reduce(
-      (acc, e) => acc + this.toMoney(e.paidAmount ?? e.amount),
-      0,
-    );
+
+    let totalDirectPaise = 0;
+    let totalAllocatedCommonPaise = 0;
+    let totalUnallocatedPaise = 0;
+    let totalEligiblePaise = 0;
+    let monthlyProjectPaise = 0;
+
+    const perProjectDirect = new Map<number, number>();
+    const perProjectCommon = new Map<number, number>();
+    const trendMap = new Map<string, { month: string; direct: number; common: number; unallocated: number }>();
+
+    for (const exp of allCompanyExpenses) {
+      const expPaise = Math.round(this.toMoney(exp.paidAmount ?? exp.amount) * 100);
+      totalEligiblePaise += expPaise;
+
+      const d = new Date(exp.expenseDate);
+      const isThisMonth = d >= monthStart && d <= monthEnd;
+      const mKey = `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+      const mEntry = trendMap.get(mKey) || { month: mKey, direct: 0, common: 0, unallocated: 0 };
+
+      const allocs = exp.projectAllocations || [];
+      if (
+        (exp.allocationScope === 'ALL_PROJECTS' || exp.allocationScope === 'SELECTED_PROJECTS') &&
+        allocs.length > 0
+      ) {
+        for (const a of allocs) {
+          const aPaise = Math.round(this.toMoney(a.allocatedAmount) * 100);
+          totalAllocatedCommonPaise += aPaise;
+          perProjectCommon.set(a.projectId, (perProjectCommon.get(a.projectId) || 0) + aPaise);
+          if (isThisMonth) monthlyProjectPaise += aPaise;
+          mEntry.common = Math.round((mEntry.common + aPaise / 100) * 100) / 100;
+        }
+      } else if (exp.allocationScope === 'PROJECT_SPECIFIC' || exp.projectId != null) {
+        totalDirectPaise += expPaise;
+        if (exp.projectId) {
+          perProjectDirect.set(exp.projectId, (perProjectDirect.get(exp.projectId) || 0) + expPaise);
+        }
+        if (isThisMonth) monthlyProjectPaise += expPaise;
+        mEntry.direct = Math.round((mEntry.direct + expPaise / 100) * 100) / 100;
+      } else {
+        totalUnallocatedPaise += expPaise;
+        mEntry.unallocated = Math.round((mEntry.unallocated + expPaise / 100) * 100) / 100;
+      }
+      trendMap.set(mKey, mEntry);
+    }
+
+    const accountedPaise = totalDirectPaise + totalAllocatedCommonPaise + totalUnallocatedPaise;
+    const discrepancyPaise = totalEligiblePaise - accountedPaise;
+    const actualProjectCost = (totalDirectPaise + totalAllocatedCommonPaise) / 100;
 
     const statusCounts: Record<string, number> = {};
     for (const st of Object.values(HrmProjectStatus)) statusCounts[st] = 0;
@@ -1382,6 +1623,24 @@ export class HrmProjectsService {
       empAllocMap.set(a.employeeId, cur);
     }
 
+    const projectCostComparison = projects.map((p) => {
+      const direct = (perProjectDirect.get(p.id) || 0) / 100;
+      const common = (perProjectCommon.get(p.id) || 0) / 100;
+      const total = Math.round((direct + common) * 100) / 100;
+      const est = this.toMoney(p.estimatedBudget);
+      return {
+        projectId: p.id,
+        code: p.code,
+        name: p.name,
+        estimatedBudget: est,
+        directExpenses: direct,
+        allocatedCommon: common,
+        totalExpenses: total,
+        remainingBudget: Math.round((est - total) * 100) / 100,
+        utilizationPercent: est > 0 ? Math.round((total / est) * 10000) / 100 : 0,
+      };
+    });
+
     return {
       summary: {
         totalProjects: projects.length,
@@ -1394,7 +1653,13 @@ export class HrmProjectsService {
         availableEmployees: Math.max(0, activeEmployees - assignedEmpSet.size),
         totalEstimatedProjectCost: Math.round(totalEstimatedProjectCost * 100) / 100,
         actualProjectCost,
-        monthlyProjectExpenses: Math.round(monthlyProjectExpenses * 100) / 100,
+        monthlyProjectExpenses: monthlyProjectPaise / 100,
+        totalDirectProjectExpenses: totalDirectPaise / 100,
+        totalAllocatedCommonExpenses: totalAllocatedCommonPaise / 100,
+        totalUnallocatedOfficeExpenses: totalUnallocatedPaise / 100,
+        totalCompanyOfficeExpenses: totalEligiblePaise / 100,
+        reconciled: Math.abs(discrepancyPaise) <= 1,
+        discrepancyAmount: discrepancyPaise / 100,
       },
       statusChart: Object.entries(statusCounts).map(([status, count]) => ({ status, count })),
       projectProgressChart: projects.slice(0, 10).map((p) => ({
@@ -1405,6 +1670,13 @@ export class HrmProjectsService {
       resourceAllocationChart: Array.from(empAllocMap.values())
         .sort((a, b) => b.allocation - a.allocation)
         .slice(0, 10),
+      projectCostComparison,
+      highestExpenseProjects: [...projectCostComparison]
+        .sort((a, b) => b.totalExpenses - a.totalExpenses)
+        .slice(0, 5),
+      monthlyExpenseTrend: Array.from(trendMap.values())
+        .sort((a, b) => a.month.localeCompare(b.month))
+        .slice(-12),
     };
   }
 
@@ -1596,5 +1868,439 @@ export class HrmProjectsService {
       contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       filename: `hrm-projects-report-${new Date().toISOString().slice(0, 10)}.xlsx`,
     };
+  }
+
+  // ==========================================
+  // Project Deadlines, Alerts & Reminders
+  // ==========================================
+
+  private toIstDayString(date: Date): string {
+    const ist = new Date(date.getTime() + 5.5 * 60 * 60 * 1000);
+    return ist.toISOString().slice(0, 10);
+  }
+
+  computeDeadlineMeta(project: any, now = new Date()) {
+    const effectiveEndDate = project.revisedEndDate || project.expectedEndDate;
+    const isTerminal =
+      Boolean(project.isArchived) ||
+      project.status === HrmProjectStatus.COMPLETED ||
+      project.status === HrmProjectStatus.CANCELLED;
+
+    if (!effectiveEndDate) {
+      return {
+        effectiveEndDate: null,
+        remainingDays: null,
+        alertLevel: isTerminal ? 'GREY' : 'GREEN',
+        alertLabel: isTerminal ? project.status : 'No Deadline',
+        isOverdue: false,
+      };
+    }
+
+    const todayStr = this.toIstDayString(now);
+    const endStr = this.toIstDayString(new Date(effectiveEndDate));
+    const todayMs = Date.parse(`${todayStr}T00:00:00.000Z`);
+    const endMs = Date.parse(`${endStr}T00:00:00.000Z`);
+    const remainingDays = Math.round((endMs - todayMs) / (24 * 60 * 60 * 1000));
+
+    if (isTerminal) {
+      return {
+        effectiveEndDate,
+        remainingDays,
+        alertLevel: 'GREY',
+        alertLabel: project.status,
+        isOverdue: false,
+      };
+    }
+
+    if (remainingDays < 0) {
+      return {
+        effectiveEndDate,
+        remainingDays,
+        alertLevel: 'RED',
+        alertLabel: `Overdue by ${Math.abs(remainingDays)}d`,
+        isOverdue: true,
+      };
+    }
+    if (remainingDays === 0) {
+      return {
+        effectiveEndDate,
+        remainingDays: 0,
+        alertLevel: 'RED',
+        alertLabel: 'Due Today',
+        isOverdue: false,
+      };
+    }
+    if (remainingDays <= 3) {
+      return {
+        effectiveEndDate,
+        remainingDays,
+        alertLevel: 'ORANGE',
+        alertLabel: remainingDays === 1 ? 'Due Tomorrow' : `${remainingDays} days left`,
+        isOverdue: false,
+      };
+    }
+    if (remainingDays <= 7) {
+      return {
+        effectiveEndDate,
+        remainingDays,
+        alertLevel: 'YELLOW',
+        alertLabel: `${remainingDays} days left`,
+        isOverdue: false,
+      };
+    }
+    return {
+      effectiveEndDate,
+      remainingDays,
+      alertLevel: 'GREEN',
+      alertLabel: `${remainingDays} days left`,
+      isOverdue: false,
+    };
+  }
+
+  async extendProjectDeadline(
+    tenantId: number,
+    projectId: number,
+    dto: ExtendProjectDeadlineDto,
+    user: any,
+  ) {
+    this.assertAdminOrManager(user);
+    if (!dto.reason?.trim()) {
+      throw new BadRequestException('Reason is required to extend a project deadline.');
+    }
+    const existing = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+    });
+    if (!existing) throw new NotFoundException('Project not found.');
+
+    const previousEndDate = existing.revisedEndDate || existing.expectedEndDate || null;
+    const newEndDate = new Date(dto.newEndDate);
+    if (Number.isNaN(newEndDate.getTime())) {
+      throw new BadRequestException('Invalid newEndDate.');
+    }
+
+    const now = new Date();
+    const shouldReactivate =
+      existing.status === HrmProjectStatus.DELAYED && newEndDate > now;
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.hrmProject.update({
+        where: { id: existing.id },
+        data: {
+          originalExpectedEndDate: existing.originalExpectedEndDate || existing.expectedEndDate || null,
+          revisedEndDate: newEndDate,
+          expectedEndDate: newEndDate,
+          delayReason: dto.delayReason?.trim() || dto.reason.trim(),
+          status: shouldReactivate ? HrmProjectStatus.ACTIVE : existing.status,
+        },
+      });
+
+      await tx.hrmProjectDeadlineExtension.create({
+        data: {
+          projectId: existing.id,
+          previousEndDate,
+          newEndDate,
+          reason: dto.reason.trim(),
+          extendedById: user?.id || null,
+          extendedByLabel: this.actorLabel(user),
+        },
+      });
+
+      // Cancel outdated pending reminders for previous timeline
+      await tx.hrmProjectReminderLog.updateMany({
+        where: { projectId: existing.id, status: 'PENDING' },
+        data: { status: 'CANCELLED' },
+      });
+
+      await tx.hrmProjectAuditLog.create({
+        data: {
+          projectId: existing.id,
+          actorUserId: user?.id || null,
+          actorLabel: this.actorLabel(user),
+          action: 'DEADLINE_EXTENDED',
+          details: {
+            previousEndDate,
+            newEndDate,
+            reason: dto.reason.trim(),
+          },
+        },
+      });
+    });
+
+    const assignments = await this.prisma.hrmProjectAssignment.findMany({
+      where: { projectId: existing.id, isActive: true },
+      include: { employee: { select: { userId: true } } },
+    });
+    await Promise.all(
+      assignments.map((a) =>
+        this.notifyUser(
+          a.employee?.userId,
+          `Project Timeline Extended: ${existing.name}`,
+          `Deadline for ${existing.name} (${existing.code}) updated to ${newEndDate.toISOString().slice(0, 10)}. Reason: ${dto.reason.trim()}`,
+          `/employee/projects`,
+          tenantId,
+        ),
+      ),
+    );
+
+    return this.getProjectById(tenantId, projectId, user);
+  }
+
+  async getDeadlineAlertsSummary(tenantId: number, user: any) {
+    this.assertAdminOrManager(user);
+    const projects = await this.prisma.hrmProject.findMany({
+      where: { customerId: tenantId, deletedAt: null },
+      include: {
+        projectManager: { select: { id: true, firstName: true, lastName: true } },
+      },
+      orderBy: { expectedEndDate: 'asc' },
+    });
+
+    const mapped = projects.map((p) => ({
+      id: p.id,
+      name: p.name,
+      code: p.code,
+      status: p.status,
+      isArchived: p.isArchived,
+      startDate: p.startDate,
+      expectedEndDate: p.expectedEndDate,
+      revisedEndDate: p.revisedEndDate,
+      progressPercent: p.progressPercent,
+      projectManager: p.projectManager
+        ? `${p.projectManager.firstName} ${p.projectManager.lastName}`.trim()
+        : 'Unassigned',
+      ...this.computeDeadlineMeta(p),
+    }));
+
+    const activeItems = mapped.filter(
+      (p) => !p.isArchived && p.status !== HrmProjectStatus.COMPLETED && p.status !== HrmProjectStatus.CANCELLED,
+    );
+
+    const expiring7Days = activeItems.filter((p) => p.remainingDays != null && p.remainingDays > 3 && p.remainingDays <= 7);
+    const expiring3Days = activeItems.filter((p) => p.remainingDays != null && p.remainingDays > 1 && p.remainingDays <= 3);
+    const dueTomorrow = activeItems.filter((p) => p.remainingDays === 1);
+    const dueToday = activeItems.filter((p) => p.remainingDays === 0);
+    const overdue = activeItems.filter((p) => p.remainingDays != null && p.remainingDays < 0);
+    const onHold = mapped.filter((p) => p.status === HrmProjectStatus.ON_HOLD);
+    const completed = mapped.filter((p) => p.status === HrmProjectStatus.COMPLETED);
+
+    return {
+      counts: {
+        expiringSoonCount: expiring7Days.length + expiring3Days.length + dueTomorrow.length,
+        expiring7DaysCount: expiring7Days.length,
+        expiring3DaysCount: expiring3Days.length,
+        dueTomorrowCount: dueTomorrow.length,
+        dueTodayCount: dueToday.length,
+        overdueCount: overdue.length,
+        onHoldCount: onHold.length,
+        completedCount: completed.length,
+      },
+      expiringSoon: [...dueToday, ...dueTomorrow, ...expiring3Days, ...expiring7Days],
+      overdue,
+      onHold,
+      completed: completed.slice(0, 10),
+      all: mapped,
+    };
+  }
+
+  async triggerDeadlineReminders(user: any) {
+    this.assertAdminOrManager(user);
+    return this.runProjectDeadlineReminders();
+  }
+
+  async runProjectDeadlineReminders(nowOverride?: Date) {
+    const executionId = generateCorrelationId('proj_cron');
+    const startedAt = Date.now();
+    const now = nowOverride || new Date();
+
+    return runWithRequestContext({ requestId: executionId }, async () => {
+      // Distributed/multi-instance advisory lock when PostgreSQL $queryRaw is available
+      let lockAcquired = true;
+      if (typeof (this.prisma as any).$queryRaw === 'function') {
+        try {
+          const lockRes: any[] = await this.prisma.$queryRaw`SELECT pg_try_advisory_lock(88412) AS locked`;
+          lockAcquired = Boolean(lockRes?.[0]?.locked);
+        } catch {
+          lockAcquired = true;
+        }
+      }
+
+      if (!lockAcquired) {
+        appLogger.event('info', 'CRON', 'PROJECT_DEADLINE_SKIPPED_LOCK', 'Another instance holds project deadline lock', {
+          executionId,
+        });
+        return { skipped: true, reason: 'LOCK_HELD', sent: 0, failed: 0 };
+      }
+
+      let sent = 0;
+      let failed = 0;
+      let skipped = 0;
+
+      try {
+        const projects = await this.prisma.hrmProject.findMany({
+          where: {
+            deletedAt: null,
+            isArchived: false,
+            expectedEndDate: { not: null },
+            status: { notIn: [HrmProjectStatus.COMPLETED, HrmProjectStatus.CANCELLED] },
+          },
+          include: {
+            projectManager: { select: { id: true, userId: true } },
+            assignments: {
+              where: { isActive: true },
+              include: { employee: { select: { userId: true } } },
+            },
+          },
+        });
+
+        appLogger.event('info', 'CRON', 'PROJECT_DEADLINE_JOB_STARTED', `Checking ${projects.length} project(s) for deadline reminders`, {
+          executionId,
+          eligibleProjects: projects.length,
+        });
+
+        const todayKey = this.toIstDayString(now);
+
+        for (const proj of projects) {
+          if (proj.status === HrmProjectStatus.ON_HOLD && !proj.notifyOnHoldReminders) {
+            skipped += 1;
+            continue;
+          }
+
+          const meta = this.computeDeadlineMeta(proj, now);
+          if (meta.remainingDays == null) {
+            skipped += 1;
+            continue;
+          }
+
+          // Mark overdue active project as DELAYED (never auto-complete!)
+          if (meta.remainingDays < 0 && proj.status === HrmProjectStatus.ACTIVE) {
+            await this.prisma.hrmProject.update({
+              where: { id: proj.id },
+              data: { status: HrmProjectStatus.DELAYED },
+            });
+          }
+
+          let reminderType: HrmProjectReminderType | null = null;
+          let title = '';
+          let body = '';
+
+          if (meta.remainingDays === 7) {
+            reminderType = HrmProjectReminderType.DAYS_7;
+            title = 'Project Deadline Approaching';
+            body = `Your project ${proj.name} is scheduled to end in 7 days. Please review pending tasks and project progress.`;
+          } else if (meta.remainingDays === 3) {
+            reminderType = HrmProjectReminderType.DAYS_3;
+            title = 'Project Deadline in 3 Days';
+            body = `${proj.name} is approaching its deadline. Please complete remaining tasks or update the project timeline.`;
+          } else if (meta.remainingDays === 1) {
+            reminderType = HrmProjectReminderType.DAY_1;
+            title = 'Project Expires Tomorrow';
+            body = `${proj.name} is scheduled to end tomorrow. Please review outstanding work and update the project status.`;
+          } else if (meta.remainingDays === 0) {
+            reminderType = HrmProjectReminderType.DUE_TODAY;
+            title = 'Project Deadline Today';
+            body = `${proj.name} is scheduled to end today. Please review project completion status.`;
+          } else if (meta.remainingDays < 0) {
+            reminderType = HrmProjectReminderType.OVERDUE;
+            title = 'Project Overdue';
+            body = `${proj.name} has passed its scheduled end date and is not yet completed. Please review and update the timeline.`;
+          }
+
+          if (!reminderType) {
+            skipped += 1;
+            continue;
+          }
+
+          const endKey = this.toIstDayString(new Date(meta.effectiveEndDate));
+          const idempotencyKey =
+            reminderType === HrmProjectReminderType.OVERDUE
+              ? `${proj.id}:${todayKey}:OVERDUE`
+              : `${proj.id}:${endKey}:${reminderType}`;
+
+          const existingLog = await this.prisma.hrmProjectReminderLog.findUnique({
+            where: { idempotencyKey },
+          });
+          if (existingLog) {
+            skipped += 1;
+            continue;
+          }
+
+          // Collect unique recipient userIds: Project Manager + Assigned Employees + Tenant Admins
+          const recipientIds = new Set<number>();
+          if (proj.projectManager?.userId) recipientIds.add(proj.projectManager.userId);
+          for (const a of proj.assignments || []) {
+            if (a.employee?.userId) recipientIds.add(a.employee.userId);
+          }
+          const admins = await this.prisma.user.findMany({
+            where: {
+              customerId: proj.customerId,
+              deletedAt: null,
+              isActive: true,
+              userRoles: {
+                some: {
+                  role: { type: { in: ['SUPER_ADMIN', 'ADMIN', 'COMPANY_ADMIN', 'HR_ADMIN'] as any } },
+                },
+              },
+            },
+            select: { id: true },
+            take: 15,
+          });
+          admins.forEach((ad) => recipientIds.add(ad.id));
+
+          try {
+            await Promise.all(
+              Array.from(recipientIds).map((uid) =>
+                this.notifyUser(uid, title, body, `/admin/hrm/projects/all?projectId=${proj.id}`, proj.customerId),
+              ),
+            );
+            await this.prisma.hrmProjectReminderLog.create({
+              data: {
+                customerId: proj.customerId,
+                projectId: proj.id,
+                reminderType,
+                targetEndDate: new Date(meta.effectiveEndDate),
+                idempotencyKey,
+                status: 'SENT',
+                recipientsCount: recipientIds.size,
+                channelSummary: { inApp: true, fcm: true, whatsapp: false },
+                sentAt: new Date(),
+              },
+            });
+            sent += 1;
+          } catch (err: any) {
+            failed += 1;
+            await this.prisma.hrmProjectReminderLog
+              .create({
+                data: {
+                  customerId: proj.customerId,
+                  projectId: proj.id,
+                  reminderType,
+                  targetEndDate: new Date(meta.effectiveEndDate),
+                  idempotencyKey,
+                  status: 'FAILED',
+                  recipientsCount: recipientIds.size,
+                  errorMessage: err?.message || 'Delivery failed',
+                },
+              })
+              .catch(() => {});
+          }
+        }
+
+        const durationMs = Date.now() - startedAt;
+        appLogger.event(
+          'info',
+          'CRON',
+          'PROJECT_DEADLINE_JOB_COMPLETED',
+          `Project deadline reminder job completed in ${durationMs}ms`,
+          { executionId, sent, skipped, failed },
+          { durationMs },
+        );
+
+        return { executionId, sent, skipped, failed, durationMs };
+      } finally {
+        if (typeof (this.prisma as any).$queryRaw === 'function') {
+          await this.prisma.$queryRaw`SELECT pg_advisory_unlock(88412)`.catch(() => {});
+        }
+      }
+    });
   }
 }

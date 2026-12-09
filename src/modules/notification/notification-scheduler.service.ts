@@ -1,4 +1,5 @@
-import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Optional } from '@nestjs/common';
+import { Injectable, Logger, OnModuleInit, OnModuleDestroy, Optional, Inject, forwardRef } from '@nestjs/common';
+import { HrmProjectsService } from '../hrm-projects/hrm-projects.service';
 import { appLogger } from '../../common/logger/app-logger.service';
 import { generateCorrelationId, runWithRequestContext } from '../../common/logger/request-context';
 import { PrismaService } from '../../prisma/prisma.service';
@@ -40,6 +41,7 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
     private readonly prisma: PrismaService,
     private readonly notificationService: NotificationService,
     @Optional() private readonly whatsappService?: WhatsappService,
+    @Optional() @Inject(forwardRef(() => HrmProjectsService)) private readonly hrmProjectsService?: HrmProjectsService,
   ) {}
 
   onModuleInit() {
@@ -97,6 +99,7 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
       // The cycle runs hourly; hold reminders until 9 AM IST so nobody is woken at midnight.
       const istHour = new Date(Date.now() + 5.5 * 60 * 60 * 1000).getUTCHours();
       const subCount = istHour >= 9 ? await this.checkSubscriptionExpiries() : 0;
+      const projectReminders = istHour >= 9 ? await this.hrmProjectsService?.runProjectDeadlineReminders() : null;
       const { customerCount, employeeCount } = await this.checkTomorrowCalendarSchedules();
       const scheduledOffersCount = await this.notificationService.processScheduledCampaigns();
       const cleanupCount = await this.cleanupOldNotifications();
@@ -110,6 +113,7 @@ export class NotificationSchedulerService implements OnModuleInit, OnModuleDestr
         {
           executionId,
           subscriptionsNotified: subCount,
+          projectDeadlinesSent: (projectReminders as any)?.sent ?? 0,
           customerCalendarNotified: customerCount,
           employeeCalendarNotified: employeeCount,
           scheduledOffersNotified: scheduledOffersCount,

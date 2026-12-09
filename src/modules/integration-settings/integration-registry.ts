@@ -97,14 +97,12 @@ export const INTEGRATION_REGISTRY: IntegrationDefinition[] = [
         required: true,
       },
       { key: "phoneNumberId", label: "Phone Number ID", required: true },
-      {
-        key: "businessAccountId",
-        label: "Business Account ID",
-        required: true,
-      },
+      { key: "businessAccountId", label: "Business Account ID", required: true },
+      { key: "appId", label: "App ID" },
       { key: "appSecret", label: "App Secret", secret: true },
       { key: "verifyToken", label: "Webhook Verify Token", secret: true },
       { key: "apiVersion", label: "API Version", placeholder: "v21.0" },
+      { key: "defaultLanguage", label: "Default Message Language", group: "config", placeholder: "en_US" },
     ],
   },
   {
@@ -126,6 +124,7 @@ export const INTEGRATION_REGISTRY: IntegrationDefinition[] = [
         placeholder: "ap-south-1",
       },
       { key: "bucket", label: "Bucket Name", required: true },
+      { key: "cloudFrontUrl", label: "CloudFront URL (Optional)", group: "config", placeholder: "https://cdn.example.com" },
     ],
   },
   {
@@ -136,6 +135,9 @@ export const INTEGRATION_REGISTRY: IntegrationDefinition[] = [
       { key: "authKey", label: "API Key", secret: true, required: true },
       { key: "senderId", label: "Sender ID" },
       { key: "templateId", label: "Template ID" },
+      { key: "dltEntityId", label: "DLT Entity ID", group: "config" },
+      { key: "otpTemplateId", label: "OTP Template ID" },
+      { key: "smsTemplateId", label: "SMS Template ID" },
       {
         key: "otpExpiry",
         label: "OTP expiry seconds",
@@ -165,6 +167,7 @@ export const INTEGRATION_REGISTRY: IntegrationDefinition[] = [
         ],
         placeholder: "gpt-image-2.6-flare",
       },
+      { key: "isDefault", label: "Default AI Provider", type: "boolean", group: "config" },
     ],
   },
   {
@@ -179,13 +182,18 @@ export const INTEGRATION_REGISTRY: IntegrationDefinition[] = [
         group: "config",
         placeholder: "gemini-2.0-flash",
       },
+      { key: "isDefault", label: "Default AI Provider", type: "boolean", group: "config" },
     ],
   },
   {
     provider: "ANTHROPIC",
     displayName: "Anthropic Claude",
     category: "AI",
-    fields: [{ key: "apiKey", label: "API Key", secret: true, required: true }],
+    fields: [
+      { key: "apiKey", label: "API Key", secret: true, required: true },
+      { key: "model", label: "Model", group: "config", placeholder: "claude-3-5-sonnet-20241022" },
+      { key: "isDefault", label: "Default AI Provider", type: "boolean", group: "config" },
+    ],
   },
   {
     provider: "ELEVENLABS",
@@ -252,6 +260,7 @@ export const INTEGRATION_REGISTRY: IntegrationDefinition[] = [
         required: true,
       },
       { key: "fromName", label: "From Name", group: "config" },
+      { key: "replyToEmail", label: "Reply-To Email", group: "config" },
     ],
   },
   {

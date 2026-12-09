@@ -10,6 +10,8 @@ import {
   Optional,
 } from '@nestjs/common';
 import {
+  OfficeExpenseAllocationMethod,
+  OfficeExpenseAllocationScope,
   OfficeExpenseConfigStatus,
   OfficeExpenseFrequency,
   OfficeExpenseStatus,
@@ -28,8 +30,10 @@ import {
   CreateOfficeExpenseDto,
   CreateRecurringOfficeExpenseDto,
   PayOfficeExpenseDto,
+  ProjectAllocationItemDto,
   QueryOfficeExpensesDto,
   RejectOfficeExpenseDto,
+  UpdateExpenseAllocationsDto,
   UpdateOfficeExpenseDto,
   UpdateRecurringOfficeExpenseDto,
 } from './dto/office-expense.dto';
@@ -281,10 +285,15 @@ export class OfficeExpensesService implements OnModuleInit, OnModuleDestroy {
     if (!this.s3Service) {
       throw new BadRequestException('File storage service is not configured.');
     }
-    const { imageUrl } = await this.s3Service.uploadFile(file, `office-expenses/${tenantId}`);
-    const signedUrl = await this.presignAttachment(imageUrl);
+    const folder = `office-expenses/${tenantId}`;
+    // uploadFile() only accepts images; PDFs go to private storage as an s3key reference.
+    const storedUrl =
+      file.mimetype === 'application/pdf'
+        ? (await this.s3Service.uploadPrivatePdfFile(file, folder)).fileUrl
+        : (await this.s3Service.uploadFile(file, folder)).imageUrl;
+    const signedUrl = await this.presignAttachment(storedUrl);
     return {
-      url: imageUrl,
+      url: storedUrl,
       previewUrl: signedUrl,
       name: file.originalname,
     };
@@ -375,6 +384,7 @@ export class OfficeExpensesService implements OnModuleInit, OnModuleDestroy {
         ...(dto.title !== undefined ? { title: dto.title.trim() } : {}),
         ...(dto.categoryId !== undefined ? { categoryId: dto.categoryId } : {}),
         ...(dto.branchId !== undefined ? { branchId: dto.branchId || null } : {}),
+        ...(dto.projectId !== undefined ? { projectId: dto.projectId || null } : {}),
         ...(dto.description !== undefined ? { description: dto.description?.trim() || null } : {}),
         ...(dto.vendorName !== undefined ? { vendorName: dto.vendorName?.trim() || null } : {}),
         ...(dto.amount !== undefined ? { amount: dto.amount } : {}),
@@ -590,6 +600,9 @@ export class OfficeExpensesService implements OnModuleInit, OnModuleDestroy {
         include: {
           category: true,
           project: { select: { id: true, name: true, code: true } },
+          projectAllocations: {
+            include: { project: { select: { id: true, name: true, code: true } } },
+          },
           recurringConfig: { select: { id: true, frequency: true, status: true, nextDueDate: true } },
         },
         orderBy: [{ expenseDate: 'desc' }, { id: 'desc' }],
@@ -623,6 +636,10 @@ export class OfficeExpensesService implements OnModuleInit, OnModuleDestroy {
       where: { id: expenseId, customerId: tenantId, deletedAt: null },
       include: {
         category: true,
+        project: { select: { id: true, name: true, code: true } },
+        projectAllocations: {
+          include: { project: { select: { id: true, name: true, code: true } } },
+        },
         recurringConfig: true,
         auditLogs: { orderBy: { createdAt: 'asc' } },
       },
@@ -639,6 +656,153 @@ export class OfficeExpensesService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
+  private async resolveAllocations(
+    tx: any,
+    tenantId: number,
+    amount: number,
+    scope: OfficeExpenseAllocationScope,
+    method?: OfficeExpenseAllocationMethod | null,
+    directProjectId?: number | null,
+    allocationsInput?: ProjectAllocationItemDto[],
+  ): Promise<{
+    projectId: number | null;
+    allocationScope: OfficeExpenseAllocationScope;
+    allocationMethod: OfficeExpenseAllocationMethod | null;
+    rows: Array<{ projectId: number; allocationPercent: number | null; allocatedAmount: number }>;
+  }> {
+    if (scope === OfficeExpenseAllocationScope.UNALLOCATED) {
+      return {
+        projectId: null,
+        allocationScope: scope,
+        allocationMethod: null,
+        rows: [],
+      };
+    }
+
+    if (scope === OfficeExpenseAllocationScope.PROJECT_SPECIFIC) {
+      if (!directProjectId) {
+        throw new BadRequestException('Project selection is required for PROJECT_SPECIFIC expenses.');
+      }
+      const proj = await tx.hrmProject.findFirst({
+        where: { id: directProjectId, customerId: tenantId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!proj) throw new NotFoundException('Selected project not found.');
+      return {
+        projectId: proj.id,
+        allocationScope: scope,
+        allocationMethod: null,
+        rows: [],
+      };
+    }
+
+    // Common expense across ALL_PROJECTS or SELECTED_PROJECTS
+    const effectiveMethod = method || OfficeExpenseAllocationMethod.EQUAL;
+    let targetProjectIds: number[] = [];
+
+    if (scope === OfficeExpenseAllocationScope.ALL_PROJECTS) {
+      const allProjects = await tx.hrmProject.findMany({
+        where: {
+          customerId: tenantId,
+          deletedAt: null,
+          isArchived: false,
+          status: { notIn: ['CANCELLED'] },
+        },
+        select: { id: true },
+        orderBy: { id: 'asc' },
+      });
+      targetProjectIds = allProjects.map((p: any) => p.id);
+      if (targetProjectIds.length === 0) {
+        throw new BadRequestException('No active projects found for ALL_PROJECTS allocation.');
+      }
+    } else {
+      const inputIds = Array.from(new Set((allocationsInput || []).map((a) => Number(a.projectId)).filter((id) => id > 0)));
+      if (inputIds.length === 0) {
+        throw new BadRequestException('Select at least one project for SELECTED_PROJECTS allocation.');
+      }
+      const validProjects = await tx.hrmProject.findMany({
+        where: { id: { in: inputIds }, customerId: tenantId, deletedAt: null },
+        select: { id: true },
+      });
+      if (validProjects.length !== inputIds.length) {
+        throw new BadRequestException('One or more selected projects do not exist in this tenant.');
+      }
+      targetProjectIds = inputIds;
+    }
+
+    const totalPaise = Math.round(Number(amount) * 100);
+    const inputMap = new Map<number, ProjectAllocationItemDto>();
+    for (const item of allocationsInput || []) {
+      inputMap.set(Number(item.projectId), item);
+    }
+
+    if (effectiveMethod === OfficeExpenseAllocationMethod.EQUAL) {
+      const n = targetProjectIds.length;
+      const basePaise = Math.floor(totalPaise / n);
+      const remainder = totalPaise % n;
+      const basePct = Math.round((10000 / n)) / 100;
+      const rows = targetProjectIds.map((pid, idx) => {
+        const paise = basePaise + (idx < remainder ? 1 : 0);
+        return {
+          projectId: pid,
+          allocationPercent: idx === n - 1 ? Math.round((100 - basePct * (n - 1)) * 100) / 100 : basePct,
+          allocatedAmount: Math.round(paise) / 100,
+        };
+      });
+      return { projectId: null, allocationScope: scope, allocationMethod: effectiveMethod, rows };
+    }
+
+    if (effectiveMethod === OfficeExpenseAllocationMethod.PERCENTAGE) {
+      const pctItems = targetProjectIds.map((pid) => ({
+        projectId: pid,
+        pct: Number(inputMap.get(pid)?.allocationPercent ?? 0),
+      }));
+      const pctSum = pctItems.reduce((acc, x) => acc + x.pct, 0);
+      if (Math.abs(pctSum - 100) > 0.01) {
+        throw new BadRequestException(`Allocation percentages must total exactly 100% (received ${pctSum.toFixed(2)}%).`);
+      }
+      let assignedPaise = 0;
+      const rows = pctItems.map((item, idx) => {
+        const paise =
+          idx === pctItems.length - 1
+            ? totalPaise - assignedPaise
+            : Math.round((totalPaise * item.pct) / 100);
+        assignedPaise += paise;
+        return {
+          projectId: item.projectId,
+          allocationPercent: Math.round(item.pct * 100) / 100,
+          allocatedAmount: paise / 100,
+        };
+      });
+      return { projectId: null, allocationScope: scope, allocationMethod: effectiveMethod, rows };
+    }
+
+    // CUSTOM_AMOUNT
+    const amtItems = targetProjectIds.map((pid) => ({
+      projectId: pid,
+      paise: Math.round(Number(inputMap.get(pid)?.allocatedAmount ?? 0) * 100),
+    }));
+    const paiseSum = amtItems.reduce((acc, x) => acc + x.paise, 0);
+    if (Math.abs(paiseSum - totalPaise) > 1) {
+      throw new BadRequestException(
+        `Custom allocation amounts (${(paiseSum / 100).toFixed(2)}) must equal expense amount (${(totalPaise / 100).toFixed(2)}).`,
+      );
+    }
+    // Reconcile 1-paise rounding if needed on last item
+    const diff = totalPaise - paiseSum;
+    const rows = amtItems.map((item, idx) => {
+      const finalPaise = idx === amtItems.length - 1 ? item.paise + diff : item.paise;
+      const amt = finalPaise / 100;
+      const pct = totalPaise > 0 ? Math.round(((finalPaise / totalPaise) * 100) * 100) / 100 : 0;
+      return {
+        projectId: item.projectId,
+        allocationPercent: pct,
+        allocatedAmount: amt,
+      };
+    });
+    return { projectId: null, allocationScope: scope, allocationMethod: effectiveMethod, rows };
+  }
+
   async createExpense(tenantId: number, dto: CreateOfficeExpenseDto, user: any) {
     await this.ensureDefaultCategories(tenantId);
     const category = await this.prisma.officeExpenseCategory.findFirst({
@@ -653,12 +817,30 @@ export class OfficeExpensesService implements OnModuleInit, OnModuleDestroy {
     const expenseDate = new Date(dto.expenseDate);
     const dueDate = dto.dueDate ? new Date(dto.dueDate) : null;
 
+    const requestedScope: OfficeExpenseAllocationScope =
+      (dto.allocationScope as OfficeExpenseAllocationScope) ||
+      (dto.projectId
+        ? OfficeExpenseAllocationScope.PROJECT_SPECIFIC
+        : OfficeExpenseAllocationScope.UNALLOCATED);
+
     const created = await this.prisma.$transaction(async (tx) => {
+      const alloc = await this.resolveAllocations(
+        tx,
+        tenantId,
+        dto.amount,
+        requestedScope,
+        dto.allocationMethod as OfficeExpenseAllocationMethod,
+        dto.projectId,
+        dto.allocations,
+      );
+
       const expense = await tx.officeExpense.create({
         data: {
           customerId: tenantId,
           branchId: dto.branchId || null,
-          projectId: dto.projectId || null,
+          projectId: alloc.projectId,
+          allocationScope: alloc.allocationScope,
+          allocationMethod: alloc.allocationMethod,
           categoryId: dto.categoryId,
           expenseType: dto.expenseType as OfficeExpenseType,
           title: dto.title.trim(),
@@ -679,6 +861,17 @@ export class OfficeExpensesService implements OnModuleInit, OnModuleDestroy {
         include: { category: true },
       });
 
+      if (alloc.rows.length > 0) {
+        await tx.officeExpenseProjectAllocation.createMany({
+          data: alloc.rows.map((r) => ({
+            expenseId: expense.id,
+            projectId: r.projectId,
+            allocationPercent: r.allocationPercent,
+            allocatedAmount: r.allocatedAmount,
+          })),
+        });
+      }
+
       await tx.officeExpenseAuditLog.create({
         data: {
           expenseId: expense.id,
@@ -688,8 +881,8 @@ export class OfficeExpensesService implements OnModuleInit, OnModuleDestroy {
           actorUserId: user?.id || null,
           actorLabel: this.actorLabel(user),
           notes: dto.submitImmediately
-            ? 'Created and submitted for approval.'
-            : 'Created as draft.',
+            ? `Created (${alloc.allocationScope}) and submitted for approval.`
+            : `Created (${alloc.allocationScope}) as draft.`,
         },
       });
       return expense;
@@ -1130,6 +1323,138 @@ export class OfficeExpensesService implements OnModuleInit, OnModuleDestroy {
       filename: `office-expenses-${Date.now()}.xlsx`,
       contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
       buffer,
+    };
+  }
+
+  async updateExpenseAllocations(
+    tenantId: number,
+    expenseId: number,
+    dto: UpdateExpenseAllocationsDto,
+    user: any,
+  ) {
+    if (!this.isApprover(user)) {
+      throw new ForbiddenException('Only authorized Admins can update expense allocations.');
+    }
+    const existing = await this.prisma.officeExpense.findFirst({
+      where: { id: expenseId, customerId: tenantId, deletedAt: null },
+    });
+    if (!existing) throw new NotFoundException('Office expense not found.');
+    if (existing.status === OfficeExpenseStatus.PAID) {
+      throw new BadRequestException('Cannot modify allocations of an already PAID historical expense.');
+    }
+    if (existing.status === OfficeExpenseStatus.CANCELLED) {
+      throw new BadRequestException('Cannot modify allocations of a CANCELLED expense.');
+    }
+
+    const amount = this.toMoney(existing.amount);
+    await this.prisma.$transaction(async (tx) => {
+      const alloc = await this.resolveAllocations(
+        tx,
+        tenantId,
+        amount,
+        dto.allocationScope as OfficeExpenseAllocationScope,
+        dto.allocationMethod as OfficeExpenseAllocationMethod,
+        dto.projectId,
+        dto.allocations,
+      );
+
+      await tx.officeExpense.update({
+        where: { id: existing.id },
+        data: {
+          projectId: alloc.projectId,
+          allocationScope: alloc.allocationScope,
+          allocationMethod: alloc.allocationMethod,
+        },
+      });
+
+      await tx.officeExpenseProjectAllocation.deleteMany({
+        where: { expenseId: existing.id },
+      });
+
+      if (alloc.rows.length > 0) {
+        await tx.officeExpenseProjectAllocation.createMany({
+          data: alloc.rows.map((r) => ({
+            expenseId: existing.id,
+            projectId: r.projectId,
+            allocationPercent: r.allocationPercent,
+            allocatedAmount: r.allocatedAmount,
+          })),
+        });
+      }
+
+      await tx.officeExpenseAuditLog.create({
+        data: {
+          expenseId: existing.id,
+          action: 'ALLOCATION_UPDATED',
+          previousStatus: existing.status,
+          newStatus: existing.status,
+          actorUserId: user?.id || null,
+          actorLabel: this.actorLabel(user),
+          notes: `Allocation updated to ${alloc.allocationScope}${alloc.allocationMethod ? ` (${alloc.allocationMethod})` : ''} across ${alloc.rows.length || (alloc.projectId ? 1 : 0)} project(s).`,
+        },
+      });
+    });
+
+    return this.getExpenseById(tenantId, expenseId, user);
+  }
+
+  async getCompanyReconciliationSummary(tenantId: number, user?: any) {
+    if (user && !this.isApprover(user)) {
+      throw new ForbiddenException('Only authorized Admins can view company-wide financial reconciliation.');
+    }
+    const expenses = await this.prisma.officeExpense.findMany({
+      where: {
+        customerId: tenantId,
+        deletedAt: null,
+        status: { notIn: [OfficeExpenseStatus.CANCELLED, OfficeExpenseStatus.REJECTED] },
+      },
+      include: {
+        projectAllocations: true,
+      },
+    });
+
+    let directPaise = 0;
+    let allocatedCommonPaise = 0;
+    let unallocatedPaise = 0;
+    let totalEligiblePaise = 0;
+
+    for (const exp of expenses) {
+      const expPaise = Math.round(this.toMoney(exp.paidAmount ?? exp.amount) * 100);
+      totalEligiblePaise += expPaise;
+
+      if (
+        exp.allocationScope === OfficeExpenseAllocationScope.ALL_PROJECTS ||
+        exp.allocationScope === OfficeExpenseAllocationScope.SELECTED_PROJECTS
+      ) {
+        const allocSum = (exp.projectAllocations || []).reduce(
+          (sum, a) => sum + Math.round(this.toMoney(a.allocatedAmount) * 100),
+          0,
+        );
+        if (allocSum > 0) {
+          allocatedCommonPaise += allocSum;
+        } else {
+          unallocatedPaise += expPaise;
+        }
+      } else if (
+        exp.allocationScope === OfficeExpenseAllocationScope.PROJECT_SPECIFIC ||
+        exp.projectId != null
+      ) {
+        directPaise += expPaise;
+      } else {
+        unallocatedPaise += expPaise;
+      }
+    }
+
+    const accountedPaise = directPaise + allocatedCommonPaise + unallocatedPaise;
+    const discrepancyPaise = totalEligiblePaise - accountedPaise;
+
+    return {
+      totalDirectProjectExpenses: directPaise / 100,
+      totalAllocatedCommonExpenses: allocatedCommonPaise / 100,
+      totalUnallocatedOfficeExpenses: unallocatedPaise / 100,
+      totalEligibleOfficeExpenses: totalEligiblePaise / 100,
+      reconciled: Math.abs(discrepancyPaise) <= 1,
+      discrepancyAmount: discrepancyPaise / 100,
     };
   }
 }

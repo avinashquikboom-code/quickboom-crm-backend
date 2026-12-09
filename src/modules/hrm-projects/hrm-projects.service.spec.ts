@@ -93,6 +93,9 @@ describe('HrmProjectsService', () => {
       officeExpense: {
         findMany: jest.fn().mockResolvedValue([]),
       },
+      officeExpenseProjectAllocation: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
       user: {
         findMany: jest.fn().mockResolvedValue([]),
       },

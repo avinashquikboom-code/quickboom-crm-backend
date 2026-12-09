@@ -6093,8 +6093,11 @@ model RecurringOfficeExpense {
   customerId     Int
   branchId       Int?
   projectId      Int?
-  categoryId     Int
-  title          String
+  categoryId       Int
+  allocationScope  OfficeExpenseAllocationScope  @default(UNALLOCATED)
+  allocationMethod OfficeExpenseAllocationMethod?
+  allocationConfig Json?
+  title            String
   description    String?                   @db.Text
   vendorName     String?
   amount         Decimal                   @db.Decimal(12, 2)
@@ -6131,6 +6134,8 @@ model OfficeExpense {
   recurringConfigId Int?
   periodKey         String?
   expenseType       OfficeExpenseType
+  allocationScope   OfficeExpenseAllocationScope   @default(UNALLOCATED)
+  allocationMethod  OfficeExpenseAllocationMethod?
   title             String
   description       String?             @db.Text
   vendorName        String?
@@ -6160,8 +6165,9 @@ model OfficeExpense {
 
   category        OfficeExpenseCategory   @relation(fields: [categoryId], references: [id], onDelete: Restrict)
   project         HrmProject?             @relation(fields: [projectId], references: [id], onDelete: SetNull)
-  recurringConfig RecurringOfficeExpense? @relation(fields: [recurringConfigId], references: [id], onDelete: SetNull)
+  recurringConfig RecurringOfficeExpense?          @relation(fields: [recurringConfigId], references: [id], onDelete: SetNull)
   auditLogs       OfficeExpenseAuditLog[]
+  projectAllocations OfficeExpenseProjectAllocation[]
 
   @@unique([recurringConfigId, periodKey])
   @@index([customerId, expenseType, status])
@@ -6190,6 +6196,37 @@ model OfficeExpenseAuditLog {
 
   @@index([expenseId, createdAt])
   @@map("office_expense_audit_logs")
+}
+
+enum OfficeExpenseAllocationScope {
+  UNALLOCATED
+  PROJECT_SPECIFIC
+  ALL_PROJECTS
+  SELECTED_PROJECTS
+}
+
+enum OfficeExpenseAllocationMethod {
+  EQUAL
+  PERCENTAGE
+  CUSTOM_AMOUNT
+}
+
+model OfficeExpenseProjectAllocation {
+  id                Int      @id @default(autoincrement())
+  expenseId         Int
+  projectId         Int
+  allocationPercent Decimal? @db.Decimal(5, 2)
+  allocatedAmount   Decimal  @db.Decimal(12, 2)
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  expense OfficeExpense @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+  project HrmProject    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([expenseId, projectId])
+  @@index([projectId])
+  @@index([expenseId])
+  @@map("office_expense_project_allocations")
 }
 
 // ==========================================
@@ -6320,9 +6357,13 @@ model HrmProject {
   description      String?            @db.Text
   projectType      String?
   priority         HrmProjectPriority @default(MEDIUM)
-  startDate        DateTime?
-  expectedEndDate  DateTime?
-  actualEndDate    DateTime?
+  startDate               DateTime?
+  expectedEndDate         DateTime?
+  originalExpectedEndDate DateTime?
+  revisedEndDate          DateTime?
+  actualEndDate           DateTime?
+  delayReason             String?            @db.Text
+  notifyOnHoldReminders   Boolean            @default(false)
   projectManagerId Int?
   teamId           Int?
   status           HrmProjectStatus   @default(PLANNING)
@@ -6350,6 +6391,9 @@ model HrmProject {
   auditLogs            HrmProjectAuditLog[]
   officeExpenses       OfficeExpense[]
   recurringExpenses    RecurringOfficeExpense[]
+  expenseAllocations   OfficeExpenseProjectAllocation[]
+  deadlineExtensions   HrmProjectDeadlineExtension[]
+  reminderLogs         HrmProjectReminderLog[]
 
   @@unique([customerId, code])
   @@index([customerId, status, isArchived])
@@ -6550,4 +6594,49 @@ model HrmProjectAuditLog {
 
   @@index([projectId, createdAt])
   @@map("hrm_project_audit_logs")
+}
+
+enum HrmProjectReminderType {
+  DAYS_7
+  DAYS_3
+  DAY_1
+  DUE_TODAY
+  OVERDUE
+}
+
+model HrmProjectDeadlineExtension {
+  id              Int       @id @default(autoincrement())
+  projectId       Int
+  previousEndDate DateTime?
+  newEndDate      DateTime
+  reason          String    @db.Text
+  extendedById    Int?
+  extendedByLabel String
+  createdAt       DateTime  @default(now())
+
+  project HrmProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, createdAt])
+  @@map("hrm_project_deadline_extensions")
+}
+
+model HrmProjectReminderLog {
+  id              Int                    @id @default(autoincrement())
+  customerId      Int
+  projectId       Int
+  reminderType    HrmProjectReminderType
+  targetEndDate   DateTime
+  idempotencyKey  String                 @unique
+  status          String                 @default("SENT")
+  recipientsCount Int                    @default(0)
+  channelSummary  Json?
+  errorMessage    String?                @db.Text
+  sentAt          DateTime?
+  createdAt       DateTime               @default(now())
+
+  project HrmProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([customerId, projectId, reminderType])
+  @@index([projectId, status])
+  @@map("hrm_project_reminder_logs")
 }

@@ -1,5 +1,6 @@
 import { Type } from 'class-transformer';
 import {
+  IsArray,
   IsBoolean,
   IsDateString,
   IsEnum,
@@ -12,7 +13,40 @@ import {
   Max,
   MaxLength,
   Min,
+  ValidateNested,
 } from 'class-validator';
+
+export enum OfficeExpenseAllocationScopeDto {
+  UNALLOCATED = 'UNALLOCATED',
+  PROJECT_SPECIFIC = 'PROJECT_SPECIFIC',
+  ALL_PROJECTS = 'ALL_PROJECTS',
+  SELECTED_PROJECTS = 'SELECTED_PROJECTS',
+}
+
+export enum OfficeExpenseAllocationMethodDto {
+  EQUAL = 'EQUAL',
+  PERCENTAGE = 'PERCENTAGE',
+  CUSTOM_AMOUNT = 'CUSTOM_AMOUNT',
+}
+
+export class ProjectAllocationItemDto {
+  @Type(() => Number)
+  @IsInt()
+  projectId: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  @Max(100)
+  allocationPercent?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @Min(0)
+  allocatedAmount?: number;
+}
 
 export enum OfficeExpenseTypeDto {
   FIXED = 'FIXED',
@@ -117,6 +151,20 @@ export class CreateRecurringOfficeExpenseDto {
   @IsString()
   @MaxLength(255)
   attachmentName?: string;
+
+  @IsOptional()
+  @IsEnum(OfficeExpenseAllocationScopeDto)
+  allocationScope?: OfficeExpenseAllocationScopeDto;
+
+  @IsOptional()
+  @IsEnum(OfficeExpenseAllocationMethodDto)
+  allocationMethod?: OfficeExpenseAllocationMethodDto;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ProjectAllocationItemDto)
+  allocations?: ProjectAllocationItemDto[];
 }
 
 export class UpdateRecurringOfficeExpenseDto {
@@ -264,6 +312,20 @@ export class CreateOfficeExpenseDto {
   @IsOptional()
   @IsBoolean()
   submitImmediately?: boolean;
+
+  @IsOptional()
+  @IsEnum(OfficeExpenseAllocationScopeDto)
+  allocationScope?: OfficeExpenseAllocationScopeDto;
+
+  @IsOptional()
+  @IsEnum(OfficeExpenseAllocationMethodDto)
+  allocationMethod?: OfficeExpenseAllocationMethodDto;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ProjectAllocationItemDto)
+  allocations?: ProjectAllocationItemDto[];
 }
 
 export class UpdateOfficeExpenseDto {
@@ -461,4 +523,32 @@ export class QueryOfficeExpensesDto {
   @Min(1)
   @Max(100)
   limit?: number;
+
+  @IsOptional()
+  @IsEnum(OfficeExpenseAllocationScopeDto)
+  allocationScope?: OfficeExpenseAllocationScopeDto;
+
+  @IsOptional()
+  @IsString()
+  format?: string;
+}
+
+export class UpdateExpenseAllocationsDto {
+  @IsEnum(OfficeExpenseAllocationScopeDto)
+  allocationScope: OfficeExpenseAllocationScopeDto;
+
+  @IsOptional()
+  @IsEnum(OfficeExpenseAllocationMethodDto)
+  allocationMethod?: OfficeExpenseAllocationMethodDto;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  projectId?: number;
+
+  @IsOptional()
+  @IsArray()
+  @ValidateNested({ each: true })
+  @Type(() => ProjectAllocationItemDto)
+  allocations?: ProjectAllocationItemDto[];
 }

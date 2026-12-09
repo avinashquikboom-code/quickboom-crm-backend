@@ -2932,14 +2932,18 @@ export class DataCaptureService implements OnModuleInit {
           await tx.$executeRaw`SELECT pg_advisory_xact_lock(72341, ${tenantId}::integer)`;
           const record = await tx.dataCapturePlace.findFirst({ where: { id, customerId: tenantId, deletedAt: null } });
           if (!record) return { id, status: 'failed', message: 'Capture record not found or unavailable.' };
-          if (record.isImported || record.importedLeadId || ['LEAD_CREATED', 'DUPLICATE'].includes(record.status || '')) {
-            return { id, status: 'skipped', message: 'Imported or protected capture record; CRM Lead retained.' };
-          }
           const deleted = await tx.dataCapturePlace.updateMany({
-            where: { id, customerId: tenantId, deletedAt: null, isImported: false, importedLeadId: null },
+            where: { id, customerId: tenantId, deletedAt: null },
             data: { deletedAt: new Date() },
           });
-          return deleted.count === 1 ? { id, status: 'deleted', message: 'Captured record deleted.' }
+          return deleted.count === 1
+            ? {
+                id,
+                status: 'deleted',
+                message: record.isImported || record.importedLeadId
+                  ? 'Captured record removed from Data Capture (linked CRM Lead retained).'
+                  : 'Captured record deleted.',
+              }
             : { id, status: 'skipped', message: 'Record changed; refresh and retry.' };
         });
         records.push(result);
