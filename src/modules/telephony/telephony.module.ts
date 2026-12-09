@@ -10,6 +10,7 @@ import {
 } from './telephony.controller';
 import { TelephonyGateway } from './telephony.gateway';
 import { TelephonyService } from './telephony.service';
+import { CampaignExecutionService } from './campaign-execution.service';
 
 @Module({
   imports: [PrismaModule, S3Module, JwtModule.register({})],
@@ -18,7 +19,7 @@ import { TelephonyService } from './telephony.service';
     TelephonyInternalController,
     MobileEmployeeTelephonyController,
   ],
-  providers: [TelephonyService, AsteriskAriClient, TelephonyGateway],
-  exports: [TelephonyService],
+  providers: [TelephonyService, CampaignExecutionService, AsteriskAriClient, TelephonyGateway],
+  exports: [TelephonyService, CampaignExecutionService],
 })
 export class TelephonyModule {}

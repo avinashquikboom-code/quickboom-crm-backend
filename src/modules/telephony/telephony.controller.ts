@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Headers,
   HttpCode,
@@ -11,13 +12,17 @@ import {
   Post,
   Query,
   UnauthorizedException,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiBearerAuth, ApiConsumes, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { AgentCallAvailability } from '@prisma/client';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { AsteriskAriClient } from './asterisk-ari.client';
+import { CampaignExecutionService } from './campaign-execution.service';
 import { TelephonyService } from './telephony.service';
 
 @ApiTags('Telephony & IVR (Admin)')
@@ -27,6 +32,7 @@ import { TelephonyService } from './telephony.service';
 export class TelephonyController {
   constructor(
     private readonly service: TelephonyService,
+    private readonly campaigns: CampaignExecutionService,
     private readonly ari: AsteriskAriClient,
   ) {}
 
@@ -162,15 +168,108 @@ export class TelephonyController {
     return this.service.saveBusinessHours(user, body, id);
   }
 
-  // Campaigns
+  // Campaigns (Auto IVR & Auto Agent Dialer)
   @Get('campaigns')
-  listCampaigns(@CurrentUser() user: any) {
-    return this.service.listCampaigns(user);
+  listCampaigns(@CurrentUser() user: any, @Query() q: any) {
+    return this.campaigns.listCampaigns(user, q);
   }
 
   @Post('campaigns')
   createCampaign(@CurrentUser() user: any, @Body() body: any) {
-    return this.service.createCampaign(user, body);
+    return this.campaigns.createCampaign(user, body);
+  }
+
+  @Get('campaigns/:id')
+  getCampaign(@CurrentUser() user: any, @Param('id', ParseIntPipe) id: number) {
+    return this.campaigns.getCampaign(user, id);
+  }
+
+  @Patch('campaigns/:id')
+  updateCampaign(@CurrentUser() user: any, @Param('id', ParseIntPipe) id: number, @Body() body: any) {
+    return this.campaigns.updateCampaign(user, id, body);
+  }
+
+  @Delete('campaigns/:id')
+  deleteCampaign(@CurrentUser() user: any, @Param('id', ParseIntPipe) id: number) {
+    return this.campaigns.deleteCampaign(user, id);
+  }
+
+  @Post('campaigns/:id/crm-contacts')
+  addCrmContacts(
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { leadIds?: number[]; customerIds?: number[]; consentConfirmed?: boolean },
+  ) {
+    return this.campaigns.addCrmContacts(user, id, body);
+  }
+
+  @Post('campaigns/:id/import/preview')
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FileInterceptor('file'))
+  previewImport(
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+    @UploadedFile() file: Express.Multer.File,
+    @Body('columnMapping') columnMapping?: string,
+  ) {
+    let parsedMap: Record<string, string> | undefined;
+    if (columnMapping) {
+      try {
+        parsedMap = JSON.parse(columnMapping);
+      } catch {
+        parsedMap = undefined;
+      }
+    }
+    return this.campaigns.previewImport(user, id, file, parsedMap);
+  }
+
+  @Post('campaigns/:id/import')
+  @HttpCode(HttpStatus.OK)
+  confirmImport(
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { jobId: number; consentConfirmed?: boolean },
+  ) {
+    return this.campaigns.confirmImport(user, id, Number(body.jobId), { consentConfirmed: body.consentConfirmed });
+  }
+
+  @Get('campaigns/:id/import/:jobId')
+  getImportJob(
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('jobId', ParseIntPipe) jobId: number,
+  ) {
+    return this.campaigns.getImportJob(user, id, jobId);
+  }
+
+  @Get('campaigns/:id/stats')
+  getCampaignStats(@CurrentUser() user: any, @Param('id', ParseIntPipe) id: number) {
+    return this.campaigns.getCampaignStats(user, id);
+  }
+
+  @Get('campaigns/:id/contacts')
+  getCampaignContacts(@CurrentUser() user: any, @Param('id', ParseIntPipe) id: number, @Query() q: any) {
+    return this.campaigns.getCampaignContacts(user, id, q);
+  }
+
+  @Get('campaigns/:id/call-logs')
+  getCampaignCallLogs(@CurrentUser() user: any, @Param('id', ParseIntPipe) id: number) {
+    return this.campaigns.getCampaignCallLogs(user, id);
+  }
+
+  @Get('campaigns/:id/callbacks')
+  getCampaignCallbacks(@CurrentUser() user: any, @Param('id', ParseIntPipe) id: number) {
+    return this.campaigns.listCallbacks(user, id);
+  }
+
+  @Post('campaigns/:id/test-call')
+  @HttpCode(HttpStatus.OK)
+  sendCampaignTestCall(
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { toNumber: string },
+  ) {
+    return this.campaigns.sendTestCall(user, id, body.toNumber);
   }
 
   @Post('campaigns/:id/:action')
@@ -180,7 +279,32 @@ export class TelephonyController {
     @Param('id', ParseIntPipe) id: number,
     @Param('action') action: 'start' | 'pause' | 'resume' | 'stop',
   ) {
-    return this.service.updateCampaignStatus(user, id, action);
+    return this.campaigns.startOrControlCampaign(user, id, action);
+  }
+
+  // Callbacks & DNC Suppression
+  @Get('callbacks')
+  listCallbacks(@CurrentUser() user: any) {
+    return this.campaigns.listCallbacks(user);
+  }
+
+  @Patch('callbacks/:id/complete')
+  completeCallback(
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { outcome?: string; notes?: string },
+  ) {
+    return this.campaigns.completeCallback(user, id, body);
+  }
+
+  @Get('suppressions')
+  listSuppressions(@CurrentUser() user: any) {
+    return this.campaigns.listSuppressions(user);
+  }
+
+  @Post('suppressions')
+  addSuppression(@CurrentUser() user: any, @Body() body: { phone: string; reason?: string }) {
+    return this.campaigns.addSuppression(user, body.phone, body.reason);
   }
 
   // Recordings
