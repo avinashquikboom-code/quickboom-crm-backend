@@ -1533,6 +1533,12 @@ model Employee {
   hrmCommissionSnapshots     HrmCommissionMonthlySnapshot[]
   telecallerTargets          TelecallerTargetAssignment[]
   telecallerRewardPolicies   TelecallerTargetPolicy[]
+  skills                     HrmEmployeeSkill[]
+  managedProjects            HrmProject[]                   @relation("HrmProjectManager")
+  projectAssignments         HrmProjectAssignment[]
+  projectTasks               HrmProjectTask[]               @relation("HrmTaskAssignee")
+  reviewedProjectTasks       HrmProjectTask[]               @relation("HrmTaskReviewer")
+  projectTimeLogs            HrmProjectTimeLog[]
   telecallerRewardSlabs      TelecallerRewardSlab[]
   telecallerActivityEvents   TelecallerActivityEvent[]
   dailyPerformanceSnapshots  DailyPerformanceSnapshot[]
@@ -2423,6 +2429,7 @@ model Team {
   members           TeamMember[]
   works             Work[]
   assignedCustomers Customer[]   @relation("CustomerAssignedTeam")
+  hrmProjects       HrmProject[]
 
   @@index([customerId])
   @@index([leaderId])
@@ -6029,4 +6036,518 @@ model CustomerWhatsAppDelivery {
   @@index([providerMessageId])
   @@index([status])
   @@map("customer_whatsapp_deliveries")
+}
+
+// ==========================================
+// HRM Office Expense Management
+// ==========================================
+
+enum OfficeExpenseType {
+  FIXED
+  REGULAR
+}
+
+enum OfficeExpenseFrequency {
+  MONTHLY
+  QUARTERLY
+  HALF_YEARLY
+  YEARLY
+}
+
+enum OfficeExpenseStatus {
+  DRAFT
+  PENDING_APPROVAL
+  APPROVED
+  PAID
+  REJECTED
+  CANCELLED
+}
+
+enum OfficeExpenseConfigStatus {
+  ACTIVE
+  PAUSED
+  DISCONTINUED
+}
+
+model OfficeExpenseCategory {
+  id          Int                      @id @default(autoincrement())
+  customerId  Int
+  name        String
+  expenseType OfficeExpenseType
+  description String?
+  isDefault   Boolean                  @default(false)
+  isActive    Boolean                  @default(true)
+  createdAt   DateTime                 @default(now())
+  updatedAt   DateTime                 @updatedAt
+
+  recurringConfigs RecurringOfficeExpense[]
+  expenses         OfficeExpense[]
+
+  @@unique([customerId, expenseType, name])
+  @@index([customerId, expenseType])
+  @@map("office_expense_categories")
+}
+
+model RecurringOfficeExpense {
+  id             Int                       @id @default(autoincrement())
+  customerId     Int
+  branchId       Int?
+  projectId      Int?
+  categoryId     Int
+  title          String
+  description    String?                   @db.Text
+  vendorName     String?
+  amount         Decimal                   @db.Decimal(12, 2)
+  frequency      OfficeExpenseFrequency    @default(MONTHLY)
+  startDate      DateTime
+  nextDueDate    DateTime
+  paymentMethod  String?
+  status         OfficeExpenseConfigStatus @default(ACTIVE)
+  notes          String?                   @db.Text
+  attachmentUrl  String?
+  attachmentName String?
+  createdById    Int?
+  createdAt      DateTime                  @default(now())
+  updatedAt      DateTime                  @updatedAt
+  deletedAt      DateTime?
+
+  category    OfficeExpenseCategory @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  project     HrmProject?           @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  occurrences OfficeExpense[]
+
+  @@index([customerId, status, nextDueDate])
+  @@index([branchId])
+  @@index([projectId])
+  @@index([deletedAt])
+  @@map("recurring_office_expenses")
+}
+
+model OfficeExpense {
+  id                Int                 @id @default(autoincrement())
+  customerId        Int
+  branchId          Int?
+  projectId         Int?
+  categoryId        Int
+  recurringConfigId Int?
+  periodKey         String?
+  expenseType       OfficeExpenseType
+  title             String
+  description       String?             @db.Text
+  vendorName        String?
+  amount            Decimal             @db.Decimal(12, 2)
+  expenseDate       DateTime
+  dueDate           DateTime?
+  status            OfficeExpenseStatus @default(DRAFT)
+  paymentMethod     String?
+  paidByName        String?
+  paidAmount        Decimal?            @db.Decimal(12, 2)
+  paymentReference  String?
+  paidAt            DateTime?
+  paidByUserId      Int?
+  attachmentUrl     String?
+  attachmentName    String?
+  notes             String?             @db.Text
+  submittedAt       DateTime?
+  approvedById      Int?
+  approvedAt        DateTime?
+  rejectedById      Int?
+  rejectedAt        DateTime?
+  rejectionReason   String?             @db.Text
+  createdById       Int?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @updatedAt
+  deletedAt         DateTime?
+
+  category        OfficeExpenseCategory   @relation(fields: [categoryId], references: [id], onDelete: Restrict)
+  project         HrmProject?             @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  recurringConfig RecurringOfficeExpense? @relation(fields: [recurringConfigId], references: [id], onDelete: SetNull)
+  auditLogs       OfficeExpenseAuditLog[]
+
+  @@unique([recurringConfigId, periodKey])
+  @@index([customerId, expenseType, status])
+  @@index([customerId, expenseDate])
+  @@index([customerId, dueDate])
+  @@index([branchId])
+  @@index([projectId])
+  @@index([createdById])
+  @@index([deletedAt])
+  @@map("office_expenses")
+}
+
+model OfficeExpenseAuditLog {
+  id             Int                  @id @default(autoincrement())
+  expenseId      Int
+  action         String
+  previousStatus OfficeExpenseStatus?
+  newStatus      OfficeExpenseStatus?
+  actorUserId    Int?
+  actorLabel     String
+  referenceId    String?
+  notes          String?              @db.Text
+  createdAt      DateTime             @default(now())
+
+  expense OfficeExpense @relation(fields: [expenseId], references: [id], onDelete: Cascade)
+
+  @@index([expenseId, createdAt])
+  @@map("office_expense_audit_logs")
+}
+
+// ==========================================
+// HRM Project & Resource Management
+// ==========================================
+
+enum HrmProjectStatus {
+  PLANNING
+  UPCOMING
+  ACTIVE
+  ON_HOLD
+  COMPLETED
+  CANCELLED
+  DELAYED
+}
+
+enum HrmProjectPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum HrmTechCategory {
+  FRONTEND
+  BACKEND
+  MOBILE
+  DATABASE
+  DEVOPS
+  CLOUD
+  TESTING
+  INTEGRATIONS
+}
+
+enum HrmProficiencyLevel {
+  BEGINNER
+  INTERMEDIATE
+  ADVANCED
+  EXPERT
+}
+
+enum HrmProjectTaskStatus {
+  TODO
+  ASSIGNED
+  IN_PROGRESS
+  CODE_REVIEW
+  TESTING
+  BLOCKED
+  COMPLETED
+  CANCELLED
+}
+
+enum HrmProjectTaskType {
+  FRONTEND_DEVELOPMENT
+  BACKEND_DEVELOPMENT
+  FLUTTER_DEVELOPMENT
+  UI_UX_DESIGN
+  API_INTEGRATION
+  DATABASE
+  BUG_FIX
+  TESTING
+  DEPLOYMENT
+  DOCUMENTATION
+}
+
+enum HrmMilestoneStatus {
+  PENDING
+  IN_PROGRESS
+  COMPLETED
+  DELAYED
+}
+
+enum HrmProjectDocumentType {
+  REQUIREMENTS
+  SRS
+  API_DOCS
+  ARCHITECTURE
+  DESIGN
+  TEST_REPORT
+  CLIENT_APPROVAL
+  OTHER
+}
+
+model HrmEmployeeSkill {
+  id          Int                 @id @default(autoincrement())
+  customerId  Int
+  employeeId  Int
+  skillName   String
+  category    HrmTechCategory     @default(BACKEND)
+  proficiency HrmProficiencyLevel @default(INTERMEDIATE)
+  yearsOfExp  Decimal?            @db.Decimal(4, 1)
+  createdAt   DateTime            @default(now())
+  updatedAt   DateTime            @updatedAt
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, skillName])
+  @@index([customerId, skillName])
+  @@map("hrm_employee_skills")
+}
+
+model HrmTechnology {
+  id          Int             @id @default(autoincrement())
+  customerId  Int
+  name        String
+  category    HrmTechCategory
+  description String?
+  isActive    Boolean         @default(true)
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+
+  projects     HrmProjectTechnology[]
+  projectTasks HrmProjectTask[]
+
+  @@unique([customerId, name])
+  @@index([customerId, category])
+  @@map("hrm_technologies")
+}
+
+model HrmProject {
+  id               Int                @id @default(autoincrement())
+  customerId       Int
+  branchId         Int?
+  name             String
+  code             String
+  clientName       String?
+  clientCustomerId Int?
+  description      String?            @db.Text
+  projectType      String?
+  priority         HrmProjectPriority @default(MEDIUM)
+  startDate        DateTime?
+  expectedEndDate  DateTime?
+  actualEndDate    DateTime?
+  projectManagerId Int?
+  teamId           Int?
+  status           HrmProjectStatus   @default(PLANNING)
+  progressPercent  Int                @default(0)
+  estimatedBudget  Decimal            @default(0) @db.Decimal(12, 2)
+  actualCost       Decimal            @default(0) @db.Decimal(12, 2)
+  repositoryUrl    String?
+  documentationUrl String?
+  notes            String?            @db.Text
+  isArchived       Boolean            @default(false)
+  createdById      Int?
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+  deletedAt        DateTime?
+
+  projectManager       Employee?                        @relation("HrmProjectManager", fields: [projectManagerId], references: [id], onDelete: SetNull)
+  team                 Team?                            @relation(fields: [teamId], references: [id], onDelete: SetNull)
+  technologies         HrmProjectTechnology[]
+  resourceRequirements HrmProjectResourceRequirement[]
+  assignments          HrmProjectAssignment[]
+  milestones           HrmProjectMilestone[]
+  tasks                HrmProjectTask[]
+  timeLogs             HrmProjectTimeLog[]
+  documents            HrmProjectDocument[]
+  auditLogs            HrmProjectAuditLog[]
+  officeExpenses       OfficeExpense[]
+  recurringExpenses    RecurringOfficeExpense[]
+
+  @@unique([customerId, code])
+  @@index([customerId, status, isArchived])
+  @@index([projectManagerId])
+  @@index([teamId])
+  @@index([deletedAt])
+  @@map("hrm_projects")
+}
+
+model HrmProjectTechnology {
+  id                  Int                 @id @default(autoincrement())
+  projectId           Int
+  technologyId        Int
+  requiredProficiency HrmProficiencyLevel @default(INTERMEDIATE)
+  notes               String?
+  createdAt           DateTime            @default(now())
+
+  project    HrmProject    @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  technology HrmTechnology @relation(fields: [technologyId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, technologyId])
+  @@index([technologyId])
+  @@map("hrm_project_technologies")
+}
+
+model HrmProjectResourceRequirement {
+  id                Int                @id @default(autoincrement())
+  projectId         Int
+  roleName          String
+  requiredSkills    Json?
+  technologyNames   Json?
+  requiredCount     Int                @default(1)
+  experienceLevel   String?
+  allocationPercent Int                @default(100)
+  expectedDuration  String?
+  priority          HrmProjectPriority @default(MEDIUM)
+  notes             String?            @db.Text
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+
+  project     HrmProject             @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  assignments HrmProjectAssignment[]
+
+  @@index([projectId])
+  @@map("hrm_project_resource_requirements")
+}
+
+model HrmProjectAssignment {
+  id                Int       @id @default(autoincrement())
+  customerId        Int
+  projectId         Int
+  employeeId        Int
+  requirementId     Int?
+  roleName          String
+  allocationPercent Int       @default(100)
+  startDate         DateTime
+  endDate           DateTime?
+  isActive          Boolean   @default(true)
+  assignedById      Int?
+  notes             String?   @db.Text
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  project     HrmProject                     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  employee    Employee                       @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  requirement HrmProjectResourceRequirement? @relation(fields: [requirementId], references: [id], onDelete: SetNull)
+
+  @@index([customerId, employeeId, isActive])
+  @@index([projectId, isActive])
+  @@map("hrm_project_assignments")
+}
+
+model HrmProjectMilestone {
+  id            Int                @id @default(autoincrement())
+  projectId     Int
+  title         String
+  description   String?            @db.Text
+  dueDate       DateTime
+  completedAt   DateTime?
+  status        HrmMilestoneStatus @default(PENDING)
+  weightPercent Int                @default(0)
+  createdAt     DateTime           @default(now())
+  updatedAt     DateTime           @updatedAt
+
+  project HrmProject       @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  tasks   HrmProjectTask[]
+
+  @@index([projectId, status, dueDate])
+  @@map("hrm_project_milestones")
+}
+
+model HrmProjectTask {
+  id                 Int                  @id @default(autoincrement())
+  customerId         Int
+  projectId          Int
+  milestoneId        Int?
+  title              String
+  description        String?              @db.Text
+  assignedEmployeeId Int?
+  reviewerEmployeeId Int?
+  technologyId       Int?
+  taskType           HrmProjectTaskType   @default(BACKEND_DEVELOPMENT)
+  priority           HrmProjectPriority   @default(MEDIUM)
+  startDate          DateTime?
+  dueDate            DateTime?
+  estimatedHours     Decimal?             @db.Decimal(6, 2)
+  actualHours        Decimal              @default(0) @db.Decimal(6, 2)
+  status             HrmProjectTaskStatus @default(TODO)
+  completionPercent  Int                  @default(0)
+  attachments        Json?
+  createdById        Int?
+  completedAt        DateTime?
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+  deletedAt          DateTime?
+
+  project          HrmProject              @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  milestone        HrmProjectMilestone?    @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
+  assignedEmployee Employee?               @relation("HrmTaskAssignee", fields: [assignedEmployeeId], references: [id], onDelete: SetNull)
+  reviewerEmployee Employee?               @relation("HrmTaskReviewer", fields: [reviewerEmployeeId], references: [id], onDelete: SetNull)
+  technology       HrmTechnology?          @relation(fields: [technologyId], references: [id], onDelete: SetNull)
+  comments         HrmProjectTaskComment[]
+  timeLogs         HrmProjectTimeLog[]
+
+  @@index([customerId, projectId, status])
+  @@index([assignedEmployeeId, status])
+  @@index([dueDate])
+  @@index([deletedAt])
+  @@map("hrm_project_tasks")
+}
+
+model HrmProjectTaskComment {
+  id               Int      @id @default(autoincrement())
+  taskId           Int
+  authorUserId     Int?
+  authorEmployeeId Int?
+  authorName       String
+  comment          String   @db.Text
+  attachments      Json?
+  createdAt        DateTime @default(now())
+
+  task HrmProjectTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+
+  @@index([taskId, createdAt])
+  @@map("hrm_project_task_comments")
+}
+
+model HrmProjectTimeLog {
+  id          Int      @id @default(autoincrement())
+  customerId  Int
+  projectId   Int
+  taskId      Int
+  employeeId  Int
+  hours       Decimal  @db.Decimal(6, 2)
+  workDate    DateTime
+  description String?  @db.Text
+  createdAt   DateTime @default(now())
+
+  project  HrmProject     @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  task     HrmProjectTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  employee Employee       @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, workDate])
+  @@index([taskId])
+  @@index([employeeId, workDate])
+  @@map("hrm_project_time_logs")
+}
+
+model HrmProjectDocument {
+  id           Int                    @id @default(autoincrement())
+  projectId    Int
+  title        String
+  documentType HrmProjectDocumentType @default(OTHER)
+  fileUrl      String?
+  fileName     String?
+  externalUrl  String?
+  notes        String?                @db.Text
+  uploadedById Int?
+  createdAt    DateTime               @default(now())
+  updatedAt    DateTime               @updatedAt
+
+  project HrmProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, documentType])
+  @@map("hrm_project_documents")
+}
+
+model HrmProjectAuditLog {
+  id          Int      @id @default(autoincrement())
+  projectId   Int
+  actorUserId Int?
+  actorLabel  String
+  action      String
+  details     Json?
+  createdAt   DateTime @default(now())
+
+  project HrmProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@index([projectId, createdAt])
+  @@map("hrm_project_audit_logs")
 }

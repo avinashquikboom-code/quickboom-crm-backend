@@ -1,0 +1,1600 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+  Injectable,
+  NotFoundException,
+  Optional,
+} from '@nestjs/common';
+import {
+  HrmMilestoneStatus,
+  HrmProficiencyLevel,
+  HrmProjectStatus,
+  HrmProjectTaskStatus,
+  HrmTechCategory,
+  OfficeExpenseStatus,
+  OfficeExpenseType,
+} from '@prisma/client';
+import * as ExcelJS from 'exceljs';
+import { PrismaService } from '../../prisma/prisma.service';
+import { S3Service } from '../s3/s3.service';
+import { NotificationService } from '../notification/notification.service';
+import { isUserSuperAdmin } from '../../common/utils/role.util';
+import {
+  AddProjectTechnologyDto,
+  AddTaskCommentDto,
+  AssignEmployeeDto,
+  CreateMilestoneDto,
+  CreateProjectDocumentDto,
+  CreateProjectDto,
+  CreateProjectTaskDto,
+  CreateResourceRequirementDto,
+  CreateTechnologyDto,
+  LogTaskHoursDto,
+  QueryAvailableEmployeesDto,
+  QueryProjectsDto,
+  QueryProjectTasksDto,
+  UpdateAssignmentDto,
+  UpdateMilestoneDto,
+  UpdateProjectDto,
+  UpdateProjectTaskDto,
+  UpsertEmployeeSkillDto,
+} from './dto/hrm-project.dto';
+
+const DEFAULT_TECHNOLOGIES: Array<{ name: string; category: HrmTechCategory }> = [
+  { name: 'Next.js', category: HrmTechCategory.FRONTEND },
+  { name: 'React', category: HrmTechCategory.FRONTEND },
+  { name: 'TypeScript', category: HrmTechCategory.FRONTEND },
+  { name: 'Tailwind CSS', category: HrmTechCategory.FRONTEND },
+  { name: 'shadcn/ui', category: HrmTechCategory.FRONTEND },
+  { name: 'Flutter', category: HrmTechCategory.MOBILE },
+  { name: 'Dart', category: HrmTechCategory.MOBILE },
+  { name: 'Riverpod', category: HrmTechCategory.MOBILE },
+  { name: 'Node.js', category: HrmTechCategory.BACKEND },
+  { name: 'NestJS', category: HrmTechCategory.BACKEND },
+  { name: 'Prisma ORM', category: HrmTechCategory.BACKEND },
+  { name: 'PostgreSQL', category: HrmTechCategory.DATABASE },
+  { name: 'Redis', category: HrmTechCategory.DATABASE },
+  { name: 'AWS', category: HrmTechCategory.CLOUD },
+  { name: 'S3', category: HrmTechCategory.CLOUD },
+  { name: 'Docker', category: HrmTechCategory.DEVOPS },
+  { name: 'GitHub Actions', category: HrmTechCategory.DEVOPS },
+  { name: 'Postman', category: HrmTechCategory.TESTING },
+  { name: 'Firebase', category: HrmTechCategory.INTEGRATIONS },
+  { name: 'FCM', category: HrmTechCategory.INTEGRATIONS },
+  { name: 'Razorpay', category: HrmTechCategory.INTEGRATIONS },
+  { name: 'Meta WhatsApp Cloud API', category: HrmTechCategory.INTEGRATIONS },
+];
+
+@Injectable()
+export class HrmProjectsService {
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly s3Service?: S3Service,
+    @Optional() private readonly notificationService?: NotificationService,
+  ) {}
+
+  private toMoney(v: any): number {
+    if (v === null || v === undefined) return 0;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.round(n * 100) / 100 : 0;
+  }
+
+  private isManagerOrAdmin(user: any): boolean {
+    if (!user) return false;
+    if (isUserSuperAdmin(user)) return true;
+    const role = String(user?.role || '').toUpperCase();
+    const roleType = String(user?.roleType || '').toUpperCase();
+    const allowed = new Set([
+      'SUPER_ADMIN',
+      'SUPER ADMINISTRATOR',
+      'ADMIN',
+      'COMPANY_ADMIN',
+      'HR_ADMIN',
+      'PROJECT_MANAGER',
+      'MANAGER',
+    ]);
+    return allowed.has(role) || allowed.has(roleType);
+  }
+
+  private assertAdminOrManager(user: any) {
+    if (!this.isManagerOrAdmin(user)) {
+      throw new ForbiddenException('Only authorized Admins or Project Managers can perform this action.');
+    }
+  }
+
+  private actorLabel(user: any): string {
+    return user?.name || user?.email || `User #${user?.id || 'System'}`;
+  }
+
+  private async resolveEmployeeId(tenantId: number, user: any): Promise<number | null> {
+    if (user?.employeeId) return Number(user.employeeId);
+    if (!user?.id) return null;
+    const emp = await this.prisma.employee.findFirst({
+      where: { customerId: tenantId, userId: user.id },
+      select: { id: true },
+    });
+    return emp?.id ?? null;
+  }
+
+  private async notifyUser(
+    userId: number | null | undefined,
+    title: string,
+    message: string,
+    link = '/admin/hrm/projects',
+    customerId?: number,
+  ) {
+    if (!userId || !this.notificationService) return;
+    try {
+      const svc: any = this.notificationService;
+      if (typeof svc.createNotification === 'function') {
+        await svc.createNotification({
+          userId,
+          customerId,
+          title,
+          message,
+          type: 'HRM_PROJECT',
+          link,
+        });
+      } else if (typeof svc.create === 'function') {
+        await svc.create({ userId, title, message, type: 'HRM_PROJECT', link });
+      }
+    } catch {
+      // non-blocking
+    }
+  }
+
+  private async notifyAdmins(tenantId: number, title: string, message: string, link = '/admin/hrm/projects') {
+    if (!this.notificationService) return;
+    try {
+      const admins = await this.prisma.user.findMany({
+        where: {
+          customerId: tenantId,
+          deletedAt: null,
+          isActive: true,
+          userRoles: {
+            some: {
+              role: {
+                type: { in: ['SUPER_ADMIN', 'ADMIN', 'COMPANY_ADMIN', 'HR_ADMIN', 'PROJECT_MANAGER'] as any },
+              },
+            },
+          },
+        },
+        select: { id: true },
+        take: 25,
+      });
+      await Promise.all(
+        admins.map((a) => this.notifyUser(a.id, title, message, link, tenantId)),
+      );
+    } catch {
+      // non-blocking
+    }
+  }
+
+  async uploadAttachment(tenantId: number, file?: Express.Multer.File) {
+    if (!file) throw new BadRequestException('File is required.');
+    if (!this.s3Service) {
+      throw new BadRequestException('File upload service is not configured.');
+    }
+    const key = `hrm-projects/${tenantId}/${Date.now()}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+    const uploaded = await (this.s3Service as any).uploadFile?.(file, key)
+      ?? await (this.s3Service as any).uploadBuffer?.(file.buffer, key, file.mimetype);
+    const url = typeof uploaded === 'string' ? uploaded : uploaded?.url || uploaded?.Location || key;
+    return { url, fileName: file.originalname };
+  }
+
+  // ==========================================
+  // Technologies & Employee Skills
+  // ==========================================
+
+  async ensureDefaultTechnologies(tenantId: number) {
+    const count = await this.prisma.hrmTechnology.count({ where: { customerId: tenantId } });
+    if (count > 0) return;
+    await this.prisma.hrmTechnology.createMany({
+      data: DEFAULT_TECHNOLOGIES.map((t) => ({
+        customerId: tenantId,
+        name: t.name,
+        category: t.category,
+      })),
+      skipDuplicates: true,
+    });
+  }
+
+  async listTechnologies(tenantId: number, category?: HrmTechCategory) {
+    await this.ensureDefaultTechnologies(tenantId);
+    return this.prisma.hrmTechnology.findMany({
+      where: {
+        customerId: tenantId,
+        isActive: true,
+        ...(category ? { category } : {}),
+      },
+      orderBy: [{ category: 'asc' }, { name: 'asc' }],
+    });
+  }
+
+  async createTechnology(tenantId: number, dto: CreateTechnologyDto, user: any) {
+    this.assertAdminOrManager(user);
+    const existing = await this.prisma.hrmTechnology.findFirst({
+      where: { customerId: tenantId, name: { equals: dto.name.trim(), mode: 'insensitive' } },
+    });
+    if (existing) return existing;
+    return this.prisma.hrmTechnology.create({
+      data: {
+        customerId: tenantId,
+        name: dto.name.trim(),
+        category: dto.category,
+        description: dto.description?.trim() || null,
+      },
+    });
+  }
+
+  async listEmployeeSkills(tenantId: number, employeeId?: number) {
+    return this.prisma.hrmEmployeeSkill.findMany({
+      where: {
+        customerId: tenantId,
+        ...(employeeId ? { employeeId } : {}),
+      },
+      include: {
+        employee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+      },
+      orderBy: [{ skillName: 'asc' }],
+    });
+  }
+
+  async upsertEmployeeSkill(tenantId: number, dto: UpsertEmployeeSkillDto, user: any) {
+    this.assertAdminOrManager(user);
+    const emp = await this.prisma.employee.findFirst({
+      where: { id: dto.employeeId, customerId: tenantId },
+    });
+    if (!emp) throw new NotFoundException('Employee not found.');
+    return this.prisma.hrmEmployeeSkill.upsert({
+      where: {
+        employeeId_skillName: {
+          employeeId: dto.employeeId,
+          skillName: dto.skillName.trim(),
+        },
+      },
+      create: {
+        customerId: tenantId,
+        employeeId: dto.employeeId,
+        skillName: dto.skillName.trim(),
+        category: dto.category || HrmTechCategory.BACKEND,
+        proficiency: dto.proficiency || HrmProficiencyLevel.INTERMEDIATE,
+        yearsOfExp: dto.yearsOfExp ?? null,
+      },
+      update: {
+        category: dto.category || undefined,
+        proficiency: dto.proficiency || undefined,
+        yearsOfExp: dto.yearsOfExp ?? undefined,
+      },
+    });
+  }
+
+  async deleteEmployeeSkill(tenantId: number, skillId: number, user: any) {
+    this.assertAdminOrManager(user);
+    const existing = await this.prisma.hrmEmployeeSkill.findFirst({
+      where: { id: skillId, customerId: tenantId },
+    });
+    if (!existing) throw new NotFoundException('Employee skill not found.');
+    await this.prisma.hrmEmployeeSkill.delete({ where: { id: skillId } });
+    return { deleted: true };
+  }
+
+  // ==========================================
+  // Project Progress & Cost Helpers
+  // ==========================================
+
+  async recalculateProjectProgress(projectId: number) {
+    const [milestones, tasks] = await Promise.all([
+      this.prisma.hrmProjectMilestone.findMany({ where: { projectId } }),
+      this.prisma.hrmProjectTask.findMany({
+        where: { projectId, deletedAt: null, status: { not: HrmProjectTaskStatus.CANCELLED } },
+      }),
+    ]);
+
+    let progressPercent = 0;
+    if (tasks.length > 0) {
+      const sum = tasks.reduce((acc, t) => {
+        if (t.status === HrmProjectTaskStatus.COMPLETED) return acc + 100;
+        return acc + (Number(t.completionPercent) || 0);
+      }, 0);
+      progressPercent = Math.round(sum / tasks.length);
+    } else if (milestones.length > 0) {
+      const totalWeight = milestones.reduce((acc, m) => acc + (m.weightPercent || 0), 0);
+      if (totalWeight > 0) {
+        const doneWeight = milestones
+          .filter((m) => m.status === HrmMilestoneStatus.COMPLETED)
+          .reduce((acc, m) => acc + (m.weightPercent || 0), 0);
+        progressPercent = Math.round((doneWeight / totalWeight) * 100);
+      } else {
+        const completedCount = milestones.filter((m) => m.status === HrmMilestoneStatus.COMPLETED).length;
+        progressPercent = Math.round((completedCount / milestones.length) * 100);
+      }
+    }
+
+    await this.prisma.hrmProject.update({
+      where: { id: projectId },
+      data: { progressPercent: Math.min(100, Math.max(0, progressPercent)) },
+    });
+    return progressPercent;
+  }
+
+  private async computeProjectExpenseSummary(tenantId: number, projectId: number) {
+    const expenses = await this.prisma.officeExpense.findMany({
+      where: {
+        customerId: tenantId,
+        projectId,
+        deletedAt: null,
+        status: { notIn: [OfficeExpenseStatus.CANCELLED, OfficeExpenseStatus.REJECTED] },
+      },
+      include: { category: true },
+    });
+
+    let fixedTotal = 0;
+    let regularTotal = 0;
+    let paidTotal = 0;
+    let pendingTotal = 0;
+
+    for (const exp of expenses) {
+      const amt = this.toMoney(exp.paidAmount ?? exp.amount);
+      if (exp.expenseType === OfficeExpenseType.FIXED) fixedTotal += amt;
+      else regularTotal += amt;
+      if (exp.status === OfficeExpenseStatus.PAID) paidTotal += amt;
+      else pendingTotal += amt;
+    }
+
+    const totalExpenses = Math.round((fixedTotal + regularTotal) * 100) / 100;
+    return {
+      fixedExpenses: Math.round(fixedTotal * 100) / 100,
+      regularExpenses: Math.round(regularTotal * 100) / 100,
+      paidExpenses: Math.round(paidTotal * 100) / 100,
+      pendingExpenses: Math.round(pendingTotal * 100) / 100,
+      totalExpenses,
+      count: expenses.length,
+    };
+  }
+
+  // ==========================================
+  // Projects CRUD
+  // ==========================================
+
+  async listProjects(tenantId: number, query: QueryProjectsDto, user: any) {
+    const page = query.page || 1;
+    const limit = query.limit || 20;
+    const where: any = { customerId: tenantId, deletedAt: null };
+    if (!query.includeArchived) where.isArchived = false;
+    if (query.status) where.status = query.status;
+    if (query.priority) where.priority = query.priority;
+    if (query.search?.trim()) {
+      const s = query.search.trim();
+      where.OR = [
+        { name: { contains: s, mode: 'insensitive' } },
+        { code: { contains: s, mode: 'insensitive' } },
+        { clientName: { contains: s, mode: 'insensitive' } },
+      ];
+    }
+
+    if (!this.isManagerOrAdmin(user)) {
+      const empId = await this.resolveEmployeeId(tenantId, user);
+      if (!empId) return { items: [], pagination: { page, limit, total: 0, totalPages: 1 } };
+      where.OR = [
+        { projectManagerId: empId },
+        { assignments: { some: { employeeId: empId, isActive: true } } },
+        { tasks: { some: { assignedEmployeeId: empId, deletedAt: null } } },
+      ];
+    }
+
+    const [total, rows] = await Promise.all([
+      this.prisma.hrmProject.count({ where }),
+      this.prisma.hrmProject.findMany({
+        where,
+        include: {
+          projectManager: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+          team: { select: { id: true, name: true } },
+          technologies: { include: { technology: true } },
+          _count: {
+            select: {
+              assignments: { where: { isActive: true } },
+              tasks: { where: { deletedAt: null } },
+              milestones: true,
+              resourceRequirements: true,
+            },
+          },
+        },
+        orderBy: [{ updatedAt: 'desc' }, { id: 'desc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+    ]);
+
+    const items = await Promise.all(
+      rows.map(async (p) => {
+        const expSummary = await this.computeProjectExpenseSummary(tenantId, p.id);
+        return {
+          ...p,
+          estimatedBudget: this.toMoney(p.estimatedBudget),
+          actualCost: this.toMoney(p.actualCost) || expSummary.totalExpenses,
+          expenseSummary: expSummary,
+        };
+      }),
+    );
+
+    return {
+      items,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+    };
+  }
+
+  async getProjectById(tenantId: number, projectId: number, user: any) {
+    const project = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+      include: {
+        projectManager: {
+          select: { id: true, firstName: true, lastName: true, email: true, employeeCode: true, userId: true },
+        },
+        team: { select: { id: true, name: true } },
+        technologies: { include: { technology: true } },
+        resourceRequirements: {
+          include: {
+            assignments: { where: { isActive: true }, select: { id: true, employeeId: true } },
+          },
+        },
+        assignments: {
+          where: { isActive: true },
+          include: {
+            employee: {
+              select: {
+                id: true,
+                firstName: true,
+                lastName: true,
+                email: true,
+                employeeCode: true,
+                designation: { select: { id: true, name: true } },
+                skills: true,
+              },
+            },
+          },
+        },
+        milestones: { orderBy: { dueDate: 'asc' } },
+        tasks: {
+          where: { deletedAt: null },
+          include: {
+            assignedEmployee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+            reviewerEmployee: { select: { id: true, firstName: true, lastName: true } },
+            technology: true,
+          },
+          orderBy: [{ dueDate: 'asc' }, { id: 'desc' }],
+        },
+        documents: { orderBy: { createdAt: 'desc' } },
+        auditLogs: { orderBy: { createdAt: 'desc' }, take: 30 },
+      },
+    });
+    if (!project) throw new NotFoundException('Project not found.');
+
+    if (!this.isManagerOrAdmin(user)) {
+      const empId = await this.resolveEmployeeId(tenantId, user);
+      const isAssigned =
+        project.projectManagerId === empId ||
+        project.assignments.some((a) => a.employeeId === empId) ||
+        project.tasks.some((t) => t.assignedEmployeeId === empId);
+      if (!isAssigned) {
+        throw new ForbiddenException('You do not have access to this project.');
+      }
+    }
+
+    const expenseSummary = await this.computeProjectExpenseSummary(tenantId, project.id);
+    const linkedExpenses = await this.prisma.officeExpense.findMany({
+      where: { customerId: tenantId, projectId: project.id, deletedAt: null },
+      include: { category: true },
+      orderBy: { expenseDate: 'desc' },
+    });
+
+    const requirementsWithShortage = project.resourceRequirements.map((req) => {
+      const assignedCount = req.assignments.length;
+      const shortage = Math.max(0, req.requiredCount - assignedCount);
+      return { ...req, assignedCount, shortage };
+    });
+
+    const estimatedBudget = this.toMoney(project.estimatedBudget);
+    const totalProjectCost =
+      this.toMoney(project.actualCost) > 0
+        ? this.toMoney(project.actualCost)
+        : expenseSummary.totalExpenses;
+
+    return {
+      ...project,
+      estimatedBudget,
+      actualCost: totalProjectCost,
+      remainingBudget: Math.round((estimatedBudget - totalProjectCost) * 100) / 100,
+      resourceRequirements: requirementsWithShortage,
+      expenseSummary,
+      linkedExpenses: linkedExpenses.map((e) => ({
+        ...e,
+        amount: this.toMoney(e.amount),
+        paidAmount: e.paidAmount != null ? this.toMoney(e.paidAmount) : null,
+      })),
+    };
+  }
+
+  async createProject(tenantId: number, dto: CreateProjectDto, user: any) {
+    this.assertAdminOrManager(user);
+    const code = dto.code.trim().toUpperCase();
+    const dup = await this.prisma.hrmProject.findFirst({
+      where: { customerId: tenantId, code, deletedAt: null },
+    });
+    if (dup) throw new ConflictException(`Project code "${code}" already exists.`);
+
+    const project = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.hrmProject.create({
+        data: {
+          customerId: tenantId,
+          branchId: dto.branchId || null,
+          name: dto.name.trim(),
+          code,
+          clientName: dto.clientName?.trim() || null,
+          clientCustomerId: dto.clientCustomerId || null,
+          description: dto.description?.trim() || null,
+          projectType: dto.projectType?.trim() || null,
+          priority: dto.priority || 'MEDIUM',
+          startDate: dto.startDate ? new Date(dto.startDate) : null,
+          expectedEndDate: dto.expectedEndDate ? new Date(dto.expectedEndDate) : null,
+          actualEndDate: dto.actualEndDate ? new Date(dto.actualEndDate) : null,
+          projectManagerId: dto.projectManagerId || null,
+          teamId: dto.teamId || null,
+          status: dto.status || HrmProjectStatus.PLANNING,
+          estimatedBudget: dto.estimatedBudget ?? 0,
+          actualCost: dto.actualCost ?? 0,
+          repositoryUrl: dto.repositoryUrl?.trim() || null,
+          documentationUrl: dto.documentationUrl?.trim() || null,
+          notes: dto.notes?.trim() || null,
+          createdById: user?.id || null,
+        },
+      });
+
+      if (Array.isArray(dto.technologyIds) && dto.technologyIds.length > 0) {
+        await tx.hrmProjectTechnology.createMany({
+          data: dto.technologyIds.map((technologyId) => ({
+            projectId: created.id,
+            technologyId,
+          })),
+          skipDuplicates: true,
+        });
+      }
+
+      await tx.hrmProjectAuditLog.create({
+        data: {
+          projectId: created.id,
+          actorUserId: user?.id || null,
+          actorLabel: this.actorLabel(user),
+          action: 'PROJECT_CREATED',
+          details: { name: created.name, code: created.code },
+        },
+      });
+      return created;
+    });
+
+    return this.getProjectById(tenantId, project.id, user);
+  }
+
+  async updateProject(tenantId: number, projectId: number, dto: UpdateProjectDto, user: any) {
+    this.assertAdminOrManager(user);
+    const existing = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+    });
+    if (!existing) throw new NotFoundException('Project not found.');
+
+    if (dto.code && dto.code.trim().toUpperCase() !== existing.code) {
+      const code = dto.code.trim().toUpperCase();
+      const dup = await this.prisma.hrmProject.findFirst({
+        where: { customerId: tenantId, code, id: { not: projectId }, deletedAt: null },
+      });
+      if (dup) throw new ConflictException(`Project code "${code}" already exists.`);
+    }
+
+    const updated = await this.prisma.hrmProject.update({
+      where: { id: projectId },
+      data: {
+        name: dto.name !== undefined ? dto.name.trim() : undefined,
+        code: dto.code !== undefined ? dto.code.trim().toUpperCase() : undefined,
+        clientName: dto.clientName !== undefined ? dto.clientName?.trim() || null : undefined,
+        clientCustomerId: dto.clientCustomerId !== undefined ? dto.clientCustomerId : undefined,
+        description: dto.description !== undefined ? dto.description?.trim() || null : undefined,
+        projectType: dto.projectType !== undefined ? dto.projectType?.trim() || null : undefined,
+        priority: dto.priority ?? undefined,
+        startDate: dto.startDate !== undefined ? (dto.startDate ? new Date(dto.startDate) : null) : undefined,
+        expectedEndDate:
+          dto.expectedEndDate !== undefined ? (dto.expectedEndDate ? new Date(dto.expectedEndDate) : null) : undefined,
+        actualEndDate:
+          dto.actualEndDate !== undefined ? (dto.actualEndDate ? new Date(dto.actualEndDate) : null) : undefined,
+        projectManagerId: dto.projectManagerId !== undefined ? dto.projectManagerId : undefined,
+        teamId: dto.teamId !== undefined ? dto.teamId : undefined,
+        status: dto.status ?? undefined,
+        estimatedBudget: dto.estimatedBudget ?? undefined,
+        actualCost: dto.actualCost ?? undefined,
+        repositoryUrl: dto.repositoryUrl !== undefined ? dto.repositoryUrl?.trim() || null : undefined,
+        documentationUrl: dto.documentationUrl !== undefined ? dto.documentationUrl?.trim() || null : undefined,
+        notes: dto.notes !== undefined ? dto.notes?.trim() || null : undefined,
+        isArchived: dto.isArchived ?? undefined,
+      },
+    });
+
+    await this.prisma.hrmProjectAuditLog.create({
+      data: {
+        projectId,
+        actorUserId: user?.id || null,
+        actorLabel: this.actorLabel(user),
+        action: 'PROJECT_UPDATED',
+        details: { status: updated.status, isArchived: updated.isArchived },
+      },
+    });
+
+    // Notify assigned team on key status/timeline changes
+    const statusChanged = dto.status && dto.status !== existing.status;
+    if (
+      statusChanged &&
+      [HrmProjectStatus.ON_HOLD, HrmProjectStatus.COMPLETED, HrmProjectStatus.DELAYED].includes(dto.status as any)
+    ) {
+      const assignments = await this.prisma.hrmProjectAssignment.findMany({
+        where: { projectId, isActive: true },
+        include: { employee: { select: { userId: true } } },
+      });
+      await Promise.all(
+        assignments.map((a) =>
+          this.notifyUser(
+            a.employee?.userId,
+            `Project ${dto.status?.replace('_', ' ')}: ${updated.name}`,
+            `Project ${updated.name} (${updated.code}) status changed to ${dto.status}.`,
+          ),
+        ),
+      );
+      if (dto.status === HrmProjectStatus.DELAYED) {
+        await this.notifyAdmins(
+          tenantId,
+          `Project Delayed: ${updated.name}`,
+          `Project ${updated.name} (${updated.code}) is marked as DELAYED.`,
+        );
+      }
+    }
+
+    return this.getProjectById(tenantId, projectId, user);
+  }
+
+  // ==========================================
+  // Project Technology Stack
+  // ==========================================
+
+  async addProjectTechnology(tenantId: number, projectId: number, dto: AddProjectTechnologyDto, user: any) {
+    this.assertAdminOrManager(user);
+    const project = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+    });
+    if (!project) throw new NotFoundException('Project not found.');
+    const tech = await this.prisma.hrmTechnology.findFirst({
+      where: { id: dto.technologyId, customerId: tenantId },
+    });
+    if (!tech) throw new NotFoundException('Technology not found.');
+
+    return this.prisma.hrmProjectTechnology.upsert({
+      where: { projectId_technologyId: { projectId, technologyId: dto.technologyId } },
+      create: {
+        projectId,
+        technologyId: dto.technologyId,
+        requiredProficiency: dto.requiredProficiency || HrmProficiencyLevel.INTERMEDIATE,
+        notes: dto.notes?.trim() || null,
+      },
+      update: {
+        requiredProficiency: dto.requiredProficiency || undefined,
+        notes: dto.notes !== undefined ? dto.notes?.trim() || null : undefined,
+      },
+      include: { technology: true },
+    });
+  }
+
+  async removeProjectTechnology(tenantId: number, projectId: number, technologyId: number, user: any) {
+    this.assertAdminOrManager(user);
+    const project = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+    });
+    if (!project) throw new NotFoundException('Project not found.');
+    await this.prisma.hrmProjectTechnology.deleteMany({
+      where: { projectId, technologyId },
+    });
+    return { removed: true };
+  }
+
+  // ==========================================
+  // Resource Planning & Employee Assignment
+  // ==========================================
+
+  async addResourceRequirement(tenantId: number, projectId: number, dto: CreateResourceRequirementDto, user: any) {
+    this.assertAdminOrManager(user);
+    const project = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+    });
+    if (!project) throw new NotFoundException('Project not found.');
+
+    return this.prisma.hrmProjectResourceRequirement.create({
+      data: {
+        projectId,
+        roleName: dto.roleName.trim(),
+        requiredSkills: dto.requiredSkills || [],
+        technologyNames: dto.technologyNames || [],
+        requiredCount: dto.requiredCount,
+        experienceLevel: dto.experienceLevel?.trim() || null,
+        allocationPercent: dto.allocationPercent ?? 100,
+        expectedDuration: dto.expectedDuration?.trim() || null,
+        priority: dto.priority || 'MEDIUM',
+        notes: dto.notes?.trim() || null,
+      },
+    });
+  }
+
+  async deleteResourceRequirement(tenantId: number, requirementId: number, user: any) {
+    this.assertAdminOrManager(user);
+    const req = await this.prisma.hrmProjectResourceRequirement.findFirst({
+      where: { id: requirementId, project: { customerId: tenantId } },
+    });
+    if (!req) throw new NotFoundException('Resource requirement not found.');
+    await this.prisma.hrmProjectResourceRequirement.delete({ where: { id: requirementId } });
+    return { deleted: true };
+  }
+
+  async getAvailableEmployees(tenantId: number, query: QueryAvailableEmployeesDto, user: any) {
+    this.assertAdminOrManager(user);
+    const where: any = { customerId: tenantId, status: 'ACTIVE' };
+    if (query.designationId) where.designationId = query.designationId;
+    if (query.teamId) {
+      where.teamMembers = { some: { teamId: query.teamId } };
+    }
+    if (query.search?.trim()) {
+      const s = query.search.trim();
+      where.OR = [
+        { firstName: { contains: s, mode: 'insensitive' } },
+        { lastName: { contains: s, mode: 'insensitive' } },
+        { email: { contains: s, mode: 'insensitive' } },
+        { employeeCode: { contains: s, mode: 'insensitive' } },
+      ];
+    }
+
+    const employees = await this.prisma.employee.findMany({
+      where,
+      include: {
+        designation: { select: { id: true, name: true } },
+        department: { select: { id: true, name: true } },
+        teamMembers: { include: { team: { select: { id: true, name: true } } } },
+        skills: true,
+        projectAssignments: {
+          where: { isActive: true },
+          include: {
+            project: { select: { id: true, name: true, code: true, status: true } },
+          },
+        },
+      },
+      orderBy: [{ firstName: 'asc' }, { lastName: 'asc' }],
+    });
+
+    let mapped = employees.map((emp) => {
+      const totalAllocationPercent = emp.projectAssignments.reduce(
+        (sum, a) => sum + (a.allocationPercent || 0),
+        0,
+      );
+      return {
+        id: emp.id,
+        employeeCode: emp.employeeCode,
+        name: `${emp.firstName} ${emp.lastName}`.trim(),
+        email: emp.email,
+        designation: emp.designation,
+        department: emp.department,
+        teams: emp.teamMembers.map((tm) => tm.team),
+        skills: emp.skills,
+        activeAssignments: emp.projectAssignments.map((a) => ({
+          id: a.id,
+          projectId: a.projectId,
+          projectName: a.project?.name,
+          projectCode: a.project?.code,
+          roleName: a.roleName,
+          allocationPercent: a.allocationPercent,
+          startDate: a.startDate,
+          endDate: a.endDate,
+        })),
+        totalAllocationPercent,
+        availablePercent: Math.max(0, 100 - totalAllocationPercent),
+        isOverAllocated: totalAllocationPercent > 100,
+      };
+    });
+
+    if (query.skill?.trim()) {
+      const sk = query.skill.trim().toLowerCase();
+      mapped = mapped.filter((e) =>
+        e.skills.some((s) => s.skillName.toLowerCase().includes(sk)),
+      );
+    }
+    if (query.technology?.trim()) {
+      const tech = query.technology.trim().toLowerCase();
+      mapped = mapped.filter((e) =>
+        e.skills.some((s) => s.skillName.toLowerCase().includes(tech)),
+      );
+    }
+
+    return mapped;
+  }
+
+  async assignEmployee(tenantId: number, projectId: number, dto: AssignEmployeeDto, user: any) {
+    this.assertAdminOrManager(user);
+    const [project, employee] = await Promise.all([
+      this.prisma.hrmProject.findFirst({ where: { id: projectId, customerId: tenantId, deletedAt: null } }),
+      this.prisma.employee.findFirst({ where: { id: dto.employeeId, customerId: tenantId } }),
+    ]);
+    if (!project) throw new NotFoundException('Project not found.');
+    if (!employee) throw new NotFoundException('Employee not found.');
+
+    const result = await this.prisma.$transaction(async (tx) => {
+      const activeAssignments = await tx.hrmProjectAssignment.findMany({
+        where: { customerId: tenantId, employeeId: dto.employeeId, isActive: true },
+      });
+      const currentAllocation = activeAssignments.reduce((acc, a) => acc + a.allocationPercent, 0);
+      const projectedAllocation = currentAllocation + dto.allocationPercent;
+
+      if (projectedAllocation > 100 && !dto.allowOverAllocation) {
+        throw new BadRequestException(
+          `Employee allocation would reach ${projectedAllocation}% (current: ${currentAllocation}% + ${dto.allocationPercent}%). Pass allowOverAllocation=true to override with warning.`,
+        );
+      }
+
+      const assignment = await tx.hrmProjectAssignment.create({
+        data: {
+          customerId: tenantId,
+          projectId,
+          employeeId: dto.employeeId,
+          requirementId: dto.requirementId || null,
+          roleName: dto.roleName.trim(),
+          allocationPercent: dto.allocationPercent,
+          startDate: new Date(dto.startDate),
+          endDate: dto.endDate ? new Date(dto.endDate) : null,
+          isActive: true,
+          assignedById: user?.id || null,
+          notes: dto.notes?.trim() || null,
+        },
+        include: {
+          employee: { select: { id: true, firstName: true, lastName: true, userId: true } },
+        },
+      });
+
+      await tx.hrmProjectAuditLog.create({
+        data: {
+          projectId,
+          actorUserId: user?.id || null,
+          actorLabel: this.actorLabel(user),
+          action: 'EMPLOYEE_ASSIGNED',
+          details: {
+            employeeId: dto.employeeId,
+            roleName: dto.roleName,
+            allocationPercent: dto.allocationPercent,
+            projectedAllocation,
+          },
+        },
+      });
+
+      return {
+        assignment,
+        totalAllocationPercent: projectedAllocation,
+        overAllocationWarning:
+          projectedAllocation > 100
+            ? `Warning: Total allocation for ${employee.firstName} ${employee.lastName} is ${projectedAllocation}% (exceeds 100%).`
+            : null,
+      };
+    });
+
+    await this.notifyUser(
+      employee.userId,
+      `Assigned to Project: ${project.name}`,
+      `You have been assigned to ${project.name} (${project.code}) as ${dto.roleName} (${dto.allocationPercent}%).`,
+    );
+
+    return result;
+  }
+
+  async updateAssignment(tenantId: number, assignmentId: number, dto: UpdateAssignmentDto, user: any) {
+    this.assertAdminOrManager(user);
+    const existing = await this.prisma.hrmProjectAssignment.findFirst({
+      where: { id: assignmentId, customerId: tenantId },
+    });
+    if (!existing) throw new NotFoundException('Assignment not found.');
+
+    if (dto.allocationPercent !== undefined && dto.isActive !== false) {
+      const others = await this.prisma.hrmProjectAssignment.findMany({
+        where: {
+          customerId: tenantId,
+          employeeId: existing.employeeId,
+          isActive: true,
+          id: { not: assignmentId },
+        },
+      });
+      const otherTotal = others.reduce((acc, a) => acc + a.allocationPercent, 0);
+      const projected = otherTotal + dto.allocationPercent;
+      if (projected > 100 && !dto.allowOverAllocation) {
+        throw new BadRequestException(
+          `Allocation would reach ${projected}% (exceeds 100%). Pass allowOverAllocation=true to override.`,
+        );
+      }
+    }
+
+    return this.prisma.hrmProjectAssignment.update({
+      where: { id: assignmentId },
+      data: {
+        roleName: dto.roleName !== undefined ? dto.roleName.trim() : undefined,
+        allocationPercent: dto.allocationPercent ?? undefined,
+        startDate: dto.startDate !== undefined ? new Date(dto.startDate) : undefined,
+        endDate: dto.endDate !== undefined ? (dto.endDate ? new Date(dto.endDate) : null) : undefined,
+        isActive: dto.isActive ?? undefined,
+        notes: dto.notes !== undefined ? dto.notes?.trim() || null : undefined,
+      },
+    });
+  }
+
+  async removeAssignment(tenantId: number, assignmentId: number, user: any) {
+    this.assertAdminOrManager(user);
+    const existing = await this.prisma.hrmProjectAssignment.findFirst({
+      where: { id: assignmentId, customerId: tenantId },
+    });
+    if (!existing) throw new NotFoundException('Assignment not found.');
+    await this.prisma.hrmProjectAssignment.update({
+      where: { id: assignmentId },
+      data: { isActive: false },
+    });
+    return { removed: true };
+  }
+
+  // ==========================================
+  // Milestones
+  // ==========================================
+
+  async createMilestone(tenantId: number, projectId: number, dto: CreateMilestoneDto, user: any) {
+    this.assertAdminOrManager(user);
+    const project = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+    });
+    if (!project) throw new NotFoundException('Project not found.');
+    const created = await this.prisma.hrmProjectMilestone.create({
+      data: {
+        projectId,
+        title: dto.title.trim(),
+        description: dto.description?.trim() || null,
+        dueDate: new Date(dto.dueDate),
+        status: dto.status || HrmMilestoneStatus.PENDING,
+        weightPercent: dto.weightPercent ?? 0,
+        completedAt: dto.status === HrmMilestoneStatus.COMPLETED ? new Date() : null,
+      },
+    });
+    await this.recalculateProjectProgress(projectId);
+    return created;
+  }
+
+  async updateMilestone(tenantId: number, milestoneId: number, dto: UpdateMilestoneDto, user: any) {
+    this.assertAdminOrManager(user);
+    const existing = await this.prisma.hrmProjectMilestone.findFirst({
+      where: { id: milestoneId, project: { customerId: tenantId } },
+    });
+    if (!existing) throw new NotFoundException('Milestone not found.');
+    const updated = await this.prisma.hrmProjectMilestone.update({
+      where: { id: milestoneId },
+      data: {
+        title: dto.title !== undefined ? dto.title.trim() : undefined,
+        description: dto.description !== undefined ? dto.description?.trim() || null : undefined,
+        dueDate: dto.dueDate !== undefined ? new Date(dto.dueDate) : undefined,
+        status: dto.status ?? undefined,
+        weightPercent: dto.weightPercent ?? undefined,
+        completedAt:
+          dto.status === HrmMilestoneStatus.COMPLETED
+            ? existing.completedAt || new Date()
+            : dto.status
+              ? null
+              : undefined,
+      },
+    });
+    await this.recalculateProjectProgress(existing.projectId);
+    return updated;
+  }
+
+  async deleteMilestone(tenantId: number, milestoneId: number, user: any) {
+    this.assertAdminOrManager(user);
+    const existing = await this.prisma.hrmProjectMilestone.findFirst({
+      where: { id: milestoneId, project: { customerId: tenantId } },
+    });
+    if (!existing) throw new NotFoundException('Milestone not found.');
+    await this.prisma.hrmProjectMilestone.delete({ where: { id: milestoneId } });
+    await this.recalculateProjectProgress(existing.projectId);
+    return { deleted: true };
+  }
+
+  // ==========================================
+  // Developer Tasks, Comments & Time Logs
+  // ==========================================
+
+  async listTasks(tenantId: number, query: QueryProjectTasksDto, user: any) {
+    const page = query.page || 1;
+    const limit = query.limit || 25;
+    const where: any = { customerId: tenantId, deletedAt: null };
+    if (query.projectId) where.projectId = query.projectId;
+    if (query.status) where.status = query.status;
+    if (query.taskType) where.taskType = query.taskType;
+    if (query.search?.trim()) {
+      const s = query.search.trim();
+      where.OR = [
+        { title: { contains: s, mode: 'insensitive' } },
+        { description: { contains: s, mode: 'insensitive' } },
+      ];
+    }
+
+    if (!this.isManagerOrAdmin(user)) {
+      const empId = await this.resolveEmployeeId(tenantId, user);
+      if (!empId) return { items: [], pagination: { page, limit, total: 0, totalPages: 1 } };
+      where.assignedEmployeeId = empId;
+    } else if (query.assignedEmployeeId) {
+      where.assignedEmployeeId = query.assignedEmployeeId;
+    }
+
+    const [total, items] = await Promise.all([
+      this.prisma.hrmProjectTask.count({ where }),
+      this.prisma.hrmProjectTask.findMany({
+        where,
+        include: {
+          project: { select: { id: true, name: true, code: true } },
+          milestone: { select: { id: true, title: true } },
+          assignedEmployee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+          reviewerEmployee: { select: { id: true, firstName: true, lastName: true } },
+          technology: true,
+          _count: { select: { comments: true, timeLogs: true } },
+        },
+        orderBy: [{ dueDate: 'asc' }, { id: 'desc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+      }),
+    ]);
+
+    return {
+      items: items.map((t) => ({
+        ...t,
+        estimatedHours: t.estimatedHours != null ? Number(t.estimatedHours) : null,
+        actualHours: Number(t.actualHours || 0),
+      })),
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+    };
+  }
+
+  async getTaskById(tenantId: number, taskId: number, user: any) {
+    const task = await this.prisma.hrmProjectTask.findFirst({
+      where: { id: taskId, customerId: tenantId, deletedAt: null },
+      include: {
+        project: { select: { id: true, name: true, code: true } },
+        milestone: { select: { id: true, title: true } },
+        assignedEmployee: { select: { id: true, firstName: true, lastName: true, employeeCode: true, userId: true } },
+        reviewerEmployee: { select: { id: true, firstName: true, lastName: true } },
+        technology: true,
+        comments: { orderBy: { createdAt: 'asc' } },
+        timeLogs: {
+          include: { employee: { select: { id: true, firstName: true, lastName: true } } },
+          orderBy: { workDate: 'desc' },
+        },
+      },
+    });
+    if (!task) throw new NotFoundException('Task not found.');
+    if (!this.isManagerOrAdmin(user)) {
+      const empId = await this.resolveEmployeeId(tenantId, user);
+      if (task.assignedEmployeeId !== empId && task.reviewerEmployeeId !== empId) {
+        throw new ForbiddenException('You do not have access to this task.');
+      }
+    }
+    return {
+      ...task,
+      estimatedHours: task.estimatedHours != null ? Number(task.estimatedHours) : null,
+      actualHours: Number(task.actualHours || 0),
+      timeLogs: task.timeLogs.map((l) => ({ ...l, hours: Number(l.hours) })),
+    };
+  }
+
+  async createTask(tenantId: number, dto: CreateProjectTaskDto, user: any) {
+    this.assertAdminOrManager(user);
+    const project = await this.prisma.hrmProject.findFirst({
+      where: { id: dto.projectId, customerId: tenantId, deletedAt: null },
+    });
+    if (!project) throw new NotFoundException('Project not found.');
+
+    const initialStatus =
+      dto.status ||
+      (dto.assignedEmployeeId ? HrmProjectTaskStatus.ASSIGNED : HrmProjectTaskStatus.TODO);
+
+    const task = await this.prisma.hrmProjectTask.create({
+      data: {
+        customerId: tenantId,
+        projectId: dto.projectId,
+        milestoneId: dto.milestoneId || null,
+        title: dto.title.trim(),
+        description: dto.description?.trim() || null,
+        assignedEmployeeId: dto.assignedEmployeeId || null,
+        reviewerEmployeeId: dto.reviewerEmployeeId || null,
+        technologyId: dto.technologyId || null,
+        taskType: dto.taskType || 'BACKEND_DEVELOPMENT',
+        priority: dto.priority || 'MEDIUM',
+        startDate: dto.startDate ? new Date(dto.startDate) : null,
+        dueDate: dto.dueDate ? new Date(dto.dueDate) : null,
+        estimatedHours: dto.estimatedHours ?? null,
+        status: initialStatus,
+        completionPercent: initialStatus === HrmProjectTaskStatus.COMPLETED ? 100 : dto.completionPercent ?? 0,
+        attachments: dto.attachments || [],
+        createdById: user?.id || null,
+        completedAt: initialStatus === HrmProjectTaskStatus.COMPLETED ? new Date() : null,
+      },
+      include: {
+        assignedEmployee: { select: { id: true, firstName: true, lastName: true, userId: true } },
+      },
+    });
+
+    await this.recalculateProjectProgress(dto.projectId);
+
+    if (task.assignedEmployee?.userId) {
+      await this.notifyUser(
+        task.assignedEmployee.userId,
+        `New Project Task: ${task.title}`,
+        `Assigned on ${project.name} (${project.code})${task.dueDate ? `, due ${task.dueDate.toISOString().slice(0, 10)}` : ''}.`,
+      );
+    }
+
+    return this.getTaskById(tenantId, task.id, user);
+  }
+
+  async updateTask(tenantId: number, taskId: number, dto: UpdateProjectTaskDto, user: any) {
+    const existing = await this.prisma.hrmProjectTask.findFirst({
+      where: { id: taskId, customerId: tenantId, deletedAt: null },
+      include: { project: { select: { id: true, name: true, code: true } } },
+    });
+    if (!existing) throw new NotFoundException('Task not found.');
+
+    const isManager = this.isManagerOrAdmin(user);
+    if (!isManager) {
+      const empId = await this.resolveEmployeeId(tenantId, user);
+      if (existing.assignedEmployeeId !== empId) {
+        throw new ForbiddenException('You can only update tasks assigned to you.');
+      }
+      // Employees can only update status, completionPercent, and attachments
+      const updated = await this.prisma.hrmProjectTask.update({
+        where: { id: taskId },
+        data: {
+          status: dto.status ?? undefined,
+          completionPercent:
+            dto.status === HrmProjectTaskStatus.COMPLETED
+              ? 100
+              : dto.completionPercent ?? undefined,
+          attachments: dto.attachments ?? undefined,
+          completedAt:
+            dto.status === HrmProjectTaskStatus.COMPLETED
+              ? existing.completedAt || new Date()
+              : dto.status
+                ? null
+                : undefined,
+        },
+      });
+      await this.recalculateProjectProgress(existing.projectId);
+      if (dto.status === HrmProjectTaskStatus.BLOCKED) {
+        await this.notifyAdmins(
+          tenantId,
+          `Task Blocked: ${existing.title}`,
+          `Task "${existing.title}" on ${existing.project.name} was marked BLOCKED.`,
+        );
+      }
+      return this.getTaskById(tenantId, updated.id, user);
+    }
+
+    const nextStatus = dto.status ?? existing.status;
+    const updated = await this.prisma.hrmProjectTask.update({
+      where: { id: taskId },
+      data: {
+        milestoneId: dto.milestoneId !== undefined ? dto.milestoneId : undefined,
+        title: dto.title !== undefined ? dto.title.trim() : undefined,
+        description: dto.description !== undefined ? dto.description?.trim() || null : undefined,
+        assignedEmployeeId: dto.assignedEmployeeId !== undefined ? dto.assignedEmployeeId : undefined,
+        reviewerEmployeeId: dto.reviewerEmployeeId !== undefined ? dto.reviewerEmployeeId : undefined,
+        technologyId: dto.technologyId !== undefined ? dto.technologyId : undefined,
+        taskType: dto.taskType ?? undefined,
+        priority: dto.priority ?? undefined,
+        startDate: dto.startDate !== undefined ? (dto.startDate ? new Date(dto.startDate) : null) : undefined,
+        dueDate: dto.dueDate !== undefined ? (dto.dueDate ? new Date(dto.dueDate) : null) : undefined,
+        estimatedHours: dto.estimatedHours ?? undefined,
+        status: nextStatus,
+        completionPercent:
+          nextStatus === HrmProjectTaskStatus.COMPLETED
+            ? 100
+            : dto.completionPercent ?? undefined,
+        attachments: dto.attachments ?? undefined,
+        completedAt:
+          nextStatus === HrmProjectTaskStatus.COMPLETED
+            ? existing.completedAt || new Date()
+            : dto.status
+              ? null
+              : undefined,
+      },
+    });
+
+    await this.recalculateProjectProgress(existing.projectId);
+
+    if (dto.assignedEmployeeId && dto.assignedEmployeeId !== existing.assignedEmployeeId) {
+      const emp = await this.prisma.employee.findUnique({
+        where: { id: dto.assignedEmployeeId },
+        select: { userId: true },
+      });
+      await this.notifyUser(
+        emp?.userId,
+        `Task Reassigned: ${updated.title}`,
+        `You have been assigned task "${updated.title}" on ${existing.project.name}.`,
+      );
+    }
+
+    return this.getTaskById(tenantId, updated.id, user);
+  }
+
+  async addTaskComment(tenantId: number, taskId: number, dto: AddTaskCommentDto, user: any) {
+    const task = await this.getTaskById(tenantId, taskId, user);
+    const empId = await this.resolveEmployeeId(tenantId, user);
+    return this.prisma.hrmProjectTaskComment.create({
+      data: {
+        taskId: task.id,
+        authorUserId: user?.id || null,
+        authorEmployeeId: empId,
+        authorName: this.actorLabel(user),
+        comment: dto.comment.trim(),
+        attachments: dto.attachments || [],
+      },
+    });
+  }
+
+  async logTaskHours(tenantId: number, taskId: number, dto: LogTaskHoursDto, user: any) {
+    const task = await this.getTaskById(tenantId, taskId, user);
+    const empId = (await this.resolveEmployeeId(tenantId, user)) || task.assignedEmployeeId;
+    if (!empId) {
+      throw new BadRequestException('An employee profile is required to log working hours.');
+    }
+
+    const log = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.hrmProjectTimeLog.create({
+        data: {
+          customerId: tenantId,
+          projectId: task.projectId,
+          taskId: task.id,
+          employeeId: empId,
+          hours: dto.hours,
+          workDate: new Date(dto.workDate),
+          description: dto.description?.trim() || null,
+        },
+      });
+      await tx.hrmProjectTask.update({
+        where: { id: task.id },
+        data: { actualHours: { increment: dto.hours } },
+      });
+      return created;
+    });
+
+    return { ...log, hours: Number(log.hours) };
+  }
+
+  // ==========================================
+  // Project Documents
+  // ==========================================
+
+  async createDocument(tenantId: number, projectId: number, dto: CreateProjectDocumentDto, user: any) {
+    this.assertAdminOrManager(user);
+    const project = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+    });
+    if (!project) throw new NotFoundException('Project not found.');
+    return this.prisma.hrmProjectDocument.create({
+      data: {
+        projectId,
+        title: dto.title.trim(),
+        documentType: dto.documentType,
+        fileUrl: dto.fileUrl?.trim() || null,
+        fileName: dto.fileName?.trim() || null,
+        externalUrl: dto.externalUrl?.trim() || null,
+        notes: dto.notes?.trim() || null,
+        uploadedById: user?.id || null,
+      },
+    });
+  }
+
+  async deleteDocument(tenantId: number, docId: number, user: any) {
+    this.assertAdminOrManager(user);
+    const doc = await this.prisma.hrmProjectDocument.findFirst({
+      where: { id: docId, project: { customerId: tenantId } },
+    });
+    if (!doc) throw new NotFoundException('Document not found.');
+    await this.prisma.hrmProjectDocument.delete({ where: { id: docId } });
+    return { deleted: true };
+  }
+
+  // ==========================================
+  // Dashboard & Reports
+  // ==========================================
+
+  async getDashboard(tenantId: number, user: any) {
+    this.assertAdminOrManager(user);
+    const now = new Date();
+    const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+    const monthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0, 23, 59, 59, 999));
+
+    const [projects, activeEmployees, activeAssignments, monthlyExpenses] = await Promise.all([
+      this.prisma.hrmProject.findMany({
+        where: { customerId: tenantId, deletedAt: null, isArchived: false },
+        orderBy: { updatedAt: 'desc' },
+      }),
+      this.prisma.employee.count({ where: { customerId: tenantId, status: 'ACTIVE' } }),
+      this.prisma.hrmProjectAssignment.findMany({
+        where: { customerId: tenantId, isActive: true },
+        include: { employee: { select: { id: true, firstName: true, lastName: true } } },
+      }),
+      this.prisma.officeExpense.findMany({
+        where: {
+          customerId: tenantId,
+          projectId: { not: null },
+          deletedAt: null,
+          status: { notIn: [OfficeExpenseStatus.CANCELLED, OfficeExpenseStatus.REJECTED] },
+          expenseDate: { gte: monthStart, lte: monthEnd },
+        },
+      }),
+    ]);
+
+    const allProjectExpenses = await this.prisma.officeExpense.findMany({
+      where: {
+        customerId: tenantId,
+        projectId: { not: null },
+        deletedAt: null,
+        status: { notIn: [OfficeExpenseStatus.CANCELLED, OfficeExpenseStatus.REJECTED] },
+      },
+    });
+
+    const assignedEmpSet = new Set(activeAssignments.map((a) => a.employeeId));
+    const totalEstimatedProjectCost = projects.reduce((acc, p) => acc + this.toMoney(p.estimatedBudget), 0);
+    const expenseSum = allProjectExpenses.reduce((acc, e) => acc + this.toMoney(e.paidAmount ?? e.amount), 0);
+    const manualCostSum = projects.reduce((acc, p) => acc + this.toMoney(p.actualCost), 0);
+    const actualProjectCost = Math.round((manualCostSum > 0 ? manualCostSum : expenseSum) * 100) / 100;
+    const monthlyProjectExpenses = monthlyExpenses.reduce(
+      (acc, e) => acc + this.toMoney(e.paidAmount ?? e.amount),
+      0,
+    );
+
+    const statusCounts: Record<string, number> = {};
+    for (const st of Object.values(HrmProjectStatus)) statusCounts[st] = 0;
+    for (const p of projects) statusCounts[p.status] = (statusCounts[p.status] || 0) + 1;
+
+    const empAllocMap = new Map<number, { employee: string; allocation: number }>();
+    for (const a of activeAssignments) {
+      const name = `${a.employee?.firstName || ''} ${a.employee?.lastName || ''}`.trim() || `Emp #${a.employeeId}`;
+      const cur = empAllocMap.get(a.employeeId) || { employee: name, allocation: 0 };
+      cur.allocation += a.allocationPercent;
+      empAllocMap.set(a.employeeId, cur);
+    }
+
+    return {
+      summary: {
+        totalProjects: projects.length,
+        activeProjects: statusCounts[HrmProjectStatus.ACTIVE] || 0,
+        upcomingProjects: statusCounts[HrmProjectStatus.UPCOMING] || 0,
+        completedProjects: statusCounts[HrmProjectStatus.COMPLETED] || 0,
+        onHoldProjects: statusCounts[HrmProjectStatus.ON_HOLD] || 0,
+        delayedProjects: statusCounts[HrmProjectStatus.DELAYED] || 0,
+        totalAssignedEmployees: assignedEmpSet.size,
+        availableEmployees: Math.max(0, activeEmployees - assignedEmpSet.size),
+        totalEstimatedProjectCost: Math.round(totalEstimatedProjectCost * 100) / 100,
+        actualProjectCost,
+        monthlyProjectExpenses: Math.round(monthlyProjectExpenses * 100) / 100,
+      },
+      statusChart: Object.entries(statusCounts).map(([status, count]) => ({ status, count })),
+      projectProgressChart: projects.slice(0, 10).map((p) => ({
+        name: p.code || p.name,
+        progress: p.progressPercent,
+        estimatedBudget: this.toMoney(p.estimatedBudget),
+      })),
+      resourceAllocationChart: Array.from(empAllocMap.values())
+        .sort((a, b) => b.allocation - a.allocation)
+        .slice(0, 10),
+    };
+  }
+
+  async getReports(tenantId: number, user: any) {
+    this.assertAdminOrManager(user);
+    const now = new Date();
+    const [projects, assignments, tasks, technologies, timeLogs, expenses] = await Promise.all([
+      this.prisma.hrmProject.findMany({
+        where: { customerId: tenantId, deletedAt: null },
+        include: {
+          technologies: { include: { technology: true } },
+          _count: { select: { assignments: { where: { isActive: true } }, tasks: { where: { deletedAt: null } } } },
+        },
+        orderBy: { expectedEndDate: 'asc' },
+      }),
+      this.prisma.hrmProjectAssignment.findMany({
+        where: { customerId: tenantId, isActive: true },
+        include: {
+          project: { select: { id: true, name: true, code: true } },
+          employee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+        },
+      }),
+      this.prisma.hrmProjectTask.findMany({
+        where: { customerId: tenantId, deletedAt: null },
+        include: {
+          project: { select: { id: true, name: true, code: true } },
+          assignedEmployee: { select: { id: true, firstName: true, lastName: true } },
+        },
+      }),
+      this.prisma.hrmProjectTechnology.findMany({
+        where: { project: { customerId: tenantId, deletedAt: null } },
+        include: { technology: true, project: { select: { id: true, name: true, status: true } } },
+      }),
+      this.prisma.hrmProjectTimeLog.findMany({ where: { customerId: tenantId } }),
+      this.prisma.officeExpense.findMany({
+        where: {
+          customerId: tenantId,
+          projectId: { not: null },
+          deletedAt: null,
+          status: { notIn: [OfficeExpenseStatus.CANCELLED, OfficeExpenseStatus.REJECTED] },
+        },
+      }),
+    ]);
+
+    const expenseByProject = new Map<number, number>();
+    for (const e of expenses) {
+      if (!e.projectId) continue;
+      expenseByProject.set(
+        e.projectId,
+        (expenseByProject.get(e.projectId) || 0) + this.toMoney(e.paidAmount ?? e.amount),
+      );
+    }
+
+    const workloadMap = new Map<number, any>();
+    for (const a of assignments) {
+      const name = `${a.employee.firstName} ${a.employee.lastName}`.trim();
+      const entry = workloadMap.get(a.employeeId) || {
+        employeeId: a.employeeId,
+        employeeName: name,
+        employeeCode: a.employee.employeeCode,
+        totalAllocationPercent: 0,
+        projectCount: 0,
+        completedTasks: 0,
+        totalTasks: 0,
+        loggedHours: 0,
+      };
+      entry.totalAllocationPercent += a.allocationPercent;
+      entry.projectCount += 1;
+      workloadMap.set(a.employeeId, entry);
+    }
+    for (const t of tasks) {
+      if (!t.assignedEmployeeId) continue;
+      const name = `${t.assignedEmployee?.firstName || ''} ${t.assignedEmployee?.lastName || ''}`.trim();
+      const entry = workloadMap.get(t.assignedEmployeeId) || {
+        employeeId: t.assignedEmployeeId,
+        employeeName: name,
+        employeeCode: '',
+        totalAllocationPercent: 0,
+        projectCount: 0,
+        completedTasks: 0,
+        totalTasks: 0,
+        loggedHours: 0,
+      };
+      entry.totalTasks += 1;
+      if (t.status === HrmProjectTaskStatus.COMPLETED) entry.completedTasks += 1;
+      workloadMap.set(t.assignedEmployeeId, entry);
+    }
+    for (const l of timeLogs) {
+      const entry = workloadMap.get(l.employeeId);
+      if (entry) entry.loggedHours = Math.round((entry.loggedHours + Number(l.hours)) * 100) / 100;
+    }
+
+    const techMap = new Map<string, { technology: string; category: string; projectCount: number }>();
+    for (const pt of technologies) {
+      const k = pt.technology.name;
+      const cur = techMap.get(k) || { technology: k, category: pt.technology.category, projectCount: 0 };
+      cur.projectCount += 1;
+      techMap.set(k, cur);
+    }
+
+    const delayedTasks = tasks.filter(
+      (t) =>
+        t.dueDate &&
+        new Date(t.dueDate) < now &&
+        ![HrmProjectTaskStatus.COMPLETED, HrmProjectTaskStatus.CANCELLED].includes(t.status as any),
+    );
+
+    const costComparison = projects.map((p) => {
+      const officeExp = Math.round((expenseByProject.get(p.id) || 0) * 100) / 100;
+      const est = this.toMoney(p.estimatedBudget);
+      const act = this.toMoney(p.actualCost) > 0 ? this.toMoney(p.actualCost) : officeExp;
+      return {
+        projectId: p.id,
+        code: p.code,
+        name: p.name,
+        status: p.status,
+        progressPercent: p.progressPercent,
+        estimatedBudget: est,
+        officeExpenses: officeExp,
+        actualCost: act,
+        variance: Math.round((est - act) * 100) / 100,
+      };
+    });
+
+    return {
+      employeeWorkload: Array.from(workloadMap.values()),
+      technologyReport: Array.from(techMap.values()),
+      delayedTasks: delayedTasks.map((t) => ({
+        id: t.id,
+        title: t.title,
+        projectName: t.project.name,
+        assignee: t.assignedEmployee
+          ? `${t.assignedEmployee.firstName} ${t.assignedEmployee.lastName}`.trim()
+          : 'Unassigned',
+        dueDate: t.dueDate,
+        status: t.status,
+      })),
+      costComparison,
+      upcomingDeadlines: projects
+        .filter((p) => p.expectedEndDate && p.status !== HrmProjectStatus.COMPLETED)
+        .slice(0, 15)
+        .map((p) => ({
+          id: p.id,
+          code: p.code,
+          name: p.name,
+          expectedEndDate: p.expectedEndDate,
+          status: p.status,
+          progressPercent: p.progressPercent,
+        })),
+    };
+  }
+
+  async exportProjectsReport(tenantId: number, format: 'csv' | 'xlsx', user: any) {
+    const reports = await this.getReports(tenantId, user);
+    const rows = reports.costComparison;
+
+    if (format === 'csv') {
+      const header = 'Code,Project Name,Status,Progress %,Estimated Budget,Office Expenses,Actual Cost,Variance\n';
+      const body = rows
+        .map((r) =>
+          [
+            r.code,
+            `"${String(r.name).replace(/"/g, '""')}"`,
+            r.status,
+            r.progressPercent,
+            r.estimatedBudget,
+            r.officeExpenses,
+            r.actualCost,
+            r.variance,
+          ].join(','),
+        )
+        .join('\n');
+      return {
+        buffer: Buffer.from(header + body, 'utf8'),
+        contentType: 'text/csv; charset=utf-8',
+        filename: `hrm-projects-report-${new Date().toISOString().slice(0, 10)}.csv`,
+      };
+    }
+
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Project Report');
+    ws.addRow(['Code', 'Project Name', 'Status', 'Progress %', 'Estimated Budget', 'Office Expenses', 'Actual Cost', 'Variance']);
+    for (const r of rows) {
+      ws.addRow([r.code, r.name, r.status, r.progressPercent, r.estimatedBudget, r.officeExpenses, r.actualCost, r.variance]);
+    }
+    const buf = Buffer.from(await wb.xlsx.writeBuffer());
+    return {
+      buffer: buf,
+      contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      filename: `hrm-projects-report-${new Date().toISOString().slice(0, 10)}.xlsx`,
+    };
+  }
+}

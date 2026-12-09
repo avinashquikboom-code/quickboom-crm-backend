@@ -1,0 +1,308 @@
+import {
+  BadRequestException,
+  ConflictException,
+  ForbiddenException,
+} from '@nestjs/common';
+import {
+  HrmProjectStatus,
+  HrmProjectTaskStatus,
+  HrmTechCategory,
+  OfficeExpenseStatus,
+  OfficeExpenseType,
+} from '@prisma/client';
+import { HrmProjectsService } from './hrm-projects.service';
+
+describe('HrmProjectsService', () => {
+  const adminUser = { id: 1, role: 'ADMIN', customerId: 100, name: 'Admin' };
+  const empUser = { id: 25, role: 'EMPLOYEE', customerId: 100, employeeId: 50, name: 'Dev' };
+
+  function createPrismaMock() {
+    const prisma: any = {
+      hrmTechnology: {
+        count: jest.fn().mockResolvedValue(22),
+        createMany: jest.fn().mockResolvedValue({ count: 22 }),
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn(),
+        create: jest.fn(),
+      },
+      hrmEmployeeSkill: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn(),
+        upsert: jest.fn(),
+        delete: jest.fn(),
+      },
+      hrmProject: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn(),
+        count: jest.fn().mockResolvedValue(0),
+        create: jest.fn(),
+        update: jest.fn(),
+      },
+      hrmProjectTechnology: {
+        createMany: jest.fn().mockResolvedValue({ count: 1 }),
+        upsert: jest.fn(),
+        deleteMany: jest.fn(),
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      hrmProjectResourceRequirement: {
+        create: jest.fn(),
+        findFirst: jest.fn(),
+        delete: jest.fn(),
+      },
+      hrmProjectAssignment: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn(),
+        create: jest.fn(),
+        update: jest.fn(),
+      },
+      hrmProjectMilestone: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn(),
+        create: jest.fn(),
+        update: jest.fn(),
+        delete: jest.fn(),
+      },
+      hrmProjectTask: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn(),
+        count: jest.fn().mockResolvedValue(0),
+        create: jest.fn(),
+        update: jest.fn(),
+      },
+      hrmProjectTaskComment: {
+        create: jest.fn(),
+      },
+      hrmProjectTimeLog: {
+        findMany: jest.fn().mockResolvedValue([]),
+        create: jest.fn(),
+      },
+      hrmProjectDocument: {
+        create: jest.fn(),
+        findFirst: jest.fn(),
+        delete: jest.fn(),
+      },
+      hrmProjectAuditLog: {
+        create: jest.fn().mockResolvedValue({ id: 1 }),
+      },
+      employee: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn(),
+        findUnique: jest.fn(),
+        count: jest.fn().mockResolvedValue(0),
+      },
+      officeExpense: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      user: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(prisma)),
+    };
+    return prisma;
+  }
+
+  let prisma: any;
+  let notificationService: any;
+  let service: HrmProjectsService;
+
+  beforeEach(() => {
+    prisma = createPrismaMock();
+    notificationService = { create: jest.fn().mockResolvedValue(undefined) };
+    service = new HrmProjectsService(prisma, undefined, notificationService);
+  });
+
+  it('creates a project with unique code and links technologies', async () => {
+    prisma.hrmProject.findFirst
+      .mockResolvedValueOnce(null) // duplicate check
+      .mockResolvedValueOnce({
+        id: 10,
+        customerId: 100,
+        name: 'QB Suite Mobile',
+        code: 'QB-MOB',
+        status: HrmProjectStatus.ACTIVE,
+        estimatedBudget: 500000,
+        actualCost: 0,
+        progressPercent: 0,
+        technologies: [{ technology: { id: 1, name: 'Flutter', category: HrmTechCategory.MOBILE } }],
+        resourceRequirements: [],
+        assignments: [],
+        milestones: [],
+        tasks: [],
+        documents: [],
+        auditLogs: [],
+      });
+    prisma.hrmProject.create.mockResolvedValue({ id: 10, name: 'QB Suite Mobile', code: 'QB-MOB' });
+
+    const res = await service.createProject(
+      100,
+      {
+        name: 'QB Suite Mobile',
+        code: 'qb-mob',
+        status: HrmProjectStatus.ACTIVE,
+        estimatedBudget: 500000,
+        technologyIds: [1],
+      },
+      adminUser,
+    );
+
+    expect(res.code).toBe('QB-MOB');
+    expect(prisma.hrmProjectTechnology.createMany).toHaveBeenCalled();
+    expect(prisma.hrmProjectAuditLog.create).toHaveBeenCalled();
+  });
+
+  it('rejects duplicate project code', async () => {
+    prisma.hrmProject.findFirst.mockResolvedValueOnce({ id: 9, code: 'QB-MOB' });
+    await expect(
+      service.createProject(100, { name: 'Dup', code: 'QB-MOB' }, adminUser),
+    ).rejects.toThrow(ConflictException);
+  });
+
+  it('prevents accidental over-allocation unless allowOverAllocation=true', async () => {
+    prisma.hrmProject.findFirst.mockResolvedValue({ id: 10, customerId: 100, name: 'P1', code: 'P1' });
+    prisma.employee.findFirst.mockResolvedValue({ id: 50, firstName: 'Avinash', lastName: 'M', userId: 25 });
+    prisma.hrmProjectAssignment.findMany.mockResolvedValue([{ allocationPercent: 80 }]);
+
+    await expect(
+      service.assignEmployee(
+        100,
+        10,
+        {
+          employeeId: 50,
+          roleName: 'Flutter Developer',
+          allocationPercent: 40,
+          startDate: '2026-04-01',
+        },
+        adminUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    prisma.hrmProjectAssignment.create.mockResolvedValue({
+      id: 77,
+      employeeId: 50,
+      allocationPercent: 40,
+      roleName: 'Flutter Developer',
+    });
+
+    const overrideRes = await service.assignEmployee(
+      100,
+      10,
+      {
+        employeeId: 50,
+        roleName: 'Flutter Developer',
+        allocationPercent: 40,
+        startDate: '2026-04-01',
+        allowOverAllocation: true,
+      },
+      adminUser,
+    );
+    expect(overrideRes.totalAllocationPercent).toBe(120);
+    expect(overrideRes.overAllocationWarning).toContain('120%');
+  });
+
+  it('recalculates project progress automatically from task completion', async () => {
+    prisma.hrmProjectMilestone.findMany.mockResolvedValue([]);
+    prisma.hrmProjectTask.findMany.mockResolvedValue([
+      { status: HrmProjectTaskStatus.COMPLETED, completionPercent: 100 },
+      { status: HrmProjectTaskStatus.IN_PROGRESS, completionPercent: 50 },
+    ]);
+    prisma.hrmProject.update.mockResolvedValue({ id: 10, progressPercent: 75 });
+
+    const pct = await service.recalculateProjectProgress(10);
+    expect(pct).toBe(75);
+    expect(prisma.hrmProject.update).toHaveBeenCalledWith({
+      where: { id: 10 },
+      data: { progressPercent: 75 },
+    });
+  });
+
+  it('allows assigned employee to update task status and log working hours', async () => {
+    prisma.hrmProjectTask.findFirst
+      .mockResolvedValueOnce({
+        id: 200,
+        customerId: 100,
+        projectId: 10,
+        assignedEmployeeId: 50,
+        status: HrmProjectTaskStatus.IN_PROGRESS,
+        project: { id: 10, name: 'P1', code: 'P1' },
+      })
+      .mockResolvedValueOnce({
+        id: 200,
+        customerId: 100,
+        projectId: 10,
+        assignedEmployeeId: 50,
+        status: HrmProjectTaskStatus.COMPLETED,
+        completionPercent: 100,
+        timeLogs: [],
+        comments: [],
+      });
+    prisma.hrmProjectTask.update.mockResolvedValue({ id: 200, status: HrmProjectTaskStatus.COMPLETED });
+
+    const updated = await service.updateTask(
+      100,
+      200,
+      { status: HrmProjectTaskStatus.COMPLETED, completionPercent: 100 },
+      empUser,
+    );
+    expect(updated.status).toBe(HrmProjectTaskStatus.COMPLETED);
+
+    prisma.hrmProjectTask.findFirst.mockResolvedValueOnce({
+      id: 200,
+      customerId: 100,
+      projectId: 10,
+      assignedEmployeeId: 50,
+      timeLogs: [],
+      comments: [],
+    });
+    prisma.hrmProjectTimeLog.create.mockResolvedValue({
+      id: 901,
+      hours: 3.5,
+      taskId: 200,
+    });
+    const log = await service.logTaskHours(
+      100,
+      200,
+      { hours: 3.5, workDate: '2026-04-02', description: 'Built login UI' },
+      empUser,
+    );
+    expect(log.hours).toBe(3.5);
+    expect(prisma.hrmProjectTask.update).toHaveBeenCalledWith({
+      where: { id: 200 },
+      data: { actualHours: { increment: 3.5 } },
+    });
+  });
+
+  it('computes project-wise office expenses without double-counting', async () => {
+    prisma.hrmProject.findFirst.mockResolvedValue({
+      id: 10,
+      customerId: 100,
+      name: 'P1',
+      code: 'P1',
+      estimatedBudget: 100000,
+      actualCost: 0,
+      technologies: [],
+      resourceRequirements: [{ id: 1, roleName: 'Flutter Dev', requiredCount: 2, assignments: [{ id: 5, employeeId: 50 }] }],
+      assignments: [],
+      milestones: [],
+      tasks: [],
+      documents: [],
+      auditLogs: [],
+    });
+    prisma.officeExpense.findMany.mockResolvedValue([
+      { id: 1, expenseType: OfficeExpenseType.FIXED, amount: 5000, paidAmount: 5000, status: OfficeExpenseStatus.PAID },
+      { id: 2, expenseType: OfficeExpenseType.REGULAR, amount: 2000, paidAmount: null, status: OfficeExpenseStatus.APPROVED },
+    ]);
+
+    const detail = await service.getProjectById(100, 10, adminUser);
+    expect(detail.expenseSummary.fixedExpenses).toBe(5000);
+    expect(detail.expenseSummary.regularExpenses).toBe(2000);
+    expect(detail.expenseSummary.totalExpenses).toBe(7000);
+    expect(detail.remainingBudget).toBe(93000);
+    expect(detail.resourceRequirements[0].shortage).toBe(1);
+  });
+
+  it('forbids non-admin employee from creating projects', async () => {
+    await expect(
+      service.createProject(100, { name: 'Blocked', code: 'BLK' }, empUser),
+    ).rejects.toThrow(ForbiddenException);
+  });
+});
