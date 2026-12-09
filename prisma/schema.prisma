@@ -6786,3 +6786,328 @@ model FileAccessLog {
   @@index([tenantId, createdAt])
   @@map("file_access_logs")
 }
+
+// ---------------------------------------------------------------------------
+// Self-Hosted Telephony & IVR (Asterisk PBX + SIP Trunk)
+// ---------------------------------------------------------------------------
+
+enum CallDirection {
+  INBOUND
+  OUTBOUND_AGENT
+  OUTBOUND_CAMPAIGN
+}
+
+enum CallLifecycleStatus {
+  INITIATED
+  RINGING
+  ANSWERED
+  BRIDGED
+  ON_HOLD
+  COMPLETED
+  BUSY
+  NO_ANSWER
+  FAILED
+  CANCELLED
+}
+
+enum CallQueueStrategy {
+  RING_ALL
+  ROUND_ROBIN
+  LEAST_RECENT
+  LONGEST_IDLE
+}
+
+enum AgentCallAvailability {
+  ONLINE
+  BUSY
+  AWAY
+  OFFLINE
+}
+
+enum CallCampaignStatus {
+  DRAFT
+  SCHEDULED
+  RUNNING
+  PAUSED
+  COMPLETED
+  STOPPED
+}
+
+model SipTrunk {
+  id                    Int       @id @default(autoincrement())
+  providerName          String    @db.VarChar(150)
+  sipServer             String    @db.VarChar(255)
+  sipPort               Int       @default(5060)
+  transport             String    @default("UDP") @db.VarChar(16)
+  authMode              String    @default("REGISTRATION") @db.VarChar(32)
+  sipUsername           String?   @db.VarChar(150)
+  sipPasswordEncrypted  String?   @db.Text
+  authorizedIps         String[]  @default([])
+  businessNumber        String    @db.VarChar(32)
+  callerId              String?   @db.VarChar(32)
+  maxConcurrentChannels Int       @default(10)
+  outboundPrefix        String?   @db.VarChar(16)
+  registrationStatus    String    @default("NOT_CONFIGURED") @db.VarChar(32)
+  lastTestedAt          DateTime?
+  lastError             String?   @db.Text
+  isActive              Boolean   @default(true)
+  tenantId              Int?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  calls CallRecord[]
+
+  @@index([tenantId, isActive])
+  @@map("sip_trunks")
+}
+
+model IvrFlow {
+  id              Int       @id @default(autoincrement())
+  name            String    @db.VarChar(150)
+  description     String?   @db.Text
+  isDefault       Boolean   @default(false)
+  status          String    @default("DRAFT") @db.VarChar(32)
+  activeVersionId Int?
+  tenantId        Int?
+  createdById     Int?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  versions IvrFlowVersion[]
+  calls    CallRecord[]
+
+  @@index([tenantId, status])
+  @@map("ivr_flows")
+}
+
+model IvrFlowVersion {
+  id              Int       @id @default(autoincrement())
+  flowId          Int
+  versionNumber   Int
+  nodesJson       Json
+  edgesJson       Json
+  isPublished     Boolean   @default(false)
+  publishedAt     DateTime?
+  publishedById   Int?
+  publishedByName String?   @db.VarChar(150)
+  createdAt       DateTime  @default(now())
+
+  flow IvrFlow @relation(fields: [flowId], references: [id], onDelete: Cascade)
+
+  @@unique([flowId, versionNumber])
+  @@map("ivr_flow_versions")
+}
+
+model CallQueue {
+  id             Int               @id @default(autoincrement())
+  name           String            @db.VarChar(120)
+  departmentName String?           @db.VarChar(120)
+  strategy       CallQueueStrategy @default(RING_ALL)
+  maxWaitSeconds Int               @default(45)
+  fallbackAction String            @default("VOICEMAIL") @db.VarChar(32)
+  fallbackTarget String?           @db.VarChar(120)
+  isActive       Boolean           @default(true)
+  tenantId       Int?
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+
+  members EmployeeExtension[]
+  calls   CallRecord[]
+
+  @@index([tenantId, isActive])
+  @@map("call_queues")
+}
+
+model EmployeeExtension {
+  id                   Int                   @id @default(autoincrement())
+  employeeId           Int                   @unique
+  extensionNumber      String                @db.VarChar(16)
+  sipEndpoint          String                @db.VarChar(120)
+  sipPasswordEncrypted String?               @db.Text
+  departmentName       String?               @db.VarChar(120)
+  availability         AgentCallAvailability @default(OFFLINE)
+  canMakeOutbound      Boolean               @default(true)
+  canReceiveInbound    Boolean               @default(true)
+  canTransfer          Boolean               @default(true)
+  maxConcurrentCalls   Int                   @default(1)
+  queueId              Int?
+  lastCallAt           DateTime?
+  tenantId             Int?
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+
+  queue CallQueue?   @relation(fields: [queueId], references: [id], onDelete: SetNull)
+  calls CallRecord[]
+
+  @@index([tenantId, extensionNumber])
+  @@index([queueId, availability])
+  @@map("employee_extensions")
+}
+
+model TelephonyBusinessHours {
+  id                 Int      @id @default(autoincrement())
+  name               String   @db.VarChar(120)
+  timezone           String   @default("Asia/Kolkata") @db.VarChar(64)
+  scheduleJson       Json
+  holidaysJson       Json?
+  afterHoursAction   String   @default("VOICEMAIL") @db.VarChar(32)
+  afterHoursGreeting String?  @db.Text
+  isDefault          Boolean  @default(true)
+  tenantId           Int?
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  @@index([tenantId, isDefault])
+  @@map("telephony_business_hours")
+}
+
+model CallCampaign {
+  id                 Int                @id @default(autoincrement())
+  name               String             @db.VarChar(150)
+  description        String?            @db.Text
+  status             CallCampaignStatus @default(DRAFT)
+  ivrFlowId          Int?
+  audioPromptText    String?            @db.Text
+  collectDtmf        Boolean            @default(false)
+  maxConcurrentCalls Int                @default(3)
+  callsPerMinute     Int                @default(10)
+  dailyLimit         Int                @default(200)
+  maxRetries         Int                @default(1)
+  consentVerified    Boolean            @default(false)
+  dltVoiceApproved   Boolean            @default(false)
+  scheduledAt        DateTime?
+  startedAt          DateTime?
+  completedAt        DateTime?
+  createdById        Int?
+  tenantId           Int?
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+
+  recipients CallCampaignRecipient[]
+  calls      CallRecord[]
+
+  @@index([tenantId, status])
+  @@map("call_campaigns")
+}
+
+model CallCampaignRecipient {
+  id               Int       @id @default(autoincrement())
+  campaignId       Int
+  phone            String    @db.VarChar(32)
+  normalizedPhone  String    @db.VarChar(32)
+  name             String?   @db.VarChar(150)
+  customerId       Int?
+  leadId           Int?
+  consentConfirmed Boolean   @default(false)
+  status           String    @default("PENDING") @db.VarChar(32)
+  attempts         Int       @default(0)
+  dtmfInput        String?   @db.VarChar(16)
+  outcome          String?   @db.VarChar(120)
+  lastAttemptAt    DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  campaign CallCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, status])
+  @@map("call_campaign_recipients")
+}
+
+model CallRecord {
+  id                     Int                 @id @default(autoincrement())
+  callUuid               String              @unique @db.VarChar(64)
+  asteriskChannelId      String?             @db.VarChar(128)
+  direction              CallDirection
+  status                 CallLifecycleStatus @default(INITIATED)
+  fromNumber             String              @db.VarChar(32)
+  toNumber               String              @db.VarChar(32)
+  normalizedCaller       String?             @db.VarChar(32)
+  callerName             String?             @db.VarChar(150)
+  leadId                 Int?
+  customerId             Int?
+  employeeId             Int?
+  extensionId            Int?
+  queueId                Int?
+  ivrFlowId              Int?
+  campaignId             Int?
+  sipTrunkId             Int?
+  departmentName         String?             @db.VarChar(120)
+  startedAt              DateTime            @default(now())
+  answeredAt             DateTime?
+  endedAt                DateTime?
+  durationSeconds        Int                 @default(0)
+  waitSeconds            Int                 @default(0)
+  outcome                String?             @db.VarChar(120)
+  notes                  String?             @db.Text
+  dtmfDigits             String?             @db.VarChar(32)
+  recordingConsentPlayed Boolean             @default(true)
+  tenantId               Int?
+  createdAt              DateTime            @default(now())
+  updatedAt              DateTime            @updatedAt
+
+  sipTrunk  SipTrunk?          @relation(fields: [sipTrunkId], references: [id], onDelete: SetNull)
+  ivrFlow   IvrFlow?           @relation(fields: [ivrFlowId], references: [id], onDelete: SetNull)
+  queue     CallQueue?         @relation(fields: [queueId], references: [id], onDelete: SetNull)
+  extension EmployeeExtension? @relation(fields: [extensionId], references: [id], onDelete: SetNull)
+  campaign  CallCampaign?      @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  recording CallRecording?
+  events    CallEvent[]
+
+  @@index([tenantId, direction, startedAt])
+  @@index([tenantId, status])
+  @@index([employeeId, startedAt])
+  @@index([customerId])
+  @@index([leadId])
+  @@map("call_records")
+}
+
+model CallRecording {
+  id              Int       @id @default(autoincrement())
+  callId          Int       @unique
+  s3Key           String    @db.VarChar(512)
+  durationSeconds Int       @default(0)
+  fileSizeBytes   Int       @default(0)
+  status          String    @default("AVAILABLE") @db.VarChar(32)
+  retentionDays   Int       @default(90)
+  expiresAt       DateTime?
+  leadId          Int?
+  customerId      Int?
+  employeeId      Int?
+  tenantId        Int?
+  createdAt       DateTime  @default(now())
+
+  call CallRecord @relation(fields: [callId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@map("call_recordings")
+}
+
+model CallEvent {
+  id        Int      @id @default(autoincrement())
+  callId    Int
+  eventKey  String   @unique @db.VarChar(128)
+  eventType String   @db.VarChar(64)
+  status    String?  @db.VarChar(32)
+  payload   Json?
+  createdAt DateTime @default(now())
+
+  call CallRecord @relation(fields: [callId], references: [id], onDelete: Cascade)
+
+  @@index([callId, createdAt])
+  @@map("call_events")
+}
+
+model CallAuditLog {
+  id          Int      @id @default(autoincrement())
+  actorUserId Int?
+  actorName   String?  @db.VarChar(150)
+  action      String   @db.VarChar(64)
+  entityType  String   @db.VarChar(64)
+  entityId    String   @db.VarChar(64)
+  details     Json?
+  tenantId    Int?
+  createdAt   DateTime @default(now())
+
+  @@index([tenantId, createdAt])
+  @@map("call_audit_logs")
+}
