@@ -4430,7 +4430,12 @@ export class CustomerService {
    * SubscriptionInstallment, Commission, AuditLog). Anonymizes customer PII when financial
    * records exist, or removes the customer row when no financial records exist.
    */
-  async permanentDeleteCustomer(id: number | string, user?: any, reason?: string) {
+  async permanentDeleteCustomer(
+    id: number | string,
+    user?: any,
+    reason?: string,
+    options?: { requireSoftDeleted?: boolean },
+  ) {
     if (!isUserSuperAdmin(user)) {
       throw new ForbiddenException('Only Super Admin can permanently delete customers.');
     }
@@ -4446,6 +4451,12 @@ export class CustomerService {
 
     if (!existing || existing.permanentlyDeletedAt) {
       throw new NotFoundException(`Customer #${id} not found.`);
+    }
+
+    if (options?.requireSoftDeleted && !existing.isDeleted && !existing.deletedAt) {
+      throw new BadRequestException(
+        `Customer #${numericId} is active and cannot be permanently deleted. Soft-delete it to the Recycle Bin first.`,
+      );
     }
 
     const now = new Date();
@@ -4568,6 +4579,100 @@ export class CustomerService {
       deletionStatus: 'PERMANENTLY_DELETED',
       preservedFinancialRecords: hasFinancialRecords,
       deletionReason,
+    };
+  }
+
+  /**
+   * BULK PERMANENT delete (Super Admin only).
+   * Verifies each customer is currently soft-deleted in the Recycle Bin,
+   * deduplicates IDs, executes each deletion in its own transaction according to
+   * retention policy, and returns individual success/failure results.
+   */
+  async bulkPermanentDeleteCustomers(
+    ids: Array<number | string>,
+    user?: any,
+    reason?: string,
+  ) {
+    if (!isUserSuperAdmin(user)) {
+      throw new ForbiddenException('Only Super Admin can permanently delete customers.');
+    }
+
+    if (!Array.isArray(ids) || ids.length === 0) {
+      throw new BadRequestException('At least one customer ID is required for bulk permanent deletion.');
+    }
+
+    const deletionReason =
+      String(reason || '').trim() || 'Bulk permanent deletion from Customer Recycle Bin';
+
+    const seenIds = new Set<number>();
+    const results: Array<{
+      id: number | string;
+      success: boolean;
+      status: 'PERMANENTLY_DELETED' | 'FAILED';
+      preservedFinancialRecords?: boolean;
+      reason?: string;
+    }> = [];
+    const deletedIds: number[] = [];
+
+    for (const rawId of ids) {
+      let numericId: number;
+      try {
+        numericId = this.parseCustomerId(rawId);
+      } catch (err: any) {
+        results.push({
+          id: rawId,
+          success: false,
+          status: 'FAILED',
+          reason: err?.message || `Invalid customer ID: ${rawId}`,
+        });
+        continue;
+      }
+
+      if (seenIds.has(numericId)) {
+        continue; // Prevent duplicate deletion requests for the same ID
+      }
+      seenIds.add(numericId);
+
+      try {
+        const res = await this.permanentDeleteCustomer(numericId, user, deletionReason, {
+          requireSoftDeleted: true,
+        });
+        deletedIds.push(numericId);
+        results.push({
+          id: numericId,
+          success: true,
+          status: 'PERMANENTLY_DELETED',
+          preservedFinancialRecords: Boolean(res?.preservedFinancialRecords),
+        });
+      } catch (err: any) {
+        const errMessage =
+          err?.code === 'P2003'
+            ? `Customer #${numericId} has dependent records that block permanent deletion.`
+            : err?.message || `Failed to permanently delete customer #${numericId}.`;
+        results.push({
+          id: numericId,
+          success: false,
+          status: 'FAILED',
+          reason: errMessage,
+        });
+      }
+    }
+
+    const deletedCount = deletedIds.length;
+    const failedCount = results.filter((r) => !r.success).length;
+
+    this.logger.log(
+      `[CUSTOMER_BULK_PERMANENT_DELETE] requested=${ids.length}, unique=${seenIds.size}, deleted=${deletedCount}, failed=${failedCount}`,
+    );
+
+    return {
+      success: deletedCount > 0 && failedCount === 0,
+      partialSuccess: deletedCount > 0 && failedCount > 0,
+      totalRequested: results.length,
+      deletedCount,
+      failedCount,
+      deletedIds,
+      results,
     };
   }
 
