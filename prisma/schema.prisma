@@ -6962,31 +6962,48 @@ model TelephonyBusinessHours {
 }
 
 model CallCampaign {
-  id                 Int                @id @default(autoincrement())
-  name               String             @db.VarChar(150)
-  description        String?            @db.Text
-  status             CallCampaignStatus @default(DRAFT)
-  ivrFlowId          Int?
-  audioPromptText    String?            @db.Text
-  collectDtmf        Boolean            @default(false)
-  maxConcurrentCalls Int                @default(3)
-  callsPerMinute     Int                @default(10)
-  dailyLimit         Int                @default(200)
-  maxRetries         Int                @default(1)
-  consentVerified    Boolean            @default(false)
-  dltVoiceApproved   Boolean            @default(false)
-  scheduledAt        DateTime?
-  startedAt          DateTime?
-  completedAt        DateTime?
-  createdById        Int?
-  tenantId           Int?
-  createdAt          DateTime           @default(now())
-  updatedAt          DateTime           @updatedAt
+  id                    Int                @id @default(autoincrement())
+  name                  String             @db.VarChar(150)
+  description           String?            @db.Text
+  campaignType          String             @default("AUTO_IVR") @db.VarChar(32)
+  dialingStrategy       String?            @db.VarChar(32)
+  priority              Int                @default(5)
+  status                CallCampaignStatus @default(DRAFT)
+  ivrFlowId             Int?
+  sipTrunkId            Int?
+  queueId               Int?
+  businessHoursId       Int?
+  callerId              String?            @db.VarChar(32)
+  language              String             @default("en-IN") @db.VarChar(16)
+  audioPromptText       String?            @db.Text
+  collectDtmf           Boolean            @default(false)
+  keypadConfigJson      Json?
+  scheduleJson          Json?
+  maxConcurrentCalls    Int                @default(3)
+  callsPerMinute        Int                @default(10)
+  dailyLimit            Int                @default(200)
+  maxRetries            Int                @default(1)
+  retryIntervalMinutes  Int                @default(15)
+  maxAttemptsPerContact Int                @default(2)
+  consentVerified       Boolean            @default(false)
+  dltVoiceApproved      Boolean            @default(false)
+  scheduledAt           DateTime?
+  startedAt             DateTime?
+  completedAt           DateTime?
+  workerLockedAt        DateTime?
+  createdById           Int?
+  tenantId              Int?
+  createdAt             DateTime           @default(now())
+  updatedAt             DateTime           @updatedAt
 
-  recipients CallCampaignRecipient[]
-  calls      CallRecord[]
+  recipients    CallCampaignRecipient[]
+  calls         CallRecord[]
+  importJobs    CampaignImportJob[]
+  executionLogs CampaignExecutionLog[]
+  callbacks     CallbackRequest[]
 
   @@index([tenantId, status])
+  @@index([tenantId, campaignType])
   @@map("call_campaigns")
 }
 
@@ -6996,6 +7013,10 @@ model CallCampaignRecipient {
   phone            String    @db.VarChar(32)
   normalizedPhone  String    @db.VarChar(32)
   name             String?   @db.VarChar(150)
+  email            String?   @db.VarChar(150)
+  company          String?   @db.VarChar(150)
+  customReference  String?   @db.VarChar(120)
+  source           String    @default("CRM") @db.VarChar(32)
   customerId       Int?
   leadId           Int?
   consentConfirmed Boolean   @default(false)
@@ -7004,13 +7025,96 @@ model CallCampaignRecipient {
   dtmfInput        String?   @db.VarChar(16)
   outcome          String?   @db.VarChar(120)
   lastAttemptAt    DateTime?
+  nextRetryAt      DateTime?
+  lockedAt         DateTime?
   createdAt        DateTime  @default(now())
   updatedAt        DateTime  @updatedAt
 
   campaign CallCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
 
   @@index([campaignId, status])
+  @@index([campaignId, normalizedPhone])
   @@map("call_campaign_recipients")
+}
+
+model CampaignImportJob {
+  id                  Int      @id @default(autoincrement())
+  campaignId          Int
+  filename            String   @db.VarChar(255)
+  fileType            String   @db.VarChar(16)
+  totalRows           Int      @default(0)
+  validRows           Int      @default(0)
+  rejectedRows        Int      @default(0)
+  duplicateRows       Int      @default(0)
+  detectedColumnsJson Json?
+  columnMappingJson   Json?
+  previewRowsJson     Json?
+  status              String   @default("PREVIEW") @db.VarChar(32)
+  createdById         Int?
+  createdAt           DateTime @default(now())
+
+  campaign CallCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, createdAt])
+  @@map("campaign_import_jobs")
+}
+
+model CampaignExecutionLog {
+  id          Int      @id @default(autoincrement())
+  campaignId  Int
+  recipientId Int?
+  level       String   @default("INFO") @db.VarChar(16)
+  event       String   @db.VarChar(64)
+  message     String   @db.Text
+  details     Json?
+  createdAt   DateTime @default(now())
+
+  campaign CallCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+
+  @@index([campaignId, createdAt])
+  @@map("campaign_execution_logs")
+}
+
+model CallbackRequest {
+  id                 Int       @id @default(autoincrement())
+  campaignId         Int?
+  callId             Int?
+  recipientId        Int?
+  customerId         Int?
+  leadId             Int?
+  phone              String    @db.VarChar(32)
+  normalizedPhone    String    @db.VarChar(32)
+  contactName        String?   @db.VarChar(150)
+  departmentName     String?   @db.VarChar(120)
+  queueId            Int?
+  assignedEmployeeId Int?
+  status             String    @default("PENDING") @db.VarChar(32)
+  notes              String?   @db.Text
+  outcome            String?   @db.VarChar(120)
+  completedAt        DateTime?
+  tenantId           Int?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  campaign CallCampaign? @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, status])
+  @@index([campaignId, status])
+  @@map("callback_requests")
+}
+
+model CampaignSuppressionEntry {
+  id               Int      @id @default(autoincrement())
+  phone            String   @db.VarChar(32)
+  normalizedPhone  String   @db.VarChar(32)
+  reason           String   @default("OPT_OUT") @db.VarChar(32)
+  sourceCampaignId Int?
+  tenantId         Int?
+  createdAt        DateTime @default(now())
+
+  @@unique([tenantId, normalizedPhone])
+  @@index([normalizedPhone])
+  @@map("campaign_suppression_entries")
 }
 
 model CallRecord {
