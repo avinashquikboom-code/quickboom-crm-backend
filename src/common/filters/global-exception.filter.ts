@@ -4,22 +4,31 @@ import {
   ArgumentsHost,
   HttpException,
   HttpStatus,
-  Logger,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { Request, Response } from 'express';
 import { existsSync } from 'fs';
 import { join } from 'path';
+import { appLogger } from '../logger/app-logger.service';
+import { getRequestContext } from '../logger/request-context';
+
+const PRISMA_ERROR_DESCRIPTIONS: Record<string, { status: number; label: string }> = {
+  P2002: { status: HttpStatus.CONFLICT, label: 'Unique constraint violation' },
+  P2003: { status: HttpStatus.BAD_REQUEST, label: 'Foreign key constraint failed' },
+  P2010: { status: HttpStatus.INTERNAL_SERVER_ERROR, label: 'Raw query execution failed' },
+  P2022: { status: HttpStatus.INTERNAL_SERVER_ERROR, label: 'Database column missing' },
+  P2025: { status: HttpStatus.NOT_FOUND, label: 'Record not found' },
+};
 
 @Catch()
 export class GlobalExceptionFilter implements ExceptionFilter {
-  private readonly logger = new Logger(GlobalExceptionFilter.name);
-
   catch(exception: unknown, host: ArgumentsHost) {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<Response>();
     const request = ctx.getRequest<Request>();
+    const reqCtx = getRequestContext();
 
-    const status =
+    let status =
       exception instanceof HttpException
         ? exception.getStatus()
         : HttpStatus.INTERNAL_SERVER_ERROR;
@@ -27,7 +36,7 @@ export class GlobalExceptionFilter implements ExceptionFilter {
     const exceptionResponse: any =
       exception instanceof HttpException ? exception.getResponse() : null;
 
-    const message =
+    let message: any =
       typeof exceptionResponse === 'object' && exceptionResponse?.message
         ? exceptionResponse.message
         : exception instanceof Error
@@ -39,10 +48,60 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         ? exceptionResponse.error
         : null;
 
-    const code =
+    let code =
       typeof exceptionResponse === 'object' && exceptionResponse?.code
         ? exceptionResponse.code
         : undefined;
+
+    // Handle Prisma errors cleanly without leaking connection strings or query parameters
+    if (exception instanceof Prisma.PrismaClientKnownRequestError) {
+      const mapped = PRISMA_ERROR_DESCRIPTIONS[exception.code];
+      code = exception.code;
+      if (mapped && !(exception instanceof HttpException)) {
+        status = mapped.status;
+        if (process.env.NODE_ENV === 'production' && status >= 500) {
+          message = 'Database operation failed';
+        } else {
+          message = mapped.label;
+        }
+      }
+      appLogger.event(
+        'error',
+        'Prisma',
+        `PRISMA_${exception.code}`,
+        `${mapped?.label || 'Prisma known error'} (${exception.code}) on ${request.method} ${request.url}`,
+        {
+          prismaCode: exception.code,
+          model: exception.meta?.modelName,
+          target: exception.meta?.target,
+          fieldName: exception.meta?.field_name,
+        },
+        {
+          requestId: reqCtx?.requestId,
+          method: request.method,
+          path: request.url,
+          statusCode: status,
+          stack: exception.stack,
+        },
+      );
+    } else if (exception instanceof Prisma.PrismaClientValidationError) {
+      status = HttpStatus.BAD_REQUEST;
+      message = process.env.NODE_ENV === 'production' ? 'Invalid database query parameters' : exception.message;
+      appLogger.event(
+        'error',
+        'Prisma',
+        'PRISMA_VALIDATION_ERROR',
+        `Prisma validation error on ${request.method} ${request.url}`,
+        undefined,
+        {
+          requestId: reqCtx?.requestId,
+          method: request.method,
+          path: request.url,
+          statusCode: status,
+          stack: exception.stack,
+        },
+      );
+    }
 
     // Check if this is an expected favicon request
     const isFavicon =
@@ -66,24 +125,46 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         }
         return response.status(HttpStatus.NO_CONTENT).end();
       }
-      this.logger.warn(
+      appLogger.warn(
         `[${request.method}] ${request.url} - Status: ${status} - Error: ${JSON.stringify(message)}`,
+        GlobalExceptionFilter.name,
       );
       return response.status(status).end();
     }
 
-    this.logger.error(
-      `[${request.method}] ${request.url} - Status: ${status} - Error: ${JSON.stringify(message)}`,
-      exception instanceof Error ? exception.stack : '',
-    );
+    if (!(exception instanceof Prisma.PrismaClientKnownRequestError) && !(exception instanceof Prisma.PrismaClientValidationError)) {
+      appLogger.event(
+        status >= 500 ? 'error' : 'warn',
+        'ExceptionFilter',
+        status >= 500 ? 'UNHANDLED_EXCEPTION' : 'HTTP_EXCEPTION',
+        `${request.method} ${request.url} - Status: ${status} - ${JSON.stringify(message)}`,
+        undefined,
+        {
+          requestId: reqCtx?.requestId,
+          method: request.method,
+          path: request.url,
+          statusCode: status,
+          stack: exception instanceof Error ? exception.stack : undefined,
+        },
+      );
+    }
+
+    // Never expose internal 500 stack traces or raw error details in production
+    const safeMessage =
+      process.env.NODE_ENV === 'production' && status >= 500
+        ? 'Internal server error'
+        : Array.isArray(message)
+        ? message[0]
+        : message;
 
     response.status(status).json({
       statusCode: status,
       success: false,
-      message: Array.isArray(message) ? message[0] : message,
+      message: safeMessage,
       ...(code ? { code } : {}),
-      errors: Array.isArray(message) ? message : message ? [message] : [],
-      errorDetails,
+      errors: Array.isArray(message) ? message : safeMessage ? [safeMessage] : [],
+      errorDetails: process.env.NODE_ENV === 'production' && status >= 500 ? null : errorDetails,
+      requestId: reqCtx?.requestId,
       timestamp: new Date().toISOString(),
       path: request.url,
     });

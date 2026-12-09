@@ -1,13 +1,41 @@
 import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/common';
 import { PrismaClient, RoleType } from '@prisma/client';
+import { appLogger } from '../common/logger/app-logger.service';
 
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(PrismaService.name);
 
   constructor() {
+    const logQueries =
+      process.env.LOG_DATABASE_QUERIES === 'true' &&
+      process.env.NODE_ENV !== 'production';
     super({
-      log: process.env.NODE_ENV === 'development' ? ['query', 'info', 'warn', 'error'] : ['error'],
+      log: logQueries
+        ? [
+            { emit: 'event', level: 'query' },
+            { emit: 'event', level: 'warn' },
+            { emit: 'event', level: 'error' },
+          ]
+        : [
+            { emit: 'event', level: 'warn' },
+            { emit: 'event', level: 'error' },
+          ],
+    });
+
+    if (logQueries) {
+      (this as any).$on('query', (e: any) => {
+        appLogger.event('debug', 'Prisma', 'DB_QUERY', e.query, {
+          durationMs: e.duration,
+          target: e.target,
+        });
+      });
+    }
+    (this as any).$on('warn', (e: any) => {
+      appLogger.event('warn', 'Prisma', 'DB_WARN', e.message || 'Prisma warning');
+    });
+    (this as any).$on('error', (e: any) => {
+      appLogger.event('error', 'Prisma', 'DB_ERROR', e.message || 'Prisma error');
     });
   }
 
