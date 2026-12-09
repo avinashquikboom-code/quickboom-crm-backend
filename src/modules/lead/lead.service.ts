@@ -3832,11 +3832,23 @@ export class LeadService {
           updateData.createdByEmployeeId = createdByEmpId;
         }
         if (Object.keys(updateData).length > 0) {
-          const updatedCust = await this.prisma.customer.update({
-            where: { id: customer.id },
-            data: updateData,
-            include: { originLead: true },
-          });
+          const saveCustomer = (data: any) =>
+            this.prisma.customer.update({
+              where: { id: customer.id },
+              data,
+              include: { originLead: true },
+            });
+          let updatedCust;
+          try {
+            updatedCust = await saveCustomer(updateData);
+          } catch (updateErr: any) {
+            const target = [].concat(updateErr?.meta?.target || []).map(String).join(",");
+            if (updateErr?.code !== "P2002" || !target.includes("domain") || !updateData.domain) throw updateErr;
+            // The website domain already belongs to another customer; it is optional,
+            // so keep the rest of the update instead of failing the conversion.
+            const { domain: _domain, ...withoutDomain } = updateData;
+            updatedCust = Object.keys(withoutDomain).length > 0 ? await saveCustomer(withoutDomain) : null;
+          }
           if (updatedCust) {
             customer = updatedCust;
           }
