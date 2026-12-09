@@ -82,42 +82,129 @@ export class WhatsappInboxService {
     return Number.isInteger(n) && n > 0 ? n : null;
   }
 
-  private canEmployeeAccessConversation(conv: any, myEmpId: number | null, userId: number | null): boolean {
+  isTelecallerRole(user?: any): boolean {
+    if (!user) return false;
+    const role = String(user?.role || '').toUpperCase();
+    const roleType = String(user?.roleType || '').toUpperCase();
+    const roles: string[] = Array.isArray(user?.roles)
+      ? user.roles.map((r: any) => String(typeof r === 'string' ? r : r?.name || r?.type || '').toUpperCase())
+      : [];
+    const telecallerRoles = new Set([
+      'TELECALLER',
+      'TELESALES_EXECUTIVE',
+      'TELESALES',
+      'TELESELLER',
+      'SALES_TELECALLER',
+      'CALLER',
+      'CALL_CENTER_EXECUTIVE',
+      'TELECALLER_EXECUTIVE',
+    ]);
+    return (
+      telecallerRoles.has(role) ||
+      telecallerRoles.has(roleType) ||
+      role.includes('TELECALLER') ||
+      roles.some((r) => telecallerRoles.has(r) || r.includes('TELECALLER'))
+    );
+  }
+
+  private async resolveTeamIds(tenantId: number, myEmpId: number | null): Promise<number[]> {
+    if (!myEmpId) return [];
+    const teamIds = new Set<number>();
+    try {
+      if ((this.prisma as any).teamMember?.findMany) {
+        const memberships = await (this.prisma as any).teamMember.findMany({
+          where: { employeeId: myEmpId, team: { customerId: tenantId } },
+          select: { teamId: true },
+        });
+        for (const m of memberships) {
+          if (m?.teamId) teamIds.add(Number(m.teamId));
+        }
+      }
+      if ((this.prisma as any).team?.findMany) {
+        const ledTeams = await (this.prisma as any).team.findMany({
+          where: { leaderId: myEmpId, customerId: tenantId },
+          select: { id: true },
+        });
+        for (const t of ledTeams) {
+          if (t?.id) teamIds.add(Number(t.id));
+        }
+      }
+    } catch {
+      // Optional team lookup
+    }
+    return Array.from(teamIds);
+  }
+
+  private canEmployeeAccessConversation(
+    conv: any,
+    myEmpId: number | null,
+    userId: number | null,
+    teamIds: number[] = [],
+    allowUnassigned = false,
+  ): boolean {
     if (!conv) return false;
     if (!myEmpId && !userId) return false;
+
+    if (conv.linkedCustomer?.assignedTeamId != null && teamIds.includes(Number(conv.linkedCustomer.assignedTeamId))) {
+      return true;
+    }
 
     if (conv.linkedLead) {
       if (conv.linkedLead.employeeId != null) {
         return myEmpId !== null && Number(conv.linkedLead.employeeId) === myEmpId;
       }
-      if (conv.linkedLead.createdById != null && userId !== null) {
-        return Number(conv.linkedLead.createdById) === userId;
+      if (conv.linkedLead.assignedToId != null) {
+        return userId !== null && Number(conv.linkedLead.assignedToId) === userId;
       }
-      return false;
+      if (myEmpId !== null && conv.assignedEmployeeId != null) {
+        return Number(conv.assignedEmployeeId) === myEmpId;
+      }
+      if (conv.linkedLead.createdById != null && userId !== null && Number(conv.linkedLead.createdById) === userId) {
+        return true;
+      }
+      return allowUnassigned && conv.assignedEmployeeId == null;
     }
 
     if (conv.linkedCustomer) {
       if (conv.linkedCustomer.originLead?.employeeId != null) {
         return myEmpId !== null && Number(conv.linkedCustomer.originLead.employeeId) === myEmpId;
       }
+      if (conv.linkedCustomer.originLead?.assignedToId != null) {
+        return userId !== null && Number(conv.linkedCustomer.originLead.assignedToId) === userId;
+      }
       if (conv.linkedCustomer.assignedEmployeeId != null) {
         return myEmpId !== null && Number(conv.linkedCustomer.assignedEmployeeId) === myEmpId;
       }
-      return myEmpId !== null && conv.assignedEmployeeId != null && Number(conv.assignedEmployeeId) === myEmpId;
+      if (myEmpId !== null && conv.assignedEmployeeId != null) {
+        return Number(conv.assignedEmployeeId) === myEmpId;
+      }
+      return allowUnassigned && conv.assignedEmployeeId == null;
     }
 
-    return myEmpId !== null && conv.assignedEmployeeId != null && Number(conv.assignedEmployeeId) === myEmpId;
+    if (myEmpId !== null && conv.assignedEmployeeId != null) {
+      return Number(conv.assignedEmployeeId) === myEmpId;
+    }
+
+    return allowUnassigned && conv.assignedEmployeeId == null;
   }
 
-  private buildEmployeeAccessWhere(myEmpId: number | null, userId: number | null) {
+  private buildEmployeeAccessWhere(
+    myEmpId: number | null,
+    userId: number | null,
+    teamIds: number[] = [],
+    allowUnassigned = false,
+  ) {
     if (!myEmpId && !userId) {
       return { id: -1 };
     }
     const leadFilter: any[] = [];
     if (myEmpId) leadFilter.push({ employeeId: myEmpId });
-    if (userId) leadFilter.push({ AND: [{ employeeId: null }, { createdById: userId }] });
+    if (userId) leadFilter.push({ assignedToId: userId });
+    if (userId) leadFilter.push({ AND: [{ employeeId: null }, { assignedToId: null }, { createdById: userId }] });
+    if (allowUnassigned) leadFilter.push({ AND: [{ employeeId: null }, { assignedToId: null }] });
 
     const orClauses: any[] = [
+      ...(myEmpId ? [{ assignedEmployeeId: myEmpId }] : []),
       {
         linkedLeadId: { not: null },
         linkedLead: { OR: leadFilter },
@@ -128,7 +215,10 @@ export class WhatsappInboxService {
         linkedCustomer: {
           OR: [
             ...(myEmpId ? [{ originLead: { employeeId: myEmpId } }] : []),
+            ...(userId ? [{ originLead: { assignedToId: userId } }] : []),
             ...(myEmpId ? [{ AND: [{ originLead: null }, { assignedEmployeeId: myEmpId }] }] : []),
+            ...(teamIds.length ? [{ assignedTeamId: { in: teamIds } }] : []),
+            ...(allowUnassigned ? [{ AND: [{ originLead: null }, { assignedEmployeeId: null }] }] : []),
           ],
         },
       },
@@ -141,6 +231,15 @@ export class WhatsappInboxService {
             },
           ]
         : []),
+      ...(allowUnassigned
+        ? [
+            {
+              linkedLeadId: null,
+              linkedCustomerId: null,
+              assignedEmployeeId: null,
+            },
+          ]
+        : []),
     ];
 
     return { OR: orClauses };
@@ -150,12 +249,13 @@ export class WhatsappInboxService {
     const conv = await (this.prisma as any).whatsAppConversation.findFirst({
       where: { id: conversationId, customerId: tenantId },
       include: {
-        linkedLead: { select: { id: true, employeeId: true, createdById: true } },
+        linkedLead: { select: { id: true, employeeId: true, assignedToId: true, createdById: true } },
         linkedCustomer: {
           select: {
             id: true,
             assignedEmployeeId: true,
-            originLead: { select: { employeeId: true } },
+            assignedTeamId: true,
+            originLead: { select: { employeeId: true, assignedToId: true } },
           },
         },
         linkedContact: { select: { id: true, whatsappOptIn: true } },
@@ -167,7 +267,9 @@ export class WhatsappInboxService {
     if (!this.isInboxAdmin(user)) {
       const myEmpId = await this.resolveEmployeeId(tenantId, user);
       const userId = this.resolveUserId(user);
-      if (!this.canEmployeeAccessConversation(conv, myEmpId, userId)) {
+      const teamIds = await this.resolveTeamIds(tenantId, myEmpId);
+      const allowUnassigned = this.isTelecallerRole(user);
+      if (!this.canEmployeeAccessConversation(conv, myEmpId, userId, teamIds, allowUnassigned)) {
         throw new ForbiddenException('You do not have permission to access this WhatsApp conversation.');
       }
     }
@@ -648,17 +750,19 @@ export class WhatsappInboxService {
     const isAdmin = this.isInboxAdmin(user);
     const myEmpId = await this.resolveEmployeeId(tenantId, user);
     const userId = this.resolveUserId(user);
+    const teamIds = !isAdmin ? await this.resolveTeamIds(tenantId, myEmpId) : [];
+    const allowUnassigned = !isAdmin && this.isTelecallerRole(user);
     const filter = String(query.filter || 'ALL').toUpperCase();
 
     const baseScope: any = { customerId: tenantId };
     if (!isAdmin) {
-      baseScope.AND = [this.buildEmployeeAccessWhere(myEmpId, userId)];
+      baseScope.AND = [this.buildEmployeeAccessWhere(myEmpId, userId, teamIds, allowUnassigned)];
     }
 
     const where: any = { ...baseScope };
     if (filter === 'UNREAD') where.unreadCount = { gt: 0 };
     else if (filter === 'ASSIGNED_TO_ME') where.assignedEmployeeId = myEmpId ?? -1;
-    else if (filter === 'UNASSIGNED') where.assignedEmployeeId = isAdmin ? null : -1;
+    else if (filter === 'UNASSIGNED') where.assignedEmployeeId = isAdmin || allowUnassigned ? null : -1;
     else if (filter === 'OPEN') where.status = WhatsAppConversationStatus.OPEN;
     else if (filter === 'CLOSED' || filter === 'RESOLVED' || filter === 'ARCHIVED') {
       where.status = WhatsAppConversationStatus.CLOSED;

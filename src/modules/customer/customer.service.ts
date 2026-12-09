@@ -2643,10 +2643,17 @@ export class CustomerService {
             patch.assignedTeamId = (lead as any).assignedTeamId;
           }
           if (Object.keys(patch).length > 0) {
-            await this.prisma.customer.update({
-              where: { id: existingByLeadId.id },
-              data: patch,
-            });
+            try {
+              await this.prisma.customer.update({ where: { id: existingByLeadId.id }, data: patch });
+            } catch (err: any) {
+              const target = [].concat(err?.meta?.target || []).map(String).join(',');
+              if (err?.code !== 'P2002' || !target.includes('domain') || !patch.domain) throw err;
+              // Website domain already used by another customer: it is optional, skip only that field.
+              const { domain: _domain, ...withoutDomain } = patch;
+              if (Object.keys(withoutDomain).length > 0) {
+                await this.prisma.customer.update({ where: { id: existingByLeadId.id }, data: withoutDomain });
+              }
+            }
           }
         }
         continue;

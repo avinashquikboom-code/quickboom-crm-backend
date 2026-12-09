@@ -1,0 +1,362 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  ParseIntPipe,
+  Patch,
+  Post,
+  Query,
+  Res,
+  UploadedFile,
+  UseGuards,
+  UseInterceptors,
+} from '@nestjs/common';
+import { FileInterceptor } from '@nestjs/platform-express';
+import { ApiBearerAuth, ApiConsumes, ApiTags } from '@nestjs/swagger';
+import type { Response } from 'express';
+import { HrmTechCategory } from '@prisma/client';
+import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
+import { CustomerGuard } from '../../common/guards/customer.guard';
+import { CurrentCustomer } from '../../common/decorators/current-customer.decorator';
+import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { HrmProjectsService } from './hrm-projects.service';
+import {
+  AddProjectTechnologyDto,
+  AddTaskCommentDto,
+  AssignEmployeeDto,
+  CreateMilestoneDto,
+  CreateProjectDocumentDto,
+  CreateProjectDto,
+  CreateProjectTaskDto,
+  CreateResourceRequirementDto,
+  CreateTechnologyDto,
+  LogTaskHoursDto,
+  QueryAvailableEmployeesDto,
+  QueryProjectsDto,
+  QueryProjectTasksDto,
+  UpdateAssignmentDto,
+  UpdateMilestoneDto,
+  UpdateProjectDto,
+  UpdateProjectTaskDto,
+  UpsertEmployeeSkillDto,
+} from './dto/hrm-project.dto';
+
+@ApiTags('HRM Project & Resource Management')
+@ApiBearerAuth()
+@UseGuards(JwtAuthGuard, CustomerGuard)
+@Controller('hrm/projects')
+export class HrmProjectsController {
+  constructor(private readonly service: HrmProjectsService) {}
+
+  @Get('dashboard')
+  getDashboard(@CurrentCustomer() tenantId: number, @CurrentUser() user: any) {
+    return this.service.getDashboard(tenantId, user);
+  }
+
+  @Get('reports')
+  getReports(@CurrentCustomer() tenantId: number, @CurrentUser() user: any) {
+    return this.service.getReports(tenantId, user);
+  }
+
+  @Get('reports/export')
+  async exportReports(
+    @CurrentCustomer() tenantId: number,
+    @Query('format') format: 'csv' | 'xlsx' = 'csv',
+    @CurrentUser() user: any,
+    @Res() res: Response,
+  ) {
+    const file = await this.service.exportProjectsReport(
+      tenantId,
+      format === 'xlsx' ? 'xlsx' : 'csv',
+      user,
+    );
+    res.setHeader('Content-Type', file.contentType);
+    res.setHeader('Content-Disposition', `attachment; filename="${file.filename}"`);
+    res.send(file.buffer);
+  }
+
+  @Post('attachments')
+  @ApiConsumes('multipart/form-data')
+  @UseInterceptors(FileInterceptor('file'))
+  uploadAttachment(
+    @CurrentCustomer() tenantId: number,
+    @UploadedFile() file: Express.Multer.File,
+  ) {
+    return this.service.uploadAttachment(tenantId, file);
+  }
+
+  // Technologies & Skills
+  @Get('technologies')
+  listTechnologies(
+    @CurrentCustomer() tenantId: number,
+    @Query('category') category?: HrmTechCategory,
+  ) {
+    return this.service.listTechnologies(tenantId, category);
+  }
+
+  @Post('technologies')
+  createTechnology(
+    @CurrentCustomer() tenantId: number,
+    @Body() dto: CreateTechnologyDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.createTechnology(tenantId, dto, user);
+  }
+
+  @Get('skills')
+  listEmployeeSkills(
+    @CurrentCustomer() tenantId: number,
+    @Query('employeeId') employeeId?: string,
+  ) {
+    return this.service.listEmployeeSkills(
+      tenantId,
+      employeeId ? Number(employeeId) : undefined,
+    );
+  }
+
+  @Post('skills')
+  upsertEmployeeSkill(
+    @CurrentCustomer() tenantId: number,
+    @Body() dto: UpsertEmployeeSkillDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.upsertEmployeeSkill(tenantId, dto, user);
+  }
+
+  @Delete('skills/:id')
+  deleteEmployeeSkill(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.deleteEmployeeSkill(tenantId, id, user);
+  }
+
+  // Available Employees & Resource Allocation
+  @Get('resources/available-employees')
+  getAvailableEmployees(
+    @CurrentCustomer() tenantId: number,
+    @Query() query: QueryAvailableEmployeesDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getAvailableEmployees(tenantId, query, user);
+  }
+
+  // Tasks (global + employee self-service)
+  @Get('tasks')
+  listTasks(
+    @CurrentCustomer() tenantId: number,
+    @Query() query: QueryProjectTasksDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listTasks(tenantId, query, user);
+  }
+
+  @Get('tasks/:taskId')
+  getTask(
+    @CurrentCustomer() tenantId: number,
+    @Param('taskId', ParseIntPipe) taskId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getTaskById(tenantId, taskId, user);
+  }
+
+  @Post('tasks')
+  createTask(
+    @CurrentCustomer() tenantId: number,
+    @Body() dto: CreateProjectTaskDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.createTask(tenantId, dto, user);
+  }
+
+  @Patch('tasks/:taskId')
+  updateTask(
+    @CurrentCustomer() tenantId: number,
+    @Param('taskId', ParseIntPipe) taskId: number,
+    @Body() dto: UpdateProjectTaskDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.updateTask(tenantId, taskId, dto, user);
+  }
+
+  @Post('tasks/:taskId/comments')
+  addTaskComment(
+    @CurrentCustomer() tenantId: number,
+    @Param('taskId', ParseIntPipe) taskId: number,
+    @Body() dto: AddTaskCommentDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.addTaskComment(tenantId, taskId, dto, user);
+  }
+
+  @Post('tasks/:taskId/time-logs')
+  logTaskHours(
+    @CurrentCustomer() tenantId: number,
+    @Param('taskId', ParseIntPipe) taskId: number,
+    @Body() dto: LogTaskHoursDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.logTaskHours(tenantId, taskId, dto, user);
+  }
+
+  // Projects CRUD
+  @Get()
+  listProjects(
+    @CurrentCustomer() tenantId: number,
+    @Query() query: QueryProjectsDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listProjects(tenantId, query, user);
+  }
+
+  @Post()
+  createProject(
+    @CurrentCustomer() tenantId: number,
+    @Body() dto: CreateProjectDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.createProject(tenantId, dto, user);
+  }
+
+  @Get(':id')
+  getProject(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getProjectById(tenantId, id, user);
+  }
+
+  @Patch(':id')
+  updateProject(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdateProjectDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.updateProject(tenantId, id, dto, user);
+  }
+
+  // Project Technologies
+  @Post(':id/technologies')
+  addProjectTechnology(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: AddProjectTechnologyDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.addProjectTechnology(tenantId, id, dto, user);
+  }
+
+  @Delete(':id/technologies/:technologyId')
+  removeProjectTechnology(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('technologyId', ParseIntPipe) technologyId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.removeProjectTechnology(tenantId, id, technologyId, user);
+  }
+
+  // Resource Requirements & Assignments
+  @Post(':id/requirements')
+  addResourceRequirement(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: CreateResourceRequirementDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.addResourceRequirement(tenantId, id, dto, user);
+  }
+
+  @Delete('requirements/:requirementId')
+  deleteResourceRequirement(
+    @CurrentCustomer() tenantId: number,
+    @Param('requirementId', ParseIntPipe) requirementId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.deleteResourceRequirement(tenantId, requirementId, user);
+  }
+
+  @Post(':id/assignments')
+  assignEmployee(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: AssignEmployeeDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.assignEmployee(tenantId, id, dto, user);
+  }
+
+  @Patch('assignments/:assignmentId')
+  updateAssignment(
+    @CurrentCustomer() tenantId: number,
+    @Param('assignmentId', ParseIntPipe) assignmentId: number,
+    @Body() dto: UpdateAssignmentDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.updateAssignment(tenantId, assignmentId, dto, user);
+  }
+
+  @Delete('assignments/:assignmentId')
+  removeAssignment(
+    @CurrentCustomer() tenantId: number,
+    @Param('assignmentId', ParseIntPipe) assignmentId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.removeAssignment(tenantId, assignmentId, user);
+  }
+
+  // Milestones
+  @Post(':id/milestones')
+  createMilestone(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: CreateMilestoneDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.createMilestone(tenantId, id, dto, user);
+  }
+
+  @Patch('milestones/:milestoneId')
+  updateMilestone(
+    @CurrentCustomer() tenantId: number,
+    @Param('milestoneId', ParseIntPipe) milestoneId: number,
+    @Body() dto: UpdateMilestoneDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.updateMilestone(tenantId, milestoneId, dto, user);
+  }
+
+  @Delete('milestones/:milestoneId')
+  deleteMilestone(
+    @CurrentCustomer() tenantId: number,
+    @Param('milestoneId', ParseIntPipe) milestoneId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.deleteMilestone(tenantId, milestoneId, user);
+  }
+
+  // Documents
+  @Post(':id/documents')
+  createDocument(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: CreateProjectDocumentDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.createDocument(tenantId, id, dto, user);
+  }
+
+  @Delete('documents/:docId')
+  deleteDocument(
+    @CurrentCustomer() tenantId: number,
+    @Param('docId', ParseIntPipe) docId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.deleteDocument(tenantId, docId, user);
+  }
+}
