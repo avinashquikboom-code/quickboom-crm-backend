@@ -53,6 +53,9 @@ export class AccountDeletionService {
     const isCustomerOwner = roles.includes('CUSTOMER') || roles.includes('CUSTOMER_ADMIN');
     const customerId = Number(user?.customerId);
     if (!user || user.employee || isUserSuperAdmin(user) || !isCustomerOwner || !Number.isInteger(customerId) || customerId <= 0) {
+      this.logger.warn(
+        `[ACCOUNT_DELETION_AUTH_DENIED] userId=${user?.id ?? 'unknown'} customerId=${user?.customerId ?? 'none'} roles=${JSON.stringify(roles)}`,
+      );
       throw new ForbiddenException('Only the customer account owner can request account deletion.');
     }
     return customerId;
@@ -100,10 +103,16 @@ export class AccountDeletionService {
     } catch (e: any) {
       // Partial unique index: a concurrent request won the race.
       if (e?.code === 'P2002') {
+        this.logger.warn(`[ACCOUNT_DELETION_DUPLICATE] customerId=${customerId} userId=${user?.id ?? 'unknown'}`);
         throw new ConflictException({ statusCode: 409, message: 'An account deletion request already exists for this account.', code: 'DELETION_REQUEST_EXISTS' });
       }
+      this.logger.error(`[ACCOUNT_DELETION_CREATE_FAILED] customerId=${customerId} error=${e?.message}`);
       throw e;
     }
+
+    this.logger.log(
+      `[ACCOUNT_DELETION_CREATED] requestId=${created.id} customerId=${customerId} userId=${user?.id ?? 'unknown'} status=${created.status}`,
+    );
 
     await this.audit(customerId, user, 'ACCOUNT_DELETION_REQUESTED', `Customer requested account deletion (request #${created.id}).`, { requestId: created.id });
     await this.notifyCustomer(customerId, created.id, 'Account deletion request submitted',
@@ -155,6 +164,9 @@ export class AccountDeletionService {
 
   private assertSuperAdmin(user: any) {
     if (!isUserSuperAdmin(user)) {
+      this.logger.warn(
+        `[ACCOUNT_DELETION_ADMIN_DENIED] userId=${user?.id ?? 'unknown'} role=${user?.role ?? 'unknown'}`,
+      );
       throw new ForbiddenException('Only a Super Admin can manage account deletion requests.');
     }
   }
@@ -195,6 +207,9 @@ export class AccountDeletionService {
     const sum = (k: string) => counts[k] || 0;
 
     const data = await Promise.all(rows.map((r) => this.toAdminRow(r)));
+    this.logger.log(
+      `[ACCOUNT_DELETION_ADMIN_LIST] actorUserId=${user?.id ?? 'unknown'} statusFilter=${q.status || 'ALL'} returned=${data.length} total=${total}`,
+    );
     return {
       data,
       meta: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) },
@@ -220,9 +235,11 @@ export class AccountDeletionService {
       id: r.id,
       customerId: r.customerId,
       customerName: live?.name || snap.name || 'Deleted customer',
+      companyName: live?.companyName || snap.companyName || null,
       registeredEmail: live?.email || snap.email || null,
       mobileNumber: live?.phone || snap.phone || null,
       requestedAt: r.createdAt,
+      updatedAt: r.updatedAt,
       reason: r.reason,
       subscriptionCount: impact.activeSubscriptions ?? 0,
       pendingWorkCount: impact.openWorks ?? 0,
