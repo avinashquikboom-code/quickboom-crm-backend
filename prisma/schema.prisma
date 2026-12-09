@@ -6640,3 +6640,149 @@ model HrmProjectReminderLog {
   @@index([projectId, status])
   @@map("hrm_project_reminder_logs")
 }
+
+// ---------------------------------------------------------------------------
+// Private Cloud Storage / File Manager (Admin-managed, 1 GB quota)
+// ---------------------------------------------------------------------------
+
+enum StorageFileCategory {
+  PDF
+  WORD
+  EXCEL
+  POWERPOINT
+  IMAGE
+  ARCHIVE
+  TEXT
+  AUDIO
+  VIDEO
+  OTHER
+}
+
+enum FileSharePermission {
+  VIEW
+  PREVIEW
+  DOWNLOAD
+}
+
+enum FileShareAccessStatus {
+  ACTIVE
+  REVOKED
+  EXPIRED
+}
+
+model StorageFolder {
+  id            Int       @id @default(autoincrement())
+  name          String    @db.VarChar(255)
+  parentId      Int?
+  tenantId      Int?
+  createdById   Int?
+  createdByName String?   @db.VarChar(255)
+  isDeleted     Boolean   @default(false)
+  deletedAt     DateTime?
+  deletedById   Int?
+  deletedByName String?   @db.VarChar(255)
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  parent   StorageFolder?  @relation("StorageFolderTree", fields: [parentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  children StorageFolder[] @relation("StorageFolderTree")
+  files    StoredFile[]
+  shares   FileShare[]
+  logs     FileAccessLog[]
+
+  @@index([tenantId, parentId, isDeleted])
+  @@index([tenantId, isDeleted, deletedAt])
+  @@map("storage_folders")
+}
+
+model StoredFile {
+  id                     Int                 @id @default(autoincrement())
+  fileUuid               String              @unique @db.VarChar(64)
+  originalName           String              @db.VarChar(255)
+  storedName             String              @db.VarChar(255)
+  extension              String              @db.VarChar(32)
+  mimeType               String              @db.VarChar(255)
+  detectedMimeType       String?             @db.VarChar(255)
+  fileCategory           StorageFileCategory @default(OTHER)
+  sizeBytes              BigInt
+  storageKey             String              @unique @db.VarChar(512)
+  storageProvider        String              @default("S3") @db.VarChar(32)
+  isEncrypted            Boolean             @default(false)
+  folderId               Int?
+  tenantId               Int?
+  uploadedById           Int?
+  uploadedByName         String?             @db.VarChar(255)
+  isPasswordProtected    Boolean             @default(false)
+  passwordHash           String?             @db.VarChar(512)
+  passwordUpdatedAt      DateTime?
+  passwordFailedAttempts Int                 @default(0)
+  passwordLockedUntil    DateTime?
+  isDeleted              Boolean             @default(false)
+  deletedAt              DateTime?
+  deletedById            Int?
+  deletedByName          String?             @db.VarChar(255)
+  permanentlyDeletedAt   DateTime?
+  createdAt              DateTime            @default(now())
+  updatedAt              DateTime            @updatedAt
+
+  folder StorageFolder?  @relation(fields: [folderId], references: [id], onDelete: SetNull)
+  shares FileShare[]
+  logs   FileAccessLog[]
+
+  @@index([tenantId, folderId, isDeleted, permanentlyDeletedAt])
+  @@index([tenantId, isDeleted, permanentlyDeletedAt])
+  @@index([tenantId, fileCategory, isDeleted])
+  @@map("stored_files")
+}
+
+model FileShare {
+  id                   Int                   @id @default(autoincrement())
+  fileId               Int?
+  folderId             Int?
+  tenantId             Int?
+  sharedById           Int?
+  sharedByName         String?               @db.VarChar(255)
+  sharedWithEmployeeId Int
+  permission           FileSharePermission   @default(DOWNLOAD)
+  accessStatus         FileShareAccessStatus @default(ACTIVE)
+  expiresAt            DateTime?
+  lastAccessedAt       DateTime?
+  notificationStatus   String?               @db.VarChar(32)
+  notificationError    String?               @db.Text
+  revokedAt            DateTime?
+  revokedById          Int?
+  createdAt            DateTime              @default(now())
+  updatedAt            DateTime              @updatedAt
+
+  file   StoredFile?    @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  folder StorageFolder? @relation(fields: [folderId], references: [id], onDelete: Cascade)
+
+  @@index([sharedWithEmployeeId, accessStatus])
+  @@index([fileId, accessStatus])
+  @@index([folderId, accessStatus])
+  @@index([tenantId, accessStatus])
+  @@map("file_shares")
+}
+
+model FileAccessLog {
+  id              Int      @id @default(autoincrement())
+  fileId          Int?
+  folderId        Int?
+  tenantId        Int?
+  actorUserId     Int?
+  actorEmployeeId Int?
+  actorName       String?  @db.VarChar(255)
+  actorRole       String?  @db.VarChar(64)
+  action          String   @db.VarChar(64)
+  ipAddress       String?  @db.VarChar(64)
+  details         Json?
+  createdAt       DateTime @default(now())
+
+  file   StoredFile?    @relation(fields: [fileId], references: [id], onDelete: SetNull)
+  folder StorageFolder? @relation(fields: [folderId], references: [id], onDelete: SetNull)
+
+  @@index([fileId, createdAt])
+  @@index([folderId, createdAt])
+  @@index([tenantId, createdAt])
+  @@map("file_access_logs")
+}
