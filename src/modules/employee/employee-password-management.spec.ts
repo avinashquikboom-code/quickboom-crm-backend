@@ -216,7 +216,7 @@ describe('Admin Employee Password Management', () => {
   it('rejects unauthorized employee caller with 403 ForbiddenException', async () => {
     const prisma = createMockPrisma();
     const service = new EmployeeService(prisma);
-    const controller = new EmployeeController(service, {} as any);
+    const controller = new EmployeeController(service, {} as any, {} as any);
 
     const regularEmployeeUser = {
       id: 501,

@@ -16,6 +16,7 @@ import { ApiTags, ApiOperation, ApiBearerAuth, ApiQuery } from '@nestjs/swagger'
 import { EmployeeService } from './employee.service';
 import { WorkService } from '../work/work.service';
 import { WorkStatus } from '@prisma/client';
+import { PrismaService } from '../../prisma/prisma.service';
 import {
   AdminForcePasswordChangeDto,
   AdminSetEmployeePasswordDto,
@@ -36,6 +37,7 @@ export class EmployeeController {
   constructor(
     private readonly employeeService: EmployeeService,
     private readonly workService: WorkService,
+    private readonly prisma: PrismaService,
   ) {}
 
   private assertEmployeePermission(user: any, action: 'EDIT' | 'DELETE') {
@@ -719,6 +721,81 @@ export class EmployeeController {
       customerId: targetCustomerId,
       isSuperAdmin,
     });
+  }
+
+  @Put(':id/company-admin-access')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Grant or revoke Company Admin app access for an employee' })
+  async updateCompanyAdminAccess(
+    @Param('id') id: string,
+    @Body() body: { granted: boolean },
+    @CurrentUser() user: any,
+  ) {
+    if (!isUserSuperAdmin(user) && !isUserAdmin(user)) {
+      throw new ForbiddenException('Only Super Admin or Company Admin can manage Company Admin app access.');
+    }
+    const employeeId = parseInt(id, 10);
+    if (isNaN(employeeId)) throw new BadRequestException('Invalid employee ID.');
+    const customerId = Number(user.customerId || user.employee?.customerId);
+    if (!Number.isInteger(customerId) || customerId <= 0) {
+      throw new BadRequestException('Could not resolve company context.');
+    }
+    const granted = Boolean(body?.granted);
+    const existing = await this.prisma.employeeModuleOverride.findFirst({
+      where: { customerId, employeeId, moduleKey: 'COMPANY_ADMIN_APP' },
+    });
+    if (existing) {
+      await this.prisma.employeeModuleOverride.update({
+        where: { id: existing.id },
+        data: { override: granted ? 'ALLOW' : 'DEFAULT' },
+      });
+    } else if (granted) {
+      await this.prisma.employeeModuleOverride.create({
+        data: { customerId, employeeId, moduleKey: 'COMPANY_ADMIN_APP', override: 'ALLOW' },
+      });
+    }
+    return {
+      success: true,
+      employeeId,
+      companyAdminAccess: granted,
+      message: granted
+        ? 'Company Admin app access granted.'
+        : 'Company Admin app access revoked.',
+    };
+  }
+
+  @Get(':id/company-admin-access')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Check Company Admin app access for an employee' })
+  async getCompanyAdminAccess(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    if (!isUserSuperAdmin(user) && !isUserAdmin(user)) {
+      throw new ForbiddenException('Only Super Admin or Company Admin can view Company Admin app access.');
+    }
+    const employeeId = parseInt(id, 10);
+    if (isNaN(employeeId)) throw new BadRequestException('Invalid employee ID.');
+    const customerId = Number(user.customerId || user.employee?.customerId);
+    const employee = await this.prisma.employee.findFirst({
+      where: { id: employeeId, ...(customerId > 0 ? { customerId } : {}) },
+      include: {
+        designation: true,
+        employeeModuleOverrides: { where: { moduleKey: 'COMPANY_ADMIN_APP' } },
+      },
+    });
+    if (!employee) throw new BadRequestException('Employee not found.');
+    const designationAccess = (employee.designation as any)?.companyAdminAccess === true;
+    const overrideRecord = employee.employeeModuleOverrides?.[0];
+    const overrideGranted = overrideRecord?.override === 'ALLOW';
+    return {
+      success: true,
+      employeeId,
+      designation: employee.designation?.name || null,
+      designationCompanyAdminAccess: designationAccess,
+      explicitOverride: overrideRecord ? overrideRecord.override : null,
+      hasAccess: designationAccess || overrideGranted,
+    };
   }
 }
 

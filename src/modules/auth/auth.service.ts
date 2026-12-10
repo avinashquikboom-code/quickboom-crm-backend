@@ -34,6 +34,7 @@ import { EmployeeType, RoleType, SubscriptionStatus } from '@prisma/client';
 import { QBIdGenerator } from './qb-id.generator';
 import { CrmEmployeeCategory, classifyCrmEmployee, isAuthorizedSalesTelecaller, isSalesDepartmentEmployee } from '../../common/crm/crm-employee-category';
 import { assertCrmAppEmployee, crmCategoryForEmployee } from '../../common/crm/crm-app-access';
+import { assertCompanyAdminAppAccess, COMPANY_ADMIN_ACCESS_RESTRICTED_MESSAGE, COMPANY_ADMIN_ACCESS_RESTRICTED_TITLE } from '../../common/company-admin/company-admin-app-access';
 import { Msg91Service } from '../msg91/msg91.service';
 import { EmailService } from '../email/email.service';
 import { WHATSAPP_EVENT_KEYS } from '../../common/constants/whatsapp-events';
@@ -669,6 +670,7 @@ export class AuthService {
     targetApp?: string,
     crmApp = false,
     customerApp = false,
+    companyAdminApp = false,
   ) {
     let email: string;
     let password = '';
@@ -1462,6 +1464,10 @@ export class AuthService {
       await assertCrmAppEmployee(this.prisma, user);
     }
 
+    if (companyAdminApp) {
+      await assertCompanyAdminAppAccess(this.prisma, user);
+    }
+
     const tokens = await this.generateTokens(
       user.id,
       effectiveCustomerId,
@@ -1599,7 +1605,7 @@ export class AuthService {
     );
   }
 
-  async refreshToken(dto: RefreshTokenDto, crmApp = false) {
+  async refreshToken(dto: RefreshTokenDto, crmApp = false, companyAdminApp = false) {
     const rawToken = (dto.refreshToken || '').trim();
     if (!rawToken) {
       this.emitAuthEvent('AUTH_REFRESH_FAILED', { reason: 'MISSING_REFRESH_TOKEN' });
@@ -1868,6 +1874,10 @@ export class AuthService {
         throw new ForbiddenException('Field Sales Executive accounts must use the QB Suite Visitor App. Access to the CRM mobile app is not permitted.');
       }
       await assertCrmAppEmployee(this.prisma, user);
+    }
+
+    if (companyAdminApp) {
+      await assertCompanyAdminAppAccess(this.prisma, user);
     }
 
     const rememberMe = Boolean(payload?.rememberMe);
@@ -2506,9 +2516,9 @@ export class AuthService {
   /**
    * Verifies OTP code and logs the user in, issuing JWT tokens and roles.
    */
-  async verifyOtp(dto: VerifyMobileOtpDto | VerifyOtpDto, crmApp = false, customerApp = false) {
+  async verifyOtp(dto: VerifyMobileOtpDto | VerifyOtpDto, crmApp = false, customerApp = false, companyAdminApp = false) {
     if ((dto as any).email && !(dto as any).mobile) {
-      return this.verifyEmailOtp(dto as any, crmApp);
+      return this.verifyEmailOtp(dto as any, crmApp, companyAdminApp);
     }
 
     const rawMobile = (dto as any).mobile?.trim();
@@ -2636,6 +2646,9 @@ export class AuthService {
         throw new ForbiddenException('Field Sales Executive accounts must use the QB Suite Visitor App. Access to the CRM mobile app is not permitted.');
       }
       await assertCrmAppEmployee(this.prisma, user);
+    }
+    if (companyAdminApp) {
+      await assertCompanyAdminAppAccess(this.prisma, user);
     }
     if (customerApp) {
       const origin = String(user.customer?.source || '').trim().toUpperCase();
@@ -2859,7 +2872,7 @@ export class AuthService {
   /**
    * Verifies 6-digit Email OTP and authenticates the user, issuing tokens and roles.
    */
-  async verifyEmailOtp(dto: VerifyOtpDto, crmApp = false) {
+  async verifyEmailOtp(dto: VerifyOtpDto, crmApp = false, companyAdminApp = false) {
     const rawEmail = dto.email?.trim().toLowerCase();
     const otpCode = dto.otp?.trim();
 
@@ -2981,6 +2994,10 @@ export class AuthService {
         throw new ForbiddenException('Field Sales Executive accounts must use the QB Suite Visitor App. Access to the CRM mobile app is not permitted.');
       }
       await assertCrmAppEmployee(this.prisma, user);
+    }
+
+    if (companyAdminApp) {
+      await assertCompanyAdminAppAccess(this.prisma, user);
     }
 
     // Resolve primary role
@@ -4905,5 +4922,70 @@ export class AuthService {
       deletedSessionsCount: deletedSessions.count,
       message: 'Super Admin password successfully updated, sessions revoked, and audit log recorded.',
     };
+  }
+
+  async checkApplicationAccess(application: string, user: any) {
+    const app = String(application || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+
+    if (app === 'company_admin' || app === 'company-admin') {
+      try {
+        const category = await assertCompanyAdminAppAccess(this.prisma, user);
+        return {
+          success: true,
+          allowed: true,
+          application: 'company_admin',
+          category,
+          role: String(user?.role || ''),
+          companyId: user?.customerId || user?.employee?.customerId || null,
+          department: user?.employee?.department?.name || null,
+          permissions: this.resolvePermissions(user),
+        };
+      } catch (error) {
+        return {
+          success: true,
+          allowed: false,
+          application: 'company_admin',
+          reason: error instanceof ForbiddenException
+            ? (error.getResponse() as any)?.message || error.message
+            : COMPANY_ADMIN_ACCESS_RESTRICTED_MESSAGE,
+        };
+      }
+    }
+
+    if (app === 'crm') {
+      try {
+        const category = await assertCrmAppEmployee(this.prisma, user);
+        return {
+          success: true,
+          allowed: true,
+          application: 'crm',
+          category,
+          role: String(user?.role || ''),
+          companyId: user?.customerId || user?.employee?.customerId || null,
+          department: user?.employee?.department?.name || null,
+        };
+      } catch (error) {
+        return {
+          success: true,
+          allowed: false,
+          application: 'crm',
+          reason: error instanceof ForbiddenException
+            ? (error.getResponse() as any)?.message || error.message
+            : 'CRM access denied.',
+        };
+      }
+    }
+
+    return {
+      success: false,
+      allowed: false,
+      application: app || null,
+      reason: `Unknown application: ${application}. Valid applications: company_admin, crm.`,
+    };
+  }
+
+  private resolvePermissions(user: any): string[] {
+    const permissions = Array.isArray(user?.permissions) ? user.permissions : [];
+    return permissions.map((p: any) => `${p?.module || ''}.${p?.action || ''}`).filter(Boolean);
   }
 }

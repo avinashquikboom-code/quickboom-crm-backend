@@ -80,7 +80,7 @@ describe('API Authentication & Authorization Spec (GET /api/v1/employees/:id)', 
     } as any;
 
     const mockWorkService = {} as any;
-    employeeController = new EmployeeController(employeeService, mockWorkService);
+    employeeController = new EmployeeController(employeeService, mockWorkService, {} as any);
   });
 
   describe('1. Token Verification & Authorization Header Handling', () => {

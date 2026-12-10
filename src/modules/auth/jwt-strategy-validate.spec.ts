@@ -298,7 +298,7 @@ describe('API Controller regression checks with validated user context', () => {
       }),
     };
 
-    const controller = new EmployeeController(mockEmployeeService as any, {} as any);
+    const controller = new EmployeeController(mockEmployeeService as any, {} as any, {} as any);
     const mockUser = { id: 1, customerId: 10, role: 'SUPER_ADMIN', permissions: ['*'] };
 
     const result = await controller.findAll(mockUser, 10, undefined, undefined, undefined, undefined, undefined, undefined, undefined, '1', '100');

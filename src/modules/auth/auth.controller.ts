@@ -1,4 +1,4 @@
-import { BadRequestException, Body, Controller, Delete, Get, Headers, HttpCode, HttpStatus, Param, Post, Put, UseGuards } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Delete, Get, Headers, HttpCode, HttpStatus, Param, Post, Put, Query, UseGuards } from '@nestjs/common';
 import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger';
 import { AuthService } from './auth.service';
 import {
@@ -75,7 +75,8 @@ export class AuthController {
   @ApiOperation({ summary: 'Verify OTP code and authenticate user' })
   @ApiResponse({ status: 200, description: 'User authenticated successfully' })
   async verifyOtp(@Body() dto: VerifyOtpDto | VerifyMobileOtpDto, @Headers('x-app') app?: string) {
-    return this.authService.verifyOtp(dto as any, String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.verifyOtp(dto as any, appName === 'crm', false, appName === 'company_admin');
   }
 
   @Public()
@@ -84,7 +85,8 @@ export class AuthController {
   @ApiOperation({ summary: 'Verify 6-digit Email OTP and authenticate user' })
   @ApiResponse({ status: 200, description: 'User authenticated successfully via email OTP' })
   async verifyEmailOtp(@Body() dto: VerifyOtpDto, @Headers('x-app') app?: string) {
-    return this.authService.verifyEmailOtp(dto, String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.verifyEmailOtp(dto, appName === 'crm', appName === 'company_admin');
   }
 
   @Public()
@@ -92,7 +94,8 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Alias for verifying email OTP' })
   async emailVerifyOtpAlias(@Body() dto: VerifyOtpDto, @Headers('x-app') app?: string) {
-    return this.authService.verifyEmailOtp(dto, String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.verifyEmailOtp(dto, appName === 'crm', appName === 'company_admin');
   }
 
   @Public()
@@ -118,7 +121,7 @@ export class AuthController {
   @ApiResponse({ status: 200, description: 'Logged in successfully' })
   async login(@Body() dto: LoginDto, @Headers('x-client-type') clientType?: string, @Headers('x-app') app?: string) {
     const appName = String(app || '').toLowerCase();
-    return this.authService.login(dto, clientType, undefined, appName === 'crm', appName === 'customer');
+    return this.authService.login(dto, clientType, undefined, appName === 'crm', appName === 'customer', appName === 'company_admin');
   }
 
   @Public()
@@ -134,7 +137,8 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Employee mobile application login' })
   async employeeLogin(@Body() dto: LoginDto, @Headers('x-app') app?: string) {
-    return this.authService.login(dto, 'EMPLOYEE_MOBILE', undefined, String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.login(dto, 'EMPLOYEE_MOBILE', undefined, appName === 'crm', false, appName === 'company_admin');
   }
 
   @Public()
@@ -142,7 +146,8 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Employee mobile application login alias' })
   async loginEmployee(@Body() dto: LoginDto, @Headers('x-app') app?: string) {
-    return this.authService.login(dto, 'EMPLOYEE', undefined, String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.login(dto, 'EMPLOYEE', undefined, appName === 'crm', false, appName === 'company_admin');
   }
 
   @Public()
@@ -150,7 +155,8 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Mobile application login alias' })
   async mobileLogin(@Body() dto: LoginDto, @Headers('x-app') app?: string) {
-    return this.authService.login(dto, 'EMPLOYEE_MOBILE', undefined, String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.login(dto, 'EMPLOYEE_MOBILE', undefined, appName === 'crm', false, appName === 'company_admin');
   }
 
   @Public()
@@ -159,7 +165,8 @@ export class AuthController {
   @ApiOperation({ summary: 'Customer mobile/web portal login with email and password' })
   @ApiResponse({ status: 200, description: 'Customer logged in successfully' })
   async customerLogin(@Body() dto: LoginDto, @Headers('x-app') app?: string) {
-    return this.authService.login(dto, 'CUSTOMER_MOBILE', undefined, String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.login(dto, 'CUSTOMER_MOBILE', undefined, appName === 'crm', false, appName === 'company_admin');
   }
 
   @Public()
@@ -167,7 +174,8 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Refresh JWT Access Token using Refresh Token' })
   async refresh(@Body() dto: RefreshTokenDto, @Headers('x-app') app?: string) {
-    return this.authService.refreshToken(dto, String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.refreshToken(dto, appName === 'crm', appName === 'company_admin');
   }
 
   @Public()
@@ -175,7 +183,8 @@ export class AuthController {
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Alias for refresh token' })
   async refreshTokensAlias(@Body() dto: RefreshTokenDto, @Headers('x-app') app?: string) {
-    return this.authService.refreshToken(dto, String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.refreshToken(dto, appName === 'crm', appName === 'company_admin');
   }
 
   @Public()
@@ -339,6 +348,18 @@ export class AuthController {
       throw new BadRequestException(`Invalid role ID: ${id}`);
     }
     return this.authService.updateRolePermissions(numId, body.permissions || [], user);
+  }
+
+  @UseGuards(JwtAuthGuard)
+  @Get('application-access')
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Check application-level access for the authenticated user' })
+  @ApiResponse({ status: 200, description: 'Application access status returned' })
+  async checkApplicationAccess(
+    @Query('application') application: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.authService.checkApplicationAccess(application, user);
   }
 }
 
