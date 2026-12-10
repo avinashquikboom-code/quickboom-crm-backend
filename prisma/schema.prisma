@@ -1558,6 +1558,7 @@ model Employee {
   devChatMessages             DevChatMessage[]                 @relation("DevChatSender")
   devChatReactions            DevChatMessageReaction[]
   devChatReceipts             DevChatMessageReceipt[]
+  devChatNotificationPref     DevChatNotificationPreference?
   issueAssignmentPrev        HrmProjectIssueAssignmentHistory[] @relation("IssueAssignPrev")
   issueAssignmentNext        HrmProjectIssueAssignmentHistory[] @relation("IssueAssignNext")
   issueAssignmentActor       HrmProjectIssueAssignmentHistory[] @relation("IssueAssignActor")
@@ -7630,4 +7631,21 @@ model DevChatMembershipLog {
   @@index([conversationId, createdAt])
   @@index([employeeId, createdAt])
   @@map("dev_chat_membership_logs")
+}
+
+model DevChatNotificationPreference {
+  id                 Int      @id @default(autoincrement())
+  employeeId         Int      @unique
+  directMessages     Boolean  @default(true)
+  projectGroups      Boolean  @default(true)
+  mentions           Boolean  @default(true)
+  attachments        Boolean  @default(true)
+  soundEnabled       Boolean  @default(true)
+  showMessagePreview Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@map("dev_chat_notification_preferences")
 }

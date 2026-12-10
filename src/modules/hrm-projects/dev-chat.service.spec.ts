@@ -67,6 +67,11 @@ describe('DevChatService', () => {
       devChatMessageReceipt: { updateMany: jest.fn() },
       devChatAttachment: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
       devChatMembershipLog: { create: jest.fn().mockResolvedValue({ id: 1 }), findMany: jest.fn().mockResolvedValue([]) },
+      devChatNotificationPreference: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockImplementation(async ({ data }: any) => ({ id: 1, ...data })),
+        upsert: jest.fn().mockImplementation(async ({ create }: any) => ({ id: 1, ...create })),
+      },
       $transaction: jest.fn(async (cb: any) => (typeof cb === 'function' ? cb(prisma) : Promise.all(cb))),
     };
     gateway = {
@@ -80,7 +85,7 @@ describe('DevChatService', () => {
       getPresignedUrl: jest.fn().mockResolvedValue('https://signed.example/file'),
     };
     notificationService = {
-      createNotification: jest.fn().mockResolvedValue(undefined),
+      sendPushNotification: jest.fn().mockResolvedValue(undefined),
     };
     service = new DevChatService(prisma, gateway, s3Service, notificationService);
   });
@@ -326,6 +331,62 @@ describe('DevChatService', () => {
       30,
       'group:member_removed',
       { conversationId: 30, employeeId: 51 },
+    );
+  });
+
+  it('dispatches FCM push for mentions, respects muted conversations, and hides previews when disabled', async () => {
+    prisma.devChatConversation.findFirst.mockResolvedValue({
+      id: 10,
+      customerId: 100,
+      type: DevChatConversationType.DIRECT,
+      members: [{ id: 1, employeeId: 50, isActive: true }],
+    });
+    prisma.devChatConversationMember.findMany.mockResolvedValueOnce([
+      {
+        employeeId: 51,
+        mutedNotifications: false,
+        employee: { id: 51, userId: 201, firstName: 'Meera', lastName: 'Shah', employeeCode: 'EMP51' },
+      },
+      {
+        employeeId: 52,
+        mutedNotifications: true,
+        employee: { id: 52, userId: 202, firstName: 'Muted', lastName: 'User', employeeCode: 'EMP52' },
+      },
+    ]);
+    prisma.devChatMessage.create.mockResolvedValueOnce({
+      id: 800,
+      conversationId: 10,
+      senderId: 50,
+      content: 'Hey @Meera check this',
+      createdAt: new Date(),
+      sender: devEmp1,
+      attachments: [],
+      reactions: [],
+      receipts: [],
+    });
+    prisma.devChatNotificationPreference.findUnique.mockResolvedValueOnce({
+      employeeId: 51,
+      directMessages: true,
+      projectGroups: true,
+      mentions: true,
+      attachments: true,
+      soundEnabled: false,
+      showMessagePreview: false,
+    });
+
+    await service.sendMessage(100, devEmp1, 10, { content: 'Hey @Meera check this' });
+
+    expect(notificationService.sendPushNotification).toHaveBeenCalledTimes(1);
+    expect(notificationService.sendPushNotification).toHaveBeenCalledWith(
+      expect.objectContaining({
+        userId: 201,
+        body: 'You have a new message',
+        data: expect.objectContaining({
+          notificationType: 'CHAT_MENTION',
+          conversationId: '10',
+          soundEnabled: 'false',
+        }),
+      }),
     );
   });
 });
