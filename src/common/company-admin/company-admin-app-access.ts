@@ -18,10 +18,9 @@ export function classifyCompanyAdminAccess(params: {
   userRole?: string;
   roleType?: string;
   userRoles?: Array<{ role?: { name?: string; type?: string } }>;
-  designationCompanyAdminAccess?: boolean;
   employeeModuleOverrides?: Array<{ moduleKey?: string; override?: string }>;
 }): CompanyAdminAppCategory {
-  const { userRole, roleType, userRoles, designationCompanyAdminAccess, employeeModuleOverrides } = params;
+  const { userRole, roleType, userRoles, employeeModuleOverrides } = params;
   const upperRole = String(userRole || '').toUpperCase();
   const upperRoleType = String(roleType || '').toUpperCase();
 
@@ -31,29 +30,25 @@ export function classifyCompanyAdminAccess(params: {
 
   if (
     upperRole === 'COMPANY_ADMIN' ||
+    upperRoleType === 'COMPANY_ADMIN' ||
     upperRole === 'CUSTOMER_ADMIN' ||
-    upperRoleType === 'CUSTOMER_ADMIN' ||
-    upperRoleType === 'TENANT_ADMIN'
+    upperRoleType === 'CUSTOMER_ADMIN'
   ) {
     return 'COMPANY_ADMIN';
   }
 
   const roles = Array.isArray(userRoles) ? userRoles : [];
-  const hasAdminRole = roles.some((ur) => {
-    const roleName = String(ur?.role?.name || '').toUpperCase();
-    const roleType = String(ur?.role?.type || '').toUpperCase();
+  const hasCompanyAdminRole = roles.some((ur) => {
+    const rType = String(ur?.role?.type || '').toUpperCase();
+    const rName = String(ur?.role?.name || '').toUpperCase();
     return (
-      roleName === 'SUPER_ADMIN' || roleType === 'SUPER_ADMIN' ||
-      roleName === 'CUSTOMER_ADMIN' || roleType === 'CUSTOMER_ADMIN' ||
-      roleName === 'TENANT_ADMIN' || roleType === 'TENANT_ADMIN' ||
-      roleName === 'COMPANY_ADMIN'
+      rType === 'SUPER_ADMIN' || rName === 'SUPER_ADMIN' ||
+      rType === 'COMPANY_ADMIN' || rName === 'COMPANY_ADMIN' ||
+      rType === 'CUSTOMER_ADMIN' || rName === 'CUSTOMER_ADMIN' ||
+      rType === 'TENANT_ADMIN'
     );
   });
-  if (hasAdminRole) return 'COMPANY_ADMIN';
-
-  if (designationCompanyAdminAccess === true) {
-    return 'AUTHORIZED_EMPLOYEE';
-  }
+  if (hasCompanyAdminRole) return 'COMPANY_ADMIN';
 
   const overrides = Array.isArray(employeeModuleOverrides) ? employeeModuleOverrides : [];
   const hasOverride = overrides.some((o) => {
@@ -78,8 +73,8 @@ export async function assertCompanyAdminAppAccess(
 
   if (
     userRole === 'SUPER_ADMIN' || roleType === 'SUPER_ADMIN' ||
-    userRole === 'COMPANY_ADMIN' || userRole === 'CUSTOMER_ADMIN' ||
-    roleType === 'CUSTOMER_ADMIN' || roleType === 'TENANT_ADMIN'
+    userRole === 'COMPANY_ADMIN' || roleType === 'COMPANY_ADMIN' ||
+    userRole === 'CUSTOMER_ADMIN' || roleType === 'CUSTOMER_ADMIN'
   ) {
     return classifyCompanyAdminAccess({ userRole, roleType, userRoles });
   }
@@ -88,8 +83,9 @@ export async function assertCompanyAdminAppAccess(
     const rType = String(ur?.role?.type || '').toUpperCase();
     const rName = String(ur?.role?.name || '').toUpperCase();
     return (
-      rType === 'SUPER_ADMIN' || rType === 'CUSTOMER_ADMIN' || rType === 'TENANT_ADMIN' ||
-      rName === 'SUPER_ADMIN' || rName === 'CUSTOMER_ADMIN' || rName === 'COMPANY_ADMIN'
+      rType === 'SUPER_ADMIN' || rType === 'COMPANY_ADMIN' ||
+      rType === 'CUSTOMER_ADMIN' || rType === 'TENANT_ADMIN' ||
+      rName === 'SUPER_ADMIN' || rName === 'COMPANY_ADMIN' || rName === 'CUSTOMER_ADMIN'
     );
   });
   if (adminUserRole) {
@@ -108,21 +104,18 @@ export async function assertCompanyAdminAppAccess(
         ],
       },
       include: {
-        designation: true,
         employeeModuleOverrides: true,
       },
     }).catch(() => null);
     if (loaded) employee = loaded;
   }
 
-  const designationAccess = employee?.designation?.companyAdminAccess === true;
   const overrides = Array.isArray(employee?.employeeModuleOverrides) ? employee.employeeModuleOverrides : [];
 
   const category = classifyCompanyAdminAccess({
     userRole,
     roleType,
     userRoles,
-    designationCompanyAdminAccess: designationAccess,
     employeeModuleOverrides: overrides,
   });
 
