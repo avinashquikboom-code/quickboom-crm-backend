@@ -55,6 +55,16 @@ describe('HrmProjectsService', () => {
         create: jest.fn(),
         update: jest.fn(),
       },
+      hrmProjectTeam: {
+        findMany: jest.fn().mockResolvedValue([]),
+        findFirst: jest.fn(),
+        upsert: jest.fn(),
+        update: jest.fn(),
+      },
+      team: {
+        findMany: jest.fn().mockResolvedValue([]),
+        count: jest.fn().mockResolvedValue(0),
+      },
       hrmProjectMilestone: {
         findMany: jest.fn().mockResolvedValue([]),
         findFirst: jest.fn(),
@@ -451,7 +461,7 @@ describe('HrmProjectsService', () => {
     });
     prisma.hrmProjectAssignment.update.mockResolvedValueOnce({ id: 99, isActive: false });
     const remRes = await service.removeAssignment(100, 99, adminUser);
-    expect(remRes).toEqual({ removed: true });
+    expect(remRes).toEqual({ removed: true, preservedOpenTaskCount: 0 });
     expect(prisma.hrmProjectAssignment.update).toHaveBeenCalledWith(
       expect.objectContaining({
         where: { id: 99 },
@@ -514,5 +524,134 @@ describe('HrmProjectsService', () => {
     );
     expect(created.id).toBe(300);
     expect(prisma.hrmProjectTaskAssignmentHistory.create).toHaveBeenCalled();
+  });
+
+  it('bulk assigns Development employees and skips duplicates', async () => {
+    const prisma = createPrismaMock();
+    const service = new HrmProjectsService(prisma, undefined, undefined);
+
+    prisma.hrmProject.findFirst.mockResolvedValue({
+      id: 10,
+      customerId: 100,
+      name: 'Alpha',
+      code: 'ALP-1',
+    });
+    prisma.employee.findMany.mockResolvedValue([
+      {
+        id: 50,
+        firstName: 'Aarav',
+        lastName: 'Patel',
+        status: 'ACTIVE',
+        userId: 25,
+        department: { id: 1, name: 'Development', code: 'DEV' },
+        designation: { id: 2, name: 'Backend Developer' },
+      },
+      {
+        id: 51,
+        firstName: 'Meera',
+        lastName: 'Nair',
+        status: 'ACTIVE',
+        userId: 26,
+        department: { id: 1, name: 'Development', code: 'DEV' },
+        designation: { id: 3, name: 'Flutter Developer' },
+      },
+    ]);
+    prisma.hrmProjectAssignment.findMany.mockResolvedValueOnce([{ employeeId: 50 }]);
+    prisma.hrmProjectAssignment.create.mockResolvedValueOnce({ id: 201, employeeId: 51 });
+
+    const res = await service.bulkAssignEmployees(
+      100,
+      10,
+      { employeeIds: [50, 51], allocationPercent: 50 },
+      adminUser,
+    );
+
+    expect(res.assignedCount).toBe(1);
+    expect(res.skippedCount).toBe(1);
+    expect(prisma.hrmProjectAssignment.create).toHaveBeenCalledTimes(1);
+    expect(prisma.hrmProjectAuditLog.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('assigns teams, syncs eligible Development members, and removes team safely', async () => {
+    const prisma = createPrismaMock();
+    const service = new HrmProjectsService(prisma, undefined, undefined);
+
+    prisma.hrmProject.findFirst.mockResolvedValue({
+      id: 10,
+      customerId: 100,
+      name: 'Alpha',
+      code: 'ALP-1',
+    });
+    prisma.team.findMany.mockResolvedValue([
+      {
+        id: 7,
+        name: 'Core Platform',
+        isActive: true,
+        leader: {
+          id: 50,
+          firstName: 'Aarav',
+          lastName: 'Patel',
+          status: 'ACTIVE',
+          userId: 25,
+          department: { id: 1, name: 'Development', code: 'DEV' },
+          designation: { id: 2, name: 'Tech Lead' },
+        },
+        members: [
+          {
+            id: 1,
+            employeeId: 51,
+            role: 'MEMBER',
+            employee: {
+              id: 51,
+              firstName: 'Meera',
+              lastName: 'Nair',
+              status: 'ACTIVE',
+              userId: 26,
+              department: { id: 1, name: 'Development', code: 'DEV' },
+              designation: { id: 3, name: 'Flutter Developer' },
+            },
+          },
+          {
+            id: 2,
+            employeeId: 99,
+            role: 'MEMBER',
+            employee: {
+              id: 99,
+              firstName: 'NonDev',
+              lastName: 'Sales',
+              status: 'ACTIVE',
+              userId: 99,
+              department: { id: 9, name: 'Sales', code: 'SALES' },
+              designation: { id: 8, name: 'Executive' },
+            },
+          },
+        ],
+      },
+    ]);
+    prisma.hrmProjectTeam.findMany.mockResolvedValueOnce([]);
+    prisma.hrmProjectAssignment.findMany.mockResolvedValueOnce([]);
+    prisma.hrmProjectTeam.upsert.mockResolvedValueOnce({ id: 30, teamId: 7, isActive: true });
+    prisma.hrmProjectAssignment.create.mockResolvedValue({ id: 400 });
+
+    const assignRes = await service.assignTeamsToProject(100, 10, { teamIds: [7] }, adminUser);
+    expect(assignRes.assignedCount).toBe(1);
+    expect(assignRes.syncedEmployeeCount).toBe(2);
+    expect(prisma.hrmProjectAssignment.create).toHaveBeenCalledTimes(2);
+
+    prisma.hrmProjectTeam.findFirst.mockResolvedValueOnce({
+      id: 30,
+      projectId: 10,
+      teamId: 7,
+      isActive: true,
+      team: { id: 7, name: 'Core Platform' },
+    });
+    prisma.hrmProjectTeam.findMany.mockResolvedValueOnce([]);
+    prisma.hrmProjectAssignment.findMany.mockResolvedValueOnce([
+      { id: 400, employeeId: 51, sourceTeamId: 7, endDate: null },
+    ]);
+
+    const removeRes = await service.removeTeamFromProject(100, 10, 7, adminUser);
+    expect(removeRes.removed).toBe(true);
+    expect(removeRes.deactivatedEmployeeCount).toBe(1);
   });
 });

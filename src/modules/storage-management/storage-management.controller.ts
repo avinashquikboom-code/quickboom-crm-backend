@@ -24,11 +24,13 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import {
   BulkDeleteStorageDto,
   CreateFolderDto,
+  CreateShareLinkDto,
   ListStorageQueryDto,
   MoveItemsDto,
   RenameItemDto,
   SetFilePasswordDto,
   ShareStorageItemsDto,
+  UpdateShareLinkDto,
   VerifyFilePasswordDto,
 } from './dto/storage-management.dto';
 import { MAX_SINGLE_UPLOAD_BYTES } from './storage-management.constants';
@@ -235,6 +237,51 @@ export class AdminStorageController {
   revokeShare(@CurrentUser() user: any, @Param('id', ParseIntPipe) id: number) {
     return this.service.revokeShare(user, id);
   }
+
+  @Post('share-links')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Create a public share link for a file' })
+  createShareLink(@CurrentUser() user: any, @Body() dto: CreateShareLinkDto) {
+    return this.service.createShareLink(user, dto.fileId, {
+      permission: dto.permission,
+      expiresAt: dto.expiresAt,
+    });
+  }
+
+  @Get('share-links/file/:fileId')
+  @ApiOperation({ summary: 'Get active share link for a file' })
+  getShareLink(@CurrentUser() user: any, @Param('fileId', ParseIntPipe) fileId: number) {
+    return this.service.getShareLinkForFile(user, fileId);
+  }
+
+  @Patch('share-links/:id')
+  @ApiOperation({ summary: 'Update share link permission or expiry' })
+  updateShareLink(
+    @CurrentUser() user: any,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdateShareLinkDto,
+  ) {
+    return this.service.updateShareLink(user, id, dto);
+  }
+
+  @Delete('share-links/:id')
+  @ApiOperation({ summary: 'Revoke a public share link' })
+  revokeShareLink(@CurrentUser() user: any, @Param('id', ParseIntPipe) id: number) {
+    return this.service.revokeShareLink(user, id);
+  }
+
+  @Post('share-links/:id/regenerate')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Regenerate a share link (invalidates old token)' })
+  regenerateShareLink(@CurrentUser() user: any, @Param('id', ParseIntPipe) id: number) {
+    return this.service.regenerateShareLink(user, id);
+  }
+
+  @Get('files/:id/manage-access')
+  @ApiOperation({ summary: 'Get combined access info: link sharing + employee shares' })
+  getManageAccess(@CurrentUser() user: any, @Param('id', ParseIntPipe) id: number) {
+    return this.service.getFileManageAccess(user, id);
+  }
 }
 
 @ApiTags('Storage Management (Employee App)')
@@ -281,6 +328,41 @@ export class MobileEmployeeStorageController {
       passwordHeader,
       ipAddress: req.ip,
     });
+    res.setHeader('Content-Type', mimeType || 'application/octet-stream');
+    res.setHeader('Cache-Control', 'no-store, private');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader(
+      'Content-Disposition',
+      `${mode === 'download' ? 'attachment' : 'inline'}; filename="${encodeURIComponent(filename)}"`,
+    );
+    res.send(buffer);
+  }
+}
+
+@ApiTags('Public File Sharing')
+@Controller('shared/file')
+export class PublicFileShareController {
+  constructor(private readonly service: StorageManagementService) {}
+
+  @Get(':token')
+  @ApiOperation({ summary: 'Validate a public share token and get file metadata' })
+  async validateToken(@Param('token') token: string) {
+    return this.service.validatePublicShareToken(token);
+  }
+
+  @Get(':token/content')
+  @ApiOperation({ summary: 'Stream file content via public share token' })
+  async streamContent(
+    @Param('token') token: string,
+    @Query('mode') mode: 'preview' | 'download' = 'preview',
+    @Req() req: Request,
+    @Res() res: Response,
+  ) {
+    const { buffer, mimeType, filename } = await this.service.streamPublicShareContent(
+      token,
+      mode,
+      req.ip,
+    );
     res.setHeader('Content-Type', mimeType || 'application/octet-stream');
     res.setHeader('Cache-Control', 'no-store, private');
     res.setHeader('X-Content-Type-Options', 'nosniff');

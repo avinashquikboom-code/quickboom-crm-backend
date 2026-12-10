@@ -6,12 +6,13 @@ import { EmailModule } from '../email/email.module';
 import {
   AdminStorageController,
   MobileEmployeeStorageController,
+  PublicFileShareController,
 } from './storage-management.controller';
 import { StorageManagementService } from './storage-management.service';
 
 @Module({
   imports: [PrismaModule, S3Module, NotificationModule, EmailModule],
-  controllers: [AdminStorageController, MobileEmployeeStorageController],
+  controllers: [AdminStorageController, MobileEmployeeStorageController, PublicFileShareController],
   providers: [StorageManagementService],
   exports: [StorageManagementService],
 })

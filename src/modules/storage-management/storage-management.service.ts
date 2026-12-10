@@ -31,7 +31,9 @@ import {
 import {
   decryptStorageBuffer,
   encryptStorageBuffer,
+  generateShareToken,
   hashFilePassword,
+  hashShareToken,
   signFileUnlockToken,
   verifyFilePassword,
   verifyFileUnlockToken,
@@ -1339,6 +1341,409 @@ export class StorageManagementService {
     });
 
     return { success: true, id: updated.id, accessStatus: updated.accessStatus };
+  }
+
+  // ───────────────────────── Public Link Sharing ─────────────────────────
+
+  async createShareLink(
+    user: any,
+    fileId: number,
+    opts?: { permission?: FileSharePermission; expiresAt?: string | null },
+  ) {
+    this.assertAdmin(user);
+    const tenantId = this.resolveTenantId(user);
+
+    const file = await this.prisma.storedFile.findFirst({
+      where: { id: fileId, isDeleted: false, permanentlyDeletedAt: null, ...(tenantId !== null ? { tenantId } : {}) },
+    });
+    if (!file) throw new NotFoundException('File not found.');
+
+    const existing = await this.prisma.fileShareLink.findFirst({
+      where: { fileId, accessStatus: FileShareAccessStatus.ACTIVE, ...(tenantId !== null ? { tenantId } : {}) },
+    });
+    if (existing) {
+      throw new ConflictException('An active share link already exists for this file. Revoke or regenerate it first.');
+    }
+
+    const { token, tokenHash, tokenPrefix } = generateShareToken();
+    const permission = opts?.permission || FileSharePermission.DOWNLOAD;
+    const expiresAt = opts?.expiresAt ? new Date(opts.expiresAt) : null;
+
+    const link = await this.prisma.fileShareLink.create({
+      data: {
+        fileId,
+        tenantId,
+        tokenHash,
+        tokenPrefix,
+        permission,
+        accessStatus: FileShareAccessStatus.ACTIVE,
+        expiresAt,
+        createdById: Number(user?.id) || null,
+        createdByName: this.actorName(user),
+      },
+    });
+
+    await this.logAccess({
+      fileId,
+      tenantId,
+      user,
+      action: 'CREATE_SHARE_LINK',
+      details: { linkId: link.id, permission },
+    });
+
+    return {
+      id: link.id,
+      fileId: link.fileId,
+      token,
+      shareUrl: `https://admin.qbapp.online/shared/file/${token}`,
+      permission: link.permission,
+      accessStatus: link.accessStatus,
+      expiresAt: link.expiresAt,
+      createdByName: link.createdByName,
+      createdAt: link.createdAt,
+    };
+  }
+
+  async getShareLinkForFile(user: any, fileId: number) {
+    this.assertAdmin(user);
+    const tenantId = this.resolveTenantId(user);
+
+    const link = await this.prisma.fileShareLink.findFirst({
+      where: { fileId, ...(tenantId !== null ? { tenantId } : {}) },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!link) return null;
+
+    return {
+      id: link.id,
+      fileId: link.fileId,
+      permission: link.permission,
+      accessStatus: link.accessStatus,
+      expiresAt: link.expiresAt,
+      createdById: link.createdById,
+      createdByName: link.createdByName,
+      revokedAt: link.revokedAt,
+      accessCount: link.accessCount,
+      lastAccessedAt: link.lastAccessedAt,
+      createdAt: link.createdAt,
+    };
+  }
+
+  async updateShareLink(
+    user: any,
+    linkId: number,
+    opts: { permission?: FileSharePermission; expiresAt?: string | null },
+  ) {
+    this.assertAdmin(user);
+    const tenantId = this.resolveTenantId(user);
+    const link = await this.prisma.fileShareLink.findFirst({
+      where: { id: linkId, ...(tenantId !== null ? { tenantId } : {}) },
+    });
+    if (!link) throw new NotFoundException('Share link not found.');
+    if (link.accessStatus !== FileShareAccessStatus.ACTIVE) {
+      throw new BadRequestException('Cannot update a revoked or expired link.');
+    }
+
+    const updated = await this.prisma.fileShareLink.update({
+      where: { id: linkId },
+      data: {
+        ...(opts.permission ? { permission: opts.permission } : {}),
+        ...(opts.expiresAt !== undefined ? { expiresAt: opts.expiresAt ? new Date(opts.expiresAt) : null } : {}),
+      },
+    });
+
+    await this.logAccess({
+      fileId: link.fileId,
+      tenantId,
+      user,
+      action: 'UPDATE_SHARE_LINK',
+      details: { linkId, permission: updated.permission, expiresAt: updated.expiresAt },
+    });
+
+    return {
+      id: updated.id,
+      permission: updated.permission,
+      expiresAt: updated.expiresAt,
+      accessStatus: updated.accessStatus,
+    };
+  }
+
+  async revokeShareLink(user: any, linkId: number) {
+    this.assertAdmin(user);
+    const tenantId = this.resolveTenantId(user);
+    const link = await this.prisma.fileShareLink.findFirst({
+      where: { id: linkId, ...(tenantId !== null ? { tenantId } : {}) },
+    });
+    if (!link) throw new NotFoundException('Share link not found.');
+
+    const updated = await this.prisma.fileShareLink.update({
+      where: { id: linkId },
+      data: {
+        accessStatus: FileShareAccessStatus.REVOKED,
+        revokedAt: new Date(),
+        revokedById: Number(user?.id) || null,
+      },
+    });
+
+    await this.logAccess({
+      fileId: link.fileId,
+      tenantId,
+      user,
+      action: 'REVOKE_SHARE_LINK',
+      details: { linkId },
+    });
+
+    return { success: true, id: updated.id, accessStatus: updated.accessStatus };
+  }
+
+  async regenerateShareLink(user: any, linkId: number) {
+    this.assertAdmin(user);
+    const tenantId = this.resolveTenantId(user);
+    const link = await this.prisma.fileShareLink.findFirst({
+      where: { id: linkId, ...(tenantId !== null ? { tenantId } : {}) },
+    });
+    if (!link) throw new NotFoundException('Share link not found.');
+
+    await this.prisma.fileShareLink.update({
+      where: { id: linkId },
+      data: {
+        accessStatus: FileShareAccessStatus.REVOKED,
+        revokedAt: new Date(),
+        revokedById: Number(user?.id) || null,
+      },
+    });
+
+    const { token, tokenHash, tokenPrefix } = generateShareToken();
+    const newLink = await this.prisma.fileShareLink.create({
+      data: {
+        fileId: link.fileId,
+        tenantId: link.tenantId,
+        tokenHash,
+        tokenPrefix,
+        permission: link.permission,
+        accessStatus: FileShareAccessStatus.ACTIVE,
+        expiresAt: link.expiresAt,
+        createdById: Number(user?.id) || null,
+        createdByName: this.actorName(user),
+      },
+    });
+
+    await this.logAccess({
+      fileId: link.fileId,
+      tenantId,
+      user,
+      action: 'REGENERATE_SHARE_LINK',
+      details: { oldLinkId: linkId, newLinkId: newLink.id },
+    });
+
+    return {
+      id: newLink.id,
+      fileId: newLink.fileId,
+      token,
+      shareUrl: `https://admin.qbapp.online/shared/file/${token}`,
+      permission: newLink.permission,
+      accessStatus: newLink.accessStatus,
+      expiresAt: newLink.expiresAt,
+      createdByName: newLink.createdByName,
+      createdAt: newLink.createdAt,
+    };
+  }
+
+  async getFileManageAccess(user: any, fileId: number) {
+    this.assertAdmin(user);
+    const tenantId = this.resolveTenantId(user);
+
+    const file = await this.prisma.storedFile.findFirst({
+      where: { id: fileId, permanentlyDeletedAt: null, ...(tenantId !== null ? { tenantId } : {}) },
+      select: { id: true, originalName: true, extension: true, fileCategory: true, sizeBytes: true },
+    });
+    if (!file) throw new NotFoundException('File not found.');
+
+    const shareLink = await this.prisma.fileShareLink.findFirst({
+      where: { fileId, ...(tenantId !== null ? { tenantId } : {}) },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const employeeShares = await this.prisma.fileShare.findMany({
+      where: { fileId, ...(tenantId !== null ? { tenantId } : {}) },
+      orderBy: { createdAt: 'desc' },
+    });
+    const empIds = Array.from(new Set(employeeShares.map((s) => s.sharedWithEmployeeId)));
+    const employees = empIds.length
+      ? await this.prisma.employee.findMany({
+          where: { id: { in: empIds } },
+          select: { id: true, firstName: true, lastName: true, email: true, employeeCode: true, department: { select: { name: true } } },
+        })
+      : [];
+    const empMap = new Map(employees.map((e) => [e.id, e]));
+
+    return {
+      file: { id: file.id, originalName: file.originalName, extension: file.extension, fileCategory: file.fileCategory, sizeBytes: Number(file.sizeBytes) },
+      generalAccess: shareLink
+        ? {
+            id: shareLink.id,
+            permission: shareLink.permission,
+            accessStatus: shareLink.accessStatus,
+            expiresAt: shareLink.expiresAt,
+            createdById: shareLink.createdById,
+            createdByName: shareLink.createdByName,
+            revokedAt: shareLink.revokedAt,
+            accessCount: shareLink.accessCount,
+            lastAccessedAt: shareLink.lastAccessedAt,
+            createdAt: shareLink.createdAt,
+          }
+        : null,
+      employeeShares: employeeShares.map((s) => {
+        const emp = empMap.get(s.sharedWithEmployeeId);
+        return {
+          id: s.id,
+          employeeId: s.sharedWithEmployeeId,
+          employeeName: emp ? `${emp.firstName || ''} ${emp.lastName || ''}`.trim() : `Employee #${s.sharedWithEmployeeId}`,
+          employeeCode: emp?.employeeCode || null,
+          email: emp?.email || null,
+          department: emp?.department?.name || null,
+          permission: s.permission,
+          accessStatus: s.accessStatus,
+          expiresAt: s.expiresAt,
+          lastAccessedAt: s.lastAccessedAt,
+          createdAt: s.createdAt,
+        };
+      }),
+    };
+  }
+
+  async validatePublicShareToken(token: string) {
+    if (!token || token.length < 10) {
+      throw new ForbiddenException('Invalid share link.');
+    }
+
+    const tokenHash = hashShareToken(token);
+    const link = await this.prisma.fileShareLink.findUnique({
+      where: { tokenHash },
+      include: {
+        file: {
+          select: {
+            id: true,
+            originalName: true,
+            extension: true,
+            mimeType: true,
+            fileCategory: true,
+            sizeBytes: true,
+            isDeleted: true,
+            permanentlyDeletedAt: true,
+            isPasswordProtected: true,
+            storageKey: true,
+            storageProvider: true,
+            isEncrypted: true,
+            tenantId: true,
+          },
+        },
+      },
+    });
+
+    if (!link) throw new NotFoundException('This share link does not exist or has been removed.');
+
+    if (link.accessStatus === FileShareAccessStatus.REVOKED) {
+      throw new ForbiddenException('This share link has been revoked by the administrator.');
+    }
+
+    if (link.expiresAt && new Date(link.expiresAt) < new Date()) {
+      if (link.accessStatus !== FileShareAccessStatus.EXPIRED) {
+        await this.prisma.fileShareLink.update({
+          where: { id: link.id },
+          data: { accessStatus: FileShareAccessStatus.EXPIRED },
+        });
+      }
+      throw new ForbiddenException('This share link has expired.');
+    }
+
+    if (!link.file || link.file.isDeleted || link.file.permanentlyDeletedAt) {
+      throw new NotFoundException('The shared file is no longer available.');
+    }
+
+    await this.prisma.fileShareLink.update({
+      where: { id: link.id },
+      data: { accessCount: { increment: 1 }, lastAccessedAt: new Date() },
+    });
+
+    const tenantId = link.file.tenantId;
+    let orgName: string | null = null;
+    let orgLogo: string | null = null;
+    if (tenantId) {
+      const customer = await this.prisma.customer.findUnique({
+        where: { id: tenantId },
+        select: { name: true, logo: true },
+      });
+      orgName = customer?.name || null;
+      orgLogo = customer?.logo || null;
+    }
+
+    return {
+      fileName: link.file.originalName,
+      fileType: link.file.fileCategory,
+      extension: link.file.extension,
+      mimeType: link.file.mimeType,
+      sizeBytes: Number(link.file.sizeBytes),
+      permission: link.permission,
+      expiresAt: link.expiresAt,
+      orgName,
+      orgLogo,
+      canPreview: link.permission !== FileSharePermission.VIEW,
+      canDownload: link.permission === FileSharePermission.DOWNLOAD || link.permission === FileSharePermission.EDIT,
+    };
+  }
+
+  async streamPublicShareContent(
+    token: string,
+    mode: 'preview' | 'download',
+    ipAddress?: string,
+  ): Promise<{ buffer: Buffer; mimeType: string; filename: string }> {
+    if (!token || token.length < 10) {
+      throw new ForbiddenException('Invalid share link.');
+    }
+
+    const tokenHash = hashShareToken(token);
+    const link = await this.prisma.fileShareLink.findUnique({
+      where: { tokenHash },
+      include: { file: true },
+    });
+
+    if (!link) throw new NotFoundException('Share link not found.');
+    if (link.accessStatus === FileShareAccessStatus.REVOKED) {
+      throw new ForbiddenException('This share link has been revoked.');
+    }
+    if (link.expiresAt && new Date(link.expiresAt) < new Date()) {
+      throw new ForbiddenException('This share link has expired.');
+    }
+    if (!link.file || link.file.isDeleted || link.file.permanentlyDeletedAt) {
+      throw new NotFoundException('File is no longer available.');
+    }
+
+    if (mode === 'download' && link.permission !== FileSharePermission.DOWNLOAD && link.permission !== FileSharePermission.EDIT) {
+      throw new ForbiddenException('Download is not permitted for this shared link.');
+    }
+    if (mode === 'preview' && link.permission === FileSharePermission.VIEW) {
+      throw new ForbiddenException('Preview is not permitted for this shared link.');
+    }
+
+    let buffer = await this.readObject(link.file.storageKey, link.file.storageProvider);
+    if (link.file.isEncrypted) {
+      buffer = decryptStorageBuffer(buffer);
+    }
+
+    await this.logAccess({
+      fileId: link.file.id,
+      tenantId: link.file.tenantId,
+      action: mode === 'download' ? 'PUBLIC_LINK_DOWNLOAD' : 'PUBLIC_LINK_PREVIEW',
+      ipAddress,
+      details: { linkId: link.id },
+    });
+
+    return {
+      buffer,
+      mimeType: link.file.mimeType,
+      filename: link.file.originalName,
+    };
   }
 
   async getFileDetails(user: any, fileId: number) {

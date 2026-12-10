@@ -49,6 +49,11 @@ export class CreateTeamDto {
   @IsBoolean()
   @IsOptional()
   isActive?: boolean;
+
+  @ApiPropertyOptional({ example: false, default: false })
+  @IsBoolean()
+  @IsOptional()
+  devOnly?: boolean;
 }
 
 export class UpdateTeamDto {
@@ -90,6 +95,11 @@ export class UpdateTeamDto {
   @IsBoolean()
   @IsOptional()
   isActive?: boolean;
+
+  @ApiPropertyOptional({ example: false, default: false })
+  @IsBoolean()
+  @IsOptional()
+  devOnly?: boolean;
 }
 
 export class AddTeamMemberDto {
@@ -103,6 +113,11 @@ export class AddTeamMemberDto {
   @IsString()
   @IsOptional()
   role?: string;
+
+  @ApiPropertyOptional({ example: false, default: false })
+  @IsBoolean()
+  @IsOptional()
+  devOnly?: boolean;
 }
 
 export class TeamQueryDto {

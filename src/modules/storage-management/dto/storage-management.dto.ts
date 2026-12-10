@@ -196,3 +196,33 @@ export class ListStorageQueryDto {
   @IsString()
   sortOrder?: 'asc' | 'desc';
 }
+
+export class CreateShareLinkDto {
+  @ApiProperty()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  fileId!: number;
+
+  @ApiPropertyOptional({ enum: FileSharePermission })
+  @IsOptional()
+  @IsEnum(FileSharePermission)
+  permission?: FileSharePermission;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsISO8601()
+  expiresAt?: string | null;
+}
+
+export class UpdateShareLinkDto {
+  @ApiPropertyOptional({ enum: FileSharePermission })
+  @IsOptional()
+  @IsEnum(FileSharePermission)
+  permission?: FileSharePermission;
+
+  @ApiPropertyOptional()
+  @IsOptional()
+  @IsISO8601()
+  expiresAt?: string | null;
+}

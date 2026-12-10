@@ -13,6 +13,7 @@ import {
 } from './dto/team.dto';
 import { isUserSuperAdmin } from '../../common/utils/role.util';
 import { normalizeActivityType } from '../work/work-permission.service';
+import { isDevelopmentDepartmentRecord } from '../../common/guards/development-department.guard';
 
 @Injectable()
 export class TeamService {
@@ -40,6 +41,12 @@ export class TeamService {
         select: {
           id: true,
           name: true,
+          code: true,
+        },
+      },
+      user: {
+        select: {
+          avatar: true,
         },
       },
     };
@@ -50,6 +57,7 @@ export class TeamService {
     return {
       ...emp,
       name: `${emp.firstName || ''} ${emp.lastName || ''}`.trim() || emp.firstName || 'Staff',
+      profileImage: emp.user?.avatar || null,
     };
   }
 
@@ -79,6 +87,9 @@ export class TeamService {
         ...m,
         employee: this.formatEmployee(m.employee),
       })),
+      assignedProjects: (team.hrmProjectTeams || [])
+        .map((pt: any) => pt.project)
+        .filter(Boolean),
       memberCount,
     };
   }
@@ -153,6 +164,14 @@ export class TeamService {
             select: {
               members: true,
               works: true,
+            },
+          },
+          hrmProjectTeams: {
+            where: { isActive: true },
+            select: {
+              projectId: true,
+              assignedAt: true,
+              project: { select: { id: true, name: true, code: true, status: true } },
             },
           },
         },
@@ -250,6 +269,14 @@ export class TeamService {
           take: 10,
           orderBy: { scheduledDate: 'desc' },
         },
+        hrmProjectTeams: {
+          where: { isActive: true },
+          select: {
+            projectId: true,
+            assignedAt: true,
+            project: { select: { id: true, name: true, code: true, status: true } },
+          },
+        },
         _count: {
           select: {
             members: true,
@@ -276,16 +303,27 @@ export class TeamService {
     if (dto.leaderId) {
       const leader = await this.prisma.employee.findFirst({
         where: { id: Number(dto.leaderId), customerId: numCustomerId },
+        include: { department: { select: { id: true, name: true, code: true } } },
       });
       if (!leader) {
         throw new BadRequestException('Designated team leader does not exist or belong to your organization');
       }
+      if (dto.devOnly) {
+        if (String(leader.status || '').toUpperCase() !== 'ACTIVE') {
+          throw new BadRequestException('Designated team leader must be an active employee.');
+        }
+        if (!isDevelopmentDepartmentRecord(leader.department)) {
+          throw new BadRequestException('Designated team leader must belong to the Development Department.');
+        }
+      }
     }
 
-    // 2. Validate Members if supplied
-    const uniqueMemberIds = dto.memberIds
-      ? Array.from(new Set(dto.memberIds.map((m) => Number(m))))
-      : [];
+    // 2. Validate Members if supplied (and ensure Team Lead is included as a member for devOnly teams)
+    const rawMemberIds = dto.memberIds ? dto.memberIds.map((m) => Number(m)) : [];
+    if (dto.devOnly && dto.leaderId && !rawMemberIds.includes(Number(dto.leaderId))) {
+      rawMemberIds.push(Number(dto.leaderId));
+    }
+    const uniqueMemberIds = Array.from(new Set(rawMemberIds));
 
     if (uniqueMemberIds.length > 0) {
       const validEmployees = await this.prisma.employee.findMany({
@@ -293,11 +331,30 @@ export class TeamService {
           id: { in: uniqueMemberIds },
           customerId: numCustomerId,
         },
-        select: { id: true },
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          status: true,
+          department: { select: { id: true, name: true, code: true } },
+        },
       });
 
       if (validEmployees.length !== uniqueMemberIds.length) {
         throw new BadRequestException('One or more selected team members do not exist or belong to another organization');
+      }
+
+      if (dto.devOnly) {
+        for (const emp of validEmployees) {
+          if (String(emp.status || '').toUpperCase() !== 'ACTIVE') {
+            throw new BadRequestException(`Employee ${emp.firstName} ${emp.lastName} is inactive.`);
+          }
+          if (!isDevelopmentDepartmentRecord(emp.department)) {
+            throw new BadRequestException(
+              `Employee ${emp.firstName} ${emp.lastName} is not in the Development Department.`,
+            );
+          }
+        }
       }
     }
 
@@ -383,41 +440,59 @@ export class TeamService {
     if (dto.leaderId !== undefined && dto.leaderId !== null) {
       const leader = await this.prisma.employee.findFirst({
         where: { id: Number(dto.leaderId), customerId: targetCustomerId },
+        include: { department: { select: { id: true, name: true, code: true } } },
       });
       if (!leader) {
         throw new BadRequestException('Designated team leader does not exist or belong to your organization');
       }
-    }
-
-    if (dto.code && dto.code.trim()) {
-      const codePattern = `[${dto.code.trim().toUpperCase()}]`;
-      const duplicate = await this.prisma.team.findFirst({
-        where: {
-          customerId: targetCustomerId,
-          id: { not: numId },
-          description: { startsWith: codePattern },
-        },
-      });
-      if (duplicate) {
-        throw new BadRequestException(`Team pod code "${dto.code.trim().toUpperCase()}" is already assigned to "${duplicate.name}".`);
+      if (dto.devOnly) {
+        if (String(leader.status || '').toUpperCase() !== 'ACTIVE') {
+          throw new BadRequestException('Designated team leader must be an active employee.');
+        }
+        if (!isDevelopmentDepartmentRecord(leader.department)) {
+          throw new BadRequestException('Designated team leader must belong to the Development Department.');
+        }
       }
     }
 
     // 3. Validate Members if changing
     let uniqueMemberIds: number[] | null = null;
     if (dto.memberIds !== undefined) {
-      uniqueMemberIds = Array.from(new Set(dto.memberIds.map((m) => Number(m))));
+      const rawMembers = dto.memberIds.map((m) => Number(m));
+      const effectiveLeaderId = dto.leaderId !== undefined ? dto.leaderId : existing.leaderId;
+      if (dto.devOnly && effectiveLeaderId && !rawMembers.includes(Number(effectiveLeaderId))) {
+        rawMembers.push(Number(effectiveLeaderId));
+      }
+      uniqueMemberIds = Array.from(new Set(rawMembers));
       if (uniqueMemberIds.length > 0) {
         const validEmployees = await this.prisma.employee.findMany({
           where: {
             id: { in: uniqueMemberIds },
             customerId: targetCustomerId,
           },
-          select: { id: true },
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            status: true,
+            department: { select: { id: true, name: true, code: true } },
+          },
         });
 
         if (validEmployees.length !== uniqueMemberIds.length) {
           throw new BadRequestException('One or more selected team members do not exist or belong to another organization');
+        }
+        if (dto.devOnly) {
+          for (const emp of validEmployees) {
+            if (String(emp.status || '').toUpperCase() !== 'ACTIVE') {
+              throw new BadRequestException(`Employee ${emp.firstName} ${emp.lastName} is inactive.`);
+            }
+            if (!isDevelopmentDepartmentRecord(emp.department)) {
+              throw new BadRequestException(
+                `Employee ${emp.firstName} ${emp.lastName} is not in the Development Department.`,
+              );
+            }
+          }
         }
       }
     }
@@ -474,6 +549,96 @@ export class TeamService {
             })),
             skipDuplicates: true,
           });
+        }
+
+        if (tx.hrmProjectAssignment?.findMany && tx.hrmProjectTeam?.findMany) {
+          const removedSynced = await tx.hrmProjectAssignment.findMany({
+            where: {
+              customerId: targetCustomerId,
+              sourceTeamId: numId,
+              isActive: true,
+              employeeId: { notIn: uniqueMemberIds },
+            },
+          });
+          for (const a of removedSynced) {
+            const otherTeam = await tx.hrmProjectTeam.findFirst({
+              where: {
+                customerId: targetCustomerId,
+                projectId: a.projectId,
+                teamId: { not: numId },
+                isActive: true,
+                team: {
+                  isActive: true,
+                  OR: [
+                    { leaderId: a.employeeId },
+                    { members: { some: { employeeId: a.employeeId } } },
+                  ],
+                },
+              },
+              select: { teamId: true },
+            });
+            if (otherTeam) {
+              await tx.hrmProjectAssignment.update({
+                where: { id: a.id },
+                data: { sourceTeamId: otherTeam.teamId },
+              });
+            } else {
+              await tx.hrmProjectAssignment.update({
+                where: { id: a.id },
+                data: { isActive: false, endDate: a.endDate || new Date() },
+              });
+            }
+          }
+
+          const linkedProjects = await tx.hrmProjectTeam.findMany({
+            where: { customerId: targetCustomerId, teamId: numId, isActive: true },
+            select: { projectId: true },
+          });
+          if (linkedProjects.length > 0 && uniqueMemberIds.length > 0) {
+            const devMembers = await tx.employee.findMany({
+              where: {
+                id: { in: uniqueMemberIds },
+                customerId: targetCustomerId,
+                status: 'ACTIVE',
+              },
+              include: {
+                department: { select: { id: true, name: true, code: true } },
+                designation: { select: { id: true, name: true } },
+              },
+            });
+            for (const lp of linkedProjects) {
+              for (const emp of devMembers) {
+                if (!isDevelopmentDepartmentRecord(emp.department)) continue;
+                const already = await tx.hrmProjectAssignment.findFirst({
+                  where: {
+                    customerId: targetCustomerId,
+                    projectId: lp.projectId,
+                    employeeId: emp.id,
+                    isActive: true,
+                  },
+                  select: { id: true },
+                });
+                if (!already) {
+                  await tx.hrmProjectAssignment.create({
+                    data: {
+                      customerId: targetCustomerId,
+                      projectId: lp.projectId,
+                      employeeId: emp.id,
+                      sourceTeamId: numId,
+                      roleName:
+                        emp.id === Number(dto.leaderId ?? existing.leaderId)
+                          ? 'Team Lead'
+                          : emp.designation?.name || 'Developer',
+                      allocationPercent: 50,
+                      startDate: new Date(),
+                      isActive: true,
+                      notes: `Synced from team: ${dto.name?.trim() || existing.name}`,
+                    },
+                  });
+                }
+              }
+            }
+          }
         }
       }
 
@@ -579,9 +744,21 @@ export class TeamService {
 
     const employee = await this.prisma.employee.findFirst({
       where: { id: numEmployeeId, customerId: team.customerId },
+      include: {
+        department: { select: { id: true, name: true, code: true } },
+        designation: { select: { id: true, name: true } },
+      },
     });
     if (!employee) {
       throw new BadRequestException('Employee does not exist or belong to your organization');
+    }
+    if (dto.devOnly) {
+      if (String(employee.status || '').toUpperCase() !== 'ACTIVE') {
+        throw new BadRequestException('Only active employees can be added to this team.');
+      }
+      if (!isDevelopmentDepartmentRecord(employee.department)) {
+        throw new BadRequestException('Only Development Department employees can be added to this team.');
+      }
     }
 
     const member = await this.prisma.teamMember.upsert({
@@ -603,6 +780,43 @@ export class TeamService {
         },
       },
     });
+
+    if (
+      this.prisma.hrmProjectTeam?.findMany &&
+      String(employee.status || '').toUpperCase() === 'ACTIVE' &&
+      isDevelopmentDepartmentRecord(employee.department)
+    ) {
+      const linkedProjects = await this.prisma.hrmProjectTeam.findMany({
+        where: { customerId: team.customerId, teamId: numTeamId, isActive: true },
+        select: { projectId: true },
+      });
+      for (const lp of linkedProjects) {
+        const alreadyAssigned = await this.prisma.hrmProjectAssignment.findFirst({
+          where: {
+            customerId: team.customerId,
+            projectId: lp.projectId,
+            employeeId: numEmployeeId,
+            isActive: true,
+          },
+          select: { id: true },
+        });
+        if (!alreadyAssigned) {
+          await this.prisma.hrmProjectAssignment.create({
+            data: {
+              customerId: team.customerId,
+              projectId: lp.projectId,
+              employeeId: numEmployeeId,
+              sourceTeamId: numTeamId,
+              roleName: employee.designation?.name || 'Developer',
+              allocationPercent: 50,
+              startDate: new Date(),
+              isActive: true,
+              notes: `Synced from team: ${team.name}`,
+            },
+          });
+        }
+      }
+    }
 
     return {
       ...member,
@@ -627,7 +841,7 @@ export class TeamService {
       throw new NotFoundException(`Team with ID ${teamId} not found in your organization`);
     }
 
-    return this.prisma.teamMember.delete({
+    const deleted = await this.prisma.teamMember.delete({
       where: {
         teamId_employeeId: {
           teamId: numTeamId,
@@ -635,6 +849,48 @@ export class TeamService {
         },
       },
     });
+
+    if (this.prisma.hrmProjectAssignment?.findMany && this.prisma.hrmProjectTeam?.findMany) {
+      const teamSynced = await this.prisma.hrmProjectAssignment.findMany({
+        where: {
+          customerId: team.customerId,
+          employeeId: numEmployeeId,
+          sourceTeamId: numTeamId,
+          isActive: true,
+        },
+      });
+      for (const a of teamSynced) {
+        const otherTeam = await this.prisma.hrmProjectTeam.findFirst({
+          where: {
+            customerId: team.customerId,
+            projectId: a.projectId,
+            teamId: { not: numTeamId },
+            isActive: true,
+            team: {
+              isActive: true,
+              OR: [
+                { leaderId: numEmployeeId },
+                { members: { some: { employeeId: numEmployeeId } } },
+              ],
+            },
+          },
+          select: { teamId: true },
+        });
+        if (otherTeam) {
+          await this.prisma.hrmProjectAssignment.update({
+            where: { id: a.id },
+            data: { sourceTeamId: otherTeam.teamId },
+          });
+        } else {
+          await this.prisma.hrmProjectAssignment.update({
+            where: { id: a.id },
+            data: { isActive: false, endDate: a.endDate || new Date() },
+          });
+        }
+      }
+    }
+
+    return deleted;
   }
 
   async resolveEmployeeIdForUser(user: any): Promise<number | null> {
