@@ -28,6 +28,7 @@ model Customer {
   deletedAt                   DateTime?
   isDeleted                   Boolean                        @default(false)
   deletedById                 Int?
+  workSessions                WorkSession[]
   deletedByName               String?
   deletionReason              String?
   permanentlyDeletedAt        DateTime?
@@ -1547,6 +1548,7 @@ model Employee {
   dataCaptureEmployeeQuota   DataCaptureEmployeeQuota?
   leadFavourites             EmployeeLeadFavourite[]
   assignedWhatsappChats      WhatsAppConversation[]
+  workSessions               WorkSession[]
 
   @@unique([customerId, employeeCode])
   @@index([customerId])
@@ -6395,6 +6397,7 @@ model HrmProject {
   deadlineExtensions   HrmProjectDeadlineExtension[]
   reminderLogs         HrmProjectReminderLog[]
   issues               HrmProjectIssue[]
+  workSessions         WorkSession[]
 
   @@unique([customerId, code])
   @@index([customerId, status, isArchived])
@@ -6518,6 +6521,7 @@ model HrmProjectTask {
   technology       HrmTechnology?          @relation(fields: [technologyId], references: [id], onDelete: SetNull)
   comments         HrmProjectTaskComment[]
   timeLogs         HrmProjectTimeLog[]
+  workSessions     WorkSession[]
 
   @@index([customerId, projectId, status])
   @@index([assignedEmployeeId, status])
@@ -7274,4 +7278,84 @@ model CallAuditLog {
 
   @@index([tenantId, createdAt])
   @@map("call_audit_logs")
+}
+
+enum WorkSessionStatus {
+  IN_PROGRESS
+  PAUSED
+  COMPLETED
+}
+
+enum WorkSessionEventType {
+  STARTED
+  PAUSED
+  RESUMED
+  COMPLETED
+}
+
+model WorkSession {
+  id                      Int               @id @default(autoincrement())
+  customerId              Int
+  employeeId              Int
+  projectId               Int?
+  taskId                  Int?
+  startTime               DateTime
+  endTime                 DateTime?
+  status                  WorkSessionStatus @default(IN_PROGRESS)
+  accumulatedWorkSeconds  Int               @default(0)
+  accumulatedPauseSeconds Int               @default(0)
+  currentPauseStartedAt   DateTime?
+  lastResumedAt           DateTime?
+  notes                   String?           @db.Text
+  createdAt               DateTime          @default(now())
+  updatedAt               DateTime          @updatedAt
+
+  customer     Customer           @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  employee     Employee           @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  project      HrmProject?        @relation(fields: [projectId], references: [id], onDelete: SetNull)
+  task         HrmProjectTask?    @relation(fields: [taskId], references: [id], onDelete: SetNull)
+  events       WorkSessionEvent[]
+  pauseHistory WorkPauseHistory[]
+
+  @@index([customerId, employeeId, status])
+  @@index([employeeId, startTime])
+  @@index([projectId])
+  @@index([taskId])
+  @@map("work_sessions")
+}
+
+model WorkSessionEvent {
+  id            Int                  @id @default(autoincrement())
+  customerId    Int
+  workSessionId Int
+  employeeId    Int
+  eventType     WorkSessionEventType
+  occurredAt    DateTime
+  note          String?              @db.Text
+  createdAt     DateTime             @default(now())
+
+  workSession WorkSession @relation(fields: [workSessionId], references: [id], onDelete: Cascade)
+
+  @@index([workSessionId, occurredAt])
+  @@index([customerId, employeeId, occurredAt])
+  @@map("work_session_events")
+}
+
+model WorkPauseHistory {
+  id              Int       @id @default(autoincrement())
+  customerId      Int
+  workSessionId   Int
+  employeeId      Int
+  pausedAt        DateTime
+  resumedAt       DateTime?
+  durationSeconds Int       @default(0)
+  reason          String?   @db.Text
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  workSession WorkSession @relation(fields: [workSessionId], references: [id], onDelete: Cascade)
+
+  @@index([workSessionId, pausedAt])
+  @@index([customerId, employeeId, pausedAt])
+  @@map("work_pause_history")
 }

@@ -2540,13 +2540,152 @@ export class HrmProjectsService {
     return { url, expiresInSeconds: 120 };
   }
 
-  async getDevNotifications(tenantId: number, userId: number) {
-    if (!this.notificationService) return [];
-    return this.notificationService.findAll(tenantId, userId);
+  private isDevRelevantNotification(notification: any): boolean {
+    const rawType = String(notification?.type || '')
+      .trim()
+      .toUpperCase();
+    const title = String(notification?.title || '')
+      .trim()
+      .toLowerCase();
+
+    const excludedKeywords = [
+      'PRODUCTION',
+      'SHOOT',
+      'CREATIVE',
+      'CONTENT_CALENDAR',
+      'REEL',
+      'LEAD',
+      'WHATSAPP',
+      'COUPON',
+      'HOPKID',
+      'POS',
+      'INVOICE',
+      'PAYMENT',
+      'SUBSCRIPTION',
+      'IVR',
+      'TELEPHONY',
+      'CAMPAIGN',
+      'DATA_CAPTURE',
+      'DELETION_REQUEST',
+    ];
+    if (excludedKeywords.some((kw) => rawType.includes(kw))) {
+      return false;
+    }
+
+    const nonDevTitlePrefixes = [
+      'new lead',
+      'lead ',
+      'whatsapp',
+      'shoot ',
+      'creative ',
+      'content calendar',
+      'hopkid',
+      'coupon ',
+    ];
+    if (nonDevTitlePrefixes.some((prefix) => title.startsWith(prefix))) {
+      return false;
+    }
+
+    const allowedKeywords = [
+      'PROJECT',
+      'TASK',
+      'DEV',
+      'ISSUE',
+      'BUG',
+      'DEADLINE',
+      'EXPIRY',
+      'REVIEW',
+      'ANNOUNCEMENT',
+      'ATTENDANCE',
+      'LEAVE',
+      'OVERTIME',
+      'EXPENSE',
+      'SALARY',
+      'PAYSLIP',
+      'HRM',
+      'GENERAL',
+      'SYSTEM',
+    ];
+    return !rawType || allowedKeywords.some((kw) => rawType.includes(kw));
   }
 
-  async markDevNotificationRead(notificationId: number, userId: number) {
+  async getDevNotifications(
+    tenantId: number,
+    userId: number,
+    page = 1,
+    limit = 30,
+  ) {
+    if (!this.notificationService) {
+      return {
+        data: [],
+        items: [],
+        unreadCount: 0,
+        pagination: { page: 1, pageSize: limit, total: 0, totalPages: 1 },
+        meta: { page: 1, limit, total: 0, totalPages: 1 },
+      };
+    }
+
+    const safePage = Math.max(1, Number(page) || 1);
+    const safeLimit = Math.min(100, Math.max(1, Number(limit) || 30));
+
+    const res: any = await this.notificationService.findAll(
+      tenantId,
+      userId,
+      false,
+      1,
+      200,
+    );
+    const rawItems: any[] = Array.isArray(res)
+      ? res
+      : Array.isArray(res?.items)
+        ? res.items
+        : Array.isArray(res?.data)
+          ? res.data
+          : [];
+
+    const filtered = rawItems.filter((item) =>
+      this.isDevRelevantNotification(item),
+    );
+    const unreadCount = filtered.filter((item) => !item?.isRead).length;
+    const total = filtered.length;
+    const totalPages = Math.max(1, Math.ceil(total / safeLimit));
+    const start = (safePage - 1) * safeLimit;
+    const paged = filtered.slice(start, start + safeLimit);
+
+    return {
+      data: paged,
+      items: paged,
+      unreadCount,
+      pagination: {
+        page: safePage,
+        pageSize: safeLimit,
+        total,
+        totalPages,
+      },
+      meta: {
+        page: safePage,
+        limit: safeLimit,
+        total,
+        totalPages,
+      },
+    };
+  }
+
+  async markDevNotificationRead(
+    notificationId: number,
+    tenantId: number,
+    userId: number,
+  ) {
     if (!this.notificationService) return { success: true };
-    return this.notificationService.markAsRead(notificationId, userId);
+    return this.notificationService.markAsRead(
+      notificationId,
+      tenantId,
+      userId,
+    );
+  }
+
+  async markAllDevNotificationsRead(tenantId: number, userId: number) {
+    if (!this.notificationService) return { success: true };
+    return this.notificationService.markAllAsRead(tenantId, userId);
   }
 }
