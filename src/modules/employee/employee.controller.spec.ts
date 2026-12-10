@@ -14,7 +14,7 @@ describe('EmployeeController tenant context', () => {
       create: jest.fn().mockResolvedValue({ id: 100 }),
       resolveDefaultCustomerId: jest.fn().mockResolvedValue(7),
     };
-    controller = new EmployeeController(employeeService as any, {} as any);
+    controller = new EmployeeController(employeeService as any, {} as any, {} as any);
   });
 
   it('keeps the global Super Admin employee directory unscoped', async () => {

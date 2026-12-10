@@ -38,7 +38,7 @@ export class MobileAuthController {
   @ApiResponse({ status: 200, description: 'User logged in successfully' })
   async verifyOtp(@Body() dto: VerifyMobileOtpDto, @Headers('x-app') app?: string) {
     const appName = String(app || '').toLowerCase();
-    return this.authService.verifyOtp(dto, appName === 'crm', appName === 'customer');
+    return this.authService.verifyOtp(dto, appName === 'crm', appName === 'customer', appName === 'company_admin');
   }
 
   // ✅ CUSTOMER LOGIN
@@ -51,11 +51,14 @@ export class MobileAuthController {
     @Body() loginDto: LoginDto,
     @Headers('x-app') app?: string,
   ) {
+    const appName = String(app || '').toLowerCase();
     return this.authService.login(
       loginDto,
       'CUSTOMER_MOBILE',
       undefined,
-      String(app || '').toLowerCase() === 'crm',
+      appName === 'crm',
+      false,
+      appName === 'company_admin',
     );
   }
 
@@ -69,7 +72,8 @@ export class MobileAuthController {
     @Body() loginDto: LoginDto,
     @Headers('x-app') app?: string,
   ) {
-    return this.authService.login(loginDto.email, loginDto.password, 'EMPLOYEE', String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.login(loginDto.email, loginDto.password, 'EMPLOYEE', appName === 'crm', false, appName === 'company_admin');
   }
 
   // ✅ COMPANY ADMIN LOGIN
@@ -82,7 +86,8 @@ export class MobileAuthController {
     @Body() loginDto: LoginDto,
     @Headers('x-app') app?: string,
   ) {
-    return this.authService.login(loginDto.email, loginDto.password, 'COMPANY_ADMIN', String(app || '').toLowerCase() === 'crm');
+    const appName = String(app || '').toLowerCase();
+    return this.authService.login(loginDto.email, loginDto.password, 'COMPANY_ADMIN', appName === 'crm', false, appName === 'company_admin');
   }
 
   // ✅ LOGOUT
