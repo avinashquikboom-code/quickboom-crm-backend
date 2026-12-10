@@ -156,6 +156,62 @@ export class HrmProjectsController {
   }
 
   // Tasks (global + employee self-service)
+  @Get('activity')
+  getDevelopmentActivity(
+    @CurrentCustomer() tenantId: number,
+    @Query('limit') limit: string | undefined,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getDevelopmentActivity(tenantId, user, limit ? Number(limit) : 50);
+  }
+
+  @Get('issues')
+  listIssues(
+    @CurrentCustomer() tenantId: number,
+    @Query() query: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listIssues(tenantId, query, user);
+  }
+
+  @Get('issues/:issueId')
+  getIssue(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getIssueById(tenantId, issueId, user);
+  }
+
+  @Post('issues')
+  createIssue(
+    @CurrentCustomer() tenantId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.createIssue(tenantId, body, user);
+  }
+
+  @Patch('issues/:issueId')
+  updateIssue(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.updateIssue(tenantId, issueId, body, user);
+  }
+
+  @Post('issues/:issueId/comments')
+  addIssueComment(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.addIssueComment(tenantId, issueId, body, user);
+  }
+
   @Get('tasks')
   listTasks(
     @CurrentCustomer() tenantId: number,

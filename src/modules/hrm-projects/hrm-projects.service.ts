@@ -2303,4 +2303,250 @@ export class HrmProjectsService {
       }
     });
   }
+
+  // ---------------------------------------------------------------------------
+  // Issues & Bug Tracking + Development Activity Feed
+  // ---------------------------------------------------------------------------
+
+  async listIssues(
+    tenantId: number,
+    query: { projectId?: string; status?: string; severity?: string; assignedToId?: string; search?: string },
+    user?: any,
+  ) {
+    const where: any = {};
+    if (!isUserSuperAdmin(user) && tenantId) {
+      where.customerId = tenantId;
+    }
+    if (query?.projectId) where.projectId = Number(query.projectId);
+    if (query?.status) where.status = query.status;
+    if (query?.severity) where.severity = query.severity;
+    if (query?.assignedToId) where.assignedToId = Number(query.assignedToId);
+    if (query?.search?.trim()) {
+      const s = query.search.trim();
+      where.OR = [
+        { title: { contains: s, mode: 'insensitive' } },
+        { description: { contains: s, mode: 'insensitive' } },
+      ];
+    }
+
+    const rows = await this.prisma.hrmProjectIssue.findMany({
+      where,
+      orderBy: [{ createdAt: 'desc' }],
+      include: {
+        project: { select: { id: true, name: true, code: true } },
+        _count: { select: { comments: true } },
+      },
+    });
+    return rows;
+  }
+
+  async getIssueById(tenantId: number, issueId: number, user?: any) {
+    const issue = await this.prisma.hrmProjectIssue.findUnique({
+      where: { id: issueId },
+      include: {
+        project: { select: { id: true, name: true, code: true, customerId: true } },
+        comments: { orderBy: { createdAt: 'asc' } },
+      },
+    });
+    if (!issue) throw new NotFoundException(`Issue #${issueId} not found`);
+    if (!isUserSuperAdmin(user) && tenantId && issue.customerId !== tenantId) {
+      throw new ForbiddenException('Access denied to this issue');
+    }
+    return issue;
+  }
+
+  async createIssue(tenantId: number, body: any, user?: any) {
+    const projectId = Number(body?.projectId);
+    if (!projectId || !body?.title?.trim()) {
+      throw new BadRequestException('Project and issue title are required.');
+    }
+    const project = await this.prisma.hrmProject.findUnique({ where: { id: projectId } });
+    if (!project) throw new NotFoundException('Project not found.');
+
+    const actorName =
+      [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() ||
+      user?.name ||
+      user?.email ||
+      'Developer';
+
+    const created = await this.prisma.hrmProjectIssue.create({
+      data: {
+        customerId: project.customerId || tenantId,
+        projectId,
+        title: String(body.title).trim(),
+        description: body.description || null,
+        reproductionSteps: body.reproductionSteps || null,
+        severity: (body.severity || 'MEDIUM') as any,
+        priority: (body.priority || 'MEDIUM') as any,
+        status: body.assignedToId ? 'ASSIGNED' : 'OPEN',
+        assignedToId: body.assignedToId ? Number(body.assignedToId) : null,
+        reportedById: Number(user?.employee?.id || user?.id) || null,
+        reportedByName: actorName,
+        attachmentsJson: body.attachmentsJson || null,
+      },
+      include: { project: { select: { id: true, name: true, code: true } } },
+    });
+
+    await this.prisma.hrmProjectAuditLog.create({
+      data: {
+        projectId,
+        actorUserId: Number(user?.id) || null,
+        actorLabel: actorName,
+        action: 'ISSUE_REPORTED',
+        details: { issueId: created.id, title: created.title, severity: created.severity },
+      },
+    });
+
+    return created;
+  }
+
+  async updateIssue(tenantId: number, issueId: number, body: any, user?: any) {
+    const existing = await this.getIssueById(tenantId, issueId, user);
+    const nextStatus = body.status || existing.status;
+    const updated = await this.prisma.hrmProjectIssue.update({
+      where: { id: issueId },
+      data: {
+        status: nextStatus,
+        severity: body.severity || existing.severity,
+        priority: body.priority || existing.priority,
+        assignedToId: body.assignedToId !== undefined ? (body.assignedToId ? Number(body.assignedToId) : null) : existing.assignedToId,
+        resolutionNotes: body.resolutionNotes !== undefined ? body.resolutionNotes : existing.resolutionNotes,
+        resolvedAt: ['FIXED', 'CLOSED'].includes(nextStatus) && !existing.resolvedAt ? new Date() : existing.resolvedAt,
+      },
+      include: {
+        project: { select: { id: true, name: true, code: true } },
+        comments: { orderBy: { createdAt: 'asc' } },
+      },
+    });
+
+    const actorName =
+      [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() ||
+      user?.name ||
+      user?.email ||
+      'Developer';
+
+    await this.prisma.hrmProjectAuditLog.create({
+      data: {
+        projectId: existing.projectId,
+        actorUserId: Number(user?.id) || null,
+        actorLabel: actorName,
+        action: 'ISSUE_UPDATED',
+        details: { issueId, status: nextStatus, previousStatus: existing.status },
+      },
+    });
+
+    return updated;
+  }
+
+  async addIssueComment(tenantId: number, issueId: number, body: any, user?: any) {
+    const existing = await this.getIssueById(tenantId, issueId, user);
+    if (!body?.comment?.trim()) throw new BadRequestException('Comment text is required.');
+    const actorName =
+      [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() ||
+      user?.name ||
+      user?.email ||
+      'Developer';
+
+    const comment = await this.prisma.hrmProjectIssueComment.create({
+      data: {
+        issueId,
+        authorId: Number(user?.employee?.id || user?.id) || null,
+        authorName: actorName,
+        comment: String(body.comment).trim(),
+        attachments: body.attachments || null,
+      },
+    });
+
+    await this.prisma.hrmProjectAuditLog.create({
+      data: {
+        projectId: existing.projectId,
+        actorUserId: Number(user?.id) || null,
+        actorLabel: actorName,
+        action: 'ISSUE_COMMENTED',
+        details: { issueId, commentId: comment.id },
+      },
+    });
+
+    return comment;
+  }
+
+  async getDevelopmentActivity(tenantId: number, user?: any, limit = 50) {
+    const where: any = {};
+    if (!isUserSuperAdmin(user) && tenantId) {
+      where.project = { customerId: tenantId };
+    }
+    return this.prisma.hrmProjectAuditLog.findMany({
+      where,
+      orderBy: { createdAt: 'desc' },
+      take: Math.min(100, Math.max(1, Number(limit) || 50)),
+      include: {
+        project: { select: { id: true, name: true, code: true } },
+      },
+    });
+  }
+
+  async deleteIssue(tenantId: number, issueId: number, user?: any) {
+    const existing = await this.getIssueById(tenantId, issueId, user);
+    await this.prisma.hrmProjectIssue.delete({ where: { id: issueId } });
+    const actorName =
+      [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() ||
+      user?.name ||
+      user?.email ||
+      'Developer';
+    await this.prisma.hrmProjectAuditLog.create({
+      data: {
+        projectId: existing.projectId,
+        actorUserId: Number(user?.id) || null,
+        actorLabel: actorName,
+        action: 'ISSUE_DELETED',
+        details: { issueId, title: existing.title },
+      },
+    });
+    return { success: true };
+  }
+
+  async listDevDepartmentMembers(tenantId: number) {
+    return this.prisma.employee.findMany({
+      where: {
+        ...(tenantId ? { customerId: tenantId } : {}),
+        status: 'ACTIVE',
+        department: {
+          OR: [
+            { code: { contains: 'DEV', mode: 'insensitive' } },
+            { name: { contains: 'Development', mode: 'insensitive' } },
+            { name: { contains: 'Engineering', mode: 'insensitive' } },
+          ],
+        },
+      },
+      select: {
+        id: true,
+        employeeCode: true,
+        firstName: true,
+        lastName: true,
+        email: true,
+        department: { select: { id: true, name: true, code: true } },
+        designation: { select: { id: true, name: true, code: true } },
+      },
+      orderBy: { firstName: 'asc' },
+    });
+  }
+
+  async getSignedAttachmentUrl(keyOrUrl: string) {
+    if (!keyOrUrl || !keyOrUrl.trim()) {
+      throw new BadRequestException('Attachment key or URL is required.');
+    }
+    if (!this.s3Service) throw new BadRequestException('S3 service is unavailable.');
+    const url = await this.s3Service.getPresignedUrl(keyOrUrl.trim(), 120);
+    return { url, expiresInSeconds: 120 };
+  }
+
+  async getDevNotifications(tenantId: number, userId: number) {
+    if (!this.notificationService) return [];
+    return this.notificationService.findAll(tenantId, userId);
+  }
+
+  async markDevNotificationRead(notificationId: number, userId: number) {
+    if (!this.notificationService) return { success: true };
+    return this.notificationService.markAsRead(notificationId, userId);
+  }
 }
