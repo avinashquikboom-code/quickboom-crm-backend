@@ -54,6 +54,13 @@ export class CreateTeamDto {
   @IsBoolean()
   @IsOptional()
   devOnly?: boolean;
+
+  @ApiPropertyOptional({ example: [1, 2], description: 'List of Project IDs assigned to this team' })
+  @IsArray()
+  @IsOptional()
+  @IsInt({ each: true })
+  @Type(() => Number)
+  projectIds?: number[];
 }
 
 export class UpdateTeamDto {
@@ -100,6 +107,13 @@ export class UpdateTeamDto {
   @IsBoolean()
   @IsOptional()
   devOnly?: boolean;
+
+  @ApiPropertyOptional({ example: [1, 2], description: 'List of Project IDs assigned to this team' })
+  @IsArray()
+  @IsOptional()
+  @IsInt({ each: true })
+  @Type(() => Number)
+  projectIds?: number[];
 }
 
 export class AddTeamMemberDto {
