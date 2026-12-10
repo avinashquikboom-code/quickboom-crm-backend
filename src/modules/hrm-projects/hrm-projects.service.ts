@@ -1536,16 +1536,33 @@ export class HrmProjectsService {
 
     await this.recalculateProjectProgress(existing.projectId);
 
-    if (dto.assignedEmployeeId && dto.assignedEmployeeId !== existing.assignedEmployeeId) {
-      const emp = await this.prisma.employee.findUnique({
-        where: { id: dto.assignedEmployeeId },
-        select: { userId: true },
-      });
-      await this.notifyUser(
-        emp?.userId,
-        `Task Reassigned: ${updated.title}`,
-        `You have been assigned task "${updated.title}" on ${existing.project.name}.`,
-      );
+    if (dto.assignedEmployeeId !== undefined && dto.assignedEmployeeId !== existing.assignedEmployeeId) {
+      const actorEmpId = await this.resolveEmployeeId(tenantId, user);
+      if (actorEmpId) {
+        await this.prisma.hrmProjectTaskAssignmentHistory.create({
+          data: {
+            customerId: tenantId,
+            taskId: updated.id,
+            previousAssigneeId: existing.assignedEmployeeId ?? null,
+            newAssigneeId: dto.assignedEmployeeId ?? null,
+            transferredById: actorEmpId,
+            action: existing.assignedEmployeeId ? 'TRANSFERRED' : 'ASSIGNED',
+            reason: dto.notes?.trim() || 'Reassigned via Admin Panel',
+            status: 'COMPLETED',
+          },
+        });
+      }
+      if (dto.assignedEmployeeId) {
+        const emp = await this.prisma.employee.findUnique({
+          where: { id: dto.assignedEmployeeId },
+          select: { userId: true },
+        });
+        await this.notifyUser(
+          emp?.userId,
+          `Task Reassigned: ${updated.title}`,
+          `You have been assigned task "${updated.title}" on ${existing.project.name}.`,
+        );
+      }
     }
 
     return this.getTaskById(tenantId, updated.id, user);
