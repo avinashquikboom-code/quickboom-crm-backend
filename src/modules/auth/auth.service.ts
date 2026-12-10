@@ -1059,32 +1059,20 @@ export class AuthService {
         );
       });
 
-    const normalizedEmpDesignation = String(user.employee?.designation?.name || '')
-      .toUpperCase()
-      .replace(/[\s_-]+/g, '');
-    const normalizedUserDesignation = String(user.designation || '')
-      .toUpperCase()
-      .replace(/[\s_-]+/g, '');
-    const hasCompanyAdminDesignation =
-      normalizedEmpDesignation === 'COMPANYADMIN' ||
-      normalizedEmpDesignation === 'COMPANYADMINISTRATOR' ||
-      normalizedUserDesignation === 'COMPANYADMIN' ||
-      normalizedUserDesignation === 'COMPANYADMINISTRATOR';
-
     const isCompanyAdminRole =
       !isSuperAdminRole &&
       !isCustomerAdminRole &&
-      (hasCompanyAdminDesignation ||
-        user.userRoles.some((ur) => {
-          const type = ur.role?.type ? String(ur.role.type).toUpperCase() : '';
-          const name = ur.role?.name ? String(ur.role.name).toUpperCase().replace(/[\s_-]+/g, '') : '';
-          return (
-            type === RoleType.TENANT_ADMIN ||
-            name.includes('COMPANYADMIN') ||
-            name.includes('TENANTADMIN') ||
-            name.includes('COMPANYADMINISTRATOR')
-          );
-        }));
+      user.userRoles.some((ur) => {
+        const type = ur.role?.type ? String(ur.role.type).toUpperCase() : '';
+        const name = ur.role?.name ? String(ur.role.name).toUpperCase().replace(/[\s_-]+/g, '') : '';
+        return (
+          type === RoleType.COMPANY_ADMIN ||
+          type === RoleType.TENANT_ADMIN ||
+          name.includes('COMPANYADMIN') ||
+          name.includes('TENANTADMIN') ||
+          name.includes('COMPANYADMINISTRATOR')
+        );
+      });
 
     const isEmployeeRole =
       !isSuperAdminRole &&
@@ -1128,7 +1116,7 @@ export class AuthService {
       userRoleType = RoleType.CUSTOMER_ADMIN;
     } else if (isCompanyAdminRole) {
       userRole = 'COMPANY_ADMIN';
-      userRoleType = RoleType.TENANT_ADMIN;
+      userRoleType = RoleType.COMPANY_ADMIN;
     } else if (isEmployeeRole) {
       userRole = 'EMPLOYEE';
       userRoleType = RoleType.CUSTOM;
@@ -1145,7 +1133,7 @@ export class AuthService {
         userRoleType = RoleType.CUSTOMER_ADMIN;
       } else if (firstRoleName.includes('COMPANY') || firstRoleName.includes('TENANT') || firstRoleName.includes('ADMIN')) {
         userRole = 'COMPANY_ADMIN';
-        userRoleType = RoleType.TENANT_ADMIN;
+        userRoleType = RoleType.COMPANY_ADMIN;
       } else if (firstRoleName.includes('EMPLOYEE') || firstRoleName.includes('STAFF')) {
         userRole = 'EMPLOYEE';
         userRoleType = RoleType.CUSTOM;
@@ -1789,6 +1777,7 @@ export class AuthService {
         const type = ur.role?.type ? String(ur.role.type).toUpperCase() : '';
         const name = ur.role?.name ? String(ur.role.name).toUpperCase().replace(/[\s_]+/g, '') : '';
         return (
+          type === RoleType.COMPANY_ADMIN ||
           type === RoleType.TENANT_ADMIN ||
           name.includes('COMPANYADMIN') ||
           name.includes('TENANTADMIN') ||
@@ -1857,7 +1846,7 @@ export class AuthService {
       resolvedRoleType = RoleType.CUSTOMER_ADMIN;
     } else if (isCompanyAdminRole) {
       resolvedRole = 'COMPANY_ADMIN';
-      resolvedRoleType = RoleType.TENANT_ADMIN;
+      resolvedRoleType = RoleType.COMPANY_ADMIN;
     } else if (isEmployeeRole) {
       resolvedRole = 'EMPLOYEE';
       resolvedRoleType = RoleType.CUSTOM;
@@ -2664,7 +2653,10 @@ export class AuthService {
     // Resolve primary role
     const isEmployee = user.employee !== null;
     const isCustomerAdmin = user.userRoles.some(
-      (ur) => ur.role.type === RoleType.CUSTOMER_ADMIN || (ur.role.type as string) === 'COMPANY_ADMIN',
+      (ur) => ur.role.type === RoleType.CUSTOMER_ADMIN,
+    );
+    const isCompanyAdmin = user.userRoles.some(
+      (ur) => ur.role.type === RoleType.COMPANY_ADMIN || ur.role.type === RoleType.TENANT_ADMIN,
     );
     const hasSuperAdminRole = user.userRoles.some(
       (ur) => ur.role.type === RoleType.SUPER_ADMIN,
@@ -2674,6 +2666,8 @@ export class AuthService {
     if (hasSuperAdminRole) {
       userRole = 'SUPER_ADMIN';
     } else if (isCustomerAdmin) {
+      userRole = 'CUSTOMER_ADMIN';
+    } else if (isCompanyAdmin) {
       userRole = 'COMPANY_ADMIN';
     } else if (isEmployee) {
       userRole = 'EMPLOYEE';
@@ -3003,7 +2997,10 @@ export class AuthService {
     // Resolve primary role
     const isEmployee = user.employee !== null;
     const isCustomerAdmin = user.userRoles.some(
-      (ur) => ur.role.type === RoleType.CUSTOMER_ADMIN || (ur.role.type as string) === 'COMPANY_ADMIN',
+      (ur) => ur.role.type === RoleType.CUSTOMER_ADMIN,
+    );
+    const isCompanyAdmin = user.userRoles.some(
+      (ur) => ur.role.type === RoleType.COMPANY_ADMIN || ur.role.type === RoleType.TENANT_ADMIN,
     );
     const hasSuperAdminRole = user.userRoles.some(
       (ur) => ur.role.type === RoleType.SUPER_ADMIN,
@@ -3013,6 +3010,8 @@ export class AuthService {
     if (hasSuperAdminRole) {
       userRole = 'SUPER_ADMIN';
     } else if (isCustomerAdmin) {
+      userRole = 'CUSTOMER_ADMIN';
+    } else if (isCompanyAdmin) {
       userRole = 'COMPANY_ADMIN';
     } else if (isEmployee) {
       userRole = 'EMPLOYEE';
