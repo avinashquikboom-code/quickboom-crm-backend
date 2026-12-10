@@ -1552,6 +1552,9 @@ model Employee {
   taskAssignmentPrev         HrmProjectTaskAssignmentHistory[] @relation("TaskAssignPrev")
   taskAssignmentNext         HrmProjectTaskAssignmentHistory[] @relation("TaskAssignNext")
   taskAssignmentActor        HrmProjectTaskAssignmentHistory[] @relation("TaskAssignActor")
+  issueAssignmentPrev        HrmProjectIssueAssignmentHistory[] @relation("IssueAssignPrev")
+  issueAssignmentNext        HrmProjectIssueAssignmentHistory[] @relation("IssueAssignNext")
+  issueAssignmentActor       HrmProjectIssueAssignmentHistory[] @relation("IssueAssignActor")
 
   @@unique([customerId, employeeCode])
   @@index([customerId])
@@ -6644,19 +6647,26 @@ model HrmProjectIssue {
   expectedResult    String?                 @db.Text
   actualResult      String?                 @db.Text
   notes             String?                 @db.Text
-  assignedToId      Int?
-  reportedById      Int?
-  reportedByName    String?
-  attachmentsJson   Json?
-  resolutionNotes   String?                 @db.Text
-  resolvedAt        DateTime?
-  createdAt         DateTime                @default(now())
-  updatedAt         DateTime                @updatedAt
+  assignedToId           Int?
+  reportedById           Int?
+  reportedByName         String?
+  attachmentsJson        Json?
+  resolutionNotes        String?                 @db.Text
+  resolvedAt             DateTime?
+  dueDate                DateTime?
+  featureApprovalStatus  String?
+  featureApprovedById    Int?
+  featureApprovedAt      DateTime?
+  featureRejectionReason String?                 @db.Text
+  createdAt              DateTime                @default(now())
+  updatedAt              DateTime                @updatedAt
 
-  project        HrmProject               @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  relatedTask    HrmProjectTask?          @relation("TaskReportedIssues", fields: [relatedTaskId], references: [id], onDelete: SetNull)
-  convertedTasks HrmProjectTask[]         @relation("IssueConvertedTasks")
-  comments       HrmProjectIssueComment[]
+  project           HrmProject                         @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  relatedTask       HrmProjectTask?                    @relation("TaskReportedIssues", fields: [relatedTaskId], references: [id], onDelete: SetNull)
+  convertedTasks    HrmProjectTask[]                   @relation("IssueConvertedTasks")
+  comments          HrmProjectIssueComment[]
+  assignmentHistory HrmProjectIssueAssignmentHistory[]
+  statusHistory     HrmProjectIssueStatusHistory[]
 
   @@index([customerId, projectId, status])
   @@index([assignedToId, status])
@@ -6676,6 +6686,45 @@ model HrmProjectIssueComment {
 
   @@index([issueId, createdAt])
   @@map("hrm_project_issue_comments")
+}
+
+model HrmProjectIssueAssignmentHistory {
+  id                 Int       @id @default(autoincrement())
+  customerId         Int
+  issueId            Int
+  previousAssigneeId Int?
+  newAssigneeId      Int?
+  assignedById       Int
+  reason             String?   @db.Text
+  notes              String?   @db.Text
+  dueDate            DateTime?
+  createdAt          DateTime  @default(now())
+
+  issue            HrmProjectIssue @relation(fields: [issueId], references: [id], onDelete: Cascade)
+  previousAssignee Employee?       @relation("IssueAssignPrev", fields: [previousAssigneeId], references: [id], onDelete: SetNull)
+  newAssignee      Employee?       @relation("IssueAssignNext", fields: [newAssigneeId], references: [id], onDelete: SetNull)
+  assignedBy       Employee        @relation("IssueAssignActor", fields: [assignedById], references: [id], onDelete: Cascade)
+
+  @@index([issueId, createdAt])
+  @@index([customerId, newAssigneeId])
+  @@map("hrm_project_issue_assignment_history")
+}
+
+model HrmProjectIssueStatusHistory {
+  id            Int      @id @default(autoincrement())
+  customerId    Int
+  issueId       Int
+  fromStatus    String?
+  toStatus      String
+  changedById   Int?
+  changedByName String?
+  notes         String?  @db.Text
+  createdAt     DateTime @default(now())
+
+  issue HrmProjectIssue @relation(fields: [issueId], references: [id], onDelete: Cascade)
+
+  @@index([issueId, createdAt])
+  @@map("hrm_project_issue_status_history")
 }
 
 enum HrmProjectReminderType {

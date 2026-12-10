@@ -223,6 +223,11 @@ export class DevAppController {
     return this.service.getProjectById(tenantId, id, user);
   }
 
+  @Get('issues/stats')
+  getIssueStats(@CurrentCustomer() tenantId: number) {
+    return this.service.getDevIssueStats(tenantId);
+  }
+
   @Get('issues')
   listIssues(
     @CurrentCustomer() tenantId: number,
@@ -268,6 +273,85 @@ export class DevAppController {
     @CurrentUser() user: any,
   ) {
     return this.service.addIssueComment(tenantId, issueId, body, user);
+  }
+
+  @Post('issues/:issueId/assign')
+  assignIssue(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.assignDevIssue(
+      tenantId,
+      issueId,
+      body,
+      user,
+      req.developmentEmployee,
+    );
+  }
+
+  @Patch('issues/:issueId/status')
+  updateIssueStatus(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.updateDevIssueStatus(
+      tenantId,
+      issueId,
+      body,
+      user,
+      req.developmentEmployee,
+    );
+  }
+
+  @Post('issues/:issueId/feature-review')
+  reviewFeatureRequest(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.reviewFeatureRequest(
+      tenantId,
+      issueId,
+      body,
+      user,
+      req.developmentEmployee,
+    );
+  }
+
+  @Post('issues/:issueId/attachments')
+  addIssueAttachments(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.addIssueAttachments(tenantId, issueId, body, user);
+  }
+
+  @Get('issues/:issueId/history')
+  getIssueHistory(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getIssueHistory(tenantId, issueId, user);
+  }
+
+  @Get('issues/:issueId/related-tasks')
+  getIssueRelatedTasks(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getIssueRelatedTasks(tenantId, issueId, user);
   }
 
   @Get('activity')
