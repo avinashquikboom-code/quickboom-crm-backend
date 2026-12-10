@@ -30,13 +30,31 @@ import {
   UpsertEmployeeSkillDto,
 } from './dto/hrm-project.dto';
 import { HrmProjectsService } from './hrm-projects.service';
+import { WorkSessionService } from './work-session.service';
+import {
+  CompleteWorkSessionDto,
+  PauseWorkSessionDto,
+  QueryWorkSessionHistoryDto,
+  ResumeWorkSessionDto,
+  StartWorkSessionDto,
+} from './dto/work-session.dto';
+import { OvertimeService } from '../overtime/overtime.service';
+import {
+  CancelOvertimeDto,
+  CreateOvertimeDto,
+  OvertimeQueryDto,
+} from '../overtime/dto/overtime.dto';
 
 @ApiTags('Development Department App')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard, CustomerGuard, DevelopmentDepartmentGuard)
-@Controller('dev-app')
+@Controller(['dev-app', 'development'])
 export class DevAppController {
-  constructor(private readonly service: HrmProjectsService) {}
+  constructor(
+    private readonly service: HrmProjectsService,
+    private readonly workSessionService: WorkSessionService,
+    private readonly overtimeService: OvertimeService,
+  ) {}
 
   @Get('me')
   getMyDevProfile(@Req() req: any) {
@@ -238,12 +256,148 @@ export class DevAppController {
   }
 
   @Get('notifications')
-  getNotifications(@CurrentCustomer() tenantId: number, @CurrentUser() user: any) {
-    return this.service.getDevNotifications(tenantId, Number(user?.id));
+  getNotifications(
+    @CurrentCustomer() tenantId: number,
+    @CurrentUser() user: any,
+    @Query('page') page?: string,
+    @Query('limit') limit?: string,
+  ) {
+    return this.service.getDevNotifications(
+      tenantId,
+      Number(user?.id),
+      page ? Number(page) : 1,
+      limit ? Number(limit) : 30,
+    );
+  }
+
+  @Patch('notifications/read-all')
+  markAllNotificationsRead(
+    @CurrentCustomer() tenantId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.markAllDevNotificationsRead(tenantId, Number(user?.id));
   }
 
   @Patch('notifications/:id/read')
-  markNotificationRead(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: any) {
-    return this.service.markDevNotificationRead(id, Number(user?.id));
+  markNotificationRead(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentCustomer() tenantId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.markDevNotificationRead(id, tenantId, Number(user?.id));
+  }
+
+  // ─── Work Sessions (Start / Pause / Resume / Complete / History) ───
+
+  @Post('work-sessions/start')
+  startWorkSession(
+    @CurrentCustomer() tenantId: number,
+    @Req() req: any,
+    @Body() dto: StartWorkSessionDto,
+  ) {
+    return this.workSessionService.start(
+      tenantId,
+      Number(req.devEmployee?.id),
+      dto,
+    );
+  }
+
+  @Get('work-sessions/current')
+  currentWorkSession(@CurrentCustomer() tenantId: number, @Req() req: any) {
+    return this.workSessionService.current(
+      tenantId,
+      Number(req.devEmployee?.id),
+    );
+  }
+
+  @Post('work-sessions/pause')
+  pauseWorkSession(
+    @CurrentCustomer() tenantId: number,
+    @Req() req: any,
+    @Body() dto: PauseWorkSessionDto,
+  ) {
+    return this.workSessionService.pause(
+      tenantId,
+      Number(req.devEmployee?.id),
+      dto,
+    );
+  }
+
+  @Post('work-sessions/resume')
+  resumeWorkSession(
+    @CurrentCustomer() tenantId: number,
+    @Req() req: any,
+    @Body() dto: ResumeWorkSessionDto,
+  ) {
+    return this.workSessionService.resume(
+      tenantId,
+      Number(req.devEmployee?.id),
+      dto,
+    );
+  }
+
+  @Post('work-sessions/complete')
+  completeWorkSession(
+    @CurrentCustomer() tenantId: number,
+    @Req() req: any,
+    @Body() dto: CompleteWorkSessionDto,
+  ) {
+    return this.workSessionService.complete(
+      tenantId,
+      Number(req.devEmployee?.id),
+      dto,
+    );
+  }
+
+  @Get('work-sessions/history')
+  workSessionHistory(
+    @CurrentCustomer() tenantId: number,
+    @Req() req: any,
+    @Query() query: QueryWorkSessionHistoryDto,
+  ) {
+    return this.workSessionService.history(
+      tenantId,
+      Number(req.devEmployee?.id),
+      query,
+    );
+  }
+
+  // ─── Development Overtime (Apply / List / Detail / Cancel) ───
+
+  @Post('overtime')
+  applyOvertime(
+    @CurrentUser() user: any,
+    @CurrentCustomer() tenantId: number,
+    @Body() dto: CreateOvertimeDto,
+  ) {
+    return this.overtimeService.create(user, tenantId, dto, true);
+  }
+
+  @Get('overtime')
+  listOvertime(
+    @CurrentUser() user: any,
+    @CurrentCustomer() tenantId: number,
+    @Query() query: OvertimeQueryDto,
+  ) {
+    return this.overtimeService.findAll(user, tenantId, query);
+  }
+
+  @Get('overtime/:id')
+  getOvertime(
+    @CurrentUser() user: any,
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.overtimeService.findOne(user, tenantId, id);
+  }
+
+  @Post('overtime/:id/cancel')
+  cancelOvertime(
+    @CurrentUser() user: any,
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: CancelOvertimeDto,
+  ) {
+    return this.overtimeService.cancel(user, tenantId, id, dto);
   }
 }

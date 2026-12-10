@@ -463,7 +463,15 @@ export class OvertimeService {
     const actor = this.actor(user);
     const updatedCount = await this.prisma.overtimeRequest.updateMany({
       where: { id, customerId: numCustomerId, status: current.status, payrollStatus: { notIn: ['PROCESSED', 'PAID'] } },
-      data: { status: 'CANCELLED', managerNotes: dto.managerNotes?.trim() || current.managerNotes, payrollStatus: 'NOT_PROCESSED', calculatedAmount: null },
+      data: {
+        status: 'CANCELLED',
+        managerNotes: dto.managerNotes?.trim() || current.managerNotes,
+        cancellationReason: dto.reason?.trim() || current.cancellationReason,
+        cancellationRemarks: dto.remarks?.trim() || current.cancellationRemarks,
+        cancellationRequestedAt: new Date(),
+        payrollStatus: 'NOT_PROCESSED',
+        calculatedAmount: null,
+      },
     });
     if (updatedCount.count !== 1) throw new ConflictException('This overtime request was updated by someone else.');
     await this.prisma.overtimeApproval.create({
