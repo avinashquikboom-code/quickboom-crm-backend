@@ -549,6 +549,10 @@ export class CreateProjectTaskDto {
 
 export class UpdateProjectTaskDto {
   @IsOptional()
+  @IsBoolean()
+  requireProjectMembership?: boolean;
+
+  @IsOptional()
   @Type(() => Number)
   @IsInt()
   milestoneId?: number;
