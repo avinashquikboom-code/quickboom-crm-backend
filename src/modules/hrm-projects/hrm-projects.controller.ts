@@ -326,6 +326,16 @@ export class HrmProjectsController {
     return this.service.updateProject(tenantId, id, dto, user);
   }
 
+  @Post(':id/approval')
+  reviewProjectApproval(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { action: 'APPROVE' | 'REJECT' | 'REQUEST_CHANGES'; reason?: string },
+    @CurrentUser() user: any,
+  ) {
+    return this.service.reviewProjectApproval(tenantId, id, body, user);
+  }
+
   @Post(':id/extend-deadline')
   extendDeadline(
     @CurrentCustomer() tenantId: number,

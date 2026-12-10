@@ -158,19 +158,19 @@ CREATE INDEX "dev_chat_membership_logs_employeeId_createdAt_idx" ON "dev_chat_me
 ALTER TABLE "dev_chat_conversations" ADD CONSTRAINT "dev_chat_conversations_projectId_fkey" FOREIGN KEY ("projectId") REFERENCES "hrm_projects"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "dev_chat_conversations" ADD CONSTRAINT "dev_chat_conversations_createdById_fkey" FOREIGN KEY ("createdById") REFERENCES "employees"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "dev_chat_conversations" ADD CONSTRAINT "dev_chat_conversations_createdById_fkey" FOREIGN KEY ("createdById") REFERENCES "Employee"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "dev_chat_conversation_members" ADD CONSTRAINT "dev_chat_conversation_members_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "dev_chat_conversations"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "dev_chat_conversation_members" ADD CONSTRAINT "dev_chat_conversation_members_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "employees"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "dev_chat_conversation_members" ADD CONSTRAINT "dev_chat_conversation_members_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "Employee"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "dev_chat_messages" ADD CONSTRAINT "dev_chat_messages_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "dev_chat_conversations"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "dev_chat_messages" ADD CONSTRAINT "dev_chat_messages_senderId_fkey" FOREIGN KEY ("senderId") REFERENCES "employees"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "dev_chat_messages" ADD CONSTRAINT "dev_chat_messages_senderId_fkey" FOREIGN KEY ("senderId") REFERENCES "Employee"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "dev_chat_messages" ADD CONSTRAINT "dev_chat_messages_replyToMessageId_fkey" FOREIGN KEY ("replyToMessageId") REFERENCES "dev_chat_messages"("id") ON DELETE SET NULL ON UPDATE CASCADE;
@@ -182,13 +182,13 @@ ALTER TABLE "dev_chat_attachments" ADD CONSTRAINT "dev_chat_attachments_messageI
 ALTER TABLE "dev_chat_message_reactions" ADD CONSTRAINT "dev_chat_message_reactions_messageId_fkey" FOREIGN KEY ("messageId") REFERENCES "dev_chat_messages"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "dev_chat_message_reactions" ADD CONSTRAINT "dev_chat_message_reactions_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "employees"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "dev_chat_message_reactions" ADD CONSTRAINT "dev_chat_message_reactions_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "Employee"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "dev_chat_message_receipts" ADD CONSTRAINT "dev_chat_message_receipts_messageId_fkey" FOREIGN KEY ("messageId") REFERENCES "dev_chat_messages"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
-ALTER TABLE "dev_chat_message_receipts" ADD CONSTRAINT "dev_chat_message_receipts_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "employees"("id") ON DELETE CASCADE ON UPDATE CASCADE;
+ALTER TABLE "dev_chat_message_receipts" ADD CONSTRAINT "dev_chat_message_receipts_employeeId_fkey" FOREIGN KEY ("employeeId") REFERENCES "Employee"("id") ON DELETE CASCADE ON UPDATE CASCADE;
 
 -- AddForeignKey
 ALTER TABLE "dev_chat_membership_logs" ADD CONSTRAINT "dev_chat_membership_logs_conversationId_fkey" FOREIGN KEY ("conversationId") REFERENCES "dev_chat_conversations"("id") ON DELETE CASCADE ON UPDATE CASCADE;

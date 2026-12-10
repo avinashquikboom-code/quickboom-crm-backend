@@ -688,6 +688,15 @@ export class QueryProjectsDto {
   status?: HrmProjectStatus;
 
   @IsOptional()
+  @IsString()
+  approvalStatus?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  createdByEmployeeId?: number;
+
+  @IsOptional()
   @IsEnum(HrmProjectPriority)
   priority?: HrmProjectPriority;
 
