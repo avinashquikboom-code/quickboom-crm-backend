@@ -54,6 +54,7 @@ import { MarketingModule } from './modules/marketing/marketing.module';
 import { HopKidCouponsModule } from './modules/hopkid-coupons/hopkid-coupons.module';
 import { OfficeExpensesModule } from './modules/office-expenses/office-expenses.module';
 import { HrmProjectsModule } from './modules/hrm-projects/hrm-projects.module';
+import { CompanyAdminModule } from './modules/company-admin/company-admin.module';
 import { StorageManagementModule } from './modules/storage-management/storage-management.module';
 import { TelephonyModule } from './modules/telephony/telephony.module';
 import { S3Module } from './modules/s3/s3.module';
@@ -137,6 +138,7 @@ import { AppController } from './app.controller';
     HopKidCouponsModule,
     OfficeExpensesModule,
     HrmProjectsModule,
+    CompanyAdminModule,
     StorageManagementModule,
     TelephonyModule,
     SocialMediaHandlerModule,

@@ -642,12 +642,185 @@ export class TeamService {
         }
       }
 
+      if (dto.projectIds !== undefined && tx.hrmProjectTeam?.findMany && tx.hrmProject?.findMany) {
+        const uniqueProjectIds = Array.from(
+          new Set(dto.projectIds.map((p) => Number(p)).filter((p) => p > 0)),
+        );
+        if (uniqueProjectIds.length > 0) {
+          const validProjects = await tx.hrmProject.findMany({
+            where: {
+              id: { in: uniqueProjectIds },
+              customerId: targetCustomerId,
+              deletedAt: null,
+            },
+            select: { id: true },
+          });
+          if (validProjects.length !== uniqueProjectIds.length) {
+            throw new BadRequestException('One or more selected projects do not exist in your organization.');
+          }
+        }
+
+        const currentlyLinked = await tx.hrmProjectTeam.findMany({
+          where: { customerId: targetCustomerId, teamId: numId, isActive: true },
+          select: { id: true, projectId: true },
+        });
+        const currentProjSet = new Set(currentlyLinked.map((l) => l.projectId));
+        const nextProjSet = new Set(uniqueProjectIds);
+
+        // Remove projects no longer in uniqueProjectIds
+        for (const link of currentlyLinked) {
+          if (!nextProjSet.has(link.projectId)) {
+            await tx.hrmProjectTeam.update({
+              where: { id: link.id },
+              data: { isActive: false, removedAt: new Date() },
+            });
+            const otherTeams = await tx.hrmProjectTeam.findMany({
+              where: {
+                customerId: targetCustomerId,
+                projectId: link.projectId,
+                teamId: { not: numId },
+                isActive: true,
+              },
+              include: {
+                team: {
+                  select: { id: true, leaderId: true, members: { select: { employeeId: true } } },
+                },
+              },
+            });
+            const synced = await tx.hrmProjectAssignment.findMany({
+              where: {
+                customerId: targetCustomerId,
+                projectId: link.projectId,
+                sourceTeamId: numId,
+                isActive: true,
+              },
+            });
+            for (const a of synced) {
+              const replacement = otherTeams.find(
+                (ot) =>
+                  ot.team.leaderId === a.employeeId ||
+                  ot.team.members.some((m) => m.employeeId === a.employeeId),
+              );
+              if (replacement) {
+                await tx.hrmProjectAssignment.update({
+                  where: { id: a.id },
+                  data: { sourceTeamId: replacement.teamId },
+                });
+              } else {
+                await tx.hrmProjectAssignment.update({
+                  where: { id: a.id },
+                  data: { isActive: false, endDate: a.endDate || new Date() },
+                });
+              }
+            }
+            if (tx.hrmProjectAuditLog?.create) {
+              await tx.hrmProjectAuditLog.create({
+                data: {
+                  projectId: link.projectId,
+                  actorLabel: 'Admin Panel',
+                  action: 'TEAM_REMOVED',
+                  details: { teamId: numId, teamName: dto.name?.trim() || existing.name },
+                },
+              });
+            }
+          }
+        }
+
+        // Add newly assigned projects
+        const teamMembersForSync = await tx.teamMember.findMany({
+          where: { teamId: numId },
+          include: {
+            employee: {
+              select: {
+                id: true,
+                status: true,
+                department: { select: { id: true, name: true, code: true } },
+                designation: { select: { id: true, name: true } },
+              },
+            },
+          },
+        });
+        for (const projId of uniqueProjectIds) {
+          if (currentProjSet.has(projId)) continue;
+          await tx.hrmProjectTeam.upsert({
+            where: { projectId_teamId: { projectId: projId, teamId: numId } },
+            create: {
+              customerId: targetCustomerId,
+              projectId: projId,
+              teamId: numId,
+              assignedAt: new Date(),
+              isActive: true,
+            },
+            update: {
+              isActive: true,
+              assignedAt: new Date(),
+              removedAt: null,
+            },
+          });
+          for (const tm of teamMembersForSync) {
+            const emp = tm.employee;
+            if (
+              !emp ||
+              String(emp.status || '').toUpperCase() !== 'ACTIVE' ||
+              !isDevelopmentDepartmentRecord(emp.department)
+            ) {
+              continue;
+            }
+            const already = await tx.hrmProjectAssignment.findFirst({
+              where: {
+                customerId: targetCustomerId,
+                projectId: projId,
+                employeeId: emp.id,
+                isActive: true,
+              },
+              select: { id: true },
+            });
+            if (!already) {
+              await tx.hrmProjectAssignment.create({
+                data: {
+                  customerId: targetCustomerId,
+                  projectId: projId,
+                  employeeId: emp.id,
+                  sourceTeamId: numId,
+                  roleName:
+                    emp.id === Number(dto.leaderId ?? existing.leaderId)
+                      ? 'Team Lead'
+                      : emp.designation?.name || 'Developer',
+                  allocationPercent: 50,
+                  startDate: new Date(),
+                  isActive: true,
+                  notes: `Assigned via team: ${dto.name?.trim() || existing.name}`,
+                },
+              });
+            }
+          }
+          if (tx.hrmProjectAuditLog?.create) {
+            await tx.hrmProjectAuditLog.create({
+              data: {
+                projectId: projId,
+                actorLabel: 'Admin Panel',
+                action: 'TEAM_ASSIGNED',
+                details: { teamId: numId, teamName: dto.name?.trim() || existing.name },
+              },
+            });
+          }
+        }
+      }
+
       return tx.team.findUnique({
         where: { id: numId },
         include: {
           leader: { select: this.employeeSelect },
           members: {
             include: { employee: { select: this.employeeSelect } },
+          },
+          hrmProjectTeams: {
+            where: { isActive: true },
+            select: {
+              projectId: true,
+              assignedAt: true,
+              project: { select: { id: true, name: true, code: true, status: true } },
+            },
           },
         },
       });
