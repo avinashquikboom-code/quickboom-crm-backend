@@ -677,7 +677,15 @@ export class HrmProjectsService {
         tasks: {
           where: { deletedAt: null },
           include: {
-            assignedEmployee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+            assignedEmployee: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              employeeCode: true,
+              designation: { select: { id: true, name: true } },
+            },
+          },
             reviewerEmployee: { select: { id: true, firstName: true, lastName: true } },
             technology: true,
           },
@@ -992,6 +1000,8 @@ export class HrmProjectsService {
         { lastName: { contains: s, mode: 'insensitive' } },
         { email: { contains: s, mode: 'insensitive' } },
         { employeeCode: { contains: s, mode: 'insensitive' } },
+        { designation: { name: { contains: s, mode: 'insensitive' } } },
+        { skills: { some: { skillName: { contains: s, mode: 'insensitive' } } } },
       ];
     }
 
@@ -1523,7 +1533,15 @@ export class HrmProjectsService {
         include: {
           project: { select: { id: true, name: true, code: true } },
           milestone: { select: { id: true, title: true } },
-          assignedEmployee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+          assignedEmployee: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              employeeCode: true,
+              designation: { select: { id: true, name: true } },
+            },
+          },
           reviewerEmployee: { select: { id: true, firstName: true, lastName: true } },
           relatedIssue: { select: { id: true, title: true, status: true, issueType: true } },
           technology: true,
@@ -1759,65 +1777,140 @@ export class HrmProjectsService {
       return this.getTaskById(tenantId, updated.id, user);
     }
 
-    const nextStatus = dto.status ?? existing.status;
-    const updated = await this.prisma.hrmProjectTask.update({
-      where: { id: taskId },
-      data: {
-        milestoneId: dto.milestoneId !== undefined ? dto.milestoneId : undefined,
-        title: dto.title !== undefined ? dto.title.trim() : undefined,
-        description: dto.description !== undefined ? dto.description?.trim() || null : undefined,
-        assignedEmployeeId: dto.assignedEmployeeId !== undefined ? dto.assignedEmployeeId : undefined,
-        reviewerEmployeeId: dto.reviewerEmployeeId !== undefined ? dto.reviewerEmployeeId : undefined,
-        technologyId: dto.technologyId !== undefined ? dto.technologyId : undefined,
-        taskType: dto.taskType ?? undefined,
-        priority: dto.priority ?? undefined,
-        startDate: dto.startDate !== undefined ? (dto.startDate ? new Date(dto.startDate) : null) : undefined,
-        dueDate: dto.dueDate !== undefined ? (dto.dueDate ? new Date(dto.dueDate) : null) : undefined,
-        estimatedHours: dto.estimatedHours ?? undefined,
-        status: nextStatus,
-        completionPercent:
-          nextStatus === HrmProjectTaskStatus.COMPLETED
-            ? 100
-            : dto.completionPercent ?? undefined,
-        attachments: dto.attachments ?? undefined,
-        completedAt:
-          nextStatus === HrmProjectTaskStatus.COMPLETED
-            ? existing.completedAt || new Date()
-            : dto.status
-              ? null
+    const isAssignmentChanging =
+      dto.assignedEmployeeId !== undefined &&
+      dto.assignedEmployeeId !== existing.assignedEmployeeId;
+
+    let targetEmpUserId: number | null | undefined = null;
+    if (isAssignmentChanging && dto.assignedEmployeeId) {
+      const target = await this.prisma.employee.findFirst({
+        where: { id: dto.assignedEmployeeId, customerId: tenantId },
+        include: { department: { select: { id: true, name: true, code: true } } },
+      });
+      if (!target || String(target.status || '').toUpperCase() !== 'ACTIVE') {
+        throw new BadRequestException('Tasks can only be assigned to active employees.');
+      }
+      if (!isDevelopmentDepartmentRecord(target.department)) {
+        throw new BadRequestException(
+          'Tasks can only be assigned to active Development Department employees.',
+        );
+      }
+      if (dto.requireProjectMembership && existing.projectId) {
+        const proj = await this.prisma.hrmProject.findFirst({
+          where: { id: existing.projectId, customerId: tenantId },
+          select: { projectManagerId: true },
+        });
+        const isProjMember =
+          proj?.projectManagerId === dto.assignedEmployeeId ||
+          Boolean(
+            await this.prisma.hrmProjectAssignment.findFirst({
+              where: {
+                customerId: tenantId,
+                projectId: existing.projectId,
+                employeeId: dto.assignedEmployeeId,
+                isActive: true,
+              },
+              select: { id: true },
+            }),
+          );
+        if (!isProjMember) {
+          throw new BadRequestException(
+            'Selected employee is not assigned to this project. Add them to Project Resources first.',
+          );
+        }
+      }
+      targetEmpUserId = target.userId;
+    }
+
+    const nextStatus =
+      dto.status ??
+      (isAssignmentChanging && dto.assignedEmployeeId && existing.status === HrmProjectTaskStatus.TODO
+        ? HrmProjectTaskStatus.ASSIGNED
+        : existing.status);
+
+    const actorEmpId = isAssignmentChanging
+      ? await this.resolveEmployeeId(tenantId, user)
+      : null;
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const saved = await tx.hrmProjectTask.update({
+        where: { id: taskId },
+        data: {
+          milestoneId: dto.milestoneId !== undefined ? dto.milestoneId : undefined,
+          title: dto.title !== undefined ? dto.title.trim() : undefined,
+          description: dto.description !== undefined ? dto.description?.trim() || null : undefined,
+          assignedEmployeeId: dto.assignedEmployeeId !== undefined ? dto.assignedEmployeeId : undefined,
+          assignedById:
+            isAssignmentChanging && dto.assignedEmployeeId
+              ? user?.id || existing.assignedById
               : undefined,
-      },
-    });
+          reviewerEmployeeId: dto.reviewerEmployeeId !== undefined ? dto.reviewerEmployeeId : undefined,
+          technologyId: dto.technologyId !== undefined ? dto.technologyId : undefined,
+          taskType: dto.taskType ?? undefined,
+          priority: dto.priority ?? undefined,
+          startDate: dto.startDate !== undefined ? (dto.startDate ? new Date(dto.startDate) : null) : undefined,
+          dueDate: dto.dueDate !== undefined ? (dto.dueDate ? new Date(dto.dueDate) : null) : undefined,
+          estimatedHours: dto.estimatedHours ?? undefined,
+          status: nextStatus,
+          completionPercent:
+            nextStatus === HrmProjectTaskStatus.COMPLETED
+              ? 100
+              : dto.completionPercent ?? undefined,
+          attachments: dto.attachments ?? undefined,
+          completedAt:
+            nextStatus === HrmProjectTaskStatus.COMPLETED
+              ? existing.completedAt || new Date()
+              : dto.status
+                ? null
+                : undefined,
+        },
+      });
 
-    await this.recalculateProjectProgress(existing.projectId);
-
-    if (dto.assignedEmployeeId !== undefined && dto.assignedEmployeeId !== existing.assignedEmployeeId) {
-      const actorEmpId = await this.resolveEmployeeId(tenantId, user);
-      if (actorEmpId) {
-        await this.prisma.hrmProjectTaskAssignmentHistory.create({
+      if (isAssignmentChanging && actorEmpId) {
+        await tx.hrmProjectTaskAssignmentHistory.create({
           data: {
             customerId: tenantId,
-            taskId: updated.id,
+            taskId: saved.id,
             previousAssigneeId: existing.assignedEmployeeId ?? null,
             newAssigneeId: dto.assignedEmployeeId ?? null,
             transferredById: actorEmpId,
             action: existing.assignedEmployeeId ? 'TRANSFERRED' : 'ASSIGNED',
-            reason: dto.notes?.trim() || 'Reassigned via Admin Panel',
+            reason: dto.notes?.trim() || 'Assigned via Admin Panel',
             status: 'COMPLETED',
           },
         });
       }
-      if (dto.assignedEmployeeId) {
-        const emp = await this.prisma.employee.findUnique({
-          where: { id: dto.assignedEmployeeId },
-          select: { userId: true },
+
+      if (isAssignmentChanging) {
+        await tx.hrmProjectAuditLog.create({
+          data: {
+            projectId: existing.projectId,
+            actorUserId: user?.id || null,
+            actorLabel: this.actorLabel(user),
+            action: existing.assignedEmployeeId ? 'TASK_REASSIGNED' : 'TASK_ASSIGNED',
+            details: {
+              taskId: saved.id,
+              taskTitle: saved.title,
+              previousEmployeeId: existing.assignedEmployeeId ?? null,
+              newEmployeeId: dto.assignedEmployeeId ?? null,
+            },
+          },
         });
-        await this.notifyUser(
-          emp?.userId,
-          `Task Reassigned: ${updated.title}`,
-          `You have been assigned task "${updated.title}" on ${existing.project.name}.`,
-        );
       }
+
+      return saved;
+    });
+
+    await this.recalculateProjectProgress(existing.projectId);
+
+    if (isAssignmentChanging && dto.assignedEmployeeId) {
+      await this.notifyUser(
+        targetEmpUserId,
+        existing.assignedEmployeeId
+          ? `Task Reassigned: ${updated.title}`
+          : `New Project Task: ${updated.title}`,
+        `You have been assigned task "${updated.title}" on ${existing.project.name}.`,
+      );
     }
 
     return this.getTaskById(tenantId, updated.id, user);
