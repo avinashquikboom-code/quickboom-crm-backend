@@ -90,6 +90,9 @@ describe('HrmProjectsService', () => {
         findUnique: jest.fn(),
         count: jest.fn().mockResolvedValue(0),
       },
+      department: {
+        findMany: jest.fn().mockResolvedValue([]),
+      },
       officeExpense: {
         findMany: jest.fn().mockResolvedValue([]),
       },
@@ -162,7 +165,14 @@ describe('HrmProjectsService', () => {
 
   it('prevents accidental over-allocation unless allowOverAllocation=true', async () => {
     prisma.hrmProject.findFirst.mockResolvedValue({ id: 10, customerId: 100, name: 'P1', code: 'P1' });
-    prisma.employee.findFirst.mockResolvedValue({ id: 50, firstName: 'Avinash', lastName: 'M', userId: 25 });
+    prisma.employee.findFirst.mockResolvedValue({
+      id: 50,
+      firstName: 'Avinash',
+      lastName: 'M',
+      userId: 25,
+      status: 'ACTIVE',
+      department: { id: 1, name: 'Development', code: 'DEV' },
+    });
     prisma.hrmProjectAssignment.findMany.mockResolvedValue([{ allocationPercent: 80 }]);
 
     await expect(
@@ -307,5 +317,98 @@ describe('HrmProjectsService', () => {
     await expect(
       service.createProject(100, { name: 'Blocked', code: 'BLK' }, empUser),
     ).rejects.toThrow(ForbiddenException);
+  });
+
+  it('filters Project Resources strictly to Development Department employees regardless of designation', async () => {
+    prisma.department.findMany.mockResolvedValue([
+      { id: 1, name: 'Development', code: 'DEV' },
+      { id: 2, name: 'Production Operations', code: 'PROD_OPS' },
+      { id: 3, name: 'Sales & Business Development', code: 'SALES' },
+      { id: 4, name: 'Human Resources', code: 'HR' },
+    ]);
+    prisma.employee.findMany.mockResolvedValue([
+      {
+        id: 50,
+        employeeCode: 'EMP050',
+        firstName: 'Aarav',
+        lastName: 'Patel',
+        email: 'aarav@qb.test',
+        designation: { id: 10, name: 'Flutter Developer' },
+        department: { id: 1, name: 'Development', code: 'DEV' },
+        teamMembers: [],
+        skills: [{ id: 1, skillName: 'Flutter', proficiency: 'EXPERT' }],
+        projectAssignments: [],
+      },
+      {
+        id: 51,
+        employeeCode: 'EMP051',
+        firstName: 'Meera',
+        lastName: 'Shah',
+        email: 'meera@qb.test',
+        designation: { id: 11, name: 'Project Coordinator' },
+        department: { id: 1, name: 'Development', code: 'DEV' },
+        teamMembers: [],
+        skills: [],
+        projectAssignments: [],
+      },
+    ]);
+
+    const res = await service.getAvailableEmployees(100, { search: 'a' } as any, adminUser);
+
+    expect(prisma.employee.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          customerId: 100,
+          status: 'ACTIVE',
+          departmentId: { in: [1] },
+        }),
+      }),
+    );
+    expect(res).toHaveLength(2);
+    expect(res.map((e: any) => e.id)).toEqual([50, 51]);
+  });
+
+  it('returns empty list when no Development Department exists for tenant', async () => {
+    prisma.department.findMany.mockResolvedValue([
+      { id: 2, name: 'Production Operations', code: 'PROD_OPS' },
+      { id: 3, name: 'Sales & Business Development', code: 'SALES' },
+    ]);
+
+    const res = await service.getAvailableEmployees(100, {} as any, adminUser);
+    expect(res).toEqual([]);
+    expect(prisma.employee.findMany).not.toHaveBeenCalled();
+  });
+
+  it('rejects assigning non-Development or inactive employees to a project', async () => {
+    prisma.hrmProject.findFirst.mockResolvedValue({ id: 10, customerId: 100, name: 'P1', code: 'P1' });
+    prisma.employee.findFirst.mockResolvedValueOnce({
+      id: 60,
+      status: 'ACTIVE',
+      department: { id: 3, name: 'Sales & Business Development', code: 'SALES' },
+    });
+
+    await expect(
+      service.assignEmployee(
+        100,
+        10,
+        { employeeId: 60, roleName: 'Dev', allocationPercent: 50, startDate: '2026-12-10' } as any,
+        adminUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    prisma.employee.findFirst.mockResolvedValueOnce({
+      id: 61,
+      status: 'INACTIVE',
+      department: { id: 1, name: 'Development', code: 'DEV' },
+    });
+
+    await expect(
+      service.assignEmployee(
+        100,
+        10,
+        { employeeId: 61, roleName: 'Dev', allocationPercent: 50, startDate: '2026-12-10' } as any,
+        adminUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
   });
 });
