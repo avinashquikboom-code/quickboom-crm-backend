@@ -88,6 +88,51 @@ export class DevAppController {
     return this.service.listTasks(tenantId, query, user);
   }
 
+  @Get('tasks/assigned-to-me')
+  listAssignedToMe(
+    @CurrentCustomer() tenantId: number,
+    @Query() query: QueryProjectTasksDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listTasks(tenantId, { ...query, scope: 'ASSIGNED_TO_ME' }, user);
+  }
+
+  @Get('tasks/created-by-me')
+  listCreatedByMe(
+    @CurrentCustomer() tenantId: number,
+    @Query() query: QueryProjectTasksDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listTasks(tenantId, { ...query, scope: 'CREATED_BY_ME' }, user);
+  }
+
+  @Get('tasks/assigned-by-me')
+  listAssignedByMe(
+    @CurrentCustomer() tenantId: number,
+    @Query() query: QueryProjectTasksDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listTasks(tenantId, { ...query, scope: 'ASSIGNED_BY_ME' }, user);
+  }
+
+  @Get('tasks/transferred-by-me')
+  listTransferredByMe(
+    @CurrentCustomer() tenantId: number,
+    @Query() query: QueryProjectTasksDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listTasks(tenantId, { ...query, scope: 'TRANSFERRED_BY_ME' }, user);
+  }
+
+  @Get('tasks/transferred-to-me')
+  listTransferredToMe(
+    @CurrentCustomer() tenantId: number,
+    @Query() query: QueryProjectTasksDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listTasks(tenantId, { ...query, scope: 'TRANSFERRED_TO_ME' }, user);
+  }
+
   @Get('tasks/:taskId')
   getTask(
     @CurrentCustomer() tenantId: number,
@@ -117,6 +162,49 @@ export class DevAppController {
     return this.service.addTaskComment(tenantId, taskId, dto, user);
   }
 
+  @Post('tasks/:taskId/assign')
+  assignTask(
+    @CurrentCustomer() tenantId: number,
+    @Param('taskId', ParseIntPipe) taskId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.assignDevTask(
+      tenantId,
+      taskId,
+      body,
+      user,
+      req.developmentEmployee,
+    );
+  }
+
+  @Post('tasks/:taskId/transfer')
+  transferTask(
+    @CurrentCustomer() tenantId: number,
+    @Param('taskId', ParseIntPipe) taskId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.transferDevTask(
+      tenantId,
+      taskId,
+      body,
+      user,
+      req.developmentEmployee,
+    );
+  }
+
+  @Get('tasks/:taskId/assignment-history')
+  getTaskAssignmentHistory(
+    @CurrentCustomer() tenantId: number,
+    @Param('taskId', ParseIntPipe) taskId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getTaskAssignmentHistory(tenantId, taskId, user);
+  }
+
   @Get('projects')
   listProjects(
     @CurrentCustomer() tenantId: number,
@@ -133,6 +221,11 @@ export class DevAppController {
     @CurrentUser() user: any,
   ) {
     return this.service.getProjectById(tenantId, id, user);
+  }
+
+  @Get('issues/stats')
+  getIssueStats(@CurrentCustomer() tenantId: number) {
+    return this.service.getDevIssueStats(tenantId);
   }
 
   @Get('issues')
@@ -182,6 +275,85 @@ export class DevAppController {
     return this.service.addIssueComment(tenantId, issueId, body, user);
   }
 
+  @Post('issues/:issueId/assign')
+  assignIssue(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.assignDevIssue(
+      tenantId,
+      issueId,
+      body,
+      user,
+      req.developmentEmployee,
+    );
+  }
+
+  @Patch('issues/:issueId/status')
+  updateIssueStatus(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.updateDevIssueStatus(
+      tenantId,
+      issueId,
+      body,
+      user,
+      req.developmentEmployee,
+    );
+  }
+
+  @Post('issues/:issueId/feature-review')
+  reviewFeatureRequest(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.reviewFeatureRequest(
+      tenantId,
+      issueId,
+      body,
+      user,
+      req.developmentEmployee,
+    );
+  }
+
+  @Post('issues/:issueId/attachments')
+  addIssueAttachments(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.addIssueAttachments(tenantId, issueId, body, user);
+  }
+
+  @Get('issues/:issueId/history')
+  getIssueHistory(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getIssueHistory(tenantId, issueId, user);
+  }
+
+  @Get('issues/:issueId/related-tasks')
+  getIssueRelatedTasks(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getIssueRelatedTasks(tenantId, issueId, user);
+  }
+
   @Get('activity')
   getActivity(
     @CurrentCustomer() tenantId: number,
@@ -196,8 +368,31 @@ export class DevAppController {
     @CurrentCustomer() tenantId: number,
     @Body() dto: CreateProjectTaskDto,
     @CurrentUser() user: any,
+    @Req() req: any,
   ) {
-    return this.service.createTask(tenantId, dto, user);
+    return this.service.createDevTask(tenantId, dto, user, req.developmentEmployee);
+  }
+
+  @Get('team-members')
+  listTeamMembers(@CurrentCustomer() tenantId: number) {
+    return this.service.listDevTeamMembers(tenantId);
+  }
+
+  @Post('issues/:issueId/convert-to-task')
+  convertIssueToTask(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.convertIssueToTask(
+      tenantId,
+      issueId,
+      body,
+      user,
+      req.developmentEmployee,
+    );
   }
 
   @Post('tasks/:taskId/time-logs')
