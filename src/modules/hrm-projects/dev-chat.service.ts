@@ -514,20 +514,23 @@ export class DevChatService {
     if (createdNew && this.notificationService) {
       const members = await this.prisma.devChatConversationMember.findMany({
         where: { conversationId: conv.id, isActive: true, employeeId: { not: employee.id } },
-        include: { employee: { select: { userId: true } } },
+        include: { employee: { select: { id: true, userId: true } } },
       });
       for (const m of members) {
         if (m.employee?.userId) {
-          try {
-            await (this.notificationService as any).createNotification?.({
-              userId: m.employee.userId,
-              customerId: tenantId,
-              title: `Joined Project Group: ${conv.title}`,
-              message: `You were added to the ${project.name} project group chat.`,
-              type: 'DEV_CHAT',
-              link: `/dev-app/chat/${conv.id}`,
-            });
-          } catch {}
+          await this.dispatchChatPush({
+            tenantId,
+            recipientEmployeeId: m.employee.id,
+            recipientUserId: m.employee.userId,
+            notificationType: 'CHAT_GROUP_ADDED',
+            conversationId: conv.id,
+            conversationType: 'PROJECT_GROUP',
+            projectId,
+            senderId: employee.id,
+            title: `Joined Project Group: ${conv.title}`,
+            body: `You were added to the ${project.name} project group chat.`,
+            isMuted: false,
+          });
         }
       }
     }
@@ -1114,7 +1117,11 @@ export class DevChatService {
 
     const activeMembers = await this.prisma.devChatConversationMember.findMany({
       where: { conversationId, isActive: true, employeeId: { not: employee.id } },
-      include: { employee: { select: { id: true, userId: true } } },
+      include: {
+        employee: {
+          select: { id: true, userId: true, firstName: true, lastName: true, employeeCode: true },
+        },
+      },
     });
 
     const previewText =
@@ -1193,6 +1200,13 @@ export class DevChatService {
 
     const formatted = await this.formatMessage(created);
 
+    const replyTargetMsg = dto.replyToMessageId
+      ? await this.prisma.devChatMessage.findFirst({
+          where: { id: dto.replyToMessageId, conversationId },
+          select: { senderId: true },
+        })
+      : null;
+
     this.gateway.emitToConversation(conversationId, 'message:new', formatted);
     for (const m of activeMembers) {
       this.gateway.emitToEmployee(m.employeeId, 'conversation:updated', {
@@ -1202,24 +1216,48 @@ export class DevChatService {
         senderId: employee.id,
       });
 
-      if (!m.mutedNotifications && m.employee?.userId && this.notificationService) {
+      if (!m.mutedNotifications && m.employee?.userId) {
         const senderName = `${employee.firstName} ${employee.lastName}`.trim();
+        const lowerText = trimmedContent.toLowerCase();
+        const empFirst = String(m.employee.firstName || '').toLowerCase();
+        const empCode = String(m.employee.employeeCode || '').toLowerCase();
+        const isMentioned =
+          trimmedContent.includes('@') &&
+          ((empFirst.length > 0 && lowerText.includes(`@${empFirst}`)) ||
+            (empCode.length > 0 && lowerText.includes(`@${empCode}`)));
+        const isReplyToRecipient = replyTargetMsg?.senderId === m.employeeId;
+
+        const notificationType = isMentioned
+          ? 'CHAT_MENTION'
+          : isReplyToRecipient
+            ? 'CHAT_REPLY'
+            : hasAttachments
+              ? 'CHAT_ATTACHMENT'
+              : conv.type === DevChatConversationType.PROJECT_GROUP
+                ? 'CHAT_GROUP_MESSAGE'
+                : 'CHAT_DIRECT_MESSAGE';
+
         const title =
           conv.type === DevChatConversationType.PROJECT_GROUP
             ? `${conv.title || 'Project Chat'} · ${senderName}`
-            : `New message from ${senderName}`;
-        try {
-          await (this.notificationService as any).createNotification?.({
-            userId: m.employee.userId,
-            customerId: tenantId,
-            title,
-            message: previewText.slice(0, 140),
-            type: 'DEV_CHAT',
-            link: `/dev-app/chat/${conversationId}`,
-          });
-        } catch {
-          // Do not fail message send if notification dispatch fails
-        }
+            : isMentioned
+              ? `${senderName} mentioned you`
+              : senderName;
+
+        await this.dispatchChatPush({
+          tenantId,
+          recipientEmployeeId: m.employeeId,
+          recipientUserId: m.employee.userId,
+          notificationType,
+          conversationId,
+          conversationType: conv.type,
+          projectId: conv.projectId ?? undefined,
+          messageId: created.id,
+          senderId: employee.id,
+          title,
+          body: previewText.slice(0, 140),
+          isMuted: m.mutedNotifications,
+        });
       }
     }
 
@@ -1354,7 +1392,125 @@ export class DevChatService {
       employeeId: employee.id,
       readAt: now.toISOString(),
     });
+    this.gateway.emitToEmployee(employee.id, 'conversation:updated', {
+      conversationId,
+      readAt: now.toISOString(),
+    });
     return { readAt: now.toISOString() };
+  }
+
+  async getNotificationPreferences(employee: any) {
+    this.assertDevEmployee(employee);
+    const existing = await this.prisma.devChatNotificationPreference.findUnique({
+      where: { employeeId: employee.id },
+    });
+    if (existing) return existing;
+    return this.prisma.devChatNotificationPreference.create({
+      data: { employeeId: employee.id },
+    });
+  }
+
+  async updateNotificationPreferences(
+    employee: any,
+    dto: {
+      directMessages?: boolean;
+      projectGroups?: boolean;
+      mentions?: boolean;
+      attachments?: boolean;
+      soundEnabled?: boolean;
+      showMessagePreview?: boolean;
+    },
+  ) {
+    this.assertDevEmployee(employee);
+    return this.prisma.devChatNotificationPreference.upsert({
+      where: { employeeId: employee.id },
+      create: {
+        employeeId: employee.id,
+        directMessages: dto.directMessages ?? true,
+        projectGroups: dto.projectGroups ?? true,
+        mentions: dto.mentions ?? true,
+        attachments: dto.attachments ?? true,
+        soundEnabled: dto.soundEnabled ?? true,
+        showMessagePreview: dto.showMessagePreview ?? true,
+      },
+      update: {
+        directMessages: dto.directMessages,
+        projectGroups: dto.projectGroups,
+        mentions: dto.mentions,
+        attachments: dto.attachments,
+        soundEnabled: dto.soundEnabled,
+        showMessagePreview: dto.showMessagePreview,
+      },
+    });
+  }
+
+  async setConversationMuted(
+    tenantId: number,
+    employee: any,
+    conversationId: number,
+    muted: boolean,
+  ) {
+    this.assertDevEmployee(employee);
+    const { member } = await this.assertConversationAccess(tenantId, conversationId, employee.id);
+    await this.prisma.devChatConversationMember.update({
+      where: { id: member.id },
+      data: { mutedNotifications: Boolean(muted) },
+    });
+    return { conversationId, mutedNotifications: Boolean(muted) };
+  }
+
+  private async dispatchChatPush(params: {
+    tenantId: number;
+    recipientEmployeeId: number;
+    recipientUserId: number;
+    notificationType: string;
+    conversationId: number;
+    conversationType: string;
+    projectId?: number;
+    messageId?: number;
+    senderId: number;
+    title: string;
+    body: string;
+    isMuted: boolean;
+  }) {
+    if (params.isMuted || !this.notificationService) return;
+    try {
+      const pref = await this.prisma.devChatNotificationPreference.findUnique({
+        where: { employeeId: params.recipientEmployeeId },
+      });
+      if (pref) {
+        if (params.notificationType === 'CHAT_DIRECT_MESSAGE' && !pref.directMessages) return;
+        if (params.notificationType === 'CHAT_GROUP_MESSAGE' && !pref.projectGroups) return;
+        if (params.notificationType === 'CHAT_MENTION' && !pref.mentions) return;
+        if (params.notificationType === 'CHAT_ATTACHMENT' && !pref.attachments) return;
+      }
+
+      const showPreview = pref ? pref.showMessagePreview : true;
+      const soundEnabled = pref ? pref.soundEnabled : true;
+      const safeBody = showPreview ? params.body : 'You have a new message';
+
+      const svc: any = this.notificationService;
+      if (typeof svc.sendPushNotification === 'function') {
+        await svc.sendPushNotification({
+          userId: params.recipientUserId,
+          customerId: params.tenantId,
+          title: params.title,
+          body: safeBody,
+          type: 'DEV_CHAT',
+          data: {
+            notificationType: params.notificationType,
+            conversationId: String(params.conversationId),
+            conversationType: params.conversationType,
+            senderId: String(params.senderId),
+            ...(params.messageId ? { messageId: String(params.messageId) } : {}),
+            ...(params.projectId ? { projectId: String(params.projectId) } : {}),
+            soundEnabled: soundEnabled ? 'true' : 'false',
+          },
+        });
+      }
+    } catch {
+      // Do not fail message persistence if FCM dispatch fails
+    }
   }
 
   async uploadAttachment(

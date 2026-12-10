@@ -50,6 +50,31 @@ export class DevChatController {
     return this.chatService.getUnreadSummary(tenantId, req.developmentEmployee);
   }
 
+  @Get('notification-preferences')
+  getNotificationPreferences(@Req() req: any) {
+    return this.chatService.getNotificationPreferences(req.developmentEmployee);
+  }
+
+  @Patch('notification-preferences')
+  updateNotificationPreferences(@Body() body: any, @Req() req: any) {
+    return this.chatService.updateNotificationPreferences(req.developmentEmployee, body || {});
+  }
+
+  @Patch('conversations/:id/mute')
+  setConversationMuted(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { muted: boolean },
+    @Req() req: any,
+  ) {
+    return this.chatService.setConversationMuted(
+      tenantId,
+      req.developmentEmployee,
+      id,
+      Boolean(body?.muted),
+    );
+  }
+
   @Get('conversations')
   getConversations(
     @CurrentCustomer() tenantId: number,
