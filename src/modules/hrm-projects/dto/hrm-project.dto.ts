@@ -516,6 +516,26 @@ export class CreateProjectTaskDto {
   @IsOptional()
   @IsArray()
   attachments?: any[];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  source?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(40)
+  category?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  notes?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  relatedIssueId?: number;
 }
 
 export class UpdateProjectTaskDto {
@@ -585,6 +605,11 @@ export class UpdateProjectTaskDto {
   @IsOptional()
   @IsArray()
   attachments?: any[];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(4000)
+  notes?: string;
 }
 
 export class AddTaskCommentDto {
@@ -694,6 +719,22 @@ export class QueryProjectTasksDto {
   @IsOptional()
   @IsEnum(HrmProjectTaskType)
   taskType?: HrmProjectTaskType;
+
+  @IsOptional()
+  @IsString()
+  priority?: string;
+
+  @IsOptional()
+  @IsString()
+  scope?: string;
+
+  @IsOptional()
+  @IsString()
+  source?: string;
+
+  @IsOptional()
+  @IsString()
+  sortBy?: string;
 
   @IsOptional()
   @IsString()

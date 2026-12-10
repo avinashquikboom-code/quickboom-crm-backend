@@ -1549,6 +1549,9 @@ model Employee {
   leadFavourites             EmployeeLeadFavourite[]
   assignedWhatsappChats      WhatsAppConversation[]
   workSessions               WorkSession[]
+  taskAssignmentPrev         HrmProjectTaskAssignmentHistory[] @relation("TaskAssignPrev")
+  taskAssignmentNext         HrmProjectTaskAssignmentHistory[] @relation("TaskAssignNext")
+  taskAssignmentActor        HrmProjectTaskAssignmentHistory[] @relation("TaskAssignActor")
 
   @@unique([customerId, employeeCode])
   @@index([customerId])
@@ -6508,7 +6511,12 @@ model HrmProjectTask {
   status             HrmProjectTaskStatus @default(TODO)
   completionPercent  Int                  @default(0)
   attachments        Json?
+  source             String               @default("ADMIN_PANEL")
+  category           String               @default("DEVELOPMENT")
+  notes              String?              @db.Text
+  relatedIssueId     Int?
   createdById        Int?
+  assignedById       Int?
   completedAt        DateTime?
   createdAt          DateTime             @default(now())
   updatedAt          DateTime             @updatedAt
@@ -6519,9 +6527,12 @@ model HrmProjectTask {
   assignedEmployee Employee?               @relation("HrmTaskAssignee", fields: [assignedEmployeeId], references: [id], onDelete: SetNull)
   reviewerEmployee Employee?               @relation("HrmTaskReviewer", fields: [reviewerEmployeeId], references: [id], onDelete: SetNull)
   technology       HrmTechnology?          @relation(fields: [technologyId], references: [id], onDelete: SetNull)
-  comments         HrmProjectTaskComment[]
-  timeLogs         HrmProjectTimeLog[]
-  workSessions     WorkSession[]
+  relatedIssue     HrmProjectIssue?        @relation("IssueConvertedTasks", fields: [relatedIssueId], references: [id], onDelete: SetNull)
+  reportedIssues   HrmProjectIssue[]       @relation("TaskReportedIssues")
+  comments          HrmProjectTaskComment[]
+  timeLogs          HrmProjectTimeLog[]
+  workSessions      WorkSession[]
+  assignmentHistory HrmProjectTaskAssignmentHistory[]
 
   @@index([customerId, projectId, status])
   @@index([assignedEmployeeId, status])
@@ -6628,6 +6639,11 @@ model HrmProjectIssue {
   severity          HrmProjectIssueSeverity @default(MEDIUM)
   priority          HrmProjectPriority      @default(MEDIUM)
   status            HrmProjectIssueStatus   @default(OPEN)
+  issueType         String                  @default("BUG")
+  relatedTaskId     Int?
+  expectedResult    String?                 @db.Text
+  actualResult      String?                 @db.Text
+  notes             String?                 @db.Text
   assignedToId      Int?
   reportedById      Int?
   reportedByName    String?
@@ -6637,8 +6653,10 @@ model HrmProjectIssue {
   createdAt         DateTime                @default(now())
   updatedAt         DateTime                @updatedAt
 
-  project  HrmProject               @relation(fields: [projectId], references: [id], onDelete: Cascade)
-  comments HrmProjectIssueComment[]
+  project        HrmProject               @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  relatedTask    HrmProjectTask?          @relation("TaskReportedIssues", fields: [relatedTaskId], references: [id], onDelete: SetNull)
+  convertedTasks HrmProjectTask[]         @relation("IssueConvertedTasks")
+  comments       HrmProjectIssueComment[]
 
   @@index([customerId, projectId, status])
   @@index([assignedToId, status])
@@ -7358,4 +7376,28 @@ model WorkPauseHistory {
   @@index([workSessionId, pausedAt])
   @@index([customerId, employeeId, pausedAt])
   @@map("work_pause_history")
+}
+
+model HrmProjectTaskAssignmentHistory {
+  id                 Int      @id @default(autoincrement())
+  customerId         Int
+  taskId             Int
+  previousAssigneeId Int?
+  newAssigneeId      Int?
+  transferredById    Int
+  action             String   @default("ASSIGNED")
+  reason             String?  @db.Text
+  notes              String?  @db.Text
+  status             String   @default("COMPLETED")
+  createdAt          DateTime @default(now())
+
+  task             HrmProjectTask @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  previousAssignee Employee?      @relation("TaskAssignPrev", fields: [previousAssigneeId], references: [id], onDelete: SetNull)
+  newAssignee      Employee?      @relation("TaskAssignNext", fields: [newAssigneeId], references: [id], onDelete: SetNull)
+  transferredBy    Employee       @relation("TaskAssignActor", fields: [transferredById], references: [id], onDelete: Cascade)
+
+  @@index([taskId, createdAt])
+  @@index([customerId, newAssigneeId])
+  @@index([customerId, transferredById])
+  @@map("hrm_project_task_assignment_history")
 }
