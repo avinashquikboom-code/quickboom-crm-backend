@@ -72,6 +72,9 @@ describe('HrmProjectsService', () => {
       hrmProjectTaskComment: {
         create: jest.fn(),
       },
+      hrmProjectTaskAssignmentHistory: {
+        create: jest.fn().mockResolvedValue({ id: 1 }),
+      },
       hrmProjectTimeLog: {
         findMany: jest.fn().mockResolvedValue([]),
         create: jest.fn(),
@@ -410,5 +413,106 @@ describe('HrmProjectsService', () => {
         adminUser,
       ),
     ).rejects.toThrow(BadRequestException);
+  });
+
+  it('prevents duplicate active assignments and invalid end dates, and preserves history on removal', async () => {
+    prisma.hrmProject.findFirst.mockResolvedValue({ id: 10, customerId: 100, name: 'P1', code: 'P1' });
+    prisma.employee.findFirst.mockResolvedValue({
+      id: 50,
+      status: 'ACTIVE',
+      department: { id: 1, name: 'Development', code: 'DEV' },
+    });
+
+    await expect(
+      service.assignEmployee(
+        100,
+        10,
+        { employeeId: 50, roleName: 'Dev', allocationPercent: 50, startDate: '2026-12-15', endDate: '2026-12-10' } as any,
+        adminUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    prisma.hrmProjectAssignment.findFirst.mockResolvedValueOnce({ id: 99, projectId: 10, employeeId: 50, isActive: true });
+    await expect(
+      service.assignEmployee(
+        100,
+        10,
+        { employeeId: 50, roleName: 'Dev', allocationPercent: 50, startDate: '2026-12-10' } as any,
+        adminUser,
+      ),
+    ).rejects.toThrow(ConflictException);
+
+    prisma.hrmProjectAssignment.findFirst.mockResolvedValueOnce({
+      id: 99,
+      projectId: 10,
+      employeeId: 50,
+      roleName: 'Flutter Developer',
+      endDate: null,
+    });
+    prisma.hrmProjectAssignment.update.mockResolvedValueOnce({ id: 99, isActive: false });
+    const remRes = await service.removeAssignment(100, 99, adminUser);
+    expect(remRes).toEqual({ removed: true });
+    expect(prisma.hrmProjectAssignment.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { id: 99 },
+        data: expect.objectContaining({ isActive: false }),
+      }),
+    );
+  });
+
+  it('enforces project membership on project-wise task creation when requireProjectMembership is true', async () => {
+    prisma.hrmProject.findFirst.mockResolvedValue({ id: 10, customerId: 100, name: 'P1', code: 'P1', projectManagerId: null });
+    prisma.employee.findFirst.mockResolvedValue({
+      id: 50,
+      status: 'ACTIVE',
+      department: { id: 1, name: 'Development', code: 'DEV' },
+    });
+    prisma.hrmProjectAssignment.findFirst.mockResolvedValueOnce(null);
+
+    await expect(
+      service.createTask(
+        100,
+        {
+          projectId: 10,
+          title: 'Build API',
+          assignedEmployeeId: 50,
+          requireProjectMembership: true,
+        } as any,
+        adminUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    prisma.hrmProjectAssignment.findFirst.mockResolvedValueOnce({ id: 99, projectId: 10, employeeId: 50, isActive: true });
+    prisma.hrmProjectTask.create.mockResolvedValueOnce({
+      id: 300,
+      projectId: 10,
+      title: 'Build API',
+      assignedEmployeeId: 50,
+      dueDate: null,
+      assignedEmployee: { id: 50, firstName: 'Aarav', lastName: 'Patel', userId: 25 },
+    });
+    prisma.hrmProjectTask.findFirst.mockResolvedValueOnce({
+      id: 300,
+      customerId: 100,
+      projectId: 10,
+      title: 'Build API',
+      assignedEmployeeId: 50,
+      timeLogs: [],
+      comments: [],
+      assignmentHistory: [{ id: 1, action: 'ASSIGNED', newAssigneeId: 50 }],
+    });
+
+    const created = await service.createTask(
+      100,
+      {
+        projectId: 10,
+        title: 'Build API',
+        assignedEmployeeId: 50,
+        requireProjectMembership: true,
+      } as any,
+      { ...adminUser, employeeId: 1 },
+    );
+    expect(created.id).toBe(300);
+    expect(prisma.hrmProjectTaskAssignmentHistory.create).toHaveBeenCalled();
   });
 });

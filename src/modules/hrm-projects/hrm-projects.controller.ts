@@ -155,6 +155,15 @@ export class HrmProjectsController {
     return this.service.getAvailableEmployees(tenantId, query, user);
   }
 
+  @Get('employees/:employeeId/assignments')
+  listEmployeeAssignments(
+    @CurrentCustomer() tenantId: number,
+    @Param('employeeId', ParseIntPipe) employeeId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listEmployeeAssignments(tenantId, employeeId, user);
+  }
+
   // Tasks (global + employee self-service)
   @Get('activity')
   getDevelopmentActivity(
@@ -366,6 +375,16 @@ export class HrmProjectsController {
     @CurrentUser() user: any,
   ) {
     return this.service.deleteResourceRequirement(tenantId, requirementId, user);
+  }
+
+  @Get(':id/assignments')
+  listProjectAssignments(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('includeHistory') includeHistory: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listProjectAssignments(tenantId, id, includeHistory === 'true', user);
   }
 
   @Post(':id/assignments')
