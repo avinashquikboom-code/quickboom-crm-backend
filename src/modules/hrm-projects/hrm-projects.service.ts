@@ -2540,6 +2540,81 @@ export class HrmProjectsService {
     return { url, expiresInSeconds: 120 };
   }
 
+  async getDevDashboard(tenantId: number, employeeId: number) {
+    if (!employeeId) {
+      return {
+        assignedProjects: 0,
+        activeProjects: 0,
+        totalProjects: 0,
+        totalTasks: 0,
+        pendingTasks: 0,
+        inProgressTasks: 0,
+        completedTasks: 0,
+        overdueTasks: 0,
+        highPriorityTasks: 0,
+      };
+    }
+
+    const now = new Date();
+    const [assignedProjects, tasks] = await Promise.all([
+      this.prisma.hrmProject.findMany({
+        where: {
+          customerId: tenantId,
+          deletedAt: null,
+          isArchived: false,
+          OR: [
+            { projectManagerId: employeeId },
+            { assignments: { some: { employeeId, isActive: true } } },
+            { tasks: { some: { assignedEmployeeId: employeeId, deletedAt: null } } },
+          ],
+        },
+        select: { id: true, status: true },
+      }),
+      this.prisma.hrmProjectTask.findMany({
+        where: {
+          customerId: tenantId,
+          deletedAt: null,
+          assignedEmployeeId: employeeId,
+        },
+        select: { id: true, status: true, priority: true, dueDate: true },
+      }),
+    ]);
+
+    const activeProjects = assignedProjects.filter(
+      (p) => p.status === 'ACTIVE',
+    ).length;
+    const pendingTasks = tasks.filter(
+      (t) => String(t.status) === 'TODO' || String(t.status) === 'PENDING',
+    ).length;
+    const inProgressTasks = tasks.filter(
+      (t) => String(t.status) === 'IN_PROGRESS',
+    ).length;
+    const completedTasks = tasks.filter(
+      (t) => String(t.status) === 'COMPLETED',
+    ).length;
+    const highPriorityTasks = tasks.filter(
+      (t) => String(t.priority) === 'HIGH' || String(t.priority) === 'CRITICAL',
+    ).length;
+    const overdueTasks = tasks.filter(
+      (t) =>
+        t.dueDate != null &&
+        new Date(t.dueDate).getTime() < now.getTime() &&
+        String(t.status) !== 'COMPLETED',
+    ).length;
+
+    return {
+      assignedProjects: assignedProjects.length,
+      activeProjects: activeProjects || assignedProjects.length,
+      totalProjects: assignedProjects.length,
+      totalTasks: tasks.length,
+      pendingTasks,
+      inProgressTasks,
+      completedTasks,
+      overdueTasks,
+      highPriorityTasks,
+    };
+  }
+
   private isDevRelevantNotification(notification: any): boolean {
     const rawType = String(notification?.type || '')
       .trim()

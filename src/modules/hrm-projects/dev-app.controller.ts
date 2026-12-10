@@ -72,8 +72,11 @@ export class DevAppController {
   }
 
   @Get('dashboard')
-  getDashboard(@CurrentCustomer() tenantId: number, @CurrentUser() user: any) {
-    return this.service.getDashboard(tenantId, user);
+  getDashboard(@CurrentCustomer() tenantId: number, @Req() req: any) {
+    return this.service.getDevDashboard(
+      tenantId,
+      Number(req.developmentEmployee?.id),
+    );
   }
 
   @Get('tasks')
@@ -297,7 +300,7 @@ export class DevAppController {
   ) {
     return this.workSessionService.start(
       tenantId,
-      Number(req.devEmployee?.id),
+      Number(req.developmentEmployee?.id),
       dto,
     );
   }
@@ -306,7 +309,7 @@ export class DevAppController {
   currentWorkSession(@CurrentCustomer() tenantId: number, @Req() req: any) {
     return this.workSessionService.current(
       tenantId,
-      Number(req.devEmployee?.id),
+      Number(req.developmentEmployee?.id),
     );
   }
 
@@ -318,7 +321,7 @@ export class DevAppController {
   ) {
     return this.workSessionService.pause(
       tenantId,
-      Number(req.devEmployee?.id),
+      Number(req.developmentEmployee?.id),
       dto,
     );
   }
@@ -331,7 +334,7 @@ export class DevAppController {
   ) {
     return this.workSessionService.resume(
       tenantId,
-      Number(req.devEmployee?.id),
+      Number(req.developmentEmployee?.id),
       dto,
     );
   }
@@ -344,7 +347,7 @@ export class DevAppController {
   ) {
     return this.workSessionService.complete(
       tenantId,
-      Number(req.devEmployee?.id),
+      Number(req.developmentEmployee?.id),
       dto,
     );
   }
@@ -357,7 +360,7 @@ export class DevAppController {
   ) {
     return this.workSessionService.history(
       tenantId,
-      Number(req.devEmployee?.id),
+      Number(req.developmentEmployee?.id),
       query,
     );
   }
