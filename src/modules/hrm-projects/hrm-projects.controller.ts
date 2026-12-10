@@ -26,6 +26,8 @@ import {
   AddProjectTechnologyDto,
   AddTaskCommentDto,
   AssignEmployeeDto,
+  AssignTeamsDto,
+  BulkAssignEmployeesDto,
   CreateMilestoneDto,
   CreateProjectDocumentDto,
   CreateProjectDto,
@@ -35,6 +37,7 @@ import {
   ExtendProjectDeadlineDto,
   LogTaskHoursDto,
   QueryAvailableEmployeesDto,
+  QueryAvailableTeamsDto,
   QueryProjectsDto,
   QueryProjectTasksDto,
   UpdateAssignmentDto,
@@ -153,6 +156,15 @@ export class HrmProjectsController {
     @CurrentUser() user: any,
   ) {
     return this.service.getAvailableEmployees(tenantId, query, user);
+  }
+
+  @Get('resources/available-teams')
+  getAvailableTeams(
+    @CurrentCustomer() tenantId: number,
+    @Query() query: QueryAvailableTeamsDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.getAvailableTeams(tenantId, query, user);
   }
 
   @Get('employees/:employeeId/assignments')
@@ -405,6 +417,46 @@ export class HrmProjectsController {
     @CurrentUser() user: any,
   ) {
     return this.service.assignEmployee(tenantId, id, dto, user);
+  }
+
+  @Post(':id/assignments/bulk')
+  bulkAssignEmployees(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: BulkAssignEmployeesDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.bulkAssignEmployees(tenantId, id, dto, user);
+  }
+
+  @Get(':id/teams')
+  listProjectTeams(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Query('includeHistory') includeHistory: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listProjectTeams(tenantId, id, includeHistory === 'true', user);
+  }
+
+  @Post(':id/teams')
+  assignTeamsToProject(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: AssignTeamsDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.assignTeamsToProject(tenantId, id, dto, user);
+  }
+
+  @Delete(':id/teams/:teamId')
+  removeTeamFromProject(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('teamId', ParseIntPipe) teamId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.removeTeamFromProject(tenantId, id, teamId, user);
   }
 
   @Patch('assignments/:assignmentId')

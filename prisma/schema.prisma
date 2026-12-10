@@ -2443,8 +2443,10 @@ model Team {
   leader            Employee?    @relation("TeamLeader", fields: [leaderId], references: [id], onDelete: SetNull)
   members           TeamMember[]
   works             Work[]
-  assignedCustomers Customer[]   @relation("CustomerAssignedTeam")
-  hrmProjects       HrmProject[]
+  assignedCustomers     Customer[]             @relation("CustomerAssignedTeam")
+  hrmProjects           HrmProject[]
+  hrmProjectTeams       HrmProjectTeam[]
+  hrmProjectAssignments HrmProjectAssignment[]
 
   @@index([customerId])
   @@index([leaderId])
@@ -6409,6 +6411,7 @@ model HrmProject {
   technologies         HrmProjectTechnology[]
   resourceRequirements HrmProjectResourceRequirement[]
   assignments          HrmProjectAssignment[]
+  projectTeams         HrmProjectTeam[]
   milestones           HrmProjectMilestone[]
   tasks                HrmProjectTask[]
   timeLogs             HrmProjectTimeLog[]
@@ -6475,6 +6478,7 @@ model HrmProjectAssignment {
   projectId         Int
   employeeId        Int
   requirementId     Int?
+  sourceTeamId      Int?
   roleName          String
   allocationPercent Int       @default(100)
   startDate         DateTime
@@ -6488,10 +6492,34 @@ model HrmProjectAssignment {
   project     HrmProject                     @relation(fields: [projectId], references: [id], onDelete: Cascade)
   employee    Employee                       @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   requirement HrmProjectResourceRequirement? @relation(fields: [requirementId], references: [id], onDelete: SetNull)
+  sourceTeam  Team?                          @relation(fields: [sourceTeamId], references: [id], onDelete: SetNull)
 
   @@index([customerId, employeeId, isActive])
   @@index([projectId, isActive])
+  @@index([sourceTeamId])
   @@map("hrm_project_assignments")
+}
+
+model HrmProjectTeam {
+  id           Int       @id @default(autoincrement())
+  customerId   Int
+  projectId    Int
+  teamId       Int
+  assignedById Int?
+  assignedAt   DateTime  @default(now())
+  removedAt    DateTime?
+  isActive     Boolean   @default(true)
+  notes        String?   @db.Text
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  project HrmProject @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  team    Team       @relation(fields: [teamId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, teamId])
+  @@index([customerId, teamId, isActive])
+  @@index([projectId, isActive])
+  @@map("hrm_project_teams")
 }
 
 model HrmProjectMilestone {
@@ -6811,6 +6839,7 @@ enum FileSharePermission {
   VIEW
   PREVIEW
   DOWNLOAD
+  EDIT
 }
 
 enum FileShareAccessStatus {
@@ -6875,8 +6904,9 @@ model StoredFile {
   updatedAt              DateTime            @updatedAt
 
   folder StorageFolder?  @relation(fields: [folderId], references: [id], onDelete: SetNull)
-  shares FileShare[]
-  logs   FileAccessLog[]
+  shares     FileShare[]
+  shareLinks FileShareLink[]
+  logs       FileAccessLog[]
 
   @@index([tenantId, folderId, isDeleted, permanentlyDeletedAt])
   @@index([tenantId, isDeleted, permanentlyDeletedAt])
@@ -6934,6 +6964,32 @@ model FileAccessLog {
   @@index([folderId, createdAt])
   @@index([tenantId, createdAt])
   @@map("file_access_logs")
+}
+
+model FileShareLink {
+  id             Int                   @id @default(autoincrement())
+  fileId         Int
+  tenantId       Int?
+  tokenHash      String                @unique @db.VarChar(128)
+  tokenPrefix    String                @db.VarChar(16)
+  permission     FileSharePermission   @default(DOWNLOAD)
+  accessStatus   FileShareAccessStatus @default(ACTIVE)
+  expiresAt      DateTime?
+  createdById    Int?
+  createdByName  String?               @db.VarChar(255)
+  revokedAt      DateTime?
+  revokedById    Int?
+  accessCount    Int                   @default(0)
+  lastAccessedAt DateTime?
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+
+  file StoredFile @relation(fields: [fileId], references: [id], onDelete: Cascade)
+
+  @@index([tokenPrefix])
+  @@index([fileId, accessStatus])
+  @@index([tenantId, accessStatus])
+  @@map("file_share_links")
 }
 
 // ---------------------------------------------------------------------------
