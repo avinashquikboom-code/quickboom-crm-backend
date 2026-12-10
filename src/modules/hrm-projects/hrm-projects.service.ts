@@ -957,7 +957,24 @@ export class HrmProjectsService {
 
   async getAvailableEmployees(tenantId: number, query: QueryAvailableEmployeesDto, user: any) {
     this.assertAdminOrManager(user);
-    const where: any = { customerId: tenantId, status: 'ACTIVE' };
+
+    const departments = await this.prisma.department.findMany({
+      where: { customerId: tenantId },
+      select: { id: true, name: true, code: true },
+    });
+    const devDepartmentIds = departments
+      .filter((dept) => isDevelopmentDepartmentRecord(dept))
+      .map((dept) => dept.id);
+
+    if (devDepartmentIds.length === 0) {
+      return [];
+    }
+
+    const where: any = {
+      customerId: tenantId,
+      status: 'ACTIVE',
+      departmentId: { in: devDepartmentIds },
+    };
     if (query.designationId) where.designationId = query.designationId;
     if (query.teamId) {
       where.teamMembers = { some: { teamId: query.teamId } };
@@ -976,7 +993,7 @@ export class HrmProjectsService {
       where,
       include: {
         designation: { select: { id: true, name: true } },
-        department: { select: { id: true, name: true } },
+        department: { select: { id: true, name: true, code: true } },
         teamMembers: { include: { team: { select: { id: true, name: true } } } },
         skills: true,
         projectAssignments: {
@@ -1039,10 +1056,21 @@ export class HrmProjectsService {
     this.assertAdminOrManager(user);
     const [project, employee] = await Promise.all([
       this.prisma.hrmProject.findFirst({ where: { id: projectId, customerId: tenantId, deletedAt: null } }),
-      this.prisma.employee.findFirst({ where: { id: dto.employeeId, customerId: tenantId } }),
+      this.prisma.employee.findFirst({
+        where: { id: dto.employeeId, customerId: tenantId },
+        include: { department: { select: { id: true, name: true, code: true } } },
+      }),
     ]);
     if (!project) throw new NotFoundException('Project not found.');
     if (!employee) throw new NotFoundException('Employee not found.');
+    if (String(employee.status || '').toUpperCase() !== 'ACTIVE') {
+      throw new BadRequestException('Inactive employees cannot be assigned to a project.');
+    }
+    if (!isDevelopmentDepartmentRecord(employee.department)) {
+      throw new BadRequestException(
+        'Only active Development Department employees can be assigned to projects.',
+      );
+    }
 
     const result = await this.prisma.$transaction(async (tx) => {
       const activeAssignments = await tx.hrmProjectAssignment.findMany({
