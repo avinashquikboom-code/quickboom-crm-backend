@@ -65,7 +65,8 @@ describe('DevChatService', () => {
       },
       devChatMessageReaction: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]), create: jest.fn(), delete: jest.fn() },
       devChatMessageReceipt: { updateMany: jest.fn() },
-      devChatAttachment: { findUnique: jest.fn() },
+      devChatAttachment: { findUnique: jest.fn(), findMany: jest.fn().mockResolvedValue([]) },
+      devChatMembershipLog: { create: jest.fn().mockResolvedValue({ id: 1 }), findMany: jest.fn().mockResolvedValue([]) },
       $transaction: jest.fn(async (cb: any) => (typeof cb === 'function' ? cb(prisma) : Promise.all(cb))),
     };
     gateway = {
@@ -265,5 +266,66 @@ describe('DevChatService', () => {
     );
     const uploadedBuf: Buffer = s3Service.uploadBuffer.mock.calls.at(-1)[0];
     expect(uploadedBuf.toString('utf8')).not.toContain('<script>');
+  });
+
+  it('creates one canonical project group per project and syncs assignment changes with history', async () => {
+    prisma.hrmProject.findFirst.mockResolvedValue({
+      id: 7,
+      name: 'QB Mobile',
+      code: 'QBM',
+      description: 'Mobile app',
+      projectManagerId: 50,
+    });
+    prisma.devChatConversation.findFirst
+      .mockResolvedValueOnce(null) // outer check
+      .mockResolvedValueOnce(null) // inner tx check
+      .mockResolvedValueOnce({
+        id: 30,
+        customerId: 100,
+        type: DevChatConversationType.PROJECT_GROUP,
+        projectId: 7,
+        project: { id: 7, name: 'QB Mobile', code: 'QBM', projectManagerId: 50 },
+        members: [{ id: 1, employeeId: 50, isActive: true }],
+      });
+    prisma.devChatConversation.create.mockResolvedValueOnce({
+      id: 30,
+      customerId: 100,
+      type: DevChatConversationType.PROJECT_GROUP,
+      projectId: 7,
+      title: 'QB Mobile (QBM)',
+    });
+    prisma.devChatConversation.findUnique.mockResolvedValueOnce({
+      id: 30,
+      customerId: 100,
+      type: DevChatConversationType.PROJECT_GROUP,
+      projectId: 7,
+      title: 'QB Mobile (QBM)',
+      project: { id: 7, name: 'QB Mobile', code: 'QBM', status: 'ACTIVE' },
+      createdBy: devEmp1,
+      members: [{ employeeId: 50, role: 'ADMIN', employee: devEmp1 }],
+    });
+
+    const group = await service.createOrGetProjectGroup(100, devEmp1, 7);
+    expect(group.id).toBe(30);
+    expect(prisma.devChatMembershipLog.create).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ action: 'GROUP_CREATED', conversationId: 30 }),
+      }),
+    );
+
+    // Sync removal from project
+    prisma.devChatConversation.findFirst.mockResolvedValueOnce({ id: 30, projectId: 7 });
+    await service.syncEmployeeProjectAssignment(100, 7, 51, false, 50);
+    expect(prisma.devChatConversationMember.updateMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { conversationId: 30, employeeId: 51 },
+        data: expect.objectContaining({ isActive: false, membershipStatus: 'REMOVED' }),
+      }),
+    );
+    expect(gateway.emitToConversation).toHaveBeenCalledWith(
+      30,
+      'group:member_removed',
+      { conversationId: 30, employeeId: 51 },
+    );
   });
 });

@@ -7,6 +7,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import { isDevelopmentDepartmentRecord } from '../../common/guards/development-department.guard';
+import { DevChatService } from './dev-chat.service';
 import {
   HrmMilestoneStatus,
   HrmProficiencyLevel,
@@ -78,6 +79,7 @@ export class HrmProjectsService {
     private readonly prisma: PrismaService,
     @Optional() private readonly s3Service?: S3Service,
     @Optional() private readonly notificationService?: NotificationService,
+    @Optional() private readonly devChatService?: DevChatService,
   ) {}
 
   private toMoney(v: any): number {
@@ -918,6 +920,7 @@ export class HrmProjectsService {
     await this.prisma.hrmProjectTechnology.deleteMany({
       where: { projectId, technologyId },
     });
+
     return { removed: true };
   }
 
@@ -1166,6 +1169,10 @@ export class HrmProjectsService {
       };
     });
 
+    await this.devChatService
+      ?.syncEmployeeProjectAssignment(tenantId, projectId, dto.employeeId, true, user?.employeeId)
+      .catch(() => undefined);
+
     await this.notifyUser(
       employee.userId,
       `Assigned to Project: ${project.name}`,
@@ -1309,6 +1316,10 @@ export class HrmProjectsService {
         },
       });
     });
+    await this.devChatService
+      ?.syncEmployeeProjectAssignment(tenantId, existing.projectId, existing.employeeId, false, user?.employeeId)
+      .catch(() => undefined);
+
     return { removed: true };
   }
 

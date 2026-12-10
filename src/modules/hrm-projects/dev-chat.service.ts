@@ -421,7 +421,19 @@ export class DevChatService {
     return this.getConversationDetails(tenantId, employee, conv.id);
   }
 
-  async createOrGetProjectGroup(tenantId: number, employee: any, projectId: number) {
+  async createOrGetProjectGroup(
+    tenantId: number,
+    employee: any,
+    projectId: number,
+    options?: {
+      title?: string;
+      description?: string;
+      imageUrl?: string;
+      visibility?: string;
+      memberIds?: number[];
+      adminEmployeeId?: number;
+    },
+  ) {
     this.assertDevEmployee(employee);
 
     const project = await this.prisma.hrmProject.findFirst({
@@ -447,24 +459,281 @@ export class DevChatService {
     let conv = await this.prisma.devChatConversation.findFirst({
       where: { customerId: tenantId, projectId },
     });
+    let createdNew = false;
 
     if (!conv) {
-      conv = await this.prisma.devChatConversation.create({
-        data: {
-          customerId: tenantId,
-          type: DevChatConversationType.PROJECT_GROUP,
-          projectId,
-          title: `${project.name} (${project.code})`,
-          description: project.description || `Project team discussion for ${project.name}`,
-          createdById: employee.id,
-        },
+      conv = await this.prisma.$transaction(async (tx) => {
+        const existingInsideTx = await tx.devChatConversation.findFirst({
+          where: { customerId: tenantId, projectId },
+        });
+        if (existingInsideTx) return existingInsideTx;
+
+        createdNew = true;
+        const created = await tx.devChatConversation.create({
+          data: {
+            customerId: tenantId,
+            type: DevChatConversationType.PROJECT_GROUP,
+            projectId,
+            title: options?.title?.trim() || `${project.name} (${project.code})`,
+            description:
+              options?.description?.trim() ||
+              project.description ||
+              `Project team discussion for ${project.name}`,
+            imageUrl: options?.imageUrl?.trim() || null,
+            visibility: options?.visibility || 'PROJECT_MEMBERS',
+            createdById: employee.id,
+          },
+        });
+
+        await tx.devChatMembershipLog.create({
+          data: {
+            conversationId: created.id,
+            employeeId: employee.id,
+            actorEmployeeId: employee.id,
+            action: 'GROUP_CREATED',
+            note: `Created canonical project group for ${project.name}`,
+          },
+        });
+
+        return created;
       });
     }
 
     await this.syncProjectGroupMembers(tenantId, conv.id, projectId);
+
+    const adminEmpId = options?.adminEmployeeId || project.projectManagerId || employee.id;
+    if (adminEmpId) {
+      await this.prisma.devChatConversationMember.updateMany({
+        where: { conversationId: conv.id, employeeId: adminEmpId, isActive: true },
+        data: { role: 'ADMIN' },
+      });
+    }
+
     await this.gateway.joinEmployeeToConversation(employee.id, conv.id);
 
+    if (createdNew && this.notificationService) {
+      const members = await this.prisma.devChatConversationMember.findMany({
+        where: { conversationId: conv.id, isActive: true, employeeId: { not: employee.id } },
+        include: { employee: { select: { userId: true } } },
+      });
+      for (const m of members) {
+        if (m.employee?.userId) {
+          try {
+            await (this.notificationService as any).createNotification?.({
+              userId: m.employee.userId,
+              customerId: tenantId,
+              title: `Joined Project Group: ${conv.title}`,
+              message: `You were added to the ${project.name} project group chat.`,
+              type: 'DEV_CHAT',
+              link: `/dev-app/chat/${conv.id}`,
+            });
+          } catch {}
+        }
+      }
+    }
+
     return this.getConversationDetails(tenantId, employee, conv.id);
+  }
+
+  async getAuthorizedChatProjects(tenantId: number, employee: any) {
+    this.assertDevEmployee(employee);
+    const projects = await this.prisma.hrmProject.findMany({
+      where: {
+        customerId: tenantId,
+        deletedAt: null,
+        isArchived: false,
+        OR: [
+          { projectManagerId: employee.id },
+          { assignments: { some: { employeeId: employee.id, isActive: true } } },
+        ],
+      },
+      include: {
+        devChatConversations: {
+          where: { type: DevChatConversationType.PROJECT_GROUP },
+          select: { id: true, title: true },
+          take: 1,
+        },
+        _count: {
+          select: { assignments: { where: { isActive: true } } },
+        },
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    return projects.map((p) => ({
+      id: p.id,
+      name: p.name,
+      code: p.code,
+      description: p.description,
+      status: p.status,
+      memberCount: p._count.assignments,
+      existingGroupId: p.devChatConversations[0]?.id || null,
+      existingGroupTitle: p.devChatConversations[0]?.title || null,
+    }));
+  }
+
+  async getProjectEligibleMembers(tenantId: number, employee: any, projectId: number) {
+    this.assertDevEmployee(employee);
+    const project = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+      select: { id: true, projectManagerId: true },
+    });
+    if (!project) throw new NotFoundException('Project not found.');
+
+    const assignments = await this.prisma.hrmProjectAssignment.findMany({
+      where: { customerId: tenantId, projectId, isActive: true },
+      include: {
+        employee: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            employeeCode: true,
+            status: true,
+            department: { select: { id: true, name: true, code: true } },
+            designation: { select: { id: true, name: true } },
+          },
+        },
+      },
+    });
+
+    return assignments
+      .filter(
+        (a) =>
+          a.employee &&
+          String(a.employee.status || '').toUpperCase() === 'ACTIVE' &&
+          isDevelopmentDepartmentRecord(a.employee.department),
+      )
+      .map((a) => ({
+        id: a.employee.id,
+        employeeCode: a.employee.employeeCode,
+        fullName: `${a.employee.firstName} ${a.employee.lastName}`.trim(),
+        roleName: a.roleName,
+        designation: a.employee.designation,
+        department: a.employee.department,
+        isOnline: this.gateway.isEmployeeOnline(a.employee.id),
+      }));
+  }
+
+  async listProjectGroups(tenantId: number, employee: any, search?: string) {
+    const all = await this.getConversations(tenantId, employee, { search });
+    return all.filter((c) => c.type === DevChatConversationType.PROJECT_GROUP);
+  }
+
+  async updateProjectGroup(
+    tenantId: number,
+    employee: any,
+    conversationId: number,
+    dto: { title?: string; description?: string; imageUrl?: string; visibility?: string },
+  ) {
+    this.assertDevEmployee(employee);
+    const { conv } = await this.assertConversationAccess(tenantId, conversationId, employee.id);
+    if (conv.type !== DevChatConversationType.PROJECT_GROUP) {
+      throw new BadRequestException('Only project group chats can be updated here.');
+    }
+
+    const updated = await this.prisma.devChatConversation.update({
+      where: { id: conversationId },
+      data: {
+        title: dto.title !== undefined ? dto.title.trim() || conv.title : undefined,
+        description: dto.description !== undefined ? dto.description.trim() || null : undefined,
+        imageUrl: dto.imageUrl !== undefined ? dto.imageUrl.trim() || null : undefined,
+        visibility: dto.visibility !== undefined ? dto.visibility : undefined,
+      },
+    });
+
+    await this.prisma.devChatMembershipLog.create({
+      data: {
+        conversationId,
+        employeeId: employee.id,
+        actorEmployeeId: employee.id,
+        action: 'GROUP_UPDATED',
+        note: `Updated group details (${updated.title})`,
+      },
+    });
+
+    this.gateway.emitToConversation(conversationId, 'group:updated', {
+      conversationId,
+      title: updated.title,
+      description: updated.description,
+      imageUrl: updated.imageUrl,
+    });
+
+    return this.getConversationDetails(tenantId, employee, conversationId);
+  }
+
+  async getMembershipHistory(tenantId: number, employee: any, conversationId: number) {
+    this.assertDevEmployee(employee);
+    await this.assertConversationAccess(tenantId, conversationId, employee.id);
+    return this.prisma.devChatMembershipLog.findMany({
+      where: { conversationId },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    });
+  }
+
+  async syncEmployeeProjectAssignment(
+    tenantId: number,
+    projectId: number,
+    employeeId: number,
+    isAssigned: boolean,
+    actorEmployeeId?: number | null,
+  ) {
+    const conv = await this.prisma.devChatConversation.findFirst({
+      where: { customerId: tenantId, projectId, type: DevChatConversationType.PROJECT_GROUP },
+    });
+    if (!conv) return;
+
+    if (isAssigned) {
+      await this.prisma.devChatConversationMember.upsert({
+        where: { conversationId_employeeId: { conversationId: conv.id, employeeId } },
+        create: {
+          conversationId: conv.id,
+          employeeId,
+          isActive: true,
+          membershipStatus: 'ACTIVE',
+          role: 'MEMBER',
+        },
+        update: {
+          isActive: true,
+          membershipStatus: 'ACTIVE',
+          leftAt: null,
+        },
+      });
+      await this.prisma.devChatMembershipLog.create({
+        data: {
+          conversationId: conv.id,
+          employeeId,
+          actorEmployeeId: actorEmployeeId || null,
+          action: 'JOINED',
+          note: 'Automatically added via Project Resources assignment',
+        },
+      });
+      await this.gateway.joinEmployeeToConversation(employeeId, conv.id);
+      this.gateway.emitToConversation(conv.id, 'group:member_joined', {
+        conversationId: conv.id,
+        employeeId,
+      });
+    } else {
+      const now = new Date();
+      await this.prisma.devChatConversationMember.updateMany({
+        where: { conversationId: conv.id, employeeId },
+        data: { isActive: false, leftAt: now, membershipStatus: 'REMOVED' },
+      });
+      await this.prisma.devChatMembershipLog.create({
+        data: {
+          conversationId: conv.id,
+          employeeId,
+          actorEmployeeId: actorEmployeeId || null,
+          action: 'REMOVED',
+          note: 'Access revoked after removal from project',
+        },
+      });
+      this.gateway.emitToConversation(conv.id, 'group:member_removed', {
+        conversationId: conv.id,
+        employeeId,
+      });
+    }
   }
 
   async getConversationDetails(tenantId: number, employee: any, conversationId: number) {
@@ -475,6 +744,7 @@ export class DevChatService {
       where: { id: conversationId },
       include: {
         project: { select: { id: true, name: true, code: true, status: true } },
+        createdBy: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
         members: {
           where: { isActive: true },
           include: {
@@ -502,6 +772,14 @@ export class DevChatService {
       },
     }));
 
+    const onlineCount = members.filter((m) => m.employee.isOnline).length;
+    const sharedAttachmentsRaw = await this.prisma.devChatAttachment.findMany({
+      where: { deletedAt: null, message: { conversationId, deletedAt: null } },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
+    });
+    const sharedMedia = await this.signAttachments(sharedAttachmentsRaw);
+
     const peer =
       conv.type === DevChatConversationType.DIRECT
         ? members.find((m) => m.employeeId !== employee.id)?.employee || null
@@ -515,6 +793,9 @@ export class DevChatService {
           : conv.title || conv.project?.name || 'Project Group',
       peer,
       members,
+      onlineCount,
+      totalCount: members.length,
+      sharedMedia,
     };
   }
 
@@ -540,10 +821,23 @@ export class DevChatService {
 
     await this.prisma.devChatConversationMember.upsert({
       where: { conversationId_employeeId: { conversationId, employeeId: targetEmployeeId } },
-      create: { conversationId, employeeId: targetEmployeeId, isActive: true, role: 'MEMBER' },
-      update: { isActive: true },
+      create: { conversationId, employeeId: targetEmployeeId, isActive: true, membershipStatus: 'ACTIVE', role: 'MEMBER' },
+      update: { isActive: true, membershipStatus: 'ACTIVE', leftAt: null },
+    });
+    await this.prisma.devChatMembershipLog.create({
+      data: {
+        conversationId,
+        employeeId: targetEmployeeId,
+        actorEmployeeId: employee.id,
+        action: 'JOINED',
+        note: 'Added to project group',
+      },
     });
     await this.gateway.joinEmployeeToConversation(targetEmployeeId, conversationId);
+    this.gateway.emitToConversation(conversationId, 'group:member_joined', {
+      conversationId,
+      employeeId: targetEmployeeId,
+    });
     return this.getConversationDetails(tenantId, employee, conversationId);
   }
 
@@ -561,7 +855,20 @@ export class DevChatService {
 
     await this.prisma.devChatConversationMember.updateMany({
       where: { conversationId, employeeId: targetEmployeeId },
-      data: { isActive: false },
+      data: { isActive: false, leftAt: new Date(), membershipStatus: 'REMOVED' },
+    });
+    await this.prisma.devChatMembershipLog.create({
+      data: {
+        conversationId,
+        employeeId: targetEmployeeId,
+        actorEmployeeId: employee.id,
+        action: 'REMOVED',
+        note: 'Removed from project group',
+      },
+    });
+    this.gateway.emitToConversation(conversationId, 'group:member_removed', {
+      conversationId,
+      employeeId: targetEmployeeId,
     });
     return { removed: true };
   }

@@ -76,6 +76,134 @@ export class DevChatController {
     );
   }
 
+  @Get('projects')
+  getAuthorizedProjects(@CurrentCustomer() tenantId: number, @Req() req: any) {
+    return this.chatService.getAuthorizedChatProjects(tenantId, req.developmentEmployee);
+  }
+
+  @Get('projects/:projectId/members')
+  getProjectEligibleMembers(
+    @CurrentCustomer() tenantId: number,
+    @Param('projectId', ParseIntPipe) projectId: number,
+    @Req() req: any,
+  ) {
+    return this.chatService.getProjectEligibleMembers(
+      tenantId,
+      req.developmentEmployee,
+      projectId,
+    );
+  }
+
+  @Get('project-groups')
+  listProjectGroups(
+    @CurrentCustomer() tenantId: number,
+    @Query('search') search: string,
+    @Req() req: any,
+  ) {
+    return this.chatService.listProjectGroups(tenantId, req.developmentEmployee, search);
+  }
+
+  @Post('project-groups')
+  createProjectGroupCanonical(
+    @CurrentCustomer() tenantId: number,
+    @Body()
+    body: {
+      projectId: number;
+      title?: string;
+      groupName?: string;
+      description?: string;
+      imageUrl?: string;
+      visibility?: string;
+      memberIds?: number[];
+      adminEmployeeId?: number;
+    },
+    @Req() req: any,
+  ) {
+    return this.chatService.createOrGetProjectGroup(
+      tenantId,
+      req.developmentEmployee,
+      Number(body?.projectId),
+      {
+        title: body?.title || body?.groupName,
+        description: body?.description,
+        imageUrl: body?.imageUrl,
+        visibility: body?.visibility,
+        memberIds: body?.memberIds,
+        adminEmployeeId: body?.adminEmployeeId ? Number(body.adminEmployeeId) : undefined,
+      },
+    );
+  }
+
+  @Get('project-groups/:id')
+  getProjectGroupDetails(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Req() req: any,
+  ) {
+    return this.chatService.getConversationDetails(tenantId, req.developmentEmployee, id);
+  }
+
+  @Patch('project-groups/:id')
+  updateProjectGroup(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body()
+    body: {
+      title?: string;
+      groupName?: string;
+      description?: string;
+      imageUrl?: string;
+      visibility?: string;
+    },
+    @Req() req: any,
+  ) {
+    return this.chatService.updateProjectGroup(tenantId, req.developmentEmployee, id, {
+      title: body?.title ?? body?.groupName,
+      description: body?.description,
+      imageUrl: body?.imageUrl,
+      visibility: body?.visibility,
+    });
+  }
+
+  @Post('project-groups/:id/members')
+  addProjectGroupMember(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: { employeeId: number },
+    @Req() req: any,
+  ) {
+    return this.chatService.addGroupMember(
+      tenantId,
+      req.developmentEmployee,
+      id,
+      Number(body?.employeeId),
+    );
+  }
+
+  @Delete('project-groups/:id/members/:employeeId')
+  removeProjectGroupMember(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('employeeId', ParseIntPipe) employeeId: number,
+    @Req() req: any,
+  ) {
+    return this.chatService.removeGroupMember(
+      tenantId,
+      req.developmentEmployee,
+      id,
+      employeeId,
+    );
+  }
+
+  @Get('project-groups/:id/membership-history')
+  getProjectGroupMembershipHistory(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Req() req: any,
+  ) {
+    return this.chatService.getMembershipHistory(tenantId, req.developmentEmployee, id);
+  }
+
   @Post('conversations/project/:projectId')
   createProjectGroup(
     @CurrentCustomer() tenantId: number,
