@@ -1536,6 +1536,7 @@ model Employee {
   telecallerRewardPolicies   TelecallerTargetPolicy[]
   skills                     HrmEmployeeSkill[]
   managedProjects            HrmProject[]                   @relation("HrmProjectManager")
+  createdProjects            HrmProject[]                   @relation("HrmProjectCreator")
   projectAssignments         HrmProjectAssignment[]
   projectTasks               HrmProjectTask[]               @relation("HrmTaskAssignee")
   reviewedProjectTasks       HrmProjectTask[]               @relation("HrmTaskReviewer")
@@ -6247,6 +6248,9 @@ model OfficeExpenseProjectAllocation {
 // ==========================================
 
 enum HrmProjectStatus {
+  PENDING_APPROVAL
+  CHANGES_REQUESTED
+  REJECTED
   PLANNING
   UPCOMING
   ACTIVE
@@ -6386,13 +6390,20 @@ model HrmProject {
   repositoryUrl    String?
   documentationUrl String?
   notes            String?            @db.Text
-  isArchived       Boolean            @default(false)
-  createdById      Int?
-  createdAt        DateTime           @default(now())
-  updatedAt        DateTime           @updatedAt
-  deletedAt        DateTime?
+  isArchived         Boolean            @default(false)
+  createdById        Int?
+  createdByEmployeeId Int?
+  source             String             @default("ADMIN_PANEL")
+  approvalStatus     String             @default("APPROVED")
+  approvedById       Int?
+  approvedAt         DateTime?
+  rejectionReason    String?            @db.Text
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  deletedAt          DateTime?
 
   projectManager       Employee?                        @relation("HrmProjectManager", fields: [projectManagerId], references: [id], onDelete: SetNull)
+  createdByEmployee    Employee?                        @relation("HrmProjectCreator", fields: [createdByEmployeeId], references: [id], onDelete: SetNull)
   team                 Team?                            @relation(fields: [teamId], references: [id], onDelete: SetNull)
   technologies         HrmProjectTechnology[]
   resourceRequirements HrmProjectResourceRequirement[]

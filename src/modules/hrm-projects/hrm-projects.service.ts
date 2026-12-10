@@ -573,6 +573,8 @@ export class HrmProjectsService {
     const where: any = { customerId: tenantId, deletedAt: null };
     if (!query.includeArchived) where.isArchived = false;
     if (query.status) where.status = query.status;
+    if (query.approvalStatus) where.approvalStatus = query.approvalStatus;
+    if (query.createdByEmployeeId) where.createdByEmployeeId = query.createdByEmployeeId;
     if (query.priority) where.priority = query.priority;
     if (query.search?.trim()) {
       const s = query.search.trim();
@@ -587,6 +589,7 @@ export class HrmProjectsService {
       const empId = await this.resolveEmployeeId(tenantId, user);
       if (!empId) return { items: [], pagination: { page, limit, total: 0, totalPages: 1 } };
       where.OR = [
+        { createdByEmployeeId: empId },
         { projectManagerId: empId },
         { assignments: { some: { employeeId: empId, isActive: true } } },
         { tasks: { some: { assignedEmployeeId: empId, deletedAt: null } } },
@@ -599,6 +602,15 @@ export class HrmProjectsService {
         where,
         include: {
           projectManager: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+          createdByEmployee: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              employeeCode: true,
+              designation: { select: { id: true, name: true } },
+            },
+          },
           team: { select: { id: true, name: true } },
           technologies: { include: { technology: true } },
           _count: {
@@ -646,6 +658,17 @@ export class HrmProjectsService {
       include: {
         projectManager: {
           select: { id: true, firstName: true, lastName: true, email: true, employeeCode: true, userId: true },
+        },
+        createdByEmployee: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            email: true,
+            employeeCode: true,
+            userId: true,
+            designation: { select: { id: true, name: true } },
+          },
         },
         team: { select: { id: true, name: true } },
         technologies: { include: { technology: true } },
@@ -702,6 +725,7 @@ export class HrmProjectsService {
     if (!this.isManagerOrAdmin(user)) {
       const empId = await this.resolveEmployeeId(tenantId, user);
       const isAssigned =
+        project.createdByEmployeeId === empId ||
         project.projectManagerId === empId ||
         project.assignments.some((a) => a.employeeId === empId) ||
         project.tasks.some((t) => t.assignedEmployeeId === empId);
@@ -743,6 +767,438 @@ export class HrmProjectsService {
         paidAmount: e.paidAmount != null ? this.toMoney(e.paidAmount) : null,
       })),
     };
+  }
+
+  async createDevProject(tenantId: number, body: any, user: any, devEmployee: any) {
+    if (!devEmployee || !isDevelopmentDepartmentRecord(devEmployee.department)) {
+      throw new ForbiddenException('Only active Development Department employees can create projects.');
+    }
+    const name = String(body?.name || '').trim();
+    if (!name) throw new BadRequestException('Project Name is required.');
+
+    const prefix = name
+      .replace(/[^a-zA-Z0-9]/g, '')
+      .toUpperCase()
+      .slice(0, 4) || 'DEV';
+    let code = String(body?.code || '').trim().toUpperCase();
+    if (!code) {
+      code = `${prefix}-${Date.now().toString(36).toUpperCase().slice(-5)}`;
+    }
+    const dup = await this.prisma.hrmProject.findFirst({
+      where: { customerId: tenantId, code, deletedAt: null },
+      select: { id: true },
+    });
+    if (dup) {
+      code = `${code}-${Math.floor(100 + Math.random() * 900)}`;
+    }
+
+    const techIds: number[] = Array.isArray(body?.technologyIds)
+      ? body.technologyIds.map((id: any) => Number(id)).filter((id: number) => Number.isFinite(id) && id > 0)
+      : [];
+
+    const project = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.hrmProject.create({
+        data: {
+          customerId: tenantId,
+          name,
+          code,
+          clientName: body?.clientName ? String(body.clientName).trim() : null,
+          description: body?.description ? String(body.description).trim() : null,
+          projectType: body?.projectType ? String(body.projectType).trim() : 'Software Development',
+          priority: body?.priority || HrmProjectPriority.MEDIUM,
+          startDate: body?.startDate ? new Date(body.startDate) : null,
+          expectedEndDate: body?.expectedEndDate ? new Date(body.expectedEndDate) : null,
+          originalExpectedEndDate: body?.expectedEndDate ? new Date(body.expectedEndDate) : null,
+          status: HrmProjectStatus.PENDING_APPROVAL,
+          approvalStatus: 'PENDING_APPROVAL',
+          source: 'DEV_APP',
+          repositoryUrl: body?.repositoryUrl ? String(body.repositoryUrl).trim() : null,
+          documentationUrl: body?.documentationUrl ? String(body.documentationUrl).trim() : null,
+          notes: body?.notes ? String(body.notes).trim() : null,
+          createdById: user?.id || null,
+          createdByEmployeeId: devEmployee.id,
+        },
+      });
+
+      if (techIds.length > 0) {
+        await tx.hrmProjectTechnology.createMany({
+          data: techIds.map((technologyId) => ({ projectId: created.id, technologyId })),
+          skipDuplicates: true,
+        });
+      }
+
+      if (Array.isArray(body?.documents)) {
+        for (const d of body.documents) {
+          if (!d?.title && !d?.fileUrl) continue;
+          await tx.hrmProjectDocument.create({
+            data: {
+              projectId: created.id,
+              title: String(d.title || 'Project Attachment').slice(0, 180),
+              documentType: d.documentType || 'OTHER',
+              fileUrl: d.fileUrl || null,
+              fileName: d.fileName || null,
+              uploadedById: user?.id || null,
+            },
+          });
+        }
+      }
+
+      await tx.hrmProjectAuditLog.create({
+        data: {
+          projectId: created.id,
+          actorUserId: user?.id || null,
+          actorLabel: `${devEmployee.firstName} ${devEmployee.lastName} (${devEmployee.employeeCode})`,
+          action: 'PROJECT_CREATED_DEV_APP',
+          details: {
+            code: created.code,
+            name: created.name,
+            createdByEmployeeId: devEmployee.id,
+            approvalStatus: 'PENDING_APPROVAL',
+          },
+        },
+      });
+
+      return created;
+    });
+
+    const admins = await this.prisma.user.findMany({
+      where: {
+        customerId: tenantId,
+        isActive: true,
+        deletedAt: null,
+        userRoles: { some: { role: { name: { in: ['SUPER_ADMIN', 'ADMIN', 'HRM_MANAGER', 'PROJECT_MANAGER'] } } } },
+      },
+      select: { id: true },
+      take: 15,
+    });
+    for (const adm of admins) {
+      await this.notifyUser(
+        adm.id,
+        `New Project Submitted: ${project.name}`,
+        `${devEmployee.firstName} ${devEmployee.lastName} (${devEmployee.employeeCode}) submitted project ${project.name} (${project.code}) for approval.`,
+        `/admin/hrm/projects/all`,
+        tenantId,
+      );
+    }
+
+    return this.getProjectById(tenantId, project.id, user);
+  }
+
+  async resubmitDevProject(tenantId: number, projectId: number, body: any, user: any, devEmployee: any) {
+    const existing = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+    });
+    if (!existing) throw new NotFoundException('Project not found.');
+    if (existing.createdByEmployeeId !== devEmployee?.id) {
+      throw new ForbiddenException('Only the project creator can resubmit this project.');
+    }
+
+    await this.prisma.hrmProject.update({
+      where: { id: projectId },
+      data: {
+        name: body?.name ? String(body.name).trim() : undefined,
+        description: body?.description !== undefined ? String(body.description || '').trim() || null : undefined,
+        notes: body?.notes !== undefined ? String(body.notes || '').trim() || null : undefined,
+        status: HrmProjectStatus.PENDING_APPROVAL,
+        approvalStatus: 'PENDING_APPROVAL',
+        rejectionReason: null,
+      },
+    });
+    await this.prisma.hrmProjectAuditLog.create({
+      data: {
+        projectId,
+        actorUserId: user?.id || null,
+        actorLabel: `${devEmployee.firstName} ${devEmployee.lastName}`,
+        action: 'PROJECT_RESUBMITTED',
+        details: { createdByEmployeeId: devEmployee.id },
+      },
+    });
+    return this.getProjectById(tenantId, projectId, user);
+  }
+
+  async reviewProjectApproval(
+    tenantId: number,
+    projectId: number,
+    dto: { action: 'APPROVE' | 'REJECT' | 'REQUEST_CHANGES'; reason?: string },
+    user: any,
+  ) {
+    this.assertAdminOrManager(user);
+    const project = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+      include: { createdByEmployee: { select: { id: true, userId: true } } },
+    });
+    if (!project) throw new NotFoundException('Project not found.');
+
+    const action = String(dto?.action || '').toUpperCase();
+    if (!['APPROVE', 'REJECT', 'REQUEST_CHANGES'].includes(action)) {
+      throw new BadRequestException('Invalid approval action. Use APPROVE, REJECT, or REQUEST_CHANGES.');
+    }
+    if ((action === 'REJECT' || action === 'REQUEST_CHANGES') && !dto?.reason?.trim()) {
+      throw new BadRequestException('A reason is required when rejecting or requesting changes.');
+    }
+
+    const nextApprovalStatus =
+      action === 'APPROVE'
+        ? 'APPROVED'
+        : action === 'REJECT'
+          ? 'REJECTED'
+          : 'CHANGES_REQUESTED';
+    const nextProjectStatus =
+      action === 'APPROVE'
+        ? HrmProjectStatus.ACTIVE
+        : action === 'REJECT'
+          ? HrmProjectStatus.REJECTED
+          : HrmProjectStatus.CHANGES_REQUESTED;
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.hrmProject.update({
+        where: { id: projectId },
+        data: {
+          approvalStatus: nextApprovalStatus,
+          status: nextProjectStatus,
+          approvedById: user?.id || null,
+          approvedAt: new Date(),
+          rejectionReason: action === 'APPROVE' ? null : dto.reason?.trim() || null,
+        },
+      });
+      await tx.hrmProjectAuditLog.create({
+        data: {
+          projectId,
+          actorUserId: user?.id || null,
+          actorLabel: this.actorLabel(user),
+          action: `PROJECT_APPROVAL_${action}`,
+          details: {
+            approvalStatus: nextApprovalStatus,
+            reason: dto.reason?.trim() || null,
+          },
+        },
+      });
+    });
+
+    const creatorUserId = project.createdByEmployee?.userId || project.createdById;
+    if (creatorUserId) {
+      const title =
+        action === 'APPROVE'
+          ? `Project Approved: ${project.name}`
+          : action === 'REJECT'
+            ? `Project Rejected: ${project.name}`
+            : `Changes Requested: ${project.name}`;
+      const bodyMsg =
+        action === 'APPROVE'
+          ? `Your project "${project.name}" (${project.code}) has been approved and is now active.`
+          : `${dto.reason?.trim()}`;
+      await this.notifyUser(creatorUserId, title, bodyMsg, '/admin/hrm/projects/all', tenantId);
+    }
+
+    return this.getProjectById(tenantId, projectId, user);
+  }
+
+  private async assertCanManageDevProjectTeam(
+    tenantId: number,
+    projectId: number,
+    user: any,
+    devEmployee: any,
+  ) {
+    const project = await this.prisma.hrmProject.findFirst({
+      where: { id: projectId, customerId: tenantId, deletedAt: null },
+    });
+    if (!project) throw new NotFoundException('Project not found.');
+
+    if (!this.isManagerOrAdmin(user)) {
+      const isCreator = project.createdByEmployeeId === devEmployee?.id;
+      const isPm = project.projectManagerId === devEmployee?.id;
+      const leadAssign = await this.prisma.hrmProjectAssignment.findFirst({
+        where: {
+          customerId: tenantId,
+          projectId,
+          employeeId: devEmployee?.id || -1,
+          isActive: true,
+          roleName: { contains: 'Lead', mode: 'insensitive' },
+        },
+        select: { id: true },
+      });
+      if (!isCreator && !isPm && !leadAssign) {
+        throw new ForbiddenException(
+          'Only the project creator, Project Manager, Technical Lead, or Admin can manage team membership.',
+        );
+      }
+      if (project.approvalStatus !== 'APPROVED') {
+        throw new BadRequestException(
+          'Project must be approved by an Admin before adding active team members.',
+        );
+      }
+    }
+    return project;
+  }
+
+  async listProjectAssignmentsForEmployee(tenantId: number, projectId: number, user: any) {
+    await this.getProjectById(tenantId, projectId, user);
+    return this.prisma.hrmProjectAssignment.findMany({
+      where: { customerId: tenantId, projectId, isActive: true },
+      include: {
+        employee: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            employeeCode: true,
+            email: true,
+            status: true,
+            department: { select: { id: true, name: true, code: true } },
+            designation: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  }
+
+  async devAddProjectMember(tenantId: number, projectId: number, dto: any, user: any, devEmployee: any) {
+    const project = await this.assertCanManageDevProjectTeam(tenantId, projectId, user, devEmployee);
+    const targetEmployeeId = Number(dto?.employeeId);
+    if (!targetEmployeeId) throw new BadRequestException('employeeId is required.');
+
+    const target = await this.prisma.employee.findFirst({
+      where: { id: targetEmployeeId, customerId: tenantId },
+      include: { department: { select: { id: true, name: true, code: true } } },
+    });
+    if (!target || String(target.status || '').toUpperCase() !== 'ACTIVE') {
+      throw new BadRequestException('Only active employees can be added to a project.');
+    }
+    if (!isDevelopmentDepartmentRecord(target.department)) {
+      throw new BadRequestException('Only Development Department employees can be added.');
+    }
+
+    const dup = await this.prisma.hrmProjectAssignment.findFirst({
+      where: { customerId: tenantId, projectId, employeeId: targetEmployeeId, isActive: true },
+    });
+    if (dup) throw new ConflictException('Employee is already an active member of this project.');
+
+    const allocationPercent = Math.min(100, Math.max(5, Number(dto?.allocationPercent) || 50));
+    const startDate = dto?.startDate ? new Date(dto.startDate) : new Date();
+    const roleName = String(dto?.roleName || 'Developer').trim();
+
+    const activeAssignments = await this.prisma.hrmProjectAssignment.findMany({
+      where: { customerId: tenantId, employeeId: targetEmployeeId, isActive: true },
+    });
+    const currentAlloc = activeAssignments.reduce((sum, a) => sum + a.allocationPercent, 0);
+    if (currentAlloc + allocationPercent > 100 && !dto?.allowOverAllocation) {
+      throw new BadRequestException(
+        `Employee allocation would reach ${currentAlloc + allocationPercent}% (current: ${currentAlloc}% + ${allocationPercent}%).`,
+      );
+    }
+
+    const assignment = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.hrmProjectAssignment.create({
+        data: {
+          customerId: tenantId,
+          projectId,
+          employeeId: targetEmployeeId,
+          roleName,
+          allocationPercent,
+          startDate,
+          isActive: true,
+          assignedById: user?.id || null,
+          notes: dto?.notes ? String(dto.notes).trim() : null,
+        },
+        include: {
+          employee: {
+            select: {
+              id: true,
+              firstName: true,
+              lastName: true,
+              employeeCode: true,
+              designation: { select: { id: true, name: true } },
+            },
+          },
+        },
+      });
+      await tx.hrmProjectAuditLog.create({
+        data: {
+          projectId,
+          actorUserId: user?.id || null,
+          actorLabel: `${devEmployee.firstName} ${devEmployee.lastName}`,
+          action: 'EMPLOYEE_ASSIGNED',
+          details: { employeeId: targetEmployeeId, roleName, allocationPercent, source: 'DEV_APP' },
+        },
+      });
+      return created;
+    });
+
+    await this.devChatService
+      ?.syncEmployeeProjectAssignment(tenantId, projectId, targetEmployeeId, true, devEmployee?.id)
+      .catch(() => undefined);
+
+    await this.notifyUser(
+      target.userId,
+      `Added to Project: ${project.name}`,
+      `You were added to ${project.name} (${project.code}) as ${roleName} (${allocationPercent}%).`,
+      '/admin/hrm/projects/all',
+      tenantId,
+    );
+
+    return assignment;
+  }
+
+  async devUpdateProjectMember(
+    tenantId: number,
+    projectId: number,
+    assignmentId: number,
+    dto: any,
+    user: any,
+    devEmployee: any,
+  ) {
+    await this.assertCanManageDevProjectTeam(tenantId, projectId, user, devEmployee);
+    const existing = await this.prisma.hrmProjectAssignment.findFirst({
+      where: { id: assignmentId, projectId, customerId: tenantId, isActive: true },
+    });
+    if (!existing) throw new NotFoundException('Active project assignment not found.');
+
+    const updated = await this.prisma.hrmProjectAssignment.update({
+      where: { id: assignmentId },
+      data: {
+        roleName: dto?.roleName !== undefined ? String(dto.roleName).trim() : undefined,
+        allocationPercent: dto?.allocationPercent !== undefined ? Number(dto.allocationPercent) : undefined,
+        notes: dto?.notes !== undefined ? String(dto.notes || '').trim() || null : undefined,
+      },
+    });
+    return updated;
+  }
+
+  async devRemoveProjectMember(
+    tenantId: number,
+    projectId: number,
+    assignmentId: number,
+    user: any,
+    devEmployee: any,
+  ) {
+    await this.assertCanManageDevProjectTeam(tenantId, projectId, user, devEmployee);
+    const existing = await this.prisma.hrmProjectAssignment.findFirst({
+      where: { id: assignmentId, projectId, customerId: tenantId, isActive: true },
+    });
+    if (!existing) throw new NotFoundException('Active project assignment not found.');
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.hrmProjectAssignment.update({
+        where: { id: assignmentId },
+        data: { isActive: false, endDate: existing.endDate || new Date() },
+      });
+      await tx.hrmProjectAuditLog.create({
+        data: {
+          projectId,
+          actorUserId: user?.id || null,
+          actorLabel: `${devEmployee.firstName} ${devEmployee.lastName}`,
+          action: 'EMPLOYEE_REMOVED',
+          details: { assignmentId, employeeId: existing.employeeId, source: 'DEV_APP' },
+        },
+      });
+    });
+
+    await this.devChatService
+      ?.syncEmployeeProjectAssignment(tenantId, projectId, existing.employeeId, false, devEmployee?.id)
+      .catch(() => undefined);
+
+    return { removed: true };
   }
 
   async createProject(tenantId: number, dto: CreateProjectDto, user: any) {

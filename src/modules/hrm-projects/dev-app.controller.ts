@@ -214,6 +214,27 @@ export class DevAppController {
     return this.service.listProjects(tenantId, query, user);
   }
 
+  @Post('projects')
+  createDevProject(
+    @CurrentCustomer() tenantId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.createDevProject(tenantId, body, user, req.developmentEmployee);
+  }
+
+  @Post('projects/:id/submit')
+  resubmitDevProject(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.resubmitDevProject(tenantId, id, body, user, req.developmentEmployee);
+  }
+
   @Get('projects/:id')
   getProject(
     @CurrentCustomer() tenantId: number,
@@ -221,6 +242,82 @@ export class DevAppController {
     @CurrentUser() user: any,
   ) {
     return this.service.getProjectById(tenantId, id, user);
+  }
+
+  @Get('projects/:id/team')
+  getProjectTeam(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listProjectAssignmentsForEmployee(tenantId, id, user);
+  }
+
+  @Post('projects/:id/team')
+  addProjectTeamMember(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.devAddProjectMember(tenantId, id, body, user, req.developmentEmployee);
+  }
+
+  @Patch('projects/:id/team/:assignmentId')
+  updateProjectTeamMember(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('assignmentId', ParseIntPipe) assignmentId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.devUpdateProjectMember(
+      tenantId,
+      id,
+      assignmentId,
+      body,
+      user,
+      req.developmentEmployee,
+    );
+  }
+
+  @Delete('projects/:id/team/:assignmentId')
+  removeProjectTeamMember(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Param('assignmentId', ParseIntPipe) assignmentId: number,
+    @CurrentUser() user: any,
+    @Req() req: any,
+  ) {
+    return this.service.devRemoveProjectMember(
+      tenantId,
+      id,
+      assignmentId,
+      user,
+      req.developmentEmployee,
+    );
+  }
+
+  @Get('projects/:id/tasks')
+  listProjectTasks(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Query() query: QueryProjectTasksDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listTasks(tenantId, { ...query, projectId: id }, user);
+  }
+
+  @Get('projects/:id/issues')
+  listProjectIssues(
+    @CurrentCustomer() tenantId: number,
+    @Param('id', ParseIntPipe) id: number,
+    @Query() query: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.listIssues(tenantId, { ...query, projectId: id }, user);
   }
 
   @Get('issues/stats')
