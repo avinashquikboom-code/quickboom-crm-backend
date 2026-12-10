@@ -6394,6 +6394,7 @@ model HrmProject {
   expenseAllocations   OfficeExpenseProjectAllocation[]
   deadlineExtensions   HrmProjectDeadlineExtension[]
   reminderLogs         HrmProjectReminderLog[]
+  issues               HrmProjectIssue[]
 
   @@unique([customerId, code])
   @@index([customerId, status, isArchived])
@@ -6594,6 +6595,65 @@ model HrmProjectAuditLog {
 
   @@index([projectId, createdAt])
   @@map("hrm_project_audit_logs")
+}
+
+enum HrmProjectIssueSeverity {
+  CRITICAL
+  HIGH
+  MEDIUM
+  LOW
+}
+
+enum HrmProjectIssueStatus {
+  OPEN
+  ASSIGNED
+  IN_PROGRESS
+  FIXED
+  READY_FOR_TESTING
+  REOPENED
+  CLOSED
+}
+
+model HrmProjectIssue {
+  id                Int                     @id @default(autoincrement())
+  customerId        Int
+  projectId         Int
+  title             String
+  description       String?                 @db.Text
+  reproductionSteps String?                 @db.Text
+  severity          HrmProjectIssueSeverity @default(MEDIUM)
+  priority          HrmProjectPriority      @default(MEDIUM)
+  status            HrmProjectIssueStatus   @default(OPEN)
+  assignedToId      Int?
+  reportedById      Int?
+  reportedByName    String?
+  attachmentsJson   Json?
+  resolutionNotes   String?                 @db.Text
+  resolvedAt        DateTime?
+  createdAt         DateTime                @default(now())
+  updatedAt         DateTime                @updatedAt
+
+  project  HrmProject               @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  comments HrmProjectIssueComment[]
+
+  @@index([customerId, projectId, status])
+  @@index([assignedToId, status])
+  @@map("hrm_project_issues")
+}
+
+model HrmProjectIssueComment {
+  id          Int      @id @default(autoincrement())
+  issueId     Int
+  authorId    Int?
+  authorName  String
+  comment     String   @db.Text
+  attachments Json?
+  createdAt   DateTime @default(now())
+
+  issue HrmProjectIssue @relation(fields: [issueId], references: [id], onDelete: Cascade)
+
+  @@index([issueId, createdAt])
+  @@map("hrm_project_issue_comments")
 }
 
 enum HrmProjectReminderType {
