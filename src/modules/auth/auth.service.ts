@@ -1057,19 +1057,32 @@ export class AuthService {
         );
       });
 
+    const normalizedEmpDesignation = String(user.employee?.designation?.name || '')
+      .toUpperCase()
+      .replace(/[\s_-]+/g, '');
+    const normalizedUserDesignation = String(user.designation || '')
+      .toUpperCase()
+      .replace(/[\s_-]+/g, '');
+    const hasCompanyAdminDesignation =
+      normalizedEmpDesignation === 'COMPANYADMIN' ||
+      normalizedEmpDesignation === 'COMPANYADMINISTRATOR' ||
+      normalizedUserDesignation === 'COMPANYADMIN' ||
+      normalizedUserDesignation === 'COMPANYADMINISTRATOR';
+
     const isCompanyAdminRole =
       !isSuperAdminRole &&
       !isCustomerAdminRole &&
-      user.userRoles.some((ur) => {
-        const type = ur.role?.type ? String(ur.role.type).toUpperCase() : '';
-        const name = ur.role?.name ? String(ur.role.name).toUpperCase().replace(/[\s_]+/g, '') : '';
-        return (
-          type === RoleType.TENANT_ADMIN ||
-          name.includes('COMPANYADMIN') ||
-          name.includes('TENANTADMIN') ||
-          name.includes('COMPANYADMINISTRATOR')
-        );
-      });
+      (hasCompanyAdminDesignation ||
+        user.userRoles.some((ur) => {
+          const type = ur.role?.type ? String(ur.role.type).toUpperCase() : '';
+          const name = ur.role?.name ? String(ur.role.name).toUpperCase().replace(/[\s_-]+/g, '') : '';
+          return (
+            type === RoleType.TENANT_ADMIN ||
+            name.includes('COMPANYADMIN') ||
+            name.includes('TENANTADMIN') ||
+            name.includes('COMPANYADMINISTRATOR')
+          );
+        }));
 
     const isEmployeeRole =
       !isSuperAdminRole &&
