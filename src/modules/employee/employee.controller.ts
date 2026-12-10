@@ -771,6 +771,20 @@ export class EmployeeController {
       });
     }
 
+    await this.prisma.auditLog
+      .create({
+        data: {
+          customerId,
+          userId: Number(user?.id) || null,
+          action: granted ? 'GRANT_COMPANY_ADMIN_ROLE' : 'REVOKE_COMPANY_ADMIN_ROLE',
+          module: 'Employees',
+          entityType: 'Employee',
+          entityId: String(employeeId),
+          description: `${granted ? 'Granted' : 'Revoked'} COMPANY_ADMIN role for employee #${employeeId}`,
+        },
+      })
+      .catch(() => null);
+
     return {
       success: true,
       employeeId,

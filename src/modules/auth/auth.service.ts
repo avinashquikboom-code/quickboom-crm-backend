@@ -1177,8 +1177,9 @@ export class AuthService {
     const rawApp = (appType || '').trim().toLowerCase();
 
     // If logging into Employee portal and has active employee record, ensure userRole is EMPLOYEE
+    // unless logging into Company Admin app with an authorized COMPANY_ADMIN role.
     if (['EMPLOYEE', 'EMPLOYEE_MOBILE', 'MOBILE_EMPLOYEE'].includes(upperExpectedRole) && user.employee && user.employee.status === 'ACTIVE') {
-      if (!isSuperAdminRole) {
+      if (!isSuperAdminRole && !(companyAdminApp && isCompanyAdminRole)) {
         userRole = 'EMPLOYEE';
         userRoleType = RoleType.CUSTOM;
       }
