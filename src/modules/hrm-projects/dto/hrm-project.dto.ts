@@ -359,6 +359,11 @@ export class AssignEmployeeDto {
 
 export class UpdateAssignmentDto {
   @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  projectId?: number;
+
+  @IsOptional()
   @IsString()
   @MaxLength(120)
   roleName?: string;
@@ -536,6 +541,10 @@ export class CreateProjectTaskDto {
   @Type(() => Number)
   @IsInt()
   relatedIssueId?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  requireProjectMembership?: boolean;
 }
 
 export class UpdateProjectTaskDto {
