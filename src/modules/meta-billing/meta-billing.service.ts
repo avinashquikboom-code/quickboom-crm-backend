@@ -985,6 +985,29 @@ export class MetaBillingService {
     };
   }
 
+  private mapAccountStatusLabel(accountStatus?: number | null): string {
+    switch (accountStatus) {
+      case 1:
+        return 'Active';
+      case 2:
+        return 'Disabled';
+      case 3:
+        return 'Unsettled';
+      case 7:
+        return 'Pending Risk Review';
+      case 8:
+        return 'Pending Settlement';
+      case 9:
+        return 'In Grace Period';
+      case 100:
+        return 'Pending Closure';
+      case 101:
+        return 'Closed';
+      default:
+        return 'Unknown';
+    }
+  }
+
   async getAdsBilling(customerId: number, businessId?: string) {
     const whereAd: any = { customerId };
     if (businessId) whereAd.businessId = businessId;
@@ -1004,6 +1027,8 @@ export class MetaBillingService {
       connections: connections.map((c) => this.sanitizeConnection(c)),
       adAccounts: adAccounts.map((ad) => ({
         ...ad,
+        accountStatusLabel: this.mapAccountStatusLabel(ad.accountStatus),
+        nextBillingDate: null,
         isStale: this.isStale(ad.lastSyncedAt),
         canAddFunds: ad.isPrepayAccount === true,
         officialActionLabel: ad.isPrepayAccount
@@ -1013,6 +1038,70 @@ export class MetaBillingService {
           ? buildAdsPrepaidAddFundsUrl(ad.businessId, ad.adAccountId)
           : buildAdsPaymentSettingsUrl(ad.businessId, ad.adAccountId),
       })),
+    };
+  }
+
+  async getAdAccountTransactions(
+    customerId: number,
+    adAccountId: string,
+    query?: { since?: string; until?: string; status?: string; limit?: number },
+  ) {
+    const cleanId = String(adAccountId || '').replace(/^act_/, '').trim();
+    const adAccount = await this.prisma.metaBillingAdAccount.findFirst({
+      where: { customerId, adAccountId: cleanId },
+    });
+    if (!adAccount) {
+      throw new NotFoundException(`Meta Ad Account ${cleanId} not found.`);
+    }
+
+    const conn = await this.prisma.metaBillingConnection.findFirst({
+      where: { customerId, businessId: adAccount.businessId, deletedAt: null },
+    });
+    if (!conn || !conn.encryptedAccessToken) {
+      return {
+        adAccountId: adAccount.adAccountId,
+        actId: adAccount.actId,
+        adAccountName: adAccount.adAccountName,
+        currency: adAccount.currency,
+        transactions: [],
+        lastPaymentDate: null,
+        unavailableReason:
+          'Meta Business Portfolio is not connected or lacks an active OAuth token.',
+        syncedAt: new Date().toISOString(),
+      };
+    }
+
+    const accessToken = decryptSecret(conn.encryptedAccessToken);
+    const { transactions, unavailableReason } =
+      await this.graphClient.fetchAdAccountTransactions(
+        adAccount.actId,
+        accessToken,
+        query,
+      );
+
+    const completedTx = transactions.find(
+      (tx) =>
+        tx.status === 'COMPLETED' ||
+        tx.status === 'PAID' ||
+        tx.status === 'SUCCEEDED',
+    );
+    const statusFilter = query?.status
+      ? String(query.status).trim().toUpperCase()
+      : null;
+    const filtered =
+      statusFilter && statusFilter !== 'ALL'
+        ? transactions.filter((tx) => tx.status === statusFilter)
+        : transactions;
+
+    return {
+      adAccountId: adAccount.adAccountId,
+      actId: adAccount.actId,
+      adAccountName: adAccount.adAccountName,
+      currency: adAccount.currency,
+      transactions: filtered,
+      lastPaymentDate: completedTx?.time || transactions[0]?.time || null,
+      unavailableReason,
+      syncedAt: new Date().toISOString(),
     };
   }
 

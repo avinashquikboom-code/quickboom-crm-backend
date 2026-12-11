@@ -60,6 +60,18 @@ export interface MetaDiscoveredAdAccount {
   fundingSourceType: number | null;
 }
 
+export interface MetaAdAccountTransaction {
+  id: string;
+  time: string | null;
+  amount: number | null;
+  currency: string | null;
+  paymentOption: string | null;
+  status: string;
+  chargeType: string | null;
+  billingEvent: string | null;
+  metaReferenceId: string | null;
+}
+
 @Injectable()
 export class MetaGraphClientService {
   private readonly logger = new Logger(MetaGraphClientService.name);
@@ -482,5 +494,91 @@ export class MetaGraphClientService {
     }
 
     return Array.from(byId.values());
+  }
+
+  async fetchAdAccountTransactions(
+    actId: string,
+    accessToken: string,
+    options?: { since?: string; until?: string; limit?: number },
+  ): Promise<{
+    transactions: MetaAdAccountTransaction[];
+    unavailableReason: string | null;
+  }> {
+    const cleanActId = actId.startsWith('act_') ? actId : `act_${actId}`;
+    const params: Record<string, any> = {
+      fields:
+        'id,time,amount,currency,payment_option,provider_amount,status,charge_type,billing_event,fatura_id',
+      limit: Math.min(Math.max(Number(options?.limit || 25), 1), 100),
+      access_token: accessToken,
+    };
+    if (options?.since) {
+      const sinceTs = Math.floor(new Date(options.since).getTime() / 1000);
+      if (Number.isFinite(sinceTs) && sinceTs > 0) params.since = sinceTs;
+    }
+    if (options?.until) {
+      const untilDate = new Date(options.until);
+      untilDate.setUTCHours(23, 59, 59, 999);
+      const untilTs = Math.floor(untilDate.getTime() / 1000);
+      if (Number.isFinite(untilTs) && untilTs > 0) params.until = untilTs;
+    }
+
+    try {
+      const res = await this.requestWithRetry<{ data?: any[] }>(
+        `https://graph.facebook.com/${this.apiVersion}/${encodeURIComponent(cleanActId)}/transactions`,
+        params,
+      );
+      const transactions: MetaAdAccountTransaction[] = (res?.data || []).map(
+        (tx: any) => {
+          const rawTime = tx?.time;
+          const isoTime =
+            typeof rawTime === 'number'
+              ? new Date(rawTime * 1000).toISOString()
+              : typeof rawTime === 'string' && rawTime
+                ? new Date(rawTime).toISOString()
+                : null;
+          const rawAmount =
+            tx?.provider_amount?.amount ?? tx?.amount ?? null;
+          const numAmount =
+            rawAmount !== null && rawAmount !== undefined && rawAmount !== ''
+              ? Number(rawAmount)
+              : null;
+          const normalizedStatus = String(tx?.status || 'UNKNOWN')
+            .trim()
+            .toUpperCase();
+          return {
+            id: String(tx?.id || ''),
+            time: isoTime,
+            amount:
+              numAmount !== null && Number.isFinite(numAmount)
+                ? Number((numAmount / 100).toFixed(2))
+                : null,
+            currency:
+              tx?.provider_amount?.currency || tx?.currency || null,
+            paymentOption: tx?.payment_option
+              ? String(tx.payment_option)
+              : null,
+            status: normalizedStatus || 'UNKNOWN',
+            chargeType: tx?.charge_type ? String(tx.charge_type) : null,
+            billingEvent: tx?.billing_event ? String(tx.billing_event) : null,
+            metaReferenceId: tx?.fatura_id
+              ? String(tx.fatura_id)
+              : tx?.id
+                ? String(tx.id)
+                : null,
+          };
+        },
+      );
+      return { transactions, unavailableReason: null };
+    } catch (err: any) {
+      if (err instanceof MetaGraphApiError && err.isTokenExpired) {
+        throw err;
+      }
+      return {
+        transactions: [],
+        unavailableReason:
+          err?.message ||
+          'Meta did not expose Ad Account transaction history for this token.',
+      };
+    }
   }
 }
