@@ -158,6 +158,32 @@ export class MetaBillingController {
     return { success: true, data };
   }
 
+  @Get('ads/:adAccountId/transactions')
+  @ApiOperation({ summary: 'Fetch live Meta Ad Account billing transactions' })
+  async getAdAccountTransactions(
+    @CurrentUser() user: any,
+    @Param('adAccountId') adAccountId: string,
+    @Query('since') since?: string,
+    @Query('until') until?: string,
+    @Query('status') status?: string,
+    @Query('limit') limit?: string,
+    @Query('customerId') customerIdQuery?: string,
+  ) {
+    this.checkAdminAccess(user);
+    const customerId = this.resolveCustomerId(user, customerIdQuery);
+    const data = await this.metaBillingService.getAdAccountTransactions(
+      customerId,
+      adAccountId,
+      {
+        since,
+        until,
+        status,
+        limit: limit ? Number(limit) : undefined,
+      },
+    );
+    return { success: true, data };
+  }
+
   @Post('sync')
   @ApiOperation({ summary: 'Synchronize all active Meta Business connections' })
   async syncAll(
