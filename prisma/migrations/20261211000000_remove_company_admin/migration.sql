@@ -16,13 +16,17 @@ ALTER TABLE "Designation" DROP COLUMN IF EXISTS "companyAdminAccess";
 
 -- Step 2: Migrate any existing COMPANY_ADMIN role records to CUSTOMER_ADMIN
 -- This preserves user associations rather than deleting them
-UPDATE "Role" SET type = 'CUSTOMER_ADMIN' WHERE type = 'COMPANY_ADMIN';
+UPDATE "Role" SET "type" = 'CUSTOMER_ADMIN' WHERE "type"::text = 'COMPANY_ADMIN';
 
 -- Step 3: Remove COMPANY_ADMIN from RoleType enum
--- PostgreSQL does not support ALTER TYPE ... DROP VALUE directly.
--- We must: create a new enum, cast columns, drop old, rename new.
+-- PostgreSQL does not support ALTER TYPE ... DROP VALUE directly, and
+-- "Role"."type" has DEFAULT 'CUSTOM'::"RoleType" which cannot be cast automatically.
+-- Sequence: drop default -> create RoleType_new -> cast column -> drop old -> rename -> restore default.
 
--- 3a. Create replacement enum without COMPANY_ADMIN
+-- 3a. Temporarily drop default from Role.type
+ALTER TABLE "Role" ALTER COLUMN "type" DROP DEFAULT;
+
+-- 3b. Create replacement enum without COMPANY_ADMIN
 CREATE TYPE "RoleType_new" AS ENUM (
   'SUPER_ADMIN',
   'CUSTOMER_ADMIN',
@@ -33,11 +37,14 @@ CREATE TYPE "RoleType_new" AS ENUM (
   'CUSTOM'
 );
 
--- 3b. Alter all columns that use RoleType to use the new enum
+-- 3c. Alter all columns that use RoleType to use the new enum
 ALTER TABLE "Role"
   ALTER COLUMN "type" TYPE "RoleType_new"
   USING ("type"::text::"RoleType_new");
 
--- 3c. Drop the old enum and rename the new one
+-- 3d. Drop the old enum and rename the new one
 DROP TYPE "RoleType";
 ALTER TYPE "RoleType_new" RENAME TO "RoleType";
+
+-- 3e. Restore default on Role.type using the new RoleType enum
+ALTER TABLE "Role" ALTER COLUMN "type" SET DEFAULT 'CUSTOM'::"RoleType";
