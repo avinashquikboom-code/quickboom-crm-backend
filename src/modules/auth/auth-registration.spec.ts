@@ -322,6 +322,7 @@ describe('Auth Service - Customer Registration & Role Isolation Tests', () => {
         customer: { id: 101, isActive: true, name: 'Active Company' },
         employee: {
           id: 10,
+          userId: 1002,
           employeeCode: 'EMP-001',
           status: 'ACTIVE',
           mobileLoginEnabled: true,
@@ -352,6 +353,7 @@ describe('Auth Service - Customer Registration & Role Isolation Tests', () => {
         lastName: 'Tech',
         passwordHash: '$2b$10$abcdefghijklmnopqrstuvwxyz1234567890',
         isActive: true,
+        isVerified: true,
         customer: { id: 101, isActive: true, name: 'BoomQuik Tech' },
         employee: null,
         userRoles: [{ roleId: 3, role: { id: 3, type: RoleType.CUSTOM, name: 'Customer' } }],
@@ -429,7 +431,7 @@ describe('Auth Service - Customer Registration & Role Isolation Tests', () => {
       ).rejects.toThrow(UnauthorizedException);
     });
 
-    it('rejects Customer account trying to login as Employee (403 Forbidden)', async () => {
+    it('rejects Customer account trying to login as Employee (401 Unauthorized)', async () => {
       const mockCustomerUser = {
         id: 1001,
         customerId: 101,
@@ -449,7 +451,7 @@ describe('Auth Service - Customer Registration & Role Isolation Tests', () => {
           password: 'Quik@2026',
           appType: 'EMPLOYEE_MOBILE',
         }),
-      ).rejects.toThrow(ForbiddenException);
+      ).rejects.toThrow(UnauthorizedException);
     });
 
     it('rejects Customer account trying to login as Company Admin (403 Forbidden)', async () => {

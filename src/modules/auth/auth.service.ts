@@ -1209,6 +1209,13 @@ export class AuthService {
       if (userRole !== 'SUPER_ADMIN' && !isSuperAdminRole && userRole !== 'TENANT_ADMIN' && !isTenantAdminRole) {
         throw new ForbiddenException('These credentials are not registered as an Admin account.');
       }
+    } else if (upperExpectedRole === 'TENANT_ADMIN') {
+      if (isFieldSalesUser) {
+        throw new ForbiddenException('Field Sales Executive accounts are not permitted to access the Admin Panel. Please use the Visitor App.');
+      }
+      if (userRole !== 'SUPER_ADMIN' && userRole !== 'CUSTOMER_ADMIN' && userRole !== 'TENANT_ADMIN') {
+        throw new ForbiddenException('These credentials are not registered as an Admin account.');
+      }
     } else if (['CUSTOMER', 'CUSTOMER_MOBILE', 'CUSTOMER_ADMIN'].includes(upperExpectedRole)) {
       if (isFieldSalesUser) {
         throw new ForbiddenException('Field Sales Executive accounts cannot log in through the customer mobile portal. Please use the Visitor App.');
