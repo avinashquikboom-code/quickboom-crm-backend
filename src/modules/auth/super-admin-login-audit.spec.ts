@@ -336,4 +336,37 @@ describe('Super Admin Login and Authentication Audit', () => {
       }),
     );
   });
+
+  // Test Scenario 11: Mobile Admin Login (Company Admin App) for SUPER_ADMIN without Employee record
+  it('11. loginAdminMobile authenticates SUPER_ADMIN via User repository only, skips Employee lookup, and emits Stage A-F logs', async () => {
+    const mockUser = createMockAdminUser({
+      email: 'admin@quickboom.com',
+      employee: null,
+    });
+    prisma.user.findFirst.mockResolvedValue(mockUser);
+
+    const logSpy = jest.spyOn((authService as any).logger, 'log');
+
+    const result = await authService.loginAdminMobile({
+      email: 'admin@quickboom.com',
+      password: validPassword,
+    });
+
+    expect(result.user.role).toBe('SUPER_ADMIN');
+    expect(result.tokens.accessToken).toBe('mock-jwt-token');
+    expect(result.tokens.refreshToken).toBe('mock-jwt-token');
+    expect(prisma.employee.findFirst).not.toHaveBeenCalled();
+
+    const adminLogs = logSpy.mock.calls
+      .map((call) => String(call[0]))
+      .filter((msg) => msg.includes('[ADMIN_MOBILE_AUTH]'));
+
+    expect(adminLogs.some((m) => m.includes('Stage A: Request Received'))).toBe(true);
+    expect(adminLogs.some((m) => m.includes('Stage B: Account Lookup') && m.includes('employeeRepositoryQueried=false'))).toBe(true);
+    expect(adminLogs.some((m) => m.includes('Stage C: Password Verification') && m.includes('passwordValid=true'))).toBe(true);
+    expect(adminLogs.some((m) => m.includes('Stage D: Authorization') && m.includes('resolvedRole=SUPER_ADMIN'))).toBe(true);
+    expect(adminLogs.some((m) => m.includes('Stage E: Token Generation'))).toBe(true);
+    expect(adminLogs.some((m) => m.includes('Stage F: Response') && m.includes('httpStatus=200'))).toBe(true);
+    expect(adminLogs.some((m) => m.includes(validPassword) || m.includes('mock-jwt-token'))).toBe(false);
+  });
 });

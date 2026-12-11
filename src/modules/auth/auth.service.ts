@@ -664,6 +664,52 @@ export class AuthService {
     return matches[0] ?? null;
   }
 
+  private maskLoginIdentifier(raw: string): string {
+    const trimmed = (raw || '').trim();
+    if (!trimmed) return '***';
+    const atIndex = trimmed.indexOf('@');
+    if (atIndex > 0) {
+      const local = trimmed.slice(0, atIndex);
+      const domain = trimmed.slice(atIndex + 1);
+      const prefix = local.slice(0, Math.min(2, local.length));
+      return `${prefix}***@${domain}`;
+    }
+    if (trimmed.length <= 4) return '***';
+    return `${trimmed.slice(0, 2)}***${trimmed.slice(-2)}`;
+  }
+
+  async loginAdminMobile(loginDto: LoginDto) {
+    const requestId = crypto.randomUUID().slice(0, 12);
+    const startedAt = Date.now();
+    const maskedIdentifier = this.maskLoginIdentifier(loginDto?.email || '');
+    const appIdentifier = (loginDto?.appType || 'company_admin').trim() || 'company_admin';
+
+    this.logger.log(
+      `[ADMIN_MOBILE_AUTH] Stage A: Request Received requestId=${requestId} endpoint="POST /api/v1/mobile/auth/login/admin" application=${appIdentifier} loginMethod=PASSWORD timestamp=${new Date().toISOString()} identifier=${maskedIdentifier}`,
+    );
+
+    try {
+      const result = await this.login(loginDto, 'ADMIN', undefined, false, false, true, requestId);
+      const durationMs = Date.now() - startedAt;
+      this.logger.log(
+        `[ADMIN_MOBILE_AUTH] Stage F: Response requestId=${requestId} httpStatus=200 success=true durationMs=${durationMs}`,
+      );
+      return result;
+    } catch (error: any) {
+      const durationMs = Date.now() - startedAt;
+      const httpStatus = typeof error?.getStatus === 'function' ? error.getStatus() : 500;
+      const responsePayload = typeof error?.getResponse === 'function' ? error.getResponse() : null;
+      const errorCode =
+        (responsePayload && typeof responsePayload === 'object' && (responsePayload as any).code) ||
+        error?.name ||
+        'AUTH_ERROR';
+      this.logger.warn(
+        `[ADMIN_MOBILE_AUTH] Stage F: Response requestId=${requestId} httpStatus=${httpStatus} success=false durationMs=${durationMs} errorCode=${errorCode}`,
+      );
+      throw error;
+    }
+  }
+
   async login(
     emailOrDto: string | LoginDto,
     passwordOrApp?: string,
@@ -671,6 +717,7 @@ export class AuthService {
     crmApp = false,
     customerApp = false,
     companyAdminApp = false,
+    adminRequestId?: string,
   ) {
     let email: string;
     let password = '';
@@ -687,6 +734,8 @@ export class AuthService {
     }
 
     const upperExpectedRole = (appType || '').trim().toUpperCase();
+    const isAdminPanelLogin = upperExpectedRole === 'ADMIN' || upperExpectedRole === 'SUPER_ADMIN';
+    const logReqId = adminRequestId || (isAdminPanelLogin ? crypto.randomUUID().slice(0, 12) : undefined);
     const isEmployeeLogin = ['EMPLOYEE', 'EMPLOYEE_MOBILE', 'MOBILE_EMPLOYEE'].includes(upperExpectedRole);
     const inactiveEmployeeMessage =
       'Your employee account is inactive or has been deleted. Please contact your administrator.';
@@ -820,31 +869,51 @@ export class AuthService {
     }
 
     if (!user) {
-      user = await this.prisma.user.findFirst({
-        where: {
-          OR: [
-            ...emailConditions,
-            { employee: { employeeCode: { equals: rawInput, mode: 'insensitive' } } },
-            ...empEmailConditions,
-            ...phoneConditions,
-          ],
-        },
-        include: {
-          customer: true,
-          employee: {
-            include: {
-              department: true,
-              designation: true,
+      if (isAdminPanelLogin) {
+        user = await this.prisma.user.findFirst({
+          where: {
+            OR: [
+              ...emailConditions,
+              ...(rawInput ? [{ phone: rawInput }] : []),
+            ],
+          },
+          include: {
+            customer: true,
+            userRoles: {
+              include: { role: true },
             },
           },
-          userRoles: {
-            include: { role: true },
+        });
+        this.logger.log(
+          `[ADMIN_MOBILE_AUTH] Stage B: Account Lookup requestId=${logReqId} repository=User employeeRepositoryQueried=false found=${Boolean(user)} adminId=${user?.id ?? 'none'} accountActive=${user?.isActive ?? false} deleted=${Boolean(user?.deletedAt)} dbRole=${user?.role ?? 'none'} roleType=${user?.roleType ?? 'none'}`,
+        );
+      } else {
+        user = await this.prisma.user.findFirst({
+          where: {
+            OR: [
+              ...emailConditions,
+              { employee: { employeeCode: { equals: rawInput, mode: 'insensitive' } } },
+              ...empEmailConditions,
+              ...phoneConditions,
+            ],
           },
-        },
-      });
+          include: {
+            customer: true,
+            employee: {
+              include: {
+                department: true,
+                designation: true,
+              },
+            },
+            userRoles: {
+              include: { role: true },
+            },
+          },
+        });
+      }
     }
 
-    if (!user) {
+    if (!user && !isAdminPanelLogin) {
       const matchedEmployee = await this.prisma.employee.findFirst({
         where: {
           ...(isEmployeeLogin ? { status: 'ACTIVE', mobileLoginEnabled: true } : {}),
@@ -942,6 +1011,11 @@ export class AuthService {
     let isPasswordValid = hasHash ? await bcrypt.compare(password, user.passwordHash) : false;
     if (!isPasswordValid && hasHash && password.trim() !== password) {
       isPasswordValid = await bcrypt.compare(password.trim(), user.passwordHash);
+    }
+    if (isAdminPanelLogin) {
+      this.logger.log(
+        `[ADMIN_MOBILE_AUTH] Stage C: Password Verification requestId=${logReqId} userId=${user.id} hasHash=${hasHash} passwordValid=${isPasswordValid}`,
+      );
     }
     if (!isPasswordValid) {
       // A lead-converted login that was never verified or has no password hash yet.
@@ -1193,14 +1267,18 @@ export class AuthService {
 
     if (upperExpectedRole === 'SUPER_ADMIN' || upperExpectedRole === 'ADMIN') {
       this.logger.log(
-        `[ADMIN_AUTH_AUDIT] endpoint=${companyAdminApp ? '/mobile/auth/login/admin' : '/auth/admin/login'} userId=${user.id} accountActive=${user.isActive} deleted=${Boolean(user.deletedAt)} resolvedRole=${userRole} isSuperAdmin=${isSuperAdminRole} isCompanyAdmin=${isCompanyAdminRole} companyAdminApp=${companyAdminApp}`,
+        `[ADMIN_MOBILE_AUTH] Stage D: Authorization requestId=${logReqId} endpoint=${companyAdminApp ? '/mobile/auth/login/admin' : '/auth/admin/login'} userId=${user.id} accountActive=${user.isActive} deleted=${Boolean(user.deletedAt)} resolvedRole=${userRole} roleType=${userRoleType} isSuperAdmin=${isSuperAdminRole} isCompanyAdmin=${isCompanyAdminRole} isFieldSales=${isFieldSalesUser} companyAdminApp=${companyAdminApp}`,
       );
       if (isFieldSalesUser) {
-        this.logger.warn(`[ADMIN_AUTH_REJECTED] userId=${user.id} reason=FIELD_SALES_USER`);
+        this.logger.warn(
+          `[ADMIN_MOBILE_AUTH] Stage D: Authorization Rejected requestId=${logReqId} userId=${user.id} reason=FIELD_SALES_USER`,
+        );
         throw new ForbiddenException('Field Sales Executive accounts are not permitted to access the Admin Panel. Please use the Visitor App.');
       }
       if (userRole !== 'SUPER_ADMIN' && !isSuperAdminRole && userRole !== 'COMPANY_ADMIN' && !isCompanyAdminRole) {
-        this.logger.warn(`[ADMIN_AUTH_REJECTED] userId=${user.id} resolvedRole=${userRole} reason=NOT_ADMIN_ROLE`);
+        this.logger.warn(
+          `[ADMIN_MOBILE_AUTH] Stage D: Authorization Rejected requestId=${logReqId} userId=${user.id} resolvedRole=${userRole} reason=NOT_ADMIN_ROLE`,
+        );
         throw new ForbiddenException('These credentials are not registered as an Admin account.');
       }
     } else if (['COMPANY_ADMIN', 'COMPANY_ADMIN_MOBILE'].includes(upperExpectedRole)) {
@@ -1467,9 +1545,15 @@ export class AuthService {
         role: userRole,
         roleType: userRoleType,
       });
-      this.logger.log(
-        `[ADMIN_AUTH_ACCESS] userId=${user.id} resolvedRole=${userRole} appAccessCategory=${category}`,
-      );
+      if (isAdminPanelLogin) {
+        this.logger.log(
+          `[ADMIN_MOBILE_AUTH] Stage D: Authorization Granted requestId=${logReqId} userId=${user.id} resolvedRole=${userRole} appAccessCategory=${category}`,
+        );
+      } else {
+        this.logger.log(
+          `[ADMIN_AUTH_ACCESS] userId=${user.id} resolvedRole=${userRole} appAccessCategory=${category}`,
+        );
+      }
     }
 
     const tokens = await this.generateTokens(
@@ -1481,6 +1565,12 @@ export class AuthService {
       roleId,
       { rememberMe: typeof emailOrDto === 'object' ? Boolean(emailOrDto?.rememberMe) : false },
     );
+
+    if (isAdminPanelLogin) {
+      this.logger.log(
+        `[ADMIN_MOBILE_AUTH] Stage E: Token Generation requestId=${logReqId} userId=${user.id} role=${userRole} accessTokenIssued=${Boolean(tokens.accessToken)} refreshTokenIssued=${Boolean(tokens.refreshToken)} accessTokenExpiresAt=${tokens.accessTokenExpiresAt ?? 'n/a'} refreshTokenExpiresAt=${tokens.refreshTokenExpiresAt ?? 'n/a'}`,
+      );
+    }
 
     this.emitAuthEvent('AUTH_LOGIN_SUCCESS', {
       userId: user.id,
