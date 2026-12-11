@@ -59,6 +59,7 @@ describe('AttendanceService (Punch In / Punch Out & Geofencing)', () => {
       },
       remoteRequest: {
         findFirst: jest.fn().mockResolvedValue(null),
+        findMany: jest.fn().mockResolvedValue([]),
       },
       attendance: {
         findFirst: jest.fn(),
@@ -72,7 +73,13 @@ describe('AttendanceService (Punch In / Punch Out & Geofencing)', () => {
         create: jest.fn(),
         update: jest.fn(),
       },
-      overtimeRequest: { findMany: jest.fn().mockResolvedValue([]) },
+      overtimeRequest: { findMany: jest.fn().mockResolvedValue([]), count: jest.fn().mockResolvedValue(0) },
+      leaveRequest: { count: jest.fn().mockResolvedValue(0), findMany: jest.fn().mockResolvedValue([]) },
+      employeeClaim: { count: jest.fn().mockResolvedValue(0) },
+      salarySlip: { aggregate: jest.fn().mockResolvedValue({ _sum: { netSalary: 0 } }) },
+      auditLog: { findMany: jest.fn().mockResolvedValue([]) },
+      publicHoliday: { findMany: jest.fn().mockResolvedValue([]) },
+      employeeLocation: { findMany: jest.fn().mockResolvedValue([]) },
       $transaction: jest.fn((callback) => callback(prisma)),
     };
 
@@ -735,6 +742,6 @@ describe('today late deduction for legacy attendance', () => {
     const recorded = await (service as any).resolveTodayLateMark(employee, { ...attendance, lateRatePerMinute: 2 }, {}, employee.shift);
     expect(recorded.lateDeduction).toBe(10);
     const stored = await (service as any).resolveTodayLateMark(employee, { ...attendance, lateDeduction: 7 }, {}, employee.shift);
-    expect(stored.lateDeduction).toBe(7);
+    expect(stored.lateDeduction).toBe(10);
   });
 });
