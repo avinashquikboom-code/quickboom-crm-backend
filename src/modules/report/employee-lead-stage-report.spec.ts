@@ -54,7 +54,7 @@ describe('EmployeeLeadStageReportService', () => {
 
   it('aggregates dynamic stages, deduplicates unique leads, and generates PDF/Excel/CSV', async () => {
     const service = new EmployeeLeadStageReportService(mockPrisma);
-    const res = await service.getReport(1, { preset: 'today' }, { id: 1, role: 'COMPANY_ADMIN' });
+    const res = await service.getReport(1, { preset: 'today' }, { id: 1, role: 'TENANT_ADMIN' });
 
     expect(res.data.stages.some((s: any) => s.key === 'CUSTOM_DEMO')).toBe(true);
     expect(res.data.summary.totalAssignedLeads).toBe(2);
@@ -63,23 +63,23 @@ describe('EmployeeLeadStageReportService', () => {
     expect(res.data.summary.totalLeadsWorkedOn).toBe(1); // deduplicated leadId 501
     expect(res.data.summary.conversionRate).toBe(50);
 
-    const drill = await service.getDrilldown(1, { preset: 'today', drillEmployeeId: '10', drillStageKey: 'HOT_LEAD' }, { id: 1, role: 'COMPANY_ADMIN' });
+    const drill = await service.getDrilldown(1, { preset: 'today', drillEmployeeId: '10', drillStageKey: 'HOT_LEAD' }, { id: 1, role: 'TENANT_ADMIN' });
     expect(drill.data.rows).toHaveLength(1);
     expect(drill.data.rows[0].isHotLead).toBe(true);
 
-    const pdf = await service.exportReport(1, { preset: 'today', format: 'pdf', exportScope: 'all_complete' }, { id: 1, role: 'COMPANY_ADMIN' });
+    const pdf = await service.exportReport(1, { preset: 'today', format: 'pdf', exportScope: 'all_complete' }, { id: 1, role: 'TENANT_ADMIN' });
     expect(pdf.buffer.slice(0, 5).toString()).toBe('%PDF-');
 
-    const stagePdf = await service.exportReport(1, { preset: 'today', format: 'pdf', exportScope: 'stage_wise' }, { id: 1, role: 'COMPANY_ADMIN' });
+    const stagePdf = await service.exportReport(1, { preset: 'today', format: 'pdf', exportScope: 'stage_wise' }, { id: 1, role: 'TENANT_ADMIN' });
     expect(stagePdf.buffer.slice(0, 5).toString()).toBe('%PDF-');
 
-    const indivPdf = await service.exportReport(1, { preset: 'today', format: 'pdf', exportScope: 'individual', exportEmployeeId: '10' }, { id: 1, role: 'COMPANY_ADMIN' });
+    const indivPdf = await service.exportReport(1, { preset: 'today', format: 'pdf', exportScope: 'individual', exportEmployeeId: '10' }, { id: 1, role: 'TENANT_ADMIN' });
     expect(indivPdf.buffer.slice(0, 5).toString()).toBe('%PDF-');
 
-    const xlsx = await service.exportReport(1, { preset: 'today', format: 'excel', exportScope: 'all_complete' }, { id: 1, role: 'COMPANY_ADMIN' });
+    const xlsx = await service.exportReport(1, { preset: 'today', format: 'excel', exportScope: 'all_complete' }, { id: 1, role: 'TENANT_ADMIN' });
     expect(xlsx.buffer.slice(0, 2).toString()).toBe('PK');
 
-    const csv = await service.exportReport(1, { preset: 'today', format: 'csv', exportScope: 'detailed' }, { id: 1, role: 'COMPANY_ADMIN' });
+    const csv = await service.exportReport(1, { preset: 'today', format: 'csv', exportScope: 'detailed' }, { id: 1, role: 'TENANT_ADMIN' });
     const csvText = csv.buffer.toString('utf8');
     expect(csvText).toContain('Aarav Sharma');
     expect(csvText).toContain('Requested quote');

@@ -88,8 +88,8 @@ export class HopKidCouponsService {
       : [];
     const role = String(user?.role || '').toUpperCase();
     return (
-      roles.some((r) => ['ADMIN', 'COMPANY_ADMIN', 'SUPER_ADMIN', 'HR_ADMIN', 'MARKETING_ADMIN'].includes(r)) ||
-      ['ADMIN', 'COMPANY_ADMIN', 'SUPER_ADMIN'].includes(role)
+      roles.some((r) => ['ADMIN', 'TENANT_ADMIN', 'SUPER_ADMIN', 'HR_ADMIN', 'MARKETING_ADMIN'].includes(r)) ||
+      ['ADMIN', 'TENANT_ADMIN', 'SUPER_ADMIN'].includes(role)
     );
   }
 

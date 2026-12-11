@@ -72,7 +72,7 @@ export class WhatsappInboxService {
     const roles: string[] = Array.isArray(user?.roles)
       ? user.roles.map((r: any) => String(r).toUpperCase())
       : [];
-    const adminRoles = new Set(['SUPER_ADMIN', 'SUPER ADMINISTRATOR', 'ADMIN', 'COMPANY_ADMIN', 'MANAGER']);
+    const adminRoles = new Set(['SUPER_ADMIN', 'SUPER ADMINISTRATOR', 'ADMIN', 'TENANT_ADMIN', 'MANAGER']);
     return adminRoles.has(role) || adminRoles.has(roleType) || roles.some((r) => adminRoles.has(r));
   }
 

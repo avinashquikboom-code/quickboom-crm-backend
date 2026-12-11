@@ -208,7 +208,7 @@ export class WorkPermissionService {
         where: {
           customerId: custId,
           deletedAt: null,
-          NOT: { name: { in: ['SUPER_ADMIN', 'COMPANY_ADMIN', 'CUSTOMER'] } },
+          NOT: { name: { in: ['SUPER_ADMIN', 'TENANT_ADMIN', 'CUSTOMER'] } },
         },
         select: {
           id: true,

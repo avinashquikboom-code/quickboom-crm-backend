@@ -32,7 +32,7 @@ export async function seedRbac() {
   // 2. Ensure standard roles exist
   const rolesToEnsure = [
     { name: 'SUPER_ADMIN', type: RoleType.SUPER_ADMIN, desc: 'Full administrative access' },
-    { name: 'COMPANY_ADMIN', type: RoleType.CUSTOMER_ADMIN, desc: 'Company Administrator' },
+    { name: 'TENANT_ADMIN', type: RoleType.TENANT_ADMIN, desc: 'Tenant Administrator' },
     { name: 'TELECALLER', type: RoleType.CUSTOM, desc: 'Telecaller role for CRM calling and lead capture' },
     { name: 'DESIGNER', type: RoleType.CUSTOM, desc: 'Graphic Designer for creative and marketing assets' },
     { name: 'EDITOR', type: RoleType.CUSTOM, desc: 'Video Editor for post-production and reel deliverables' },

@@ -75,7 +75,7 @@ export class CustomerController {
     // Never trust client customerId query param if user is a customer.
     const isCustomer =
       user?.role === 'CUSTOMER' ||
-      (user?.customerId && !user?.employee && !user?.roles?.some((r: any) => ['ADMIN', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(r)));
+      (user?.customerId && !user?.employee && !user?.roles?.some((r: any) => ['ADMIN', 'SUPER_ADMIN', 'TENANT_ADMIN'].includes(r)));
     const targetCustId = isCustomer ? (user?.customerId || user?.id) : (customerId || user?.customerId || user?.id);
 
     return this.workService.getCalendar(targetCustId, {
@@ -103,7 +103,7 @@ export class CustomerController {
       user?.role === 'CUSTOMER' ||
       (user?.customerId &&
         !user?.employee &&
-        !user?.roles?.some((r: any) => ['ADMIN', 'SUPER_ADMIN', 'COMPANY_ADMIN'].includes(r)));
+        !user?.roles?.some((r: any) => ['ADMIN', 'SUPER_ADMIN', 'TENANT_ADMIN'].includes(r)));
     const targetCustId = Number(
       isCustomer ? (user?.customerId || user?.id) : (customerId || user?.customerId || user?.id),
     );

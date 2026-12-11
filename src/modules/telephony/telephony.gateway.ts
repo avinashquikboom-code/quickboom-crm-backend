@@ -46,7 +46,7 @@ export class TelephonyGateway implements OnGatewayConnection, OnGatewayDisconnec
       const secret = this.configService?.get<string>('JWT_SECRET') || process.env.JWT_SECRET;
       const payload: any = this.jwtService.verify(token, { secret });
       const role = String(payload?.role || '').toUpperCase();
-      if (role === 'SUPER_ADMIN' || role === 'ADMIN' || role === 'COMPANY_ADMIN') {
+      if (role === 'SUPER_ADMIN' || role === 'ADMIN' || role === 'TENANT_ADMIN') {
         client.join('telephony:admin');
       }
       if (payload?.employeeId) {

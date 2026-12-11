@@ -1,7 +1,6 @@
 import { Module } from '@nestjs/common';
 import { APP_INTERCEPTOR } from '@nestjs/core';
 import { CrmAppContextInterceptor } from './common/interceptors/crm-app-context.interceptor';
-import { CompanyAdminAppContextInterceptor } from './common/interceptors/company-admin-app-context.interceptor';
 import { ConfigModule } from '@nestjs/config';
 import { PrismaModule } from './prisma/prisma.module';
 import { AuthModule } from './modules/auth/auth.module';
@@ -55,7 +54,6 @@ import { MarketingModule } from './modules/marketing/marketing.module';
 import { HopKidCouponsModule } from './modules/hopkid-coupons/hopkid-coupons.module';
 import { OfficeExpensesModule } from './modules/office-expenses/office-expenses.module';
 import { HrmProjectsModule } from './modules/hrm-projects/hrm-projects.module';
-import { CompanyAdminModule } from './modules/company-admin/company-admin.module';
 import { StorageManagementModule } from './modules/storage-management/storage-management.module';
 import { TelephonyModule } from './modules/telephony/telephony.module';
 import { S3Module } from './modules/s3/s3.module';
@@ -73,6 +71,7 @@ import { CommissionModule } from './modules/commission/commission.module';
 import { GeneralSettingsModule } from './modules/general-settings/general-settings.module';
 import { SendDetailsModule } from './modules/send-details/send-details.module';
 import { BusinessGrowthModule } from './modules/business-growth/business-growth.module';
+import { CompanyAdminModule } from './modules/company-admin/company-admin.module';
 import { AppController } from './app.controller';
 
 @Module({
@@ -139,7 +138,6 @@ import { AppController } from './app.controller';
     HopKidCouponsModule,
     OfficeExpensesModule,
     HrmProjectsModule,
-    CompanyAdminModule,
     StorageManagementModule,
     TelephonyModule,
     SocialMediaHandlerModule,
@@ -153,16 +151,13 @@ import { AppController } from './app.controller';
     GeneralSettingsModule,
     SendDetailsModule,
     BusinessGrowthModule,
+    CompanyAdminModule,
   ],
   controllers: [AppController],
   providers: [
     {
       provide: APP_INTERCEPTOR,
       useClass: CrmAppContextInterceptor,
-    },
-    {
-      provide: APP_INTERCEPTOR,
-      useClass: CompanyAdminAppContextInterceptor,
     },
   ],
 })

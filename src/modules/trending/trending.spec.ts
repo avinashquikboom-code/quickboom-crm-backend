@@ -350,7 +350,7 @@ describe('Trending Content Module', () => {
       };
 
       expect(() => {
-        (controller as any).checkCompanyAdminAccess(customerUser);
+        (controller as any).checkAdminAccess(customerUser);
       }).toThrow(ForbiddenException);
     });
 
@@ -363,15 +363,15 @@ describe('Trending Content Module', () => {
       };
 
       expect(() => {
-        (controller as any).checkCompanyAdminAccess(employeeUser);
+        (controller as any).checkAdminAccess(employeeUser);
       }).toThrow(ForbiddenException);
     });
 
     it('allows Company Admin and Super Admin to access Admin endpoints', async () => {
       const adminUser = {
         id: 2,
-        role: 'COMPANY_ADMIN',
-        roles: ['COMPANY_ADMIN'],
+        role: 'TENANT_ADMIN',
+        roles: ['TENANT_ADMIN'],
         customerId: 101,
       };
 
@@ -382,8 +382,8 @@ describe('Trending Content Module', () => {
         customerId: null,
       };
 
-      expect(() => (controller as any).checkCompanyAdminAccess(adminUser)).not.toThrow();
-      expect(() => (controller as any).checkCompanyAdminAccess(superAdminUser)).not.toThrow();
+      expect(() => (controller as any).checkAdminAccess(adminUser)).not.toThrow();
+      expect(() => (controller as any).checkAdminAccess(superAdminUser)).not.toThrow();
     });
   });
 });

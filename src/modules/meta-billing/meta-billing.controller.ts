@@ -48,7 +48,6 @@ export class MetaBillingController {
     const allowed = roles.some(
       (r) =>
         r === 'SUPERADMIN' ||
-        r === 'COMPANYADMIN' ||
         r === 'CUSTOMERADMIN' ||
         r === 'TENANTADMIN' ||
         r === 'ADMIN',

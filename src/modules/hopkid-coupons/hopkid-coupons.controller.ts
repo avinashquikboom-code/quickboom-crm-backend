@@ -52,7 +52,7 @@ export class HopKidCouponsAdminController {
           String(typeof r === 'string' ? r : r?.name || r?.slug || '').toUpperCase(),
         )
       : [];
-    const allowed = ['ADMIN', 'COMPANY_ADMIN', 'SUPER_ADMIN', 'EMPLOYEE', 'MARKETING_ADMIN'];
+    const allowed = ['ADMIN', 'TENANT_ADMIN', 'SUPER_ADMIN', 'EMPLOYEE', 'MARKETING_ADMIN'];
     if (!allowed.includes(role) && !roles.some((r) => allowed.includes(r))) {
       throw new ForbiddenException('Insufficient permissions for HopKid Gift Coupons.');
     }

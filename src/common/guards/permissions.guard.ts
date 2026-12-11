@@ -34,7 +34,7 @@ export class PermissionsGuard implements CanActivate {
       : (user.role ? [String(user.role).toUpperCase().replace(/\s+/g, '_')] : []);
 
     const isPlatformAdmin = userRoles.some((r: string) =>
-      ['SUPER_ADMIN', 'COMPANY_ADMIN', 'TENANT_ADMIN', 'ADMIN'].includes(r),
+      ['SUPER_ADMIN', 'TENANT_ADMIN', 'ADMIN'].includes(r),
     );
     const isCustomerAccount = userRoles.some((r: string) =>
       ['CUSTOMER', 'CUSTOMER_ADMIN'].includes(r),

@@ -15,7 +15,7 @@ describe('MetaBillingModule — OAuth, Discovery, Billing & Manual Payments', ()
     email: 'admin@acme.test',
     firstName: 'Acme',
     lastName: 'Admin',
-    role: 'COMPANY_ADMIN',
+    role: 'TENANT_ADMIN',
   };
 
   function makePrismaMock() {
@@ -401,7 +401,7 @@ describe('MetaBillingModule — OAuth, Discovery, Billing & Manual Payments', ()
     ).rejects.toThrow(ForbiddenException);
 
     await controller.getOverview(
-      { id: 10, customerId: 101, role: 'COMPANY_ADMIN' },
+      { id: 10, customerId: 101, role: 'TENANT_ADMIN' },
       '999', // non-super-admin cannot override tenant customerId
     );
     expect(mockService.getOverview).toHaveBeenCalledWith(101);

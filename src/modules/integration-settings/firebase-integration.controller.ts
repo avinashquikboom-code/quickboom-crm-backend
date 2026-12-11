@@ -36,16 +36,15 @@ export class FirebaseIntegrationController {
       ? [String(user.role).toUpperCase().replace(/[\s_]+/g, '')]
       : [];
 
-    const isCompanyAdmin = userRoles.some(
+    const isAdmin = userRoles.some(
       (r) =>
         r === 'SUPERADMIN' ||
-        r === 'COMPANYADMIN' ||
         r === 'CUSTOMERADMIN' ||
         r === 'TENANTADMIN' ||
         r === 'ADMIN',
     );
 
-    if (!isCompanyAdmin) {
+    if (!isAdmin) {
       throw new ForbiddenException(
         'Access denied: Only Administrators can view or manage Firebase integration settings',
       );

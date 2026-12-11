@@ -1,29 +1,25 @@
 import {
-  Body,
   Controller,
   Get,
-  Param,
-  ParseIntPipe,
   Patch,
   Post,
+  Param,
   Query,
+  Body,
   Req,
   UseGuards,
+  ParseIntPipe,
 } from '@nestjs/common';
-import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
-import { CustomerGuard } from '../../common/guards/customer.guard';
+import { ApiTags, ApiBearerAuth, ApiOperation } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
-import {
-  CompanyAdminGuard,
-  RequireWorkspacePermissions,
-  WorkspaceContext,
-} from './company-admin.guard';
+import { CustomerGuard } from '../../common/guards/customer.guard';
+import { CompanyAdminGuard, WorkspaceContext } from './company-admin.guard';
 import { CompanyAdminService } from './company-admin.service';
 
 @ApiTags('Company Admin')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard, CustomerGuard, CompanyAdminGuard)
 @Controller('company-admin')
+@UseGuards(JwtAuthGuard, CustomerGuard, CompanyAdminGuard)
 export class CompanyAdminController {
   constructor(private readonly service: CompanyAdminService) {}
 
@@ -32,30 +28,31 @@ export class CompanyAdminController {
   }
 
   @Get('me')
+  @ApiOperation({ summary: 'Get current admin workspace context' })
   getMe(@Req() req: any) {
     return this.service.getMe(this.ctx(req));
   }
 
   @Get('dashboard')
-  @RequireWorkspacePermissions('dashboard:view')
+  @ApiOperation({ summary: 'Company admin dashboard KPIs' })
   getDashboard(@Req() req: any) {
     return this.service.getDashboard(this.ctx(req));
   }
 
   @Get('departments')
-  @RequireWorkspacePermissions('employees:view')
+  @ApiOperation({ summary: 'List departments' })
   listDepartments(@Req() req: any) {
     return this.service.listDepartments(this.ctx(req));
   }
 
   @Get('employees')
-  @RequireWorkspacePermissions('employees:view')
+  @ApiOperation({ summary: 'List employees' })
   listEmployees(@Req() req: any, @Query() query: any) {
     return this.service.listEmployees(this.ctx(req), query);
   }
 
   @Get('employees/:id')
-  @RequireWorkspacePermissions('employees:view')
+  @ApiOperation({ summary: 'Get employee details' })
   getEmployeeDetails(
     @Req() req: any,
     @Param('id', ParseIntPipe) id: number,
@@ -64,44 +61,45 @@ export class CompanyAdminController {
   }
 
   @Get('attendance')
-  @RequireWorkspacePermissions('attendance:view')
+  @ApiOperation({ summary: 'List attendance records' })
   listAttendance(@Req() req: any, @Query() query: any) {
     return this.service.listAttendance(this.ctx(req), query);
   }
 
   @Get('work-sessions')
-  @RequireWorkspacePermissions('work_sessions:view')
+  @ApiOperation({ summary: 'List work sessions' })
   listWorkSessions(@Req() req: any, @Query() query: any) {
     return this.service.listWorkSessions(this.ctx(req), query);
   }
 
   @Get('overtime')
-  @RequireWorkspacePermissions('overtime:view')
+  @ApiOperation({ summary: 'List overtime requests' })
   listOvertime(@Req() req: any, @Query() query: any) {
     return this.service.listOvertime(this.ctx(req), query);
   }
 
   @Patch('overtime/:id/approve')
-  @RequireWorkspacePermissions('overtime:approve')
+  @ApiOperation({ summary: 'Approve overtime request' })
   approveOvertime(
     @Req() req: any,
     @Param('id', ParseIntPipe) id: number,
+    @Body() body: any,
   ) {
-    return this.service.decideOvertime(this.ctx(req), id, 'APPROVED');
+    return this.service.decideOvertime(this.ctx(req), id, 'APPROVED', body?.reason);
   }
 
   @Patch('overtime/:id/reject')
-  @RequireWorkspacePermissions('overtime:approve')
+  @ApiOperation({ summary: 'Reject overtime request' })
   rejectOvertime(
     @Req() req: any,
     @Param('id', ParseIntPipe) id: number,
-    @Body() body: { reason?: string },
+    @Body() body: any,
   ) {
     return this.service.decideOvertime(this.ctx(req), id, 'REJECTED', body?.reason);
   }
 
   @Post('issues/:id/convert-to-task')
-  @RequireWorkspacePermissions('issues:manage', 'tasks:manage')
+  @ApiOperation({ summary: 'Convert issue to task' })
   convertIssueToTask(
     @Req() req: any,
     @Param('id', ParseIntPipe) id: number,
@@ -111,7 +109,7 @@ export class CompanyAdminController {
   }
 
   @Get('reports')
-  @RequireWorkspacePermissions('reports:view')
+  @ApiOperation({ summary: 'Get workspace reports' })
   getReports(@Req() req: any, @Query() query: any) {
     return this.service.getReports(this.ctx(req), query);
   }

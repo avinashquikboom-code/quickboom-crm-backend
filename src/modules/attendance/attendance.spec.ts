@@ -705,7 +705,7 @@ describe('attendance push recipient mapping', () => {
     );
 
     expect(prisma.user.findMany).toHaveBeenCalledWith(expect.objectContaining({
-      where: { customerId: 1, deletedAt: null, role: { in: ['HR', 'HR_ADMIN', 'HR_MANAGER', 'ADMIN', 'COMPANY_ADMIN', 'TENANT_ADMIN', 'CUSTOMER_ADMIN'] } },
+      where: { customerId: 1, deletedAt: null, role: { in: ['HR', 'HR_ADMIN', 'HR_MANAGER', 'ADMIN', 'TENANT_ADMIN', 'CUSTOMER_ADMIN'] } },
     }));
     expect(send).toHaveBeenCalledTimes(2);
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ userId: 5, type: 'LATE_MARK' }));

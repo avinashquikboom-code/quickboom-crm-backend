@@ -203,7 +203,6 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     const isCustomerAccount =
       payloadRole === 'CUSTOMER' ||
       payloadRole === 'CUSTOMER_ADMIN' ||
-      payloadRole === 'COMPANY_ADMIN' ||
       user.customer != null;
 
     const tokenIsEmployee =
@@ -241,7 +240,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         );
       });
 
-    const isCompanyAdmin =
+    const isTenantAdmin =
       !isSuperAdmin &&
       !isCustomerAdmin &&
       user.userRoles?.some((ur) => {
@@ -249,9 +248,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         const name = ur.role?.name ? String(ur.role.name).toUpperCase().replace(/[\s_]+/g, '') : '';
         return (
           type === RoleType.TENANT_ADMIN ||
-          name.includes('COMPANYADMIN') ||
-          name.includes('TENANTADMIN') ||
-          name.includes('COMPANYADMINISTRATOR')
+          name.includes('TENANTADMIN')
         );
       });
 
@@ -265,9 +262,8 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       roles.push('CUSTOMER_ADMIN');
     }
 
-    if (isCompanyAdmin && !roles.includes(RoleType.TENANT_ADMIN) && !roles.includes('COMPANY_ADMIN')) {
+    if (isTenantAdmin && !roles.includes(RoleType.TENANT_ADMIN)) {
       roles.push(RoleType.TENANT_ADMIN);
-      roles.push('COMPANY_ADMIN');
     }
 
     const permissionsMap = new Map();
@@ -395,7 +391,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     );
 
     if (permissionsMap.size === 0 || (!hasAnyModulePerm && user.employee)) {
-      if (isSuperAdmin || isCustomerAdmin || isCompanyAdmin) {
+      if (isSuperAdmin || isCustomerAdmin || isTenantAdmin) {
         STANDARD_PERMISSIONS.forEach((p) => {
           permissionsMap.set(`${p.module.toUpperCase()}:${p.action.toUpperCase()}`, {
             module: p.module.toUpperCase(),
@@ -572,7 +568,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
 
     // 4. Apply individual employee overrides (Hierarchy: Role Defaults -> Employee Overrides -> Effective Permissions)
     let overrideCount = 0;
-    if (user.employee?.id && !isSuperAdmin && !isCustomerAdmin && !isCompanyAdmin) {
+    if (user.employee?.id && !isSuperAdmin && !isCustomerAdmin && !isTenantAdmin) {
       const overrides =
         user.employee.employeeModuleOverrides ||
         (this.prisma.employeeModuleOverride
@@ -658,7 +654,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     const isEmployee =
       !isSuperAdmin &&
       !isCustomerAdmin &&
-      !isCompanyAdmin &&
+      !isTenantAdmin &&
       Boolean(
         tokenIsEmployee ||
         (user.employee && user.employee.status === 'ACTIVE') ||
@@ -690,8 +686,8 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     } else if (isCustomerAdmin) {
       primaryRole = 'CUSTOMER_ADMIN';
       primaryRoleType = RoleType.CUSTOMER_ADMIN;
-    } else if (isCompanyAdmin) {
-      primaryRole = 'COMPANY_ADMIN';
+    } else if (isTenantAdmin) {
+      primaryRole = 'TENANT_ADMIN';
       primaryRoleType = RoleType.TENANT_ADMIN;
     } else if (isEmployee) {
       primaryRole = 'EMPLOYEE';

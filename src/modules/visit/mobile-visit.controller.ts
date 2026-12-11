@@ -116,7 +116,7 @@ export class MobileVisitController {
     const isVisitorUser = this.isVisitorEmployee(employee, user);
     const isAdmin =
       isUserSuperAdmin(user) ||
-      (user?.role && ['SUPER_ADMIN', 'COMPANY_ADMIN', 'ADMIN'].includes(user.role));
+      (user?.role && ['SUPER_ADMIN', 'TENANT_ADMIN', 'ADMIN'].includes(user.role));
 
     if (!employee && !isAdmin) {
       return { items: [], data: [], total: 0 };
@@ -571,7 +571,7 @@ export class MobileVisitController {
     this.assertVisitorAssignment(visit, employee, user, customerId);
     const isAdmin =
       isUserSuperAdmin(user) ||
-      (user?.role && ['SUPER_ADMIN', 'COMPANY_ADMIN', 'ADMIN'].includes(user.role));
+      (user?.role && ['SUPER_ADMIN', 'TENANT_ADMIN', 'ADMIN'].includes(user.role));
     const isAssigned =
       !visit.employeeId ||
       visit.employeeId === employee?.id ||
@@ -689,7 +689,7 @@ export class MobileVisitController {
     const isSuperAdmin = isUserSuperAdmin(user);
     const isAdmin =
       isSuperAdmin ||
-      (user?.role && ['SUPER_ADMIN', 'COMPANY_ADMIN', 'ADMIN'].includes(user.role));
+      (user?.role && ['SUPER_ADMIN', 'TENANT_ADMIN', 'ADMIN'].includes(user.role));
     const isAssigned =
       !visit.employeeId ||
       visit.employeeId === employee.id ||

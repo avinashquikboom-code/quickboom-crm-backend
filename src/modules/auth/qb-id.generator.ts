@@ -12,7 +12,7 @@ export class QBIdGenerator {
     switch (normalizedRole) {
       case 'SUPER_ADMIN':
         return `QB-ADMIN-${paddedId}`;
-      case 'COMPANY_ADMIN':
+      case 'TENANT_ADMIN':
       case 'CUSTOMER_ADMIN':
         return `QB-CADMIN-${paddedId}`;
       case 'EMPLOYEE':
@@ -43,7 +43,7 @@ export class QBIdGenerator {
         role = 'SUPER_ADMIN';
         break;
       case 'CADMIN':
-        role = 'COMPANY_ADMIN';
+        role = 'TENANT_ADMIN';
         break;
       case 'EMP':
         role = 'EMPLOYEE';

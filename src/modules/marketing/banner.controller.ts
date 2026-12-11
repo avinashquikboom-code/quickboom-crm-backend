@@ -39,7 +39,7 @@ export class BannerController {
 
   constructor(private readonly bannerService: BannerService) {}
 
-  private checkCompanyAdminAccess(user: any) {
+  private checkAdminAccess(user: any) {
     if (isUserSuperAdmin(user)) return;
 
     const userRoles: string[] = Array.isArray(user?.roles)
@@ -48,18 +48,17 @@ export class BannerController {
       ? [String(user.role).toUpperCase().replace(/[\s_]+/g, '')]
       : [];
 
-    const isCompanyAdmin = userRoles.some(
+    const isAdmin = userRoles.some(
       (r) =>
         r === 'SUPERADMIN' ||
-        r === 'COMPANYADMIN' ||
         r === 'CUSTOMERADMIN' ||
         r === 'TENANTADMIN' ||
         r === 'ADMIN',
     );
 
-    if (!isCompanyAdmin) {
+    if (!isAdmin) {
       throw new ForbiddenException(
-        'Access denied: Only Company Administrators can manage marketing banners',
+        'Access denied: Only Administrators can manage marketing banners',
       );
     }
   }
@@ -112,7 +111,7 @@ export class BannerController {
     @Body() dto: CreateMarketingBannerDto,
     @UploadedFile() file?: Express.Multer.File,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.bannerService.create(dto, context, file);
   }
@@ -125,7 +124,7 @@ export class BannerController {
     @CurrentCustomer() customerId: string,
     @CurrentUser() user: any,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.bannerService.getStats(context);
   }
@@ -139,7 +138,7 @@ export class BannerController {
     @CurrentUser() user: any,
     @Query() query: QueryMarketingBannerDto,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.bannerService.findAllAdmin(query, context);
   }
@@ -153,7 +152,7 @@ export class BannerController {
     @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.bannerService.findOne(id, context);
   }
@@ -173,7 +172,7 @@ export class BannerController {
   ) {
     this.logger.log(`[HOME_BANNER_UPDATE_REQUEST]\nbannerId: ${id}\npayload: ${JSON.stringify(dto)}`);
     try {
-      this.checkCompanyAdminAccess(user);
+      this.checkAdminAccess(user);
       const context = this.resolveCustomerContext(customerId, user);
       const result = await this.bannerService.update(id, dto, context, file);
       this.logger.log(`[HOME_BANNER_UPDATE_RESPONSE]\nstatus: 200\ndata: ${JSON.stringify(result)}`);
@@ -193,7 +192,7 @@ export class BannerController {
     @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.bannerService.remove(id, context);
   }
@@ -208,7 +207,7 @@ export class BannerController {
     @Param('id', ParseIntPipe) id: number,
     @Body() dto: UpdateBannerPublishDto,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.bannerService.setPublished(id, dto.isPublished, context);
   }
@@ -223,7 +222,7 @@ export class BannerController {
     @Param('id', ParseIntPipe) id: number,
     @Body() dto: UpdateBannerStatusDto,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.bannerService.setStatus(id, dto.isActive, context);
   }

@@ -1726,7 +1726,7 @@ result: SUCCESS`);
           where: {
             customerId: employee.customerId,
             deletedAt: null,
-            role: { in: ['HR', 'HR_ADMIN', 'HR_MANAGER', 'ADMIN', 'COMPANY_ADMIN', 'TENANT_ADMIN', 'CUSTOMER_ADMIN'] },
+            role: { in: ['HR', 'HR_ADMIN', 'HR_MANAGER', 'ADMIN', 'TENANT_ADMIN', 'CUSTOMER_ADMIN'] },
           },
           select: { id: true },
         });

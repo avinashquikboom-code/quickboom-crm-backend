@@ -1300,7 +1300,7 @@ export class PayrollService {
     const where: any = { customerId: numCustomerId };
 
     const role = String(query?.user?.role || query?.user?.roleType || '').toUpperCase();
-    const payrollAdmin = ['SUPER_ADMIN', 'COMPANY_ADMIN', 'TENANT_ADMIN', 'ADMIN'].includes(role);
+    const payrollAdmin = ['SUPER_ADMIN', 'TENANT_ADMIN', 'ADMIN'].includes(role);
     if (query?.user && !payrollAdmin) {
       const authenticatedEmployeeId = Number(query.user.employee?.id || query.user.employeeId);
       const emp = await this.prisma.employee.findFirst({
@@ -1393,7 +1393,7 @@ export class PayrollService {
     const numCustomerId = await this.resolveCustomerId(customerId);
     const numId = Number(id);
     const role = String(user?.role || user?.roleType || '').toUpperCase();
-    const payrollAdmin = ['SUPER_ADMIN', 'COMPANY_ADMIN', 'TENANT_ADMIN', 'ADMIN'].includes(role);
+    const payrollAdmin = ['SUPER_ADMIN', 'TENANT_ADMIN', 'ADMIN'].includes(role);
     const slip = await this.prisma.salarySlip.findFirst({
       where: { id: numId, customerId: numCustomerId },
       include: {

@@ -254,7 +254,7 @@ describe('API Authentication & Authorization Spec (GET /api/v1/employees/:id)', 
 
       (employeeService.findAll as jest.Mock).mockResolvedValue(mockResult);
 
-      const user = { id: 1, customerId: 1, role: 'COMPANY_ADMIN', roles: ['COMPANY_ADMIN'] };
+      const user = { id: 1, customerId: 1, role: 'TENANT_ADMIN', roles: ['TENANT_ADMIN'] };
       const result = await employeeController.findAll(user, 1);
 
       expect(result).toEqual(mockResult);

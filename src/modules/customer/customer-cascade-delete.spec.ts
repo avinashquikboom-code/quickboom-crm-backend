@@ -89,7 +89,7 @@ describe('Customer permanent delete', () => {
   });
 
   it('only Super Admin may delete, and a reason is mandatory; nothing is touched otherwise', async () => {
-    await expect(service.remove(101, { id: 2, customerId: 202, role: 'COMPANY_ADMIN' }, 'x'))
+    await expect(service.remove(101, { id: 2, customerId: 202, role: 'TENANT_ADMIN' }, 'x'))
       .rejects.toThrow(ForbiddenException);
     await expect(service.remove(101, superAdmin, '   ')).rejects.toThrow(BadRequestException);
     expect(prisma.$transaction).not.toHaveBeenCalled();

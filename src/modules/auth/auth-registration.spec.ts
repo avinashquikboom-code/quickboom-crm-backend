@@ -258,7 +258,7 @@ describe('Auth Service - Customer Registration & Role Isolation Tests', () => {
     });
 
     it('Company Admin + active company => login SUCCESS', async () => {
-      const mockCompanyAdmin = {
+      const mockTenantAdmin = {
         id: 50,
         customerId: 101,
         email: 'cadmin@company.com',
@@ -273,20 +273,20 @@ describe('Auth Service - Customer Registration & Role Isolation Tests', () => {
         ],
       };
 
-      prisma.user.findFirst.mockResolvedValue(mockCompanyAdmin);
+      prisma.user.findFirst.mockResolvedValue(mockTenantAdmin);
 
       const res = await authService.login({
         email: 'cadmin@company.com',
         password: '123456',
-        appType: 'COMPANY_ADMIN',
+        appType: 'TENANT_ADMIN',
       });
 
-      expect(res.user.role).toBe('COMPANY_ADMIN');
+      expect(res.user.role).toBe('TENANT_ADMIN');
       expect(res.tokens.accessToken).toBeDefined();
     });
 
     it('Company Admin + suspended company => login REJECTED (401)', async () => {
-      const mockSuspendedCompanyAdmin = {
+      const mockSuspendedTenantAdmin = {
         id: 50,
         customerId: 101,
         email: 'cadmin@company.com',
@@ -299,13 +299,13 @@ describe('Auth Service - Customer Registration & Role Isolation Tests', () => {
         ],
       };
 
-      prisma.user.findFirst.mockResolvedValue(mockSuspendedCompanyAdmin);
+      prisma.user.findFirst.mockResolvedValue(mockSuspendedTenantAdmin);
 
       await expect(
         authService.login({
           email: 'cadmin@company.com',
           password: '123456',
-          appType: 'COMPANY_ADMIN',
+          appType: 'TENANT_ADMIN',
         }),
       ).rejects.toThrow(UnauthorizedException);
     });
@@ -470,7 +470,7 @@ describe('Auth Service - Customer Registration & Role Isolation Tests', () => {
         authService.login({
           email: 'boomquik@gmail.com',
           password: 'Quik@2026',
-          appType: 'COMPANY_ADMIN',
+          appType: 'TENANT_ADMIN',
         }),
       ).rejects.toThrow(ForbiddenException);
     });

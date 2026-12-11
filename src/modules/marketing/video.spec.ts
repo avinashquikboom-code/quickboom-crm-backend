@@ -154,7 +154,7 @@ describe('Marketing Module - Video Service & Controller', () => {
         showInIntroduction: true,
       };
 
-      const result = await service.create(dto, { id: 1, customerId: 5, role: 'COMPANYADMIN' });
+      const result = await service.create(dto, { id: 1, customerId: 5, role: 'TENANTADMIN' });
       expect(result).toBeDefined();
       expect(result.id).toBe(1);
       expect(result.showOnHome).toBe(true);

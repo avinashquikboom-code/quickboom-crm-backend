@@ -34,7 +34,6 @@ import { EmployeeType, RoleType, SubscriptionStatus } from '@prisma/client';
 import { QBIdGenerator } from './qb-id.generator';
 import { CrmEmployeeCategory, classifyCrmEmployee, isAuthorizedSalesTelecaller, isSalesDepartmentEmployee } from '../../common/crm/crm-employee-category';
 import { assertCrmAppEmployee, crmCategoryForEmployee } from '../../common/crm/crm-app-access';
-import { assertCompanyAdminAppAccess, COMPANY_ADMIN_ACCESS_RESTRICTED_MESSAGE, COMPANY_ADMIN_ACCESS_RESTRICTED_TITLE } from '../../common/company-admin/company-admin-app-access';
 import { Msg91Service } from '../msg91/msg91.service';
 import { EmailService } from '../email/email.service';
 import { WHATSAPP_EVENT_KEYS } from '../../common/constants/whatsapp-events';
@@ -664,60 +663,12 @@ export class AuthService {
     return matches[0] ?? null;
   }
 
-  private maskLoginIdentifier(raw: string): string {
-    const trimmed = (raw || '').trim();
-    if (!trimmed) return '***';
-    const atIndex = trimmed.indexOf('@');
-    if (atIndex > 0) {
-      const local = trimmed.slice(0, atIndex);
-      const domain = trimmed.slice(atIndex + 1);
-      const prefix = local.slice(0, Math.min(2, local.length));
-      return `${prefix}***@${domain}`;
-    }
-    if (trimmed.length <= 4) return '***';
-    return `${trimmed.slice(0, 2)}***${trimmed.slice(-2)}`;
-  }
-
-  async loginAdminMobile(loginDto: LoginDto) {
-    const requestId = crypto.randomUUID().slice(0, 12);
-    const startedAt = Date.now();
-    const maskedIdentifier = this.maskLoginIdentifier(loginDto?.email || '');
-    const appIdentifier = (loginDto?.appType || 'company_admin').trim() || 'company_admin';
-
-    this.logger.log(
-      `[ADMIN_MOBILE_AUTH] Stage A: Request Received requestId=${requestId} endpoint="POST /api/v1/mobile/auth/login/admin" application=${appIdentifier} loginMethod=PASSWORD timestamp=${new Date().toISOString()} identifier=${maskedIdentifier}`,
-    );
-
-    try {
-      const result = await this.login(loginDto, 'ADMIN', undefined, false, false, true, requestId);
-      const durationMs = Date.now() - startedAt;
-      this.logger.log(
-        `[ADMIN_MOBILE_AUTH] Stage F: Response requestId=${requestId} httpStatus=200 success=true durationMs=${durationMs}`,
-      );
-      return result;
-    } catch (error: any) {
-      const durationMs = Date.now() - startedAt;
-      const httpStatus = typeof error?.getStatus === 'function' ? error.getStatus() : 500;
-      const responsePayload = typeof error?.getResponse === 'function' ? error.getResponse() : null;
-      const errorCode =
-        (responsePayload && typeof responsePayload === 'object' && (responsePayload as any).code) ||
-        error?.name ||
-        'AUTH_ERROR';
-      this.logger.warn(
-        `[ADMIN_MOBILE_AUTH] Stage F: Response requestId=${requestId} httpStatus=${httpStatus} success=false durationMs=${durationMs} errorCode=${errorCode}`,
-      );
-      throw error;
-    }
-  }
-
   async login(
     emailOrDto: string | LoginDto,
     passwordOrApp?: string,
     targetApp?: string,
     crmApp = false,
     customerApp = false,
-    companyAdminApp = false,
-    adminRequestId?: string,
   ) {
     let email: string;
     let password = '';
@@ -735,7 +686,6 @@ export class AuthService {
 
     const upperExpectedRole = (appType || '').trim().toUpperCase();
     const isAdminPanelLogin = upperExpectedRole === 'ADMIN' || upperExpectedRole === 'SUPER_ADMIN';
-    const logReqId = adminRequestId || (isAdminPanelLogin ? crypto.randomUUID().slice(0, 12) : undefined);
     const isEmployeeLogin = ['EMPLOYEE', 'EMPLOYEE_MOBILE', 'MOBILE_EMPLOYEE'].includes(upperExpectedRole);
     const inactiveEmployeeMessage =
       'Your employee account is inactive or has been deleted. Please contact your administrator.';
@@ -884,9 +834,6 @@ export class AuthService {
             },
           },
         });
-        this.logger.log(
-          `[ADMIN_MOBILE_AUTH] Stage B: Account Lookup requestId=${logReqId} repository=User employeeRepositoryQueried=false found=${Boolean(user)} adminId=${user?.id ?? 'none'} accountActive=${user?.isActive ?? false} deleted=${Boolean(user?.deletedAt)} dbRole=${user?.role ?? 'none'} roleType=${user?.roleType ?? 'none'}`,
-        );
       } else {
         user = await this.prisma.user.findFirst({
           where: {
@@ -1012,11 +959,6 @@ export class AuthService {
     if (!isPasswordValid && hasHash && password.trim() !== password) {
       isPasswordValid = await bcrypt.compare(password.trim(), user.passwordHash);
     }
-    if (isAdminPanelLogin) {
-      this.logger.log(
-        `[ADMIN_MOBILE_AUTH] Stage C: Password Verification requestId=${logReqId} userId=${user.id} hasHash=${hasHash} passwordValid=${isPasswordValid}`,
-      );
-    }
     if (!isPasswordValid) {
       // A lead-converted login that was never verified or has no password hash yet.
       if (
@@ -1136,25 +1078,22 @@ export class AuthService {
         );
       });
 
-    const isCompanyAdminRole =
+    const isTenantAdminRole =
       !isSuperAdminRole &&
       !isCustomerAdminRole &&
       user.userRoles.some((ur) => {
         const type = ur.role?.type ? String(ur.role.type).toUpperCase() : '';
         const name = ur.role?.name ? String(ur.role.name).toUpperCase().replace(/[\s_-]+/g, '') : '';
         return (
-          type === RoleType.COMPANY_ADMIN ||
           type === RoleType.TENANT_ADMIN ||
-          name.includes('COMPANYADMIN') ||
-          name.includes('TENANTADMIN') ||
-          name.includes('COMPANYADMINISTRATOR')
+          name.includes('TENANTADMIN')
         );
       });
 
     const isEmployeeRole =
       !isSuperAdminRole &&
       !isCustomerAdminRole &&
-      !isCompanyAdminRole &&
+      !isTenantAdminRole &&
       Boolean(
         user.employee ||
         user.userRoles.some((ur) => {
@@ -1172,7 +1111,7 @@ export class AuthService {
 
     const isCustomerRole =
       !isSuperAdminRole &&
-      !isCompanyAdminRole &&
+      !isTenantAdminRole &&
       !isEmployeeRole &&
       Boolean(
         isCustomerAdminRole ||
@@ -1183,7 +1122,7 @@ export class AuthService {
         }),
       );
 
-    let userRole: 'SUPER_ADMIN' | 'CUSTOMER_ADMIN' | 'COMPANY_ADMIN' | 'EMPLOYEE' | 'CUSTOMER';
+    let userRole: 'SUPER_ADMIN' | 'CUSTOMER_ADMIN' | 'TENANT_ADMIN' | 'EMPLOYEE' | 'CUSTOMER';
     let userRoleType: string;
     if (isSuperAdminRole) {
       userRole = 'SUPER_ADMIN';
@@ -1191,9 +1130,9 @@ export class AuthService {
     } else if (isCustomerAdminRole) {
       userRole = 'CUSTOMER_ADMIN';
       userRoleType = RoleType.CUSTOMER_ADMIN;
-    } else if (isCompanyAdminRole) {
-      userRole = 'COMPANY_ADMIN';
-      userRoleType = RoleType.COMPANY_ADMIN;
+    } else if (isTenantAdminRole) {
+      userRole = 'TENANT_ADMIN';
+      userRoleType = RoleType.TENANT_ADMIN;
     } else if (isEmployeeRole) {
       userRole = 'EMPLOYEE';
       userRoleType = RoleType.CUSTOM;
@@ -1208,9 +1147,9 @@ export class AuthService {
       } else if (firstRoleName.includes('CUSTOMER')) {
         userRole = 'CUSTOMER_ADMIN';
         userRoleType = RoleType.CUSTOMER_ADMIN;
-      } else if (firstRoleName.includes('COMPANY') || firstRoleName.includes('TENANT') || firstRoleName.includes('ADMIN')) {
-        userRole = 'COMPANY_ADMIN';
-        userRoleType = RoleType.COMPANY_ADMIN;
+      } else if (firstRoleName.includes('TENANT') || firstRoleName.includes('ADMIN')) {
+        userRole = 'TENANT_ADMIN';
+        userRoleType = RoleType.TENANT_ADMIN;
       } else if (firstRoleName.includes('EMPLOYEE') || firstRoleName.includes('STAFF')) {
         userRole = 'EMPLOYEE';
         userRoleType = RoleType.CUSTOM;
@@ -1253,10 +1192,8 @@ export class AuthService {
 
     const rawApp = (appType || '').trim().toLowerCase();
 
-    // If logging into Employee portal and has active employee record, ensure userRole is EMPLOYEE
-    // unless logging into Company Admin app with an authorized COMPANY_ADMIN role.
     if (['EMPLOYEE', 'EMPLOYEE_MOBILE', 'MOBILE_EMPLOYEE'].includes(upperExpectedRole) && user.employee && user.employee.status === 'ACTIVE') {
-      if (!isSuperAdminRole && !(companyAdminApp && isCompanyAdminRole)) {
+      if (!isSuperAdminRole && !isTenantAdminRole) {
         userRole = 'EMPLOYEE';
         userRoleType = RoleType.CUSTOM;
       }
@@ -1266,30 +1203,11 @@ export class AuthService {
     const isFieldSalesUser = this.isFieldSalesEmployee(user);
 
     if (upperExpectedRole === 'SUPER_ADMIN' || upperExpectedRole === 'ADMIN') {
-      this.logger.log(
-        `[ADMIN_MOBILE_AUTH] Stage D: Authorization requestId=${logReqId} endpoint=${companyAdminApp ? '/mobile/auth/login/admin' : '/auth/admin/login'} userId=${user.id} accountActive=${user.isActive} deleted=${Boolean(user.deletedAt)} resolvedRole=${userRole} roleType=${userRoleType} isSuperAdmin=${isSuperAdminRole} isCompanyAdmin=${isCompanyAdminRole} isFieldSales=${isFieldSalesUser} companyAdminApp=${companyAdminApp}`,
-      );
       if (isFieldSalesUser) {
-        this.logger.warn(
-          `[ADMIN_MOBILE_AUTH] Stage D: Authorization Rejected requestId=${logReqId} userId=${user.id} reason=FIELD_SALES_USER`,
-        );
         throw new ForbiddenException('Field Sales Executive accounts are not permitted to access the Admin Panel. Please use the Visitor App.');
       }
-      if (userRole !== 'SUPER_ADMIN' && !isSuperAdminRole && userRole !== 'COMPANY_ADMIN' && !isCompanyAdminRole) {
-        this.logger.warn(
-          `[ADMIN_MOBILE_AUTH] Stage D: Authorization Rejected requestId=${logReqId} userId=${user.id} resolvedRole=${userRole} reason=NOT_ADMIN_ROLE`,
-        );
+      if (userRole !== 'SUPER_ADMIN' && !isSuperAdminRole && userRole !== 'TENANT_ADMIN' && !isTenantAdminRole) {
         throw new ForbiddenException('These credentials are not registered as an Admin account.');
-      }
-    } else if (['COMPANY_ADMIN', 'COMPANY_ADMIN_MOBILE'].includes(upperExpectedRole)) {
-      if (isFieldSalesUser) {
-        throw new ForbiddenException('Field Sales Executive accounts are not permitted to log in as Company Admin. Please use the Visitor App.');
-      }
-      if (userRole !== 'COMPANY_ADMIN') {
-        throw new ForbiddenException('These credentials are not registered as a Company Admin account.');
-      }
-      if (user.customer && !user.customer.isActive) {
-        throw new UnauthorizedException('Your company account is suspended.');
       }
     } else if (['CUSTOMER', 'CUSTOMER_MOBILE', 'CUSTOMER_ADMIN'].includes(upperExpectedRole)) {
       if (isFieldSalesUser) {
@@ -1301,8 +1219,8 @@ export class AuthService {
       if (userRole === 'SUPER_ADMIN' || isSuperAdminRole) {
         throw new ForbiddenException('Super Admin accounts must use the Admin Panel login.');
       }
-      if (userRole === 'COMPANY_ADMIN') {
-        throw new ForbiddenException('Company Admin accounts cannot log in through the customer mobile portal.');
+      if (userRole === 'TENANT_ADMIN') {
+        throw new ForbiddenException('Admin accounts cannot log in through the customer mobile portal.');
       }
       if (userRole !== 'CUSTOMER_ADMIN' && userRole !== 'CUSTOMER') {
         throw new ForbiddenException('These credentials are not registered as a Customer account.');
@@ -1396,8 +1314,8 @@ export class AuthService {
       if (userRole === 'CUSTOMER_ADMIN') {
         throw new ForbiddenException('Customer Admin accounts cannot log in through the employee mobile portal. Please use the customer login.');
       }
-      if (userRole === 'COMPANY_ADMIN') {
-        throw new ForbiddenException('Company Admin accounts cannot log in through the employee mobile portal.');
+      if (userRole === 'TENANT_ADMIN') {
+        throw new ForbiddenException('Admin accounts cannot log in through the employee mobile portal.');
       }
       if (userRole !== 'EMPLOYEE') {
         throw new ForbiddenException('These credentials are not registered as an Employee account.');
@@ -1421,7 +1339,7 @@ export class AuthService {
         throw new UnauthorizedException('Your company account is suspended.');
       }
     } else if (rawApp === 'mobile') {
-      const allowedRoles = ['CUSTOMER', 'CUSTOMER_ADMIN', 'EMPLOYEE', 'COMPANY_ADMIN', 'SUPER_ADMIN'];
+      const allowedRoles = ['CUSTOMER', 'CUSTOMER_ADMIN', 'EMPLOYEE', 'TENANT_ADMIN', 'SUPER_ADMIN'];
       if (!allowedRoles.includes(userRole)) {
         throw new ForbiddenException('This account cannot access the mobile application.');
       }
@@ -1430,9 +1348,9 @@ export class AuthService {
     // 3. General Company suspension and account status verification
     if (userRole === 'SUPER_ADMIN') {
       // Platform Super Admin is never blocked by tenant/customer suspension status
-    } else if (userRole === 'COMPANY_ADMIN') {
+    } else if (userRole === 'TENANT_ADMIN') {
       if (!user.isActive) {
-        throw new UnauthorizedException('Company admin account is inactive.');
+        throw new UnauthorizedException('Admin account is inactive.');
       }
       if (user.customer && !user.customer.isActive) {
         throw new UnauthorizedException('Your company account is suspended.');
@@ -1539,22 +1457,6 @@ export class AuthService {
       await assertCrmAppEmployee(this.prisma, user);
     }
 
-    if (companyAdminApp) {
-      const category = await assertCompanyAdminAppAccess(this.prisma, {
-        ...user,
-        role: userRole,
-        roleType: userRoleType,
-      });
-      if (isAdminPanelLogin) {
-        this.logger.log(
-          `[ADMIN_MOBILE_AUTH] Stage D: Authorization Granted requestId=${logReqId} userId=${user.id} resolvedRole=${userRole} appAccessCategory=${category}`,
-        );
-      } else {
-        this.logger.log(
-          `[ADMIN_AUTH_ACCESS] userId=${user.id} resolvedRole=${userRole} appAccessCategory=${category}`,
-        );
-      }
-    }
 
     const tokens = await this.generateTokens(
       user.id,
@@ -1565,12 +1467,6 @@ export class AuthService {
       roleId,
       { rememberMe: typeof emailOrDto === 'object' ? Boolean(emailOrDto?.rememberMe) : false },
     );
-
-    if (isAdminPanelLogin) {
-      this.logger.log(
-        `[ADMIN_MOBILE_AUTH] Stage E: Token Generation requestId=${logReqId} userId=${user.id} role=${userRole} accessTokenIssued=${Boolean(tokens.accessToken)} refreshTokenIssued=${Boolean(tokens.refreshToken)} accessTokenExpiresAt=${tokens.accessTokenExpiresAt ?? 'n/a'} refreshTokenExpiresAt=${tokens.refreshTokenExpiresAt ?? 'n/a'}`,
-      );
-    }
 
     this.emitAuthEvent('AUTH_LOGIN_SUCCESS', {
       userId: user.id,
@@ -1617,7 +1513,7 @@ export class AuthService {
 
     const targetNumericId = userRole === 'EMPLOYEE'
       ? (emp?.id || user.id)
-      : (userRole === 'COMPANY_ADMIN' || userRole === 'CUSTOMER' ? (effectiveCustomerId || user.id) : user.id);
+      : (userRole === 'TENANT_ADMIN' || userRole === 'CUSTOMER' ? (effectiveCustomerId || user.id) : user.id);
     const qbCode = this.qbIdGenerator.generateQBUserId(userRole, targetNumericId);
 
     const company = (user.customer?.companyName || user.customer?.name || '').trim();
@@ -1699,7 +1595,7 @@ export class AuthService {
     );
   }
 
-  async refreshToken(dto: RefreshTokenDto, crmApp = false, companyAdminApp = false) {
+  async refreshToken(dto: RefreshTokenDto, crmApp = false, _companyAdminApp = false) {
     const rawToken = (dto.refreshToken || '').trim();
     if (!rawToken) {
       this.emitAuthEvent('AUTH_REFRESH_FAILED', { reason: 'MISSING_REFRESH_TOKEN' });
@@ -1876,18 +1772,15 @@ export class AuthService {
         );
       });
 
-    const isCompanyAdminRole =
+    const isTenantAdminRole =
       !isSuperAdminRole &&
       !isCustomerAdminRole &&
       (user as any).userRoles?.some((ur: any) => {
         const type = ur.role?.type ? String(ur.role.type).toUpperCase() : '';
         const name = ur.role?.name ? String(ur.role.name).toUpperCase().replace(/[\s_]+/g, '') : '';
         return (
-          type === RoleType.COMPANY_ADMIN ||
           type === RoleType.TENANT_ADMIN ||
-          name.includes('COMPANYADMIN') ||
-          name.includes('TENANTADMIN') ||
-          name.includes('COMPANYADMINISTRATOR')
+          name.includes('TENANTADMIN')
         );
       });
 
@@ -1908,7 +1801,7 @@ export class AuthService {
         );
       });
 
-    const isEmployeeRole = !isSuperAdminRole && !isCustomerAdminRole && !isCompanyAdminRole && isEmployeeRoleCheck;
+    const isEmployeeRole = !isSuperAdminRole && !isCustomerAdminRole && !isTenantAdminRole && isEmployeeRoleCheck;
 
     // A User row linked to an employee is an employee credential even if an old
     // token carries a different role claim. Employee deletion disables this row;
@@ -1950,9 +1843,9 @@ export class AuthService {
     } else if (isCustomerAdminRole) {
       resolvedRole = 'CUSTOMER_ADMIN';
       resolvedRoleType = RoleType.CUSTOMER_ADMIN;
-    } else if (isCompanyAdminRole) {
-      resolvedRole = 'COMPANY_ADMIN';
-      resolvedRoleType = RoleType.COMPANY_ADMIN;
+    } else if (isTenantAdminRole) {
+      resolvedRole = 'TENANT_ADMIN';
+      resolvedRoleType = RoleType.TENANT_ADMIN;
     } else if (isEmployeeRole) {
       resolvedRole = 'EMPLOYEE';
       resolvedRoleType = RoleType.CUSTOM;
@@ -1969,14 +1862,6 @@ export class AuthService {
         throw new ForbiddenException('Field Sales Executive accounts must use the QB Suite Visitor App. Access to the CRM mobile app is not permitted.');
       }
       await assertCrmAppEmployee(this.prisma, user);
-    }
-
-    if (companyAdminApp) {
-      await assertCompanyAdminAppAccess(this.prisma, {
-        ...user,
-        role: resolvedRole,
-        roleType: resolvedRoleType,
-      });
     }
 
     const rememberMe = Boolean(payload?.rememberMe);
@@ -2615,9 +2500,9 @@ export class AuthService {
   /**
    * Verifies OTP code and logs the user in, issuing JWT tokens and roles.
    */
-  async verifyOtp(dto: VerifyMobileOtpDto | VerifyOtpDto, crmApp = false, customerApp = false, companyAdminApp = false) {
+  async verifyOtp(dto: VerifyMobileOtpDto | VerifyOtpDto, crmApp = false, customerApp = false, _companyAdminApp = false) {
     if ((dto as any).email && !(dto as any).mobile) {
-      return this.verifyEmailOtp(dto as any, crmApp, companyAdminApp);
+      return this.verifyEmailOtp(dto as any, crmApp);
     }
 
     const rawMobile = (dto as any).mobile?.trim();
@@ -2746,9 +2631,6 @@ export class AuthService {
       }
       await assertCrmAppEmployee(this.prisma, user);
     }
-    if (companyAdminApp) {
-      await assertCompanyAdminAppAccess(this.prisma, user);
-    }
     if (customerApp) {
       const origin = String(user.customer?.source || '').trim().toUpperCase();
       const fromMobileRegistration = origin === 'APP_REGISTRATION';
@@ -2765,8 +2647,8 @@ export class AuthService {
     const isCustomerAdmin = user.userRoles.some(
       (ur) => ur.role.type === RoleType.CUSTOMER_ADMIN,
     );
-    const isCompanyAdmin = user.userRoles.some(
-      (ur) => ur.role.type === RoleType.COMPANY_ADMIN || ur.role.type === RoleType.TENANT_ADMIN,
+    const isTenantAdmin = user.userRoles.some(
+      (ur) => ur.role.type === RoleType.TENANT_ADMIN,
     );
     const hasSuperAdminRole = user.userRoles.some(
       (ur) => ur.role.type === RoleType.SUPER_ADMIN,
@@ -2777,8 +2659,8 @@ export class AuthService {
       userRole = 'SUPER_ADMIN';
     } else if (isCustomerAdmin) {
       userRole = 'CUSTOMER_ADMIN';
-    } else if (isCompanyAdmin) {
-      userRole = 'COMPANY_ADMIN';
+    } else if (isTenantAdmin) {
+      userRole = 'TENANT_ADMIN';
     } else if (isEmployee) {
       userRole = 'EMPLOYEE';
     }
@@ -2820,7 +2702,7 @@ export class AuthService {
 
     const targetNumericId = userRole === 'EMPLOYEE'
       ? (emp?.id || user.id)
-      : (userRole === 'COMPANY_ADMIN' || userRole === 'CUSTOMER' ? (user.customerId || user.id) : user.id);
+      : (userRole === 'TENANT_ADMIN' || userRole === 'CUSTOMER' ? (user.customerId || user.id) : user.id);
     const qbCode = this.qbIdGenerator.generateQBUserId(userRole, targetNumericId);
 
     const userData: any = {
@@ -2976,7 +2858,7 @@ export class AuthService {
   /**
    * Verifies 6-digit Email OTP and authenticates the user, issuing tokens and roles.
    */
-  async verifyEmailOtp(dto: VerifyOtpDto, crmApp = false, companyAdminApp = false) {
+  async verifyEmailOtp(dto: VerifyOtpDto, crmApp = false, _companyAdminApp = false) {
     const rawEmail = dto.email?.trim().toLowerCase();
     const otpCode = dto.otp?.trim();
 
@@ -3100,17 +2982,13 @@ export class AuthService {
       await assertCrmAppEmployee(this.prisma, user);
     }
 
-    if (companyAdminApp) {
-      await assertCompanyAdminAppAccess(this.prisma, user);
-    }
-
     // Resolve primary role
     const isEmployee = user.employee !== null;
     const isCustomerAdmin = user.userRoles.some(
       (ur) => ur.role.type === RoleType.CUSTOMER_ADMIN,
     );
-    const isCompanyAdmin = user.userRoles.some(
-      (ur) => ur.role.type === RoleType.COMPANY_ADMIN || ur.role.type === RoleType.TENANT_ADMIN,
+    const isTenantAdmin = user.userRoles.some(
+      (ur) => ur.role.type === RoleType.TENANT_ADMIN,
     );
     const hasSuperAdminRole = user.userRoles.some(
       (ur) => ur.role.type === RoleType.SUPER_ADMIN,
@@ -3121,8 +2999,8 @@ export class AuthService {
       userRole = 'SUPER_ADMIN';
     } else if (isCustomerAdmin) {
       userRole = 'CUSTOMER_ADMIN';
-    } else if (isCompanyAdmin) {
-      userRole = 'COMPANY_ADMIN';
+    } else if (isTenantAdmin) {
+      userRole = 'TENANT_ADMIN';
     } else if (isEmployee) {
       userRole = 'EMPLOYEE';
     }
@@ -3164,7 +3042,7 @@ export class AuthService {
 
     const targetNumericId = userRole === 'EMPLOYEE'
       ? (emp?.id || user.id)
-      : (userRole === 'COMPANY_ADMIN' || userRole === 'CUSTOMER' ? (user.customerId || user.id) : user.id);
+      : (userRole === 'TENANT_ADMIN' || userRole === 'CUSTOMER' ? (user.customerId || user.id) : user.id);
     const qbCode = this.qbIdGenerator.generateQBUserId(userRole, targetNumericId);
 
     const userData: any = {
@@ -3289,7 +3167,7 @@ export class AuthService {
 
     const targetNumericId = userRole === 'EMPLOYEE'
       ? (emp?.id || user.id)
-      : (userRole === 'COMPANY_ADMIN' || userRole === 'CUSTOMER_ADMIN' || userRole === 'CUSTOMER' ? (user.customerId || user.id) : user.id);
+      : (userRole === 'TENANT_ADMIN' || userRole === 'CUSTOMER_ADMIN' || userRole === 'CUSTOMER' ? (user.customerId || user.id) : user.id);
     const qbCode = this.qbIdGenerator.generateQBUserId(userRole, targetNumericId);
 
     const profileData: any = {
@@ -3401,7 +3279,7 @@ export class AuthService {
           type === RoleType.CUSTOMER_ADMIN ||
           type === RoleType.TENANT_ADMIN ||
           name.includes('CUSTOMERADMIN') ||
-          name.includes('COMPANYADMIN')
+          name.includes('TENANTADMIN')
         );
       });
 
@@ -3573,7 +3451,7 @@ export class AuthService {
           });
         });
       } else if (isCustomerAdmin) {
-        (ROLE_PERMISSION_DEFAULTS.COMPANY_ADMIN || STANDARD_PERMISSIONS).forEach((p) => {
+        (ROLE_PERMISSION_DEFAULTS.TENANT_ADMIN || STANDARD_PERMISSIONS).forEach((p) => {
           permissionsMap.set(`${p.module.toUpperCase()}:${p.action.toUpperCase()}`, {
             module: p.module.toUpperCase(),
             action: p.action.toUpperCase(),
@@ -3856,13 +3734,13 @@ export class AuthService {
     if (isSuperAdmin) {
       specificRoleName = 'SUPER_ADMIN';
     } else if (isCustomerAdmin) {
-      specificRoleName = 'COMPANY_ADMIN';
+      specificRoleName = 'TENANT_ADMIN';
     } else {
       const candidate =
         (user.userRoles || []).find(
           (ur: any) =>
             ur.role?.name &&
-            !['SUPER_ADMIN', 'COMPANY_ADMIN', 'CUSTOMER', 'EMPLOYEE'].includes(ur.role.name.toUpperCase()),
+            !['SUPER_ADMIN', 'TENANT_ADMIN', 'CUSTOMER', 'EMPLOYEE'].includes(ur.role.name.toUpperCase()),
         )?.role?.name ||
         user.employee?.designation?.name ||
         'TELECALLER';
@@ -3912,7 +3790,7 @@ export class AuthService {
     if (!name) return '';
     const clean = name.trim();
     if (clean.toUpperCase() === 'SUPER_ADMIN') return 'Super Admin';
-    if (clean.toUpperCase() === 'COMPANY_ADMIN') return 'Company Admin';
+    if (clean.toUpperCase() === 'TENANT_ADMIN') return 'Tenant Admin';
     if (clean.toUpperCase() === 'FIELD_SALES_EXECUTIVE' || clean.toUpperCase() === 'VISITOR' || clean.toUpperCase() === 'FIELD_VISITOR') return 'Field Sales Executive';
     if (clean.toUpperCase() === 'HR') return 'HR';
     if (clean.toUpperCase() === 'BPO_CALLER') return 'BPO Caller';
@@ -4807,10 +4685,10 @@ export class AuthService {
     roleId?: number | null,
     options?: { rememberMe?: boolean },
   ) {
-    const resolvedRole = role || (customerId ? 'COMPANY_ADMIN' : 'SUPER_ADMIN');
+    const resolvedRole = role || (customerId ? 'TENANT_ADMIN' : 'SUPER_ADMIN');
     const resolvedRoleType = roleType || role || (customerId ? RoleType.CUSTOMER_ADMIN : RoleType.SUPER_ADMIN);
     const rememberMe = Boolean(options?.rememberMe);
-    const isAdminSession = ['SUPER_ADMIN', 'ADMIN', 'COMPANY_ADMIN', 'CUSTOMER_ADMIN']
+    const isAdminSession = ['SUPER_ADMIN', 'ADMIN', 'TENANT_ADMIN', 'CUSTOMER_ADMIN']
       .includes(String(resolvedRole).toUpperCase());
 
     const payload: any = {
@@ -5037,28 +4915,35 @@ export class AuthService {
     const app = String(application || '').trim().toLowerCase().replace(/[\s-]+/g, '_');
 
     if (app === 'company_admin' || app === 'company-admin') {
-      try {
-        const category = await assertCompanyAdminAppAccess(this.prisma, user);
+      const userRole = String(user?.role || '').toUpperCase().replace(/[\s_-]+/g, '');
+      const userRoles = Array.isArray(user?.userRoles) ? user.userRoles : [];
+      const hasAdminRole =
+        userRole === 'SUPERADMIN' ||
+        userRole === 'CUSTOMERADMIN' ||
+        userRole === 'TENANTADMIN' ||
+        userRoles.some((ur: any) => {
+          const type = String(ur?.role?.type || '').toUpperCase();
+          return type === RoleType.SUPER_ADMIN || type === RoleType.CUSTOMER_ADMIN || type === RoleType.TENANT_ADMIN;
+        });
+
+      if (hasAdminRole) {
         return {
           success: true,
           allowed: true,
           application: 'company_admin',
-          category,
+          category: userRole === 'SUPERADMIN' ? 'SUPER_ADMIN' : 'TENANT_ADMIN',
           role: String(user?.role || ''),
           companyId: user?.customerId || user?.employee?.customerId || null,
           department: user?.employee?.department?.name || null,
           permissions: this.resolvePermissions(user),
         };
-      } catch (error) {
-        return {
-          success: true,
-          allowed: false,
-          application: 'company_admin',
-          reason: error instanceof ForbiddenException
-            ? (error.getResponse() as any)?.message || error.message
-            : COMPANY_ADMIN_ACCESS_RESTRICTED_MESSAGE,
-        };
       }
+      return {
+        success: true,
+        allowed: false,
+        application: 'company_admin',
+        reason: 'Your account is not authorized to access the Admin application. Only existing Admin Panel accounts can log in.',
+      };
     }
 
     if (app === 'crm') {

@@ -100,7 +100,7 @@ export class HrmProjectsService {
       'SUPER_ADMIN',
       'SUPER ADMINISTRATOR',
       'ADMIN',
-      'COMPANY_ADMIN',
+      'TENANT_ADMIN',
       'HR_ADMIN',
       'PROJECT_MANAGER',
       'MANAGER',
@@ -166,7 +166,7 @@ export class HrmProjectsService {
           userRoles: {
             some: {
               role: {
-                type: { in: ['SUPER_ADMIN', 'ADMIN', 'COMPANY_ADMIN', 'HR_ADMIN', 'PROJECT_MANAGER'] as any },
+                type: { in: ['SUPER_ADMIN', 'ADMIN', 'TENANT_ADMIN', 'HR_ADMIN', 'PROJECT_MANAGER'] as any },
               },
             },
           },
@@ -3873,7 +3873,7 @@ export class HrmProjectsService {
               isActive: true,
               userRoles: {
                 some: {
-                  role: { type: { in: ['SUPER_ADMIN', 'ADMIN', 'COMPANY_ADMIN', 'HR_ADMIN'] as any } },
+                  role: { type: { in: ['SUPER_ADMIN', 'ADMIN', 'TENANT_ADMIN', 'HR_ADMIN'] as any } },
                 },
               },
             },

@@ -69,7 +69,7 @@ export class LoanService {
     // If authenticated user is an Employee (not Super Admin / Tenant Admin), scope to their own employee ID
     const isEmployee =
       query?.user &&
-      !['SUPER_ADMIN', 'CUSTOMER_ADMIN', 'COMPANY_ADMIN', 'ADMIN'].includes(String(query.user.role).toUpperCase()) &&
+      !['SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'ADMIN'].includes(String(query.user.role).toUpperCase()) &&
       (String(query.user.role).toUpperCase() === 'EMPLOYEE' || query.user.roleType === 'EMPLOYEE' || query.user.employee != null);
 
     if (isEmployee) {

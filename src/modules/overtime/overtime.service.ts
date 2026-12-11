@@ -763,7 +763,7 @@ export class OvertimeService {
   private async adminUserIds(db: any, customerId: number) {
     if (!db.user?.findMany) return [];
     const rows = await db.user.findMany({
-      where: { customerId, deletedAt: null, isActive: true, userRoles: { some: { role: { name: { in: ['ADMIN', 'COMPANY_ADMIN', 'HR', 'HR_MANAGER', 'SUPER_ADMIN'] } } } } },
+      where: { customerId, deletedAt: null, isActive: true, userRoles: { some: { role: { name: { in: ['ADMIN', 'TENANT_ADMIN', 'HR', 'HR_MANAGER', 'SUPER_ADMIN'] } } } } },
       select: { id: true },
     }).catch(() => []);
     return rows.map((row: { id: number }) => row.id);

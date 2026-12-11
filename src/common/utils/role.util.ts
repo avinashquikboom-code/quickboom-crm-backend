@@ -41,7 +41,6 @@ export function isUserAdminOrStaff(user: any): boolean {
     const normalized = String(val).toUpperCase().replace(/[\s_-]+/g, '');
     if (
       normalized === 'SUPERADMIN' ||
-      normalized === 'COMPANYADMIN' ||
       normalized === 'CUSTOMERADMIN' ||
       normalized === 'TENANTADMIN' ||
       normalized === 'ADMIN' ||
@@ -79,7 +78,6 @@ export function isUserAdmin(user: any): boolean {
     const normalized = String(val).toUpperCase().replace(/[\s_-]+/g, '');
     if (
       normalized === 'SUPERADMIN' ||
-      normalized === 'COMPANYADMIN' ||
       normalized === 'CUSTOMERADMIN' ||
       normalized === 'TENANTADMIN' ||
       normalized === 'ADMIN'

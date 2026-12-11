@@ -40,25 +40,24 @@ import { RequirePermissions } from '../../common/decorators/permissions.decorato
 export class TrendingController {
   constructor(private readonly trendingService: TrendingService) {}
 
-  private checkCompanyAdminAccess(user: any) {
+  private checkAdminAccess(user: any) {
     if (isUserSuperAdmin(user)) return;
 
     const userRoles: string[] = Array.isArray(user?.roles)
       ? user.roles.map((r: any) => String(r).toUpperCase().replace(/[\s_]+/g, ''))
       : (user?.role ? [String(user.role).toUpperCase().replace(/[\s_]+/g, '')] : []);
 
-    const isCompanyAdmin = userRoles.some(
+    const isAdmin = userRoles.some(
       (r) =>
         r === 'SUPERADMIN' ||
-        r === 'COMPANYADMIN' ||
         r === 'CUSTOMERADMIN' ||
         r === 'TENANTADMIN' ||
         r === 'ADMIN',
     );
 
-    if (!isCompanyAdmin) {
+    if (!isAdmin) {
       throw new ForbiddenException(
-        'Access denied: Only Company Administrators can manage trending content',
+        'Access denied: Only Administrators can manage trending content',
       );
     }
   }
@@ -75,7 +74,7 @@ export class TrendingController {
     @Body() dto: CreateTrendingContentDto,
     @UploadedFiles() files?: Express.Multer.File[],
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const isSuperAdmin = isUserSuperAdmin(user);
     return this.trendingService.create(customerId, user?.id, dto, isSuperAdmin, files);
   }
@@ -87,7 +86,7 @@ export class TrendingController {
     @CurrentUser() user: any,
     @Query() query: QueryTrendingDto,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const isSuperAdmin = isUserSuperAdmin(user);
     return this.trendingService.findAllAdmin(customerId, query, isSuperAdmin);
   }
@@ -99,7 +98,7 @@ export class TrendingController {
     @CurrentUser() user: any,
     @Param('id') id: string,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const isSuperAdmin = isUserSuperAdmin(user);
     return this.trendingService.findOne(customerId, id, isSuperAdmin);
   }
@@ -115,7 +114,7 @@ export class TrendingController {
     @Body() dto: UpdateTrendingContentDto,
     @UploadedFile() file?: Express.Multer.File,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const isSuperAdmin = isUserSuperAdmin(user);
     return this.trendingService.update(customerId, id, dto, isSuperAdmin, file);
   }
@@ -127,7 +126,7 @@ export class TrendingController {
     @CurrentUser() user: any,
     @Param('id') id: string,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const isSuperAdmin = isUserSuperAdmin(user);
     return this.trendingService.remove(customerId, id, isSuperAdmin);
   }
@@ -140,7 +139,7 @@ export class TrendingController {
     @Param('id') id: string,
     @Body() dto: UpdatePublishStatusDto,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const isSuperAdmin = isUserSuperAdmin(user);
     return this.trendingService.setPublished(customerId, id, dto.isPublished, isSuperAdmin);
   }
@@ -153,7 +152,7 @@ export class TrendingController {
     @Param('id') id: string,
     @Body() dto: UpdateActiveStatusDto,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const isSuperAdmin = isUserSuperAdmin(user);
     return this.trendingService.setStatus(customerId, id, dto.isActive, isSuperAdmin);
   }
@@ -166,7 +165,7 @@ export class TrendingController {
     @Param('id') id: string,
     @Body() dto: UpdateFeaturedStatusDto,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const isSuperAdmin = isUserSuperAdmin(user);
     return this.trendingService.setFeatured(customerId, id, dto.isFeatured, isSuperAdmin);
   }

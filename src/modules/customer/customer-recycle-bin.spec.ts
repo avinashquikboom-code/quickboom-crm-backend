@@ -294,9 +294,9 @@ describe('Customer Recycle Bin, Soft Delete, Restore, Permanent Delete & Auth Pr
   });
 
   it('requires Super Admin and valid reason for soft delete and permanent delete', async () => {
-    await expect(service.remove(101, { id: 2, role: 'COMPANY_ADMIN' }, 'reason')).rejects.toThrow(ForbiddenException);
+    await expect(service.remove(101, { id: 2, role: 'TENANT_ADMIN' }, 'reason')).rejects.toThrow(ForbiddenException);
     await expect(service.remove(101, superAdmin, '   ')).rejects.toThrow(BadRequestException);
-    await expect(service.permanentDeleteCustomer(101, { id: 2, role: 'COMPANY_ADMIN' }, 'reason')).rejects.toThrow(
+    await expect(service.permanentDeleteCustomer(101, { id: 2, role: 'TENANT_ADMIN' }, 'reason')).rejects.toThrow(
       ForbiddenException,
     );
     await expect(service.permanentDeleteCustomer(999, superAdmin, 'reason')).rejects.toThrow(NotFoundException);
@@ -318,7 +318,7 @@ describe('Customer Recycle Bin, Soft Delete, Restore, Permanent Delete & Auth Pr
 
     // Non-Super Admin rejected
     await expect(
-      service.bulkPermanentDeleteCustomers([101, 102], { id: 2, role: 'COMPANY_ADMIN' }, 'Bulk cleanup'),
+      service.bulkPermanentDeleteCustomers([101, 102], { id: 2, role: 'TENANT_ADMIN' }, 'Bulk cleanup'),
     ).rejects.toThrow(ForbiddenException);
 
     // Empty array rejected

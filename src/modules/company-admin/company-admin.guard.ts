@@ -3,219 +3,104 @@ import {
   ExecutionContext,
   ForbiddenException,
   Injectable,
-  SetMetadata,
-  UnauthorizedException,
 } from '@nestjs/common';
-import { Reflector } from '@nestjs/core';
-import { RoleType } from '@prisma/client';
-import { PrismaService } from '../../prisma/prisma.service';
-import { isUserSuperAdmin } from '../../common/utils/role.util';
 
-export type WorkspaceRole =
-  | 'SUPER_ADMIN'
-  | 'COMPANY_ADMIN'
-  | 'DEPARTMENT_HEAD'
-  | 'TEAM_LEAD'
-  | 'DEVELOPER';
+export type WorkspaceRole = 'SUPER_ADMIN' | 'TENANT_ADMIN' | 'DEPARTMENT_HEAD';
 
 export interface WorkspaceContext {
   userId: number;
   customerId: number;
-  workspaceRole: WorkspaceRole;
   employeeId: number | null;
   departmentId: number | null;
+  workspaceRole: WorkspaceRole;
   permissions: string[];
-  isSuperAdmin: boolean;
 }
 
-export const WORKSPACE_PERMISSIONS_KEY = 'workspace_permissions';
-export const RequireWorkspacePermissions = (...permissions: string[]) =>
-  SetMetadata(WORKSPACE_PERMISSIONS_KEY, permissions);
-
-const DEFAULT_COMPANY_ADMIN_PERMISSIONS = [
-  'dashboard:view',
-  'employees:view',
-  'employees:assign',
-  'teams:view',
-  'teams:manage',
-  'projects:view',
-  'projects:manage',
-  'tasks:view',
-  'tasks:manage',
-  'issues:view',
-  'issues:manage',
-  'attendance:view',
-  'work_sessions:view',
-  'overtime:view',
-  'overtime:approve',
-  'reports:view',
-  'files:view',
-  'files:share',
-  'chat:access',
+export const DEFAULT_TENANT_ADMIN_PERMISSIONS = [
+  'dashboard.view',
+  'employees.view',
+  'employees.manage',
+  'attendance.view',
+  'attendance.manage',
+  'departments.view',
+  'work_sessions.view',
+  'overtime.view',
+  'overtime.approve',
+  'overtime.reject',
+  'issues.view',
+  'issues.convert',
+  'reports.view',
 ];
 
-const DEFAULT_DEPARTMENT_HEAD_PERMISSIONS = [
-  'dashboard:view',
-  'employees:view',
-  'employees:assign',
-  'teams:view',
-  'teams:manage',
-  'projects:view',
-  'projects:manage',
-  'tasks:view',
-  'tasks:manage',
-  'issues:view',
-  'issues:manage',
-  'attendance:view',
-  'work_sessions:view',
-  'overtime:view',
-  'reports:view',
-  'files:view',
-  'chat:access',
-];
+export function isTenantAdminRole(user: any): boolean {
+  if (!user) return false;
+  const role = String(user.role || '').toUpperCase().replace(/[\s_]+/g, '');
+  if (['SUPERADMIN', 'CUSTOMERADMIN', 'TENANTADMIN', 'ADMIN'].includes(role)) {
+    return true;
+  }
+  const roles: string[] = Array.isArray(user.roles)
+    ? user.roles.map((r: any) => String(r).toUpperCase().replace(/[\s_]+/g, ''))
+    : [];
+  return roles.some((r) =>
+    ['SUPERADMIN', 'CUSTOMERADMIN', 'TENANTADMIN', 'ADMIN'].includes(r),
+  );
+}
 
 @Injectable()
 export class CompanyAdminGuard implements CanActivate {
-  constructor(
-    private readonly prisma: PrismaService,
-    private readonly reflector: Reflector,
-  ) {}
-
-  async canActivate(context: ExecutionContext): Promise<boolean> {
+  canActivate(context: ExecutionContext): boolean {
     const req = context.switchToHttp().getRequest();
-    const jwtUser = req.user;
-    if (!jwtUser || !jwtUser.id) {
-      throw new UnauthorizedException('Authentication required.');
-    }
+    const user = req.user;
+    if (!user) throw new ForbiddenException('Not authenticated');
 
-    const userId = Number(jwtUser.id);
-    const dbUser = await this.prisma.user.findFirst({
-      where: { id: userId, isActive: true, deletedAt: null },
-      include: {
-        userRoles: {
-          include: {
-            role: {
-              include: {
-                rolePermissions: {
-                  include: { permission: true },
-                },
-              },
-            },
-          },
-        },
-        employee: {
-          include: {
-            department: { select: { id: true, name: true, code: true } },
-            designation: { select: { id: true, name: true, code: true } },
-            ledTeams: { where: { isActive: true }, select: { id: true } },
-          },
-        },
-      },
-    });
-
-    if (!dbUser) {
-      throw new UnauthorizedException('User account is inactive or does not exist.');
-    }
-
-    const isSuper = isUserSuperAdmin({
-      ...jwtUser,
-      userRoles: dbUser.userRoles,
-    });
-
-    const roleNamesAndTypes = dbUser.userRoles.flatMap((ur) => [
-      String(ur.role?.type || '').toUpperCase(),
-      String(ur.role?.name || '').toUpperCase().replace(/[\s_-]+/g, ''),
-    ]);
-
-    const isCompanyAdminRole =
-      !isSuper &&
-      (roleNamesAndTypes.includes(RoleType.CUSTOMER_ADMIN) ||
-        roleNamesAndTypes.includes(RoleType.TENANT_ADMIN) ||
-        roleNamesAndTypes.includes('COMPANYADMIN') ||
-        roleNamesAndTypes.includes('CUSTOMERADMIN') ||
-        roleNamesAndTypes.includes('TENANTADMIN') ||
-        String(jwtUser.role || '').toUpperCase() === 'COMPANY_ADMIN');
-
-    const emp = dbUser.employee;
-    const isDeptHead =
-      !isSuper &&
-      !isCompanyAdminRole &&
-      (roleNamesAndTypes.includes('DEPARTMENTHEAD') ||
-        roleNamesAndTypes.includes('DEVELOPMENTHEAD') ||
-        String(emp?.designation?.name || '')
-          .toUpperCase()
-          .includes('HEAD'));
-
-    const isTeamLead =
-      !isSuper &&
-      !isCompanyAdminRole &&
-      !isDeptHead &&
-      ((emp?.ledTeams?.length || 0) > 0 ||
-        String(emp?.designation?.name || '')
-          .toUpperCase()
-          .includes('LEAD'));
-
-    let workspaceRole: WorkspaceRole = 'DEVELOPER';
-    if (isSuper) workspaceRole = 'SUPER_ADMIN';
-    else if (isCompanyAdminRole) workspaceRole = 'COMPANY_ADMIN';
-    else if (isDeptHead) workspaceRole = 'DEPARTMENT_HEAD';
-    else if (isTeamLead) workspaceRole = 'TEAM_LEAD';
-
-    if (
-      workspaceRole !== 'SUPER_ADMIN' &&
-      workspaceRole !== 'COMPANY_ADMIN' &&
-      workspaceRole !== 'DEPARTMENT_HEAD'
-    ) {
+    const customerId: number | undefined =
+      user.customerId || user.employee?.customerId;
+    if (!customerId) {
       throw new ForbiddenException(
-        'Access denied. Company Admin or Department Head authorization required.',
+        'No company association found on this account.',
       );
     }
 
-    const customerId = Number(dbUser.customerId || emp?.customerId || 0);
-    if (!customerId) {
-      throw new ForbiddenException('No company workspace is associated with this account.');
-    }
-
-    // Build configurable permissions from RolePermission + EmployeeModuleOverride
-    const dbPermSet = new Set<string>();
-    for (const ur of dbUser.userRoles) {
-      for (const rp of ur.role?.rolePermissions || []) {
-        if (rp.permission) {
-          dbPermSet.add(`${rp.permission.module}:${rp.permission.action}`);
-        }
-      }
-    }
-    const basePerms =
-      workspaceRole === 'DEPARTMENT_HEAD'
-        ? DEFAULT_DEPARTMENT_HEAD_PERMISSIONS
-        : DEFAULT_COMPANY_ADMIN_PERMISSIONS;
-    const effectiveSet = new Set<string>([...basePerms, ...dbPermSet]);
-
-    const requiredPerms =
-      this.reflector.getAllAndOverride<string[]>(WORKSPACE_PERMISSIONS_KEY, [
-        context.getHandler(),
-        context.getClass(),
-      ]) || [];
-
-    if (!isSuper && requiredPerms.length > 0) {
-      const missing = requiredPerms.filter((p) => !effectiveSet.has(p));
-      if (missing.length > 0) {
+    if (!isTenantAdminRole(user)) {
+      const isDeptHead =
+        user.employee?.isHead || user.employee?.isDepartmentHead;
+      if (!isDeptHead) {
         throw new ForbiddenException(
-          `Missing required permission(s): ${missing.join(', ')}`,
+          'Admin or Department Head authorization required.',
         );
       }
+      const wsCtx: WorkspaceContext = {
+        userId: user.id,
+        customerId,
+        employeeId: user.employee?.id ?? null,
+        departmentId: user.employee?.departmentId ?? null,
+        workspaceRole: 'DEPARTMENT_HEAD',
+        permissions: DEFAULT_TENANT_ADMIN_PERMISSIONS.filter((p) =>
+          p.startsWith('dashboard.') ||
+          p.startsWith('employees.view') ||
+          p.startsWith('attendance.view') ||
+          p.startsWith('work_sessions.view') ||
+          p.startsWith('reports.view'),
+        ),
+      };
+      req.workspaceContext = wsCtx;
+      return true;
     }
 
-    req.workspaceContext = {
-      userId,
-      customerId,
-      workspaceRole,
-      employeeId: emp?.id || null,
-      departmentId: workspaceRole === 'DEPARTMENT_HEAD' ? emp?.departmentId || null : null,
-      permissions: Array.from(effectiveSet),
-      isSuperAdmin: isSuper,
-    } satisfies WorkspaceContext;
+    const isSuperAdmin = String(user.role || '')
+      .toUpperCase()
+      .replace(/[\s_]+/g, '')
+      === 'SUPERADMIN';
 
+    const wsCtx: WorkspaceContext = {
+      userId: user.id,
+      customerId,
+      employeeId: user.employee?.id ?? null,
+      departmentId: null,
+      workspaceRole: isSuperAdmin ? 'SUPER_ADMIN' : 'TENANT_ADMIN',
+      permissions: DEFAULT_TENANT_ADMIN_PERMISSIONS,
+    };
+    req.workspaceContext = wsCtx;
     return true;
   }
 }

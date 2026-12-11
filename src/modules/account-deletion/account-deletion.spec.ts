@@ -14,7 +14,7 @@ describe('status filters match the real Prisma enums (regression: prod 500 on Ta
 const owner = { id: 10, customerId: 5, role: 'CUSTOMER_ADMIN', roles: ['CUSTOMER_ADMIN'], email: 'o@x.com', employee: null };
 const employee = { ...owner, id: 11, roles: ['EMPLOYEE'], role: 'EMPLOYEE', employee: { id: 1 } };
 const superAdmin = { id: 1, role: 'SUPER_ADMIN', roles: ['SUPER_ADMIN'], firstName: 'Root' };
-const staff = { id: 2, role: 'COMPANY_ADMIN', roles: ['COMPANY_ADMIN'] };
+const staff = { id: 2, role: 'TENANT_ADMIN', roles: ['TENANT_ADMIN'] };
 
 function makePrisma(overrides: any = {}) {
   const requests: any[] = [];

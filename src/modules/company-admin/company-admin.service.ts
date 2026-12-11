@@ -672,7 +672,7 @@ export class CompanyAdminService {
         status: decision,
         approvedById: ctx.userId,
         approvedAt: new Date(),
-        rejectionReason: decision === 'REJECTED' ? reason?.trim() || 'Rejected by Company Admin' : null,
+        rejectionReason: decision === 'REJECTED' ? reason?.trim() || 'Rejected by Admin' : null,
       },
     });
 
