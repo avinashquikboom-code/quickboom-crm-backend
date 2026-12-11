@@ -4,47 +4,93 @@
 --   2. Migrates any COMPANY_ADMIN enum values to CUSTOMER_ADMIN
 --   3. Removes COMPANY_ADMIN from the RoleType PostgreSQL enum
 --
--- SAFETY: Before running, check for existing COMPANY_ADMIN records:
---   SELECT * FROM "Role" WHERE type = 'COMPANY_ADMIN';
---   SELECT * FROM "UserRole" WHERE "roleId" IN (SELECT id FROM "Role" WHERE type = 'COMPANY_ADMIN');
---
--- If records exist, they will be migrated to CUSTOMER_ADMIN.
--- Review the affected records below before applying.
+-- Uses dynamic SQL (DO block) to discover ALL columns referencing the
+-- RoleType enum via pg_attribute / pg_type, ensuring no default or
+-- dependency is missed — the root cause of the previous P3018 / 42804
+-- failure.
 
 -- Step 1: Drop companyAdminAccess column from Designation
 ALTER TABLE "Designation" DROP COLUMN IF EXISTS "companyAdminAccess";
 
 -- Step 2: Migrate any existing COMPANY_ADMIN role records to CUSTOMER_ADMIN
--- This preserves user associations rather than deleting them
 UPDATE "Role" SET "type" = 'CUSTOMER_ADMIN' WHERE "type"::text = 'COMPANY_ADMIN';
 
--- Step 3: Remove COMPANY_ADMIN from RoleType enum
--- PostgreSQL does not support ALTER TYPE ... DROP VALUE directly, and
--- "Role"."type" has DEFAULT 'CUSTOM'::"RoleType" which cannot be cast automatically.
--- Sequence: drop default -> create RoleType_new -> cast column -> drop old -> rename -> restore default.
+-- Step 3: Safely swap the RoleType enum to remove COMPANY_ADMIN
+DO $$
+DECLARE
+    _rec record;
+BEGIN
+    -- 3a. Clean up any leftover "RoleType_new" from a previous failed attempt.
+    --     If a prior run created it before the transaction rolled back (or ran
+    --     outside a transaction), we must revert any columns already converted
+    --     and then drop the stale type.
+    IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'RoleType_new') THEN
+        FOR _rec IN
+            SELECT n.nspname AS s, c.relname AS t, a.attname AS col
+            FROM pg_attribute a
+            JOIN pg_class c    ON a.attrelid = c.oid
+            JOIN pg_namespace n ON c.relnamespace = n.oid
+            JOIN pg_type tp    ON a.atttypid = tp.oid
+            WHERE tp.typname = 'RoleType_new'
+              AND a.attnum > 0 AND NOT a.attisdropped
+        LOOP
+            IF EXISTS (SELECT 1 FROM pg_type WHERE typname = 'RoleType') THEN
+                EXECUTE format(
+                    'ALTER TABLE %I.%I ALTER COLUMN %I TYPE "RoleType" USING (%I::text::"RoleType")',
+                    _rec.s, _rec.t, _rec.col, _rec.col);
+            END IF;
+        END LOOP;
+        DROP TYPE "RoleType_new";
+    END IF;
 
--- 3a. Temporarily drop default from Role.type
-ALTER TABLE "Role" ALTER COLUMN "type" DROP DEFAULT;
+    -- 3b. Drop defaults on EVERY column that still uses "RoleType".
+    --     PostgreSQL's ALTER COLUMN … TYPE … USING casts data values but NOT the
+    --     default expression — a remaining default typed as the old enum causes
+    --     error 42804 regardless of the USING clause.
+    FOR _rec IN
+        SELECT n.nspname AS s, c.relname AS t, a.attname AS col
+        FROM pg_attribute a
+        JOIN pg_class c     ON a.attrelid = c.oid
+        JOIN pg_namespace n ON c.relnamespace = n.oid
+        JOIN pg_type tp     ON a.atttypid = tp.oid
+        JOIN pg_attrdef d   ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+        WHERE tp.typname = 'RoleType'
+          AND a.attnum > 0 AND NOT a.attisdropped
+    LOOP
+        EXECUTE format('ALTER TABLE %I.%I ALTER COLUMN %I DROP DEFAULT',
+            _rec.s, _rec.t, _rec.col);
+    END LOOP;
 
--- 3b. Create replacement enum without COMPANY_ADMIN
-CREATE TYPE "RoleType_new" AS ENUM (
-  'SUPER_ADMIN',
-  'CUSTOMER_ADMIN',
-  'TENANT_ADMIN',
-  'SALES_MANAGER',
-  'SALES_EXECUTIVE',
-  'SUPPORT_AGENT',
-  'CUSTOM'
-);
+    -- 3c. Create the replacement enum (without COMPANY_ADMIN)
+    CREATE TYPE "RoleType_new" AS ENUM (
+        'SUPER_ADMIN',
+        'CUSTOMER_ADMIN',
+        'TENANT_ADMIN',
+        'SALES_MANAGER',
+        'SALES_EXECUTIVE',
+        'SUPPORT_AGENT',
+        'CUSTOM'
+    );
 
--- 3c. Alter all columns that use RoleType to use the new enum
-ALTER TABLE "Role"
-  ALTER COLUMN "type" TYPE "RoleType_new"
-  USING ("type"::text::"RoleType_new");
+    -- 3d. Convert EVERY column that uses the old "RoleType" to the new enum.
+    FOR _rec IN
+        SELECT n.nspname AS s, c.relname AS t, a.attname AS col
+        FROM pg_attribute a
+        JOIN pg_class c     ON a.attrelid = c.oid
+        JOIN pg_namespace n ON c.relnamespace = n.oid
+        JOIN pg_type tp     ON a.atttypid = tp.oid
+        WHERE tp.typname = 'RoleType'
+          AND a.attnum > 0 AND NOT a.attisdropped
+    LOOP
+        EXECUTE format(
+            'ALTER TABLE %I.%I ALTER COLUMN %I TYPE "RoleType_new" USING (%I::text::"RoleType_new")',
+            _rec.s, _rec.t, _rec.col, _rec.col);
+    END LOOP;
 
--- 3d. Drop the old enum and rename the new one
-DROP TYPE "RoleType";
-ALTER TYPE "RoleType_new" RENAME TO "RoleType";
+    -- 3e. Drop the old enum and rename the new one
+    DROP TYPE "RoleType";
+    ALTER TYPE "RoleType_new" RENAME TO "RoleType";
 
--- 3e. Restore default on Role.type using the new RoleType enum
-ALTER TABLE "Role" ALTER COLUMN "type" SET DEFAULT 'CUSTOM'::"RoleType";
+    -- 3f. Restore the default on Role.type
+    ALTER TABLE "Role" ALTER COLUMN "type" SET DEFAULT 'CUSTOM'::"RoleType";
+END $$;
