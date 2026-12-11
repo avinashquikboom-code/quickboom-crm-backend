@@ -1023,12 +1023,74 @@ export class MetaBillingService {
       }),
     ]);
 
+    const sanitizedConnections = connections.map((c) => this.sanitizeConnection(c));
+    const missingAdsPermissions = Array.from(
+      new Set(
+        sanitizedConnections.flatMap((c: any) =>
+          (c.missingScopes || []).filter((s: string) =>
+            ['business_management', 'ads_read', 'public_profile'].includes(s),
+          ),
+        ),
+      ),
+    );
+    const expiredConn = sanitizedConnections.find((c: any) => c.isTokenExpired || c.status === 'EXPIRED');
+    const errorConn = sanitizedConnections.find((c: any) => c.status === 'ERROR' || c.lastError);
+    const latestSync = sanitizedConnections
+      .map((c: any) => c.lastSyncedAt)
+      .filter(Boolean)
+      .sort((a: any, b: any) => new Date(b).getTime() - new Date(a).getTime())[0] || null;
+
+    let errorCode:
+      | 'TOKEN_EXPIRED'
+      | 'MISSING_PERMISSION'
+      | 'AD_ACCOUNT_NOT_FOUND'
+      | 'BILLING_ACCESS_DENIED'
+      | 'META_API_ERROR'
+      | null = null;
+    let diagnosticMessage: string | null = null;
+
+    if (expiredConn) {
+      errorCode = 'TOKEN_EXPIRED';
+      diagnosticMessage = 'Meta OAuth access token has expired. Reauthorize the Business Portfolio to restore Ads billing sync.';
+    } else if (missingAdsPermissions.length > 0 && adAccounts.length === 0) {
+      errorCode = 'MISSING_PERMISSION';
+      diagnosticMessage = `Missing required Meta permissions (${missingAdsPermissions.join(', ')}). Reauthorize the Business Portfolio to discover Ad Accounts and billing data.`;
+    } else if (errorConn?.lastError && /permission|denied|10|200|294/i.test(String(errorConn.lastError)) && adAccounts.length === 0) {
+      errorCode = 'BILLING_ACCESS_DENIED';
+      diagnosticMessage = String(errorConn.lastError);
+    } else if (errorConn?.status === 'ERROR' && adAccounts.length === 0) {
+      errorCode = 'META_API_ERROR';
+      diagnosticMessage = String(errorConn.lastError || 'Meta Graph API returned an error during sync.');
+    } else if (sanitizedConnections.length > 0 && adAccounts.length === 0) {
+      errorCode = 'AD_ACCOUNT_NOT_FOUND';
+      diagnosticMessage = 'No Ad Accounts were returned by Meta for the connected Business Portfolio.';
+    }
+
     return {
-      connections: connections.map((c) => this.sanitizeConnection(c)),
+      connections: sanitizedConnections,
+      diagnostics: {
+        errorCode,
+        missingPermissions: missingAdsPermissions,
+        message: diagnosticMessage,
+        lastSyncedAt: latestSync,
+      },
       adAccounts: adAccounts.map((ad) => ({
         ...ad,
         accountStatusLabel: this.mapAccountStatusLabel(ad.accountStatus),
         nextBillingDate: null,
+        fieldAvailability: {
+          availableFunds: ad.isPrepayAccount
+            ? ad.availableFunds !== null && ad.availableFunds !== undefined
+              ? 'AVAILABLE'
+              : 'BILLING_FIELD_UNAVAILABLE'
+            : 'NOT_APPLICABLE_POSTPAID',
+          outstandingAmount: !ad.isPrepayAccount
+            ? ad.outstandingAmount !== null && ad.outstandingAmount !== undefined
+              ? 'AVAILABLE'
+              : 'BILLING_FIELD_UNAVAILABLE'
+            : 'NOT_APPLICABLE_PREPAID',
+          nextBillingDate: 'BILLING_FIELD_UNAVAILABLE',
+        },
         isStale: this.isStale(ad.lastSyncedAt),
         canAddFunds: ad.isPrepayAccount === true,
         officialActionLabel: ad.isPrepayAccount

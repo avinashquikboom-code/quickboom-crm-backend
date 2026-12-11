@@ -14,6 +14,8 @@ export class MetaGraphApiError extends Error {
     public readonly isTokenExpired: boolean = false,
     public readonly isPermissionError: boolean = false,
     public readonly isRateLimited: boolean = false,
+    public readonly subcode?: number,
+    public readonly endpoint?: string,
   ) {
     super(message);
     this.name = 'MetaGraphApiError';
@@ -153,7 +155,10 @@ export class MetaGraphClientService {
         const status = axiosErr?.response?.status;
         const metaErr = axiosErr?.response?.data?.error;
         const metaCode = typeof metaErr?.code === 'number' ? metaErr.code : undefined;
+        const metaSubcode =
+          typeof metaErr?.error_subcode === 'number' ? metaErr.error_subcode : undefined;
         const message = metaErr?.message || axiosErr?.message || 'Meta Graph API request failed';
+        const safeEndpoint = url.replace(/access_token=[^&]+/gi, 'access_token=***');
 
         const isTokenExpired = metaCode === 190 || status === 401;
         const isPermissionError =
@@ -167,11 +172,15 @@ export class MetaGraphClientService {
           attempt += 1;
           const backoffMs = 400 * Math.pow(2, attempt);
           this.logger.warn(
-            `[META_GRAPH_RETRY] Attempt ${attempt}/${maxRetries} after ${backoffMs}ms (status=${status}, code=${metaCode})`,
+            `[META_GRAPH_RETRY] endpoint=${safeEndpoint} attempt=${attempt}/${maxRetries} backoffMs=${backoffMs} status=${status} code=${metaCode} subcode=${metaSubcode ?? 'none'}`,
           );
           await new Promise((r) => setTimeout(r, backoffMs));
           continue;
         }
+
+        this.logger.warn(
+          `[META_BILLING_GRAPH] endpoint=${safeEndpoint} httpStatus=${status ?? 'network'} metaCode=${metaCode ?? 'none'} subcode=${metaSubcode ?? 'none'} tokenExpired=${isTokenExpired} permissionError=${isPermissionError} message=${message}`,
+        );
 
         throw new MetaGraphApiError(
           message,
@@ -180,6 +189,8 @@ export class MetaGraphClientService {
           isTokenExpired,
           isPermissionError,
           isRateLimited,
+          metaSubcode,
+          safeEndpoint,
         );
       }
     }
@@ -449,27 +460,51 @@ export class MetaGraphClientService {
   ): Promise<MetaDiscoveredAdAccount[]> {
     const fields =
       'id,account_id,name,currency,timezone_name,account_status,balance,amount_spent,spend_cap,funding_source_details,is_prepay_account,disable_reason';
+    let lastError: MetaGraphApiError | null = null;
+    let anySucceeded = false;
+
     const [owned, client] = await Promise.all([
       this.requestWithRetry<{ data?: any[] }>(
         `https://graph.facebook.com/${this.apiVersion}/${encodeURIComponent(businessId)}/owned_ad_accounts`,
         { fields, limit: 50, access_token: accessToken },
-      ).catch((err) => {
-        if (err instanceof MetaGraphApiError && err.isTokenExpired) throw err;
-        return { data: [] };
-      }),
+      )
+        .then((res) => {
+          anySucceeded = true;
+          return res;
+        })
+        .catch((err) => {
+          if (err instanceof MetaGraphApiError) {
+            if (err.isTokenExpired) throw err;
+            lastError = err;
+          }
+          return { data: [] };
+        }),
       this.requestWithRetry<{ data?: any[] }>(
         `https://graph.facebook.com/${this.apiVersion}/${encodeURIComponent(businessId)}/client_ad_accounts`,
         { fields, limit: 50, access_token: accessToken },
-      ).catch((err) => {
-        if (err instanceof MetaGraphApiError && err.isTokenExpired) throw err;
-        return { data: [] };
-      }),
+      )
+        .then((res) => {
+          anySucceeded = true;
+          return res;
+        })
+        .catch((err) => {
+          if (err instanceof MetaGraphApiError) {
+            if (err.isTokenExpired) throw err;
+            lastError = err;
+          }
+          return { data: [] };
+        }),
     ]);
 
     const byId = new Map<string, MetaDiscoveredAdAccount>();
     for (const raw of [...(owned?.data || []), ...(client?.data || [])]) {
       const mapped = this.mapAdAccount(raw);
       if (mapped.adAccountId && !byId.has(mapped.adAccountId)) {
+        if (mapped.availableFunds === null && mapped.outstandingAmount === null) {
+          this.logger.warn(
+            `[META_BILLING_FIELDS] businessId=${businessId} adAccountId=${mapped.actId} billingType=${mapped.billingType} missingBalance=true`,
+          );
+        }
         byId.set(mapped.adAccountId, mapped);
       }
     }
@@ -478,10 +513,18 @@ export class MetaGraphClientService {
       const meAds = await this.requestWithRetry<{ data?: any[] }>(
         `https://graph.facebook.com/${this.apiVersion}/me/adaccounts`,
         { fields: `${fields},business{id}`, limit: 50, access_token: accessToken },
-      ).catch((err) => {
-        if (err instanceof MetaGraphApiError && err.isTokenExpired) throw err;
-        return { data: [] };
-      });
+      )
+        .then((res) => {
+          anySucceeded = true;
+          return res;
+        })
+        .catch((err) => {
+          if (err instanceof MetaGraphApiError) {
+            if (err.isTokenExpired) throw err;
+            lastError = err;
+          }
+          return { data: [] };
+        });
       for (const raw of meAds?.data || []) {
         if (raw?.business?.id && String(raw.business.id) !== String(businessId)) {
           continue;
@@ -493,6 +536,13 @@ export class MetaGraphClientService {
       }
     }
 
+    if (!anySucceeded && lastError) {
+      throw lastError;
+    }
+
+    this.logger.log(
+      `[META_BILLING_DISCOVERY] businessId=${businessId} discoveredAdAccounts=${byId.size}`,
+    );
     return Array.from(byId.values());
   }
 
