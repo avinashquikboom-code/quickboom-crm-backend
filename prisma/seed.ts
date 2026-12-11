@@ -59,7 +59,7 @@ async function main() {
   const password = process.env.SEED_SUPER_ADMIN_PASSWORD || '123456';
   const demoPassword = '123456';
 
-  // 1. Ensure standard roles exist (SUPER_ADMIN, CUSTOMER, EMPLOYEE, COMPANY_ADMIN)
+  // 1. Ensure standard roles exist (SUPER_ADMIN, CUSTOMER, EMPLOYEE)
   let superAdminRole = await prisma.role.findFirst({
     where: {
       OR: [
@@ -81,7 +81,7 @@ async function main() {
     });
   }
 
-  // Ensure Customer, Employee, Company Admin roles exist
+  // Ensure Customer and Employee roles exist
   let customerRole = await prisma.role.findFirst({
     where: { OR: [{ id: 3 }, { name: 'CUSTOMER' }] },
   });
@@ -100,14 +100,6 @@ async function main() {
     });
   }
 
-  let companyAdminRole = await prisma.role.findFirst({
-    where: { OR: [{ id: 5 }, { type: RoleType.CUSTOMER_ADMIN }, { name: 'COMPANY_ADMIN' }] },
-  });
-  if (!companyAdminRole) {
-    await prisma.role.create({
-      data: { name: 'COMPANY_ADMIN', type: RoleType.CUSTOMER_ADMIN, description: 'Company Admin role' },
-    });
-  }
 
   // 2. Find or create the Super Admin. Seeding must never reset or rename an
   // existing account; only a newly created account receives seed credentials.

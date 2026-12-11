@@ -153,7 +153,6 @@ export class DesignationService {
       level: d.level,
       isActive: d.isActive,
       crmMobileAccess: Boolean(d.crmMobileAccess),
-      companyAdminAccess: Boolean((d as any).companyAdminAccess),
       status: d.isActive ? 'ACTIVE' : 'INACTIVE',
       employeesCount: d._count.employees,
       createdAt: d.createdAt,
@@ -206,7 +205,6 @@ export class DesignationService {
       level: designation.level,
       isActive: designation.isActive,
       crmMobileAccess: Boolean(designation.crmMobileAccess),
-      companyAdminAccess: Boolean((designation as any).companyAdminAccess),
       status: designation.isActive ? 'ACTIVE' : 'INACTIVE',
       employeesCount: designation._count.employees,
       createdAt: designation.createdAt,
@@ -253,8 +251,6 @@ export class DesignationService {
       crmMobileAccess = true;
     }
 
-    const companyAdminAccess = dto.companyAdminAccess !== undefined ? Boolean(dto.companyAdminAccess) : false;
-
     const created = await this.prisma.designation.create({
       data: {
         customerId: numCustomerId,
@@ -265,7 +261,6 @@ export class DesignationService {
         level: dto.level !== undefined ? dto.level : 1,
         isActive: dto.isActive !== undefined ? dto.isActive : true,
         crmMobileAccess,
-        companyAdminAccess,
         audience: dto.audience === 'CUSTOMER' ? 'CUSTOMER' : 'EMPLOYEE',
       },
       include: {
@@ -302,7 +297,6 @@ export class DesignationService {
       level: created.level,
       isActive: created.isActive,
       crmMobileAccess: Boolean(created.crmMobileAccess),
-      companyAdminAccess: Boolean((created as any).companyAdminAccess),
       status: created.isActive ? 'ACTIVE' : 'INACTIVE',
       createdAt: created.createdAt,
       updatedAt: created.updatedAt,
@@ -365,7 +359,6 @@ export class DesignationService {
         level: dto.level !== undefined ? dto.level : undefined,
         isActive: dto.isActive !== undefined ? dto.isActive : undefined,
         crmMobileAccess: dto.crmMobileAccess !== undefined ? Boolean(dto.crmMobileAccess) : undefined,
-        companyAdminAccess: dto.companyAdminAccess !== undefined ? Boolean(dto.companyAdminAccess) : undefined,
       },
       include: {
         department: {
@@ -385,7 +378,6 @@ export class DesignationService {
       level: updated.level,
       isActive: updated.isActive,
       crmMobileAccess: Boolean(updated.crmMobileAccess),
-      companyAdminAccess: Boolean((updated as any).companyAdminAccess),
       status: updated.isActive ? 'ACTIVE' : 'INACTIVE',
       createdAt: updated.createdAt,
       updatedAt: updated.updatedAt,
@@ -555,7 +547,7 @@ export class DesignationService {
                 { name: { equals: upperName, mode: 'insensitive' } },
               ],
               designationId: null,
-              name: { notIn: ['CUSTOMER', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'EMPLOYEE'] },
+              name: { notIn: ['CUSTOMER', 'SUPER_ADMIN', 'TENANT_ADMIN', 'EMPLOYEE'] },
             },
           });
 
@@ -608,7 +600,7 @@ export class DesignationService {
           { name: { equals: upperName, mode: 'insensitive' } },
         ],
         designationId: null,
-        name: { notIn: ['CUSTOMER', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'EMPLOYEE'] },
+        name: { notIn: ['CUSTOMER', 'SUPER_ADMIN', 'TENANT_ADMIN', 'EMPLOYEE'] },
       },
       include: {
         rolePermissions: { include: { permission: true } },
@@ -822,7 +814,6 @@ export class DesignationService {
         isSystem: false,
         isActive: d.isActive,
         crmMobileAccess: Boolean(d.crmMobileAccess),
-        companyAdminAccess: Boolean((d as any).companyAdminAccess),
         permissionsUpdatedAt: role?.permissionsUpdatedAt || d.updatedAt,
         permissions: perms.map((rp) => ({
           module: rp.permission.module,
@@ -867,7 +858,6 @@ export class DesignationService {
       designationId: designation.id,
       designationName: designation.name,
       crmMobileAccess: Boolean(designation.crmMobileAccess),
-      companyAdminAccess: Boolean((designation as any).companyAdminAccess),
       permissionsCount: perms.length,
       permissionsUpdatedAt: role?.permissionsUpdatedAt,
       permissions: perms.map((rp) => ({

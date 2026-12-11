@@ -123,7 +123,7 @@ export class RemoteWorkService {
       userRole === 'ADMIN' ||
       userRole === 'SUPER_ADMIN' ||
       userRole === 'CUSTOMER_ADMIN' ||
-      userRole === 'COMPANY_ADMIN' ||
+      userRole === 'TENANT_ADMIN' ||
       userRole === 'COMPANY_OWNER' ||
       userRole === 'HR_ADMIN' ||
       userRole === 'HR_MANAGER' ||
@@ -133,7 +133,7 @@ export class RemoteWorkService {
           'ADMIN',
           'SUPER_ADMIN',
           'CUSTOMER_ADMIN',
-          'COMPANY_ADMIN',
+          'TENANT_ADMIN',
           'COMPANY_OWNER',
           'HR_ADMIN',
           'HR_MANAGER',

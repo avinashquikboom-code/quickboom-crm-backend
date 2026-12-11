@@ -224,7 +224,7 @@ export class EmployeeService {
                         { type: RoleType.SUPER_ADMIN },
                         { type: RoleType.CUSTOMER_ADMIN },
                         { type: RoleType.TENANT_ADMIN },
-                        { name: { in: ['SUPER_ADMIN', 'Super Administrator', 'Super Admin', 'ADMIN', 'Admin', 'COMPANY_ADMIN', 'TENANT_ADMIN', 'System Admin'] } },
+                        { name: { in: ['SUPER_ADMIN', 'Super Administrator', 'Super Admin', 'ADMIN', 'Admin', 'TENANT_ADMIN', 'System Admin'] } },
                       ],
                     },
                   },
@@ -2350,7 +2350,7 @@ export class EmployeeService {
         for (const ur of existingRoles) {
           if (
             ur.role.name !== 'SUPER_ADMIN' &&
-            ur.role.name !== 'COMPANY_ADMIN' &&
+            ur.role.name !== 'TENANT_ADMIN' &&
             ur.roleId !== targetRole.id
           ) {
             await tx.userRole.delete({

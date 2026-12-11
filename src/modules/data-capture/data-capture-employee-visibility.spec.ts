@@ -34,7 +34,7 @@ describe('Data Capture Import to Employee Mobile Lead Pipeline End-to-End', () =
   const mockAdminUser = {
     id: 1,
     customerId: 1,
-    role: 'COMPANY_ADMIN',
+    role: 'TENANT_ADMIN',
   };
 
   const mockNewStage = {
@@ -376,7 +376,7 @@ describe('Data Capture Import to Employee Mobile Lead Pipeline End-to-End', () =
       const userAdmin = {
         id: 1,
         customerId: 1,
-        role: 'COMPANY_ADMIN',
+        role: 'TENANT_ADMIN',
       };
 
       prisma.lead.findMany.mockResolvedValue([lead562, lead999]);

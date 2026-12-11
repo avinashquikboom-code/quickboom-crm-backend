@@ -37,11 +37,6 @@ export class CreateDesignationDto {
   @IsOptional()
   crmMobileAccess?: boolean;
 
-  @ApiPropertyOptional({ example: false, description: 'Whether staff with this designation have access to Company Admin mobile app' })
-  @IsBoolean()
-  @IsOptional()
-  companyAdminAccess?: boolean;
-
   @ApiPropertyOptional({ enum: ['EMPLOYEE', 'CUSTOMER'], default: 'EMPLOYEE' })
   @IsOptional()
   @IsIn(['EMPLOYEE', 'CUSTOMER'])
@@ -83,9 +78,4 @@ export class UpdateDesignationDto {
   @IsBoolean()
   @IsOptional()
   crmMobileAccess?: boolean;
-
-  @ApiPropertyOptional({ example: false, description: 'Whether staff with this designation have access to Company Admin mobile app' })
-  @IsBoolean()
-  @IsOptional()
-  companyAdminAccess?: boolean;
 }

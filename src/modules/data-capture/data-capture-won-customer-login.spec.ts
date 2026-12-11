@@ -16,7 +16,7 @@ describe('Data Capture (Customized Businesses) -> Import Lead -> WON -> Customer
   it('imports Customized Businesses email/phone from rawData, converts to Customer + User on WON with configured default password, and preserves idempotency', async () => {
     process.env.CUSTOMER_DEFAULT_PASSWORD = 'QbDefaultLogin#2026';
 
-    const users: any[] = [{ id: 10, customerId: 2, email: 'admin@tenant2.test', role: 'COMPANY_ADMIN' }];
+    const users: any[] = [{ id: 10, customerId: 2, email: 'admin@tenant2.test', role: 'TENANT_ADMIN' }];
     const customers: any[] = [];
     const leads: any[] = [];
     const places: any[] = [
@@ -136,7 +136,7 @@ describe('Data Capture (Customized Businesses) -> Import Lead -> WON -> Customer
     };
 
     const dataCaptureService = new DataCaptureService({} as any, prisma, {} as any);
-    const importRes = await dataCaptureService.importToLeads(2, { id: 10, customerId: 2, role: 'COMPANY_ADMIN' }, {
+    const importRes = await dataCaptureService.importToLeads(2, { id: 10, customerId: 2, role: 'TENANT_ADMIN' }, {
       jobId: 'job_custom_1',
       placeIds: ['77'],
     } as any);

@@ -566,7 +566,7 @@ export class WhatsappContactsService {
       .filter(Boolean)
       .map((r) => String(r).trim().toUpperCase());
     return roleTokens.some((token) =>
-      ['SUPER_ADMIN', 'SUPER ADMINISTRATOR', 'ADMIN', 'COMPANY_ADMIN', 'TENANT_ADMIN', 'MANAGER'].some((adminRole) =>
+      ['SUPER_ADMIN', 'SUPER ADMINISTRATOR', 'ADMIN', 'TENANT_ADMIN', 'MANAGER'].some((adminRole) =>
         token.includes(adminRole),
       ),
     );

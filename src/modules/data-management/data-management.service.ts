@@ -1558,7 +1558,7 @@ export class DataManagementService {
                     { type: RoleType.SUPER_ADMIN },
                     { type: RoleType.CUSTOMER_ADMIN },
                     { type: RoleType.TENANT_ADMIN },
-                    { name: { in: ['SUPER_ADMIN', 'Super Administrator', 'Super Admin', 'ADMIN', 'Admin', 'COMPANY_ADMIN', 'TENANT_ADMIN'] } },
+                    { name: { in: ['SUPER_ADMIN', 'Super Administrator', 'Super Admin', 'ADMIN', 'Admin', 'TENANT_ADMIN'] } },
                   ],
                 },
               },

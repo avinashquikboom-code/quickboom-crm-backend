@@ -98,7 +98,7 @@ export class SocialMediaHandlerService {
     context: UserContext,
   ): number {
     const isSuperAdmin = context.isSuperAdmin || context.role === 'SUPER_ADMIN' || context.role === 'SUPERADMIN';
-    const isAdmin = isSuperAdmin || context.isAdminOrStaff || context.role === 'COMPANY_ADMIN' || context.role === 'ADMIN';
+    const isAdmin = isSuperAdmin || context.isAdminOrStaff || context.role === 'TENANT_ADMIN' || context.role === 'ADMIN';
 
     if (isAdmin && explicitCustomerId) {
       const parsed = Number(String(explicitCustomerId).replace(/[^0-9]/g, ''));
@@ -185,7 +185,7 @@ export class SocialMediaHandlerService {
    */
   async findAll(query: QuerySocialMediaHandlerDto, context: UserContext) {
     const isSuperAdmin = context.isSuperAdmin || context.role === 'SUPER_ADMIN' || context.role === 'SUPERADMIN';
-    const isAdmin = isSuperAdmin || context.isAdminOrStaff || context.role === 'COMPANY_ADMIN' || context.role === 'ADMIN';
+    const isAdmin = isSuperAdmin || context.isAdminOrStaff || context.role === 'TENANT_ADMIN' || context.role === 'ADMIN';
 
     this.logger.log(
       `[SOCIAL_MEDIA_HANDLER_REQUEST]\nuserId: ${context.id}\ncustomerId: ${context.customerId ?? 'NONE'}\nrole: ${context.role ?? 'CUSTOMER'}`,
@@ -281,7 +281,7 @@ export class SocialMediaHandlerService {
     }
 
     const isSuperAdmin = context.isSuperAdmin || context.role === 'SUPER_ADMIN' || context.role === 'SUPERADMIN';
-    const isAdmin = isSuperAdmin || context.isAdminOrStaff || context.role === 'COMPANY_ADMIN' || context.role === 'ADMIN';
+    const isAdmin = isSuperAdmin || context.isAdminOrStaff || context.role === 'TENANT_ADMIN' || context.role === 'ADMIN';
 
     if (!isAdmin && handler.customerId !== Number(context.customerId)) {
       throw new ForbiddenException('You do not have permission to access this handler');

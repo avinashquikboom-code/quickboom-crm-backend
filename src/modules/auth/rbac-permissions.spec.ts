@@ -47,9 +47,9 @@ describe('RBAC & Module Permission System', () => {
       expect(permissionsGuard.canActivate(context)).toBe(true);
     });
 
-    it('bypasses checks for COMPANY_ADMIN role', () => {
+    it('bypasses checks for TENANT_ADMIN role', () => {
       const context = createMockContext(
-        { role: 'COMPANY_ADMIN', roles: ['COMPANY_ADMIN'], permissions: [] },
+        { role: 'TENANT_ADMIN', roles: ['TENANT_ADMIN'], permissions: [] },
         [{ module: 'SALARY', action: 'VIEW' }],
       );
       expect(permissionsGuard.canActivate(context)).toBe(true);

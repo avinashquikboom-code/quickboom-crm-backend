@@ -307,7 +307,7 @@ export const CUSTOMER_APP_PERMISSIONS: StandardPermissionDef[] = [
 
 export const ROLE_PERMISSION_DEFAULTS: Record<string, PermissionItem[]> = {
   SUPER_ADMIN: STANDARD_PERMISSIONS.map((p) => ({ module: p.module, action: p.action })),
-  COMPANY_ADMIN: STANDARD_PERMISSIONS.map((p) => ({ module: p.module, action: p.action })),
+  TENANT_ADMIN: STANDARD_PERMISSIONS.map((p) => ({ module: p.module, action: p.action })),
   CUSTOMER: CUSTOMER_APP_PERMISSIONS.map((p) => ({ module: p.module, action: p.action })),
 
   // 1. TELECALLER: Calendar = OFF, My Work = OFF, Creative Work = OFF.

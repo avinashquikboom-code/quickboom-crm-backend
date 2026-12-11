@@ -39,7 +39,7 @@ export class VideoController {
 
   constructor(private readonly videoService: VideoService) {}
 
-  private checkCompanyAdminAccess(user: any) {
+  private checkAdminAccess(user: any) {
     if (isUserSuperAdmin(user)) return;
 
     const userRoles: string[] = Array.isArray(user?.roles)
@@ -48,18 +48,17 @@ export class VideoController {
       ? [String(user.role).toUpperCase().replace(/[\s_]+/g, '')]
       : [];
 
-    const isCompanyAdmin = userRoles.some(
+    const isAdmin = userRoles.some(
       (r) =>
         r === 'SUPERADMIN' ||
-        r === 'COMPANYADMIN' ||
         r === 'CUSTOMERADMIN' ||
         r === 'TENANTADMIN' ||
         r === 'ADMIN',
     );
 
-    if (!isCompanyAdmin) {
+    if (!isAdmin) {
       throw new ForbiddenException(
-        'Access denied: Only Company Administrators can manage marketing videos',
+        'Access denied: Only Administrators can manage marketing videos',
       );
     }
   }
@@ -121,7 +120,7 @@ export class VideoController {
       thumbnail?: Express.Multer.File[];
     },
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.videoService.create(dto, context, files);
   }
@@ -135,7 +134,7 @@ export class VideoController {
     @CurrentUser() user: any,
     @Query() query: QueryMarketingVideoDto,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.videoService.findAllAdmin(query, context);
   }
@@ -149,7 +148,7 @@ export class VideoController {
     @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.videoService.findOne(id, context);
   }
@@ -176,7 +175,7 @@ export class VideoController {
       thumbnail?: Express.Multer.File[];
     },
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.videoService.update(id, dto, context, files);
   }
@@ -190,7 +189,7 @@ export class VideoController {
     @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.videoService.remove(id, context);
   }
@@ -205,7 +204,7 @@ export class VideoController {
     @Param('id', ParseIntPipe) id: number,
     @Body() dto: UpdateVideoStatusDto,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.videoService.setStatus(id, dto.isActive, dto.status, context);
   }
@@ -220,7 +219,7 @@ export class VideoController {
     @Param('id', ParseIntPipe) id: number,
     @Body() dto: UpdateVideoPublishDto,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.videoService.setPublished(id, dto.isPublished, context);
   }
@@ -234,7 +233,7 @@ export class VideoController {
     @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.videoService.resetIntroductionViews(id, context);
   }
@@ -248,7 +247,7 @@ export class VideoController {
     @CurrentUser() user: any,
     @Param('id', ParseIntPipe) id: number,
   ) {
-    this.checkCompanyAdminAccess(user);
+    this.checkAdminAccess(user);
     const context = this.resolveCustomerContext(customerId, user);
     return this.videoService.getPlaybackUrl(id, context);
   }

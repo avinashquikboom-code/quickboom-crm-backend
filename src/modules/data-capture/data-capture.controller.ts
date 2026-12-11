@@ -417,7 +417,7 @@ export class DataCaptureController {
   ) {
     if (String(dto.action).toLowerCase() === 'import_leads') {
       const roles = (Array.isArray(user.roles) ? user.roles : [user.role]).map((role: any) => String(role).toUpperCase().replace(/\s+/g, '_'));
-      const admin = roles.some((role: string) => ['SUPER_ADMIN', 'COMPANY_ADMIN', 'TENANT_ADMIN', 'ADMIN', 'CUSTOMER', 'CUSTOMER_ADMIN'].includes(role));
+      const admin = roles.some((role: string) => ['SUPER_ADMIN', 'TENANT_ADMIN', 'ADMIN', 'CUSTOMER', 'CUSTOMER_ADMIN'].includes(role));
       const canCreate = (user.permissions || []).some((permission: any) =>
         ['LEADS', 'LEAD'].includes(String(permission.module).toUpperCase().replace(/^EMPLOYEE\./, '')) &&
         ['CREATE', 'MANAGE', 'ALL'].includes(String(permission.action).toUpperCase()));
@@ -427,7 +427,7 @@ export class DataCaptureController {
       const userRoles: string[] = Array.isArray(user.roles)
         ? user.roles.map((r: any) => String(r).toUpperCase().replace(/\s+/g, '_'))
         : (user.role ? [String(user.role).toUpperCase().replace(/\s+/g, '_')] : []);
-      const isSuper = userRoles.some((r) => ['SUPER_ADMIN', 'CUSTOMER_ADMIN', 'COMPANY_ADMIN', 'TENANT_ADMIN', 'ADMIN', 'CUSTOMER'].includes(r));
+      const isSuper = userRoles.some((r) => ['SUPER_ADMIN', 'CUSTOMER_ADMIN', 'TENANT_ADMIN', 'ADMIN', 'CUSTOMER'].includes(r));
       if (!isSuper) {
         const userPerms: { module?: string; action?: string }[] = user.permissions || [];
         const hasDelete = userPerms.some((p) => {

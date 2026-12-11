@@ -46,7 +46,7 @@ export class SocialMediaHandlerController {
       customerId: parsedCustomerId,
       role: user?.role || (Array.isArray(user?.roles) ? user?.roles.join(',') : 'CUSTOMER'),
       isSuperAdmin: req?.isSuperAdmin || Boolean(user?.roles?.includes('SUPER_ADMIN') || user?.role === 'SUPER_ADMIN'),
-      isAdminOrStaff: req?.isAdminOrStaff || Boolean(user?.roles?.includes('COMPANY_ADMIN') || user?.role === 'COMPANY_ADMIN'),
+      isAdminOrStaff: req?.isAdminOrStaff || Boolean(user?.roles?.includes('TENANT_ADMIN') || user?.role === 'TENANT_ADMIN'),
     };
   }
 

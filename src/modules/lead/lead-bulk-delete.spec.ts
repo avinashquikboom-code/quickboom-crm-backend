@@ -54,7 +54,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
   });
 
   describe('bulkDeleteLeads', () => {
-    const adminUser = { id: 1, role: 'COMPANY_ADMIN', customerId: 10 };
+    const adminUser = { id: 1, role: 'TENANT_ADMIN', customerId: 10 };
     const employeeUser = { id: 5, role: 'EMPLOYEE', customerId: 10, employee: { id: 20 } };
 
     it('should throw BadRequestException if ids array is empty', async () => {
@@ -215,7 +215,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
         convertedCustomer: { id: 1 },
       });
 
-      await expect(service.deleteLead(10, 101, { id: 1, role: 'COMPANY_ADMIN' })).rejects.toThrow(
+      await expect(service.deleteLead(10, 101, { id: 1, role: 'TENANT_ADMIN' })).rejects.toThrow(
         BadRequestException,
       );
     });
@@ -235,10 +235,10 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
     });
 
     it('should throw BadRequestException if id is the literal string "bulk"', async () => {
-      await expect(service.deleteLead(10, 'bulk', { id: 1, role: 'COMPANY_ADMIN' })).rejects.toThrow(
+      await expect(service.deleteLead(10, 'bulk', { id: 1, role: 'TENANT_ADMIN' })).rejects.toThrow(
         BadRequestException,
       );
-      await expect(service.deleteLead(10, 'BULK', { id: 1, role: 'COMPANY_ADMIN' })).rejects.toThrow(
+      await expect(service.deleteLead(10, 'BULK', { id: 1, role: 'TENANT_ADMIN' })).rejects.toThrow(
         BadRequestException,
       );
     });
@@ -295,7 +295,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
     });
 
     it('should route bulkRemove to service.bulkDeleteLeads with resolved numeric IDs', async () => {
-      const user = { id: 1, role: 'COMPANY_ADMIN' };
+      const user = { id: 1, role: 'TENANT_ADMIN' };
       const dto = { ids: [101, 102], resolvedIds: [101, 102] } as any;
 
       const result = await controller.bulkRemove('10', user, dto);
@@ -307,7 +307,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
     });
 
     it('should parse comma-delimited string query parameter "651,650" into [651, 650]', async () => {
-      const user = { id: 1, role: 'COMPANY_ADMIN' };
+      const user = { id: 1, role: 'TENANT_ADMIN' };
 
       await controller.bulkRemove('10', user, undefined, '651,650');
 
@@ -315,7 +315,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
     });
 
     it('should parse 5 lead IDs "651,650,649,648,647" from query parameter', async () => {
-      const user = { id: 1, role: 'COMPANY_ADMIN' };
+      const user = { id: 1, role: 'TENANT_ADMIN' };
 
       await controller.bulkRemove('10', user, undefined, '651,650,649,648,647');
 
@@ -323,7 +323,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
     });
 
     it('should merge and deduplicate IDs from body and query parameter', async () => {
-      const user = { id: 1, role: 'COMPANY_ADMIN' };
+      const user = { id: 1, role: 'TENANT_ADMIN' };
       const dto = { ids: [651, 650] } as any;
 
       await controller.bulkRemove('10', user, dto, '650,649');
@@ -332,7 +332,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
     });
 
     it('should route remove to service.deleteLead for single numeric ID', async () => {
-      const user = { id: 1, role: 'COMPANY_ADMIN' };
+      const user = { id: 1, role: 'TENANT_ADMIN' };
 
       const result: any = await controller.remove('10', user, 651);
 
@@ -341,7 +341,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
     });
 
     it('should safely redirect remove to bulkRemove if rawId is "bulk"', async () => {
-      const user = { id: 1, role: 'COMPANY_ADMIN' };
+      const user = { id: 1, role: 'TENANT_ADMIN' };
 
       const result: any = await controller.remove('10', user, 'bulk', { ids: [651, 650] } as any);
 
@@ -381,7 +381,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
         .useValue({
           canActivate: (ctx: any) => {
             const req = ctx.switchToHttp().getRequest();
-            req.user = { id: 1, role: 'COMPANY_ADMIN', customerId: 10 };
+            req.user = { id: 1, role: 'TENANT_ADMIN', customerId: 10 };
             req.customerId = 10;
             return true;
           },

@@ -12,7 +12,7 @@ export class LoginDto {
   @MinLength(6, { message: 'Password must be at least 6 characters' })
   password: string;
 
-  @ApiPropertyOptional({ enum: ['ADMIN', 'EMPLOYEE_MOBILE', 'CUSTOMER', 'COMPANY_ADMIN', 'EMPLOYEE', 'SUPER_ADMIN'], example: 'ADMIN' })
+  @ApiPropertyOptional({ enum: ['ADMIN', 'EMPLOYEE_MOBILE', 'CUSTOMER', 'TENANT_ADMIN', 'EMPLOYEE', 'SUPER_ADMIN'], example: 'ADMIN' })
   @IsOptional()
   @IsString()
   appType?: string;

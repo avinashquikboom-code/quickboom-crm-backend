@@ -302,7 +302,7 @@ describe('Customer Schedule & Calendar Data Isolation Tests', () => {
       prisma.customer.findFirst
         .mockResolvedValueOnce({ id: 11, name: 'Care Fitness Gym' }); // lookup for QB-CUST-011
       const req: any = {
-        user: { id: 2, email: 'admin@company.com', role: 'COMPANY_ADMIN' },
+        user: { id: 2, email: 'admin@company.com', role: 'TENANT_ADMIN' },
         query: { customerId: 'QB-CUST-011', date: '2026-08-29' },
         headers: {},
       };
@@ -359,7 +359,7 @@ describe('Customer Schedule & Calendar Data Isolation Tests', () => {
       prisma.customer.findFirst
         .mockResolvedValueOnce(null); // lookup for QB-CUST-999999 returns null
       const req: any = {
-        user: { id: 2, email: 'admin@company.com', role: 'COMPANY_ADMIN' },
+        user: { id: 2, email: 'admin@company.com', role: 'TENANT_ADMIN' },
         query: { customerId: 'QB-CUST-999999', date: '2026-08-29' },
         headers: {},
       };

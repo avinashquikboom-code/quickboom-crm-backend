@@ -110,7 +110,7 @@ describe('Admin Marketing Banners - End-to-End Authentication & Authorization Su
             isActive: true,
             deletedAt: null,
             customerId: 101,
-            userRoles: [{ role: { type: 'COMPANY_ADMIN', rolePermissions: [] } }],
+            userRoles: [{ role: { type: 'TENANT_ADMIN', rolePermissions: [] } }],
           });
         }
         if (where.id === 3) {
@@ -234,10 +234,10 @@ describe('Admin Marketing Banners - End-to-End Authentication & Authorization Su
       expect(req.isSuperAdmin).toBe(true);
     });
 
-    it('allows COMPANY_ADMIN with valid customerId to activate', async () => {
+    it('allows TENANT_ADMIN with valid customerId to activate', async () => {
       const customerGuard = new CustomerGuard(mockPrisma as any);
       const req: any = {
-        user: { id: 2, email: 'admin@company101.com', customerId: 101, role: 'COMPANY_ADMIN', roles: ['COMPANY_ADMIN'] },
+        user: { id: 2, email: 'admin@company101.com', customerId: 101, role: 'TENANT_ADMIN', roles: ['TENANT_ADMIN'] },
         query: {},
         headers: { 'x-customer-id': '101' },
       };
@@ -329,7 +329,7 @@ describe('Admin Marketing Banners - End-to-End Authentication & Authorization Su
     it('rejects cross-customer header tampering with 403 Forbidden', async () => {
       const customerGuard = new CustomerGuard(mockPrisma as any);
       const req: any = {
-        user: { id: 2, email: 'admin@company101.com', customerId: 101, role: 'COMPANY_ADMIN', roles: ['COMPANY_ADMIN'] },
+        user: { id: 2, email: 'admin@company101.com', customerId: 101, role: 'TENANT_ADMIN', roles: ['TENANT_ADMIN'] },
         query: {},
         headers: { 'x-customer-id': '202' },
       };
@@ -403,16 +403,16 @@ describe('Admin Marketing Banners - End-to-End Authentication & Authorization Su
       expect(result.items).toHaveLength(3);
     });
 
-    it('allows COMPANY_ADMIN to call GET /admin/marketing/banners and returns tenant-isolated banners', async () => {
-      const companyAdminUser = {
+    it('allows TENANT_ADMIN to call GET /admin/marketing/banners and returns tenant-isolated banners', async () => {
+      const tenantAdminUser = {
         id: 2,
         email: 'admin@company101.com',
-        role: 'COMPANY_ADMIN',
-        roles: ['COMPANY_ADMIN'],
+        role: 'TENANT_ADMIN',
+        roles: ['TENANT_ADMIN'],
         customerId: 101,
       };
 
-      const result = await controller.findAllAdmin('101', companyAdminUser, {});
+      const result = await controller.findAllAdmin('101', tenantAdminUser, {});
       expect(result).toBeDefined();
       expect(result.items).toHaveLength(2); // Company 101 exclusive + Global banner
       expect(result.items.some((b: any) => b.title === 'Company 101 Exclusive Banner')).toBe(true);

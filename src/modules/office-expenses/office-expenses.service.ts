@@ -99,7 +99,7 @@ export class OfficeExpensesService implements OnModuleInit, OnModuleDestroy {
     const roles: string[] = Array.isArray(user?.roles)
       ? user.roles.map((r: any) => String(typeof r === 'string' ? r : r?.name || r?.type || '').toUpperCase())
       : [];
-    const approverRoles = new Set(['SUPER_ADMIN', 'SUPER ADMINISTRATOR', 'ADMIN', 'COMPANY_ADMIN', 'HR_ADMIN', 'FINANCE_ADMIN']);
+    const approverRoles = new Set(['SUPER_ADMIN', 'SUPER ADMINISTRATOR', 'ADMIN', 'TENANT_ADMIN', 'HR_ADMIN', 'FINANCE_ADMIN']);
     return approverRoles.has(role) || approverRoles.has(roleType) || roles.some((r) => approverRoles.has(r));
   }
 
@@ -235,7 +235,7 @@ export class OfficeExpensesService implements OnModuleInit, OnModuleDestroy {
           userRoles: {
             some: {
               role: {
-                type: { in: ['SUPER_ADMIN', 'ADMIN', 'COMPANY_ADMIN', 'HR_ADMIN'] as any },
+                type: { in: ['SUPER_ADMIN', 'ADMIN', 'TENANT_ADMIN', 'HR_ADMIN'] as any },
               },
             },
           },

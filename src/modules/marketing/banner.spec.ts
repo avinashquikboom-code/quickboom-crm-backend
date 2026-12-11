@@ -200,7 +200,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
 
   describe('1. Company Admin Banner Creation & Management', () => {
     it('creates a new marketing banner with valid fields and priority', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const dto = {
         title: 'Festival 50% Flash Offer',
         subtitle: 'Valid on annual subscriptions',
@@ -225,7 +225,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('creates a new marketing banner with uploaded image file', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const dto = {
         title: 'Uploaded Photo Banner',
         subtitle: 'From local device upload',
@@ -247,7 +247,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('creates a new marketing banner when image is supplied as alias for imageUrl', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const dto = {
         title: 'Image Alias Banner',
         subtitle: 'From direct image property',
@@ -263,7 +263,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('rejects creation if neither image file nor imageUrl is provided', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const dto = {
         title: 'No Image Banner',
       };
@@ -272,7 +272,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('rejects creation if startAt is later than endAt', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const dto = {
         title: 'Invalid Date Banner',
         imageUrl: 'https://quikboom-marketing-banners.s3.ap-south-1.amazonaws.com/marketing/banners/banner.jpg',
@@ -284,7 +284,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('toggles publish status of marketing banner', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const banner = await service.create(
         {
           title: 'Draft Banner',
@@ -304,7 +304,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('toggles active status of marketing banner', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const banner = await service.create(
         {
           title: 'Active Banner',
@@ -322,7 +322,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('creates banner with only the required image input (all optional fields omitted)', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const dto = {
         imageUrl: 'https://quikboom-marketing-banners.s3.ap-south-1.amazonaws.com/marketing/banners/only-image.jpg',
       };
@@ -341,7 +341,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('creates banner with all optional fields empty strings or null', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const dto = {
         title: '',
         subtitle: '',
@@ -367,7 +367,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('creates banner with some optional fields populated', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const dto = {
         title: 'Partial Banner',
         imageUrl: 'https://quikboom-marketing-banners.s3.ap-south-1.amazonaws.com/marketing/banners/partial.jpg',
@@ -385,7 +385,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('edits banner and clears optional fields', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const banner = await service.create(
         {
           title: 'Full Banner',
@@ -432,7 +432,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('saves banner without dates and keeps them null', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const banner = await service.create(
         {
           title: 'Dateless Banner',
@@ -446,7 +446,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('soft deletes marketing banner by setting deletedAt', async () => {
-      const user = { id: 10, customerId: 101, role: 'COMPANY_ADMIN' };
+      const user = { id: 10, customerId: 101, role: 'TENANT_ADMIN' };
       const banner = await service.create(
         {
           title: 'To Be Deleted',
@@ -465,7 +465,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
 
   describe('2. Customer View, Date Scheduling & Priority Ordering', () => {
     it('returns only active, published banners within valid schedule dates in priority order', async () => {
-      const admin = { id: 1, customerId: 101, role: 'COMPANY_ADMIN' };
+      const admin = { id: 1, customerId: 101, role: 'TENANT_ADMIN' };
 
       // 1. High priority banner (priority 100)
       await service.create(
@@ -542,8 +542,8 @@ describe('Marketing Module - Banner Service & Controller', () => {
 
   describe('3. Multi-Tenant / Company Isolation', () => {
     it('isolates banners to the authenticated companyId', async () => {
-      const companyAdminA = { id: 1, customerId: 101, role: 'COMPANY_ADMIN' };
-      const companyAdminB = { id: 2, customerId: 202, role: 'COMPANY_ADMIN' };
+      const tenantAdminA = { id: 1, customerId: 101, role: 'TENANT_ADMIN' };
+      const tenantAdminB = { id: 2, customerId: 202, role: 'TENANT_ADMIN' };
 
       await service.create(
         {
@@ -553,7 +553,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
           isActive: true,
           isPublished: true,
         },
-        companyAdminA,
+        tenantAdminA,
       );
 
       await service.create(
@@ -564,7 +564,7 @@ describe('Marketing Module - Banner Service & Controller', () => {
           isActive: true,
           isPublished: true,
         },
-        companyAdminB,
+        tenantAdminB,
       );
 
       // Customer A queries
@@ -606,18 +606,18 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('throws NotFoundException when Company A tries to access or update Company B banner', async () => {
-      const companyAdminB = { id: 2, customerId: 202, role: 'COMPANY_ADMIN' };
+      const tenantAdminB = { id: 2, customerId: 202, role: 'TENANT_ADMIN' };
       const bannerB = await service.create(
         {
           title: 'Company B Banner',
           imageUrl: 'https://quikboom-marketing-banners.s3.ap-south-1.amazonaws.com/marketing/banners/b.jpg',
         },
-        companyAdminB,
+        tenantAdminB,
       );
 
-      const companyAdminA = { id: 1, customerId: 101, role: 'COMPANY_ADMIN' };
+      const tenantAdminA = { id: 1, customerId: 101, role: 'TENANT_ADMIN' };
       await expect(
-        service.update(bannerB.id, { title: 'Hacked Title' }, companyAdminA),
+        service.update(bannerB.id, { title: 'Hacked Title' }, tenantAdminA),
       ).rejects.toThrow(NotFoundException);
     });
   });
@@ -645,13 +645,13 @@ describe('Marketing Module - Banner Service & Controller', () => {
     });
 
     it('allows Company Admin and Super Admin to access Admin banner endpoints', async () => {
-      const companyAdmin = { id: 1, customerId: 101, role: 'COMPANY_ADMIN' };
+      const tenantAdmin = { id: 1, customerId: 101, role: 'TENANT_ADMIN' };
       const dto = {
         title: 'Admin Created Banner',
         imageUrl: 'https://quikboom-marketing-banners.s3.ap-south-1.amazonaws.com/marketing/banners/admin.jpg',
       };
 
-      const banner = await controller.create('101', companyAdmin, dto);
+      const banner = await controller.create('101', tenantAdmin, dto);
       expect(banner).toBeDefined();
       expect(banner.title).toBe('Admin Created Banner');
     });

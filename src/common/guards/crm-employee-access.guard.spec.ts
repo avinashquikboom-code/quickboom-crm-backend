@@ -149,7 +149,7 @@ describe('CrmEmployeeAccessGuard', () => {
   });
 
   it('does not block company admins on the same CRM routes', async () => {
-    await expect(guard.canActivate(contextFor({ id: 1, role: 'COMPANY_ADMIN' }))).resolves.toBe(true);
+    await expect(guard.canActivate(contextFor({ id: 1, role: 'TENANT_ADMIN' }))).resolves.toBe(true);
     expect(prisma.employee.findFirst).not.toHaveBeenCalled();
   });
 });

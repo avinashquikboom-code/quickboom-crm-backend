@@ -2562,7 +2562,7 @@ export class NotificationService {
           userRoles: {
             some: {
               role: {
-                name: { in: ['ADMIN', 'Admin', 'COMPANY_ADMIN', 'Company Admin', 'SUPER_ADMIN', 'Super Admin'] },
+                name: { in: ['ADMIN', 'Admin', 'TENANT_ADMIN', 'Tenant Admin', 'SUPER_ADMIN', 'Super Admin'] },
               },
             },
           },

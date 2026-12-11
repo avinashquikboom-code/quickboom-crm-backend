@@ -188,7 +188,7 @@ export class AuditLogService {
     if (filters.role && filters.role.toUpperCase() !== 'ALL') {
       const roleUpper = filters.role.toUpperCase();
       if (roleUpper === 'ADMIN') {
-        where.userRole = { in: ['ADMIN', 'SUPER_ADMIN', 'COMPANY_ADMIN', 'CUSTOMER_ADMIN'] };
+        where.userRole = { in: ['ADMIN', 'SUPER_ADMIN', 'TENANT_ADMIN', 'CUSTOMER_ADMIN'] };
       } else {
         where.userRole = roleUpper;
       }

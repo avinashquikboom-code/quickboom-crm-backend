@@ -351,7 +351,7 @@ describe('CustomerService - Resource Consumption', () => {
       prisma.customer.findUnique.mockResolvedValue({ id: 23, deletedAt: null, assignedTeamId: null });
       prisma.team.findFirst.mockResolvedValue(null);
 
-      await expect(service.assignTeam(23, 2, { id: 4, role: 'COMPANY_ADMIN', customerId: 44 }))
+      await expect(service.assignTeam(23, 2, { id: 4, role: 'TENANT_ADMIN', customerId: 44 }))
         .rejects.toThrow('Team #2 not found in your organization.');
       expect(prisma.team.findFirst).toHaveBeenCalledWith(expect.objectContaining({
         where: { id: 2, customerId: 44 },

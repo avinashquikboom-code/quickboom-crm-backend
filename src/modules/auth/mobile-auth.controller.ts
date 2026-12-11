@@ -38,7 +38,7 @@ export class MobileAuthController {
   @ApiResponse({ status: 200, description: 'User logged in successfully' })
   async verifyOtp(@Body() dto: VerifyMobileOtpDto, @Headers('x-app') app?: string) {
     const appName = String(app || '').toLowerCase();
-    return this.authService.verifyOtp(dto, appName === 'crm', appName === 'customer', appName === 'company_admin');
+    return this.authService.verifyOtp(dto, appName === 'crm', appName === 'customer');
   }
 
   // ✅ CUSTOMER LOGIN
@@ -58,7 +58,6 @@ export class MobileAuthController {
       undefined,
       appName === 'crm',
       false,
-      appName === 'company_admin',
     );
   }
 
@@ -73,31 +72,7 @@ export class MobileAuthController {
     @Headers('x-app') app?: string,
   ) {
     const appName = String(app || '').toLowerCase();
-    return this.authService.login(loginDto.email, loginDto.password, 'EMPLOYEE', appName === 'crm', false, appName === 'company_admin');
-  }
-
-  // ✅ COMPANY ADMIN LOGIN
-  @Public()
-  @Post('login/company-admin')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Company Admin mobile login' })
-  @ApiResponse({ status: 200, description: 'Company admin logged in successfully' })
-  async loginCompanyAdmin(
-    @Body() loginDto: LoginDto,
-    @Headers('x-app') app?: string,
-  ) {
-    const appName = String(app || '').toLowerCase();
-    return this.authService.login(loginDto.email, loginDto.password, 'COMPANY_ADMIN', appName === 'crm', false, appName === 'company_admin');
-  }
-
-  // ✅ ADMIN PANEL MOBILE LOGIN (REUSES ADMIN PANEL AUTHENTICATION)
-  @Public()
-  @Post('login/admin')
-  @HttpCode(HttpStatus.OK)
-  @ApiOperation({ summary: 'Admin mobile login reusing Admin Panel authentication' })
-  @ApiResponse({ status: 200, description: 'Admin logged in successfully' })
-  async loginAdmin(@Body() loginDto: LoginDto) {
-    return this.authService.loginAdminMobile(loginDto);
+    return this.authService.login(loginDto.email, loginDto.password, 'EMPLOYEE', appName === 'crm', false);
   }
 
   // ✅ LOGOUT

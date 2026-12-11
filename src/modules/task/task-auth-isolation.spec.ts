@@ -112,7 +112,7 @@ describe('Tasks API End-to-End Authentication & Multi-Role Isolation (20A - 20H)
       const userContext = await jwtStrategy.validate({ sub: 50 });
       expect(userContext.id).toBe(50);
       expect(userContext.customerId).toBe(101);
-      expect(userContext.role).toBe('COMPANY_ADMIN');
+      expect(userContext.role).toBe('TENANT_ADMIN');
     });
   });
 
@@ -207,7 +207,7 @@ describe('Tasks API End-to-End Authentication & Multi-Role Isolation (20A - 20H)
     });
   });
 
-  describe('Case G: Valid COMPANY_ADMIN Token', () => {
+  describe('Case G: Valid TENANT_ADMIN Token', () => {
     it('scopes tasks to full company workspace', async () => {
       prisma.task.findMany.mockResolvedValue([
         { id: 3, title: 'Company Wide Task', customerId: 101, proofs: [] },
