@@ -90,6 +90,16 @@ export class MobileAuthController {
     return this.authService.login(loginDto.email, loginDto.password, 'COMPANY_ADMIN', appName === 'crm', false, appName === 'company_admin');
   }
 
+  // ✅ ADMIN PANEL MOBILE LOGIN (REUSES ADMIN PANEL AUTHENTICATION)
+  @Public()
+  @Post('login/admin')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Admin mobile login reusing Admin Panel authentication' })
+  @ApiResponse({ status: 200, description: 'Admin logged in successfully' })
+  async loginAdmin(@Body() loginDto: LoginDto) {
+    return this.authService.login(loginDto, 'ADMIN');
+  }
+
   // ✅ LOGOUT
   @Public()
   @Post('logout')
