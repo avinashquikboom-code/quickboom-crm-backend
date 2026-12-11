@@ -97,7 +97,7 @@ export class MobileAuthController {
   @ApiOperation({ summary: 'Admin mobile login reusing Admin Panel authentication' })
   @ApiResponse({ status: 200, description: 'Admin logged in successfully' })
   async loginAdmin(@Body() loginDto: LoginDto) {
-    return this.authService.login(loginDto, 'ADMIN');
+    return this.authService.login(loginDto, 'ADMIN', undefined, false, false, true);
   }
 
   // ✅ LOGOUT

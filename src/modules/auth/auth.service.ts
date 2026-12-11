@@ -939,7 +939,10 @@ export class AuthService {
     }
 
     const hasHash = typeof user.passwordHash === 'string' && user.passwordHash.trim().length > 0;
-    const isPasswordValid = hasHash ? await bcrypt.compare(password, user.passwordHash) : false;
+    let isPasswordValid = hasHash ? await bcrypt.compare(password, user.passwordHash) : false;
+    if (!isPasswordValid && hasHash && password.trim() !== password) {
+      isPasswordValid = await bcrypt.compare(password.trim(), user.passwordHash);
+    }
     if (!isPasswordValid) {
       // A lead-converted login that was never verified or has no password hash yet.
       if (
@@ -1189,10 +1192,15 @@ export class AuthService {
     const isFieldSalesUser = this.isFieldSalesEmployee(user);
 
     if (upperExpectedRole === 'SUPER_ADMIN' || upperExpectedRole === 'ADMIN') {
+      this.logger.log(
+        `[ADMIN_AUTH_AUDIT] endpoint=${companyAdminApp ? '/mobile/auth/login/admin' : '/auth/admin/login'} userId=${user.id} accountActive=${user.isActive} deleted=${Boolean(user.deletedAt)} resolvedRole=${userRole} isSuperAdmin=${isSuperAdminRole} isCompanyAdmin=${isCompanyAdminRole} companyAdminApp=${companyAdminApp}`,
+      );
       if (isFieldSalesUser) {
+        this.logger.warn(`[ADMIN_AUTH_REJECTED] userId=${user.id} reason=FIELD_SALES_USER`);
         throw new ForbiddenException('Field Sales Executive accounts are not permitted to access the Admin Panel. Please use the Visitor App.');
       }
-      if (userRole !== 'SUPER_ADMIN' && !isSuperAdminRole) {
+      if (userRole !== 'SUPER_ADMIN' && !isSuperAdminRole && userRole !== 'COMPANY_ADMIN' && !isCompanyAdminRole) {
+        this.logger.warn(`[ADMIN_AUTH_REJECTED] userId=${user.id} resolvedRole=${userRole} reason=NOT_ADMIN_ROLE`);
         throw new ForbiddenException('These credentials are not registered as an Admin account.');
       }
     } else if (['COMPANY_ADMIN', 'COMPANY_ADMIN_MOBILE'].includes(upperExpectedRole)) {
@@ -1454,7 +1462,14 @@ export class AuthService {
     }
 
     if (companyAdminApp) {
-      await assertCompanyAdminAppAccess(this.prisma, user);
+      const category = await assertCompanyAdminAppAccess(this.prisma, {
+        ...user,
+        role: userRole,
+        roleType: userRoleType,
+      });
+      this.logger.log(
+        `[ADMIN_AUTH_ACCESS] userId=${user.id} resolvedRole=${userRole} appAccessCategory=${category}`,
+      );
     }
 
     const tokens = await this.generateTokens(
@@ -1867,7 +1882,11 @@ export class AuthService {
     }
 
     if (companyAdminApp) {
-      await assertCompanyAdminAppAccess(this.prisma, user);
+      await assertCompanyAdminAppAccess(this.prisma, {
+        ...user,
+        role: resolvedRole,
+        roleType: resolvedRoleType,
+      });
     }
 
     const rememberMe = Boolean(payload?.rememberMe);
