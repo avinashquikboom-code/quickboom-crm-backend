@@ -820,20 +820,30 @@ export class AuthService {
 
     if (!user) {
       if (isAdminPanelLogin) {
+        const adminInclude = {
+          customer: true,
+          userRoles: {
+            include: { role: true },
+          },
+        };
+        const adminOr = [
+          ...emailConditions,
+          ...(rawInput ? [{ phone: rawInput }] : []),
+        ];
         user = await this.prisma.user.findFirst({
           where: {
-            OR: [
-              ...emailConditions,
-              ...(rawInput ? [{ phone: rawInput }] : []),
-            ],
+            deletedAt: null,
+            OR: adminOr,
           },
-          include: {
-            customer: true,
-            userRoles: {
-              include: { role: true },
-            },
-          },
+          include: adminInclude,
+          orderBy: [{ isActive: 'desc' }, { id: 'asc' }],
         });
+        if (!user) {
+          user = await this.prisma.user.findFirst({
+            where: { OR: adminOr },
+            include: adminInclude,
+          });
+        }
       } else {
         user = await this.prisma.user.findFirst({
           where: {
