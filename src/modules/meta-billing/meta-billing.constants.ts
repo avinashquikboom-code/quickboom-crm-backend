@@ -24,7 +24,6 @@ export const META_BILLING_OPTIONAL_SCOPES = ['ads_management'] as const;
 
 export const META_BILLING_ALL_OAUTH_SCOPES = [
   ...META_BILLING_REQUIRED_SCOPES,
-  ...META_BILLING_OPTIONAL_SCOPES,
 ];
 
 export const STALE_SYNC_THRESHOLD_MS = 30 * 60 * 1000; // 30 minutes

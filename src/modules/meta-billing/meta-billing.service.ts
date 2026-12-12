@@ -371,12 +371,31 @@ export class MetaBillingService {
       grantedScopes.includes('ads_read') ||
       grantedScopes.includes('ads_management');
 
+    const activeConnections =
+      typeof this.prisma.metaBillingConnection.findMany === 'function'
+        ? await this.prisma.metaBillingConnection.findMany({
+            where: { customerId, deletedAt: null },
+            select: { id: true },
+          })
+        : [conn];
+    const activeCount = Array.isArray(activeConnections)
+      ? activeConnections.length
+      : 1;
+
     const wabas = hasWabaScope
       ? await this.graphClient.discoverBusinessWabas(conn.businessId, accessToken)
       : [];
     const adAccounts = hasAdsScope
-      ? await this.graphClient.discoverBusinessAdAccounts(conn.businessId, accessToken)
+      ? await this.graphClient.discoverBusinessAdAccounts(
+          conn.businessId,
+          accessToken,
+          { allowUnmatchedMeFallback: activeCount <= 1 },
+        )
       : [];
+
+    this.logger.log(
+      `[META_BILLING_DIAGNOSTICS] portfolioId=${conn.businessId} hasWabaScope=${hasWabaScope} hasAdsScope=${hasAdsScope} wabaCount=${wabas.length} adAccountCount=${adAccounts.length}`,
+    );
 
     const persistAssets = async (tx: any) => {
       for (const w of wabas) {
