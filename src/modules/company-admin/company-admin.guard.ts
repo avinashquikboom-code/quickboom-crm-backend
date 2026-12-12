@@ -9,7 +9,7 @@ export type WorkspaceRole = 'SUPER_ADMIN' | 'TENANT_ADMIN' | 'DEPARTMENT_HEAD';
 
 export interface WorkspaceContext {
   userId: number;
-  customerId: number;
+  customerId: number | null;
   employeeId: number | null;
   departmentId: number | null;
   workspaceRole: WorkspaceRole;
@@ -53,9 +53,23 @@ export class CompanyAdminGuard implements CanActivate {
     const user = req.user;
     if (!user) throw new ForbiddenException('Not authenticated');
 
-    const customerId: number | undefined =
-      user.customerId || user.employee?.customerId;
-    if (!customerId) {
+    const isSuperAdmin =
+      String(user.role || '')
+        .toUpperCase()
+        .replace(/[\s_]+/g, '') === 'SUPERADMIN' ||
+      (Array.isArray(user.roles) &&
+        user.roles.some(
+          (r: any) =>
+            String(r).toUpperCase().replace(/[\s_]+/g, '') === 'SUPERADMIN',
+        ));
+
+    const requestedCustomerId =
+      Number(req.query?.customerId || req.headers['x-customer-id']) || null;
+    const customerId: number | null = isSuperAdmin
+      ? requestedCustomerId || user.customerId || user.employee?.customerId || null
+      : user.customerId || user.employee?.customerId || null;
+
+    if (!customerId && !isSuperAdmin) {
       throw new ForbiddenException(
         'No company association found on this account.',
       );
@@ -86,11 +100,6 @@ export class CompanyAdminGuard implements CanActivate {
       req.workspaceContext = wsCtx;
       return true;
     }
-
-    const isSuperAdmin = String(user.role || '')
-      .toUpperCase()
-      .replace(/[\s_]+/g, '')
-      === 'SUPERADMIN';
 
     const wsCtx: WorkspaceContext = {
       userId: user.id,
