@@ -36,7 +36,7 @@ import {
 import { MAX_SINGLE_UPLOAD_BYTES } from './storage-management.constants';
 import { StorageManagementService } from './storage-management.service';
 
-@ApiTags('Storage Management (Admin)')
+@ApiTags('Storage(Admin)')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard)
 @Controller('storage')
@@ -284,7 +284,7 @@ export class AdminStorageController {
   }
 }
 
-@ApiTags('Storage Management (Employee App)')
+@ApiTags('Storage(Employee App)')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard)
 @Controller('mobile/employee/storage')
