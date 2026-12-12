@@ -75,6 +75,21 @@ export class MobileAuthController {
     return this.authService.login(loginDto.email, loginDto.password, 'EMPLOYEE', appName === 'crm', false);
   }
 
+  // ✅ COMPANY ADMIN LOGIN (the CRM app's admin tab posts here)
+  // Uses the TENANT_ADMIN gate in AuthService.login, which is the company-admin role on this branch.
+  @Public()
+  @Post('login/company-admin')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Company Admin mobile login' })
+  @ApiResponse({ status: 200, description: 'Company admin logged in successfully' })
+  async loginCompanyAdmin(
+    @Body() loginDto: LoginDto,
+    @Headers('x-app') app?: string,
+  ) {
+    const appName = String(app || '').toLowerCase();
+    return this.authService.login(loginDto.email, loginDto.password, 'TENANT_ADMIN', appName === 'crm', false);
+  }
+
   // ✅ LOGOUT
   @Public()
   @Post('logout')
