@@ -457,11 +457,20 @@ export class MetaGraphClientService {
   async discoverBusinessAdAccounts(
     businessId: string,
     accessToken: string,
+    options?: { allowUnmatchedMeFallback?: boolean },
   ): Promise<MetaDiscoveredAdAccount[]> {
     const fields =
       'id,account_id,name,currency,timezone_name,account_status,balance,amount_spent,spend_cap,funding_source_details,is_prepay_account,disable_reason';
     let lastError: MetaGraphApiError | null = null;
     let anySucceeded = false;
+
+    const logMetaErr = (endpoint: string, err: unknown) => {
+      if (err instanceof MetaGraphApiError) {
+        this.logger.warn(
+          `[META_BILLING_DIAGNOSTICS] portfolioId=${businessId} endpoint=${endpoint} status=${err.httpStatus ?? 'unknown'} metaCode=${err.code ?? 'none'} subcode=${err.subcode ?? 'none'} message="${err.message}"`,
+        );
+      }
+    };
 
     const [owned, client] = await Promise.all([
       this.requestWithRetry<{ data?: any[] }>(
@@ -470,9 +479,13 @@ export class MetaGraphClientService {
       )
         .then((res) => {
           anySucceeded = true;
+          this.logger.log(
+            `[META_BILLING_DIAGNOSTICS] portfolioId=${businessId} endpoint=owned_ad_accounts status=200 count=${res?.data?.length ?? 0}`,
+          );
           return res;
         })
         .catch((err) => {
+          logMetaErr('owned_ad_accounts', err);
           if (err instanceof MetaGraphApiError) {
             if (err.isTokenExpired) throw err;
             lastError = err;
@@ -485,9 +498,13 @@ export class MetaGraphClientService {
       )
         .then((res) => {
           anySucceeded = true;
+          this.logger.log(
+            `[META_BILLING_DIAGNOSTICS] portfolioId=${businessId} endpoint=client_ad_accounts status=200 count=${res?.data?.length ?? 0}`,
+          );
           return res;
         })
         .catch((err) => {
+          logMetaErr('client_ad_accounts', err);
           if (err instanceof MetaGraphApiError) {
             if (err.isTokenExpired) throw err;
             lastError = err;
@@ -502,7 +519,7 @@ export class MetaGraphClientService {
       if (mapped.adAccountId && !byId.has(mapped.adAccountId)) {
         if (mapped.availableFunds === null && mapped.outstandingAmount === null) {
           this.logger.warn(
-            `[META_BILLING_FIELDS] businessId=${businessId} adAccountId=${mapped.actId} billingType=${mapped.billingType} missingBalance=true`,
+            `[META_BILLING_DIAGNOSTICS] portfolioId=${businessId} adAccountId=${mapped.actId} billingType=${mapped.billingType} unavailableFields=availableFunds,outstandingAmount`,
           );
         }
         byId.set(mapped.adAccountId, mapped);
@@ -516,9 +533,13 @@ export class MetaGraphClientService {
       )
         .then((res) => {
           anySucceeded = true;
+          this.logger.log(
+            `[META_BILLING_DIAGNOSTICS] portfolioId=${businessId} endpoint=me/adaccounts status=200 count=${res?.data?.length ?? 0}`,
+          );
           return res;
         })
         .catch((err) => {
+          logMetaErr('me/adaccounts', err);
           if (err instanceof MetaGraphApiError) {
             if (err.isTokenExpired) throw err;
             lastError = err;
@@ -526,7 +547,12 @@ export class MetaGraphClientService {
           return { data: [] };
         });
       for (const raw of meAds?.data || []) {
-        if (raw?.business?.id && String(raw.business.id) !== String(businessId)) {
+        const rawBizId = raw?.business?.id ? String(raw.business.id) : null;
+        if (
+          !options?.allowUnmatchedMeFallback &&
+          rawBizId &&
+          rawBizId !== String(businessId)
+        ) {
           continue;
         }
         const mapped = this.mapAdAccount(raw);
@@ -541,7 +567,7 @@ export class MetaGraphClientService {
     }
 
     this.logger.log(
-      `[META_BILLING_DISCOVERY] businessId=${businessId} discoveredAdAccounts=${byId.size}`,
+      `[META_BILLING_DIAGNOSTICS] portfolioId=${businessId} discoveredAdAccounts=${byId.size}`,
     );
     return Array.from(byId.values());
   }
