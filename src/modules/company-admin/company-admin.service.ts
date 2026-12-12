@@ -19,8 +19,12 @@ export class CompanyAdminService {
     private readonly notificationService: NotificationService,
   ) {}
 
+  private companyScope(ctx: WorkspaceContext): Record<string, any> {
+    return ctx.customerId ? { customerId: ctx.customerId } : {};
+  }
+
   private employeeScope(ctx: WorkspaceContext) {
-    const where: any = { customerId: ctx.customerId };
+    const where: any = this.companyScope(ctx);
     if (ctx.departmentId) where.departmentId = ctx.departmentId;
     return where;
   }
@@ -39,10 +43,12 @@ export class CompanyAdminService {
           designation: true,
         },
       }),
-      this.prisma.customer.findUnique({
-        where: { id: ctx.customerId },
-        select: { id: true, name: true, email: true, logo: true },
-      }),
+      ctx.customerId
+        ? this.prisma.customer.findUnique({
+            where: { id: ctx.customerId },
+            select: { id: true, name: true, email: true, logo: true },
+          })
+        : Promise.resolve(null),
       ctx.departmentId
         ? this.prisma.department.findUnique({
             where: { id: ctx.departmentId },
@@ -908,5 +914,464 @@ export class CompanyAdminService {
         count: r._count._all,
       })),
     };
+  }
+
+  async getAnalytics(ctx: WorkspaceContext, query: any = {}) {
+    const cScope = this.companyScope(ctx);
+    const empWhere = this.employeeScope(ctx);
+    const monthsCount = query?.range === '12m' ? 12 : 6;
+    const attendanceRange = query?.attendanceRange === 'weekly' ? 'weekly' : 'daily';
+
+    const now = new Date();
+    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const tomorrowStart = new Date(todayStart.getTime() + 24 * 60 * 60 * 1000);
+    const weekStart = new Date(todayStart.getTime() - 6 * 24 * 60 * 60 * 1000);
+    const attFrom = attendanceRange === 'weekly' ? weekStart : todayStart;
+
+    const monthBuckets: Array<{ year: number; month: number; label: string; start: Date; end: Date }> = [];
+    const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    for (let i = monthsCount - 1; i >= 0; i--) {
+      const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      const next = new Date(d.getFullYear(), d.getMonth() + 1, 1);
+      monthBuckets.push({
+        year: d.getFullYear(),
+        month: d.getMonth(),
+        label: monthNames[d.getMonth()],
+        start: d,
+        end: next,
+      });
+    }
+    const rangeStart = monthBuckets[0].start;
+
+    const [
+      totalUsers,
+      totalEmployees,
+      activeEmployees,
+      activeTeams,
+      totalProjects,
+      activeProjects,
+      completedProjects,
+      pendingProjects,
+      overdueProjects,
+      totalCrmLeads,
+      pendingLeaveRequests,
+      unreadNotifications,
+      employeeJoinDates,
+      attendanceRows,
+      leadRows,
+      invoiceRows,
+    ] = await Promise.all([
+      this.prisma.user.count({ where: { customerId: ctx.customerId, deletedAt: null } }),
+      this.prisma.employee.count({ where: empWhere }),
+      this.prisma.employee.count({ where: { ...empWhere, status: 'ACTIVE' } }),
+      this.prisma.team.count({ where: { customerId: ctx.customerId, isActive: true } }),
+      this.prisma.hrmProject.count({
+        where: { customerId: ctx.customerId, deletedAt: null, isArchived: false },
+      }),
+      this.prisma.hrmProject.count({
+        where: {
+          customerId: ctx.customerId,
+          deletedAt: null,
+          isArchived: false,
+          status: HrmProjectStatus.ACTIVE,
+        },
+      }),
+      this.prisma.hrmProject.count({
+        where: {
+          customerId: ctx.customerId,
+          deletedAt: null,
+          isArchived: false,
+          status: HrmProjectStatus.COMPLETED,
+        },
+      }),
+      this.prisma.hrmProject.count({
+        where: {
+          customerId: ctx.customerId,
+          deletedAt: null,
+          isArchived: false,
+          status: { in: [HrmProjectStatus.PLANNING, HrmProjectStatus.UPCOMING, HrmProjectStatus.ON_HOLD] },
+        },
+      }),
+      this.prisma.hrmProject.count({
+        where: {
+          customerId: ctx.customerId,
+          deletedAt: null,
+          isArchived: false,
+          status: { notIn: [HrmProjectStatus.COMPLETED, HrmProjectStatus.CANCELLED] },
+          expectedEndDate: { lt: now },
+        },
+      }),
+      this.prisma.lead.count({ where: { customerId: ctx.customerId, deletedAt: null } }),
+      this.prisma.leaveRequest.count({
+        where: { customerId: ctx.customerId, status: 'PENDING' },
+      }),
+      this.prisma.notification.count({
+        where: { userId: ctx.userId, isRead: false },
+      }).catch(() => 0),
+      this.prisma.employee.findMany({
+        where: empWhere,
+        select: { joiningDate: true, createdAt: true },
+      }),
+      this.prisma.attendance.findMany({
+        where: {
+          customerId: ctx.customerId,
+          date: { gte: attFrom, lt: tomorrowStart },
+        },
+        select: { status: true, isLate: true, date: true },
+      }),
+      this.prisma.lead.findMany({
+        where: { customerId: ctx.customerId, deletedAt: null },
+        select: { status: true, convertedAt: true, createdAt: true },
+      }),
+      this.prisma.invoice.findMany({
+        where: {
+          customerId: ctx.customerId,
+          deletedAt: null,
+          issueDate: { gte: rangeStart },
+        },
+        select: { issueDate: true, paidAmount: true, totalAmount: true },
+      }),
+    ]);
+
+    // A. Employee Growth (cumulative & monthly)
+    const employeeGrowth = monthBuckets.map((b) => {
+      const count = employeeJoinDates.filter((e) => {
+        const dt = new Date(e.joiningDate || e.createdAt);
+        return dt < b.end;
+      }).length;
+      return { label: b.label, count };
+    });
+
+    const curEmp = employeeGrowth[employeeGrowth.length - 1]?.count ?? 0;
+    const prevEmp = employeeGrowth[employeeGrowth.length - 2]?.count ?? 0;
+    const employeeGrowthPercent =
+      prevEmp > 0 ? Number((((curEmp - prevEmp) / prevEmp) * 100).toFixed(1)) : null;
+
+    // B. Attendance Analytics
+    let present = 0;
+    let absent = 0;
+    let late = 0;
+    let onLeave = 0;
+    let attendanceToday = 0;
+    for (const row of attendanceRows) {
+      const st = String(row.status || '').toUpperCase();
+      const rowDate = new Date(row.date);
+      if (rowDate >= todayStart && rowDate < tomorrowStart && ['PRESENT', 'HALF_DAY', 'LATE'].includes(st)) {
+        attendanceToday++;
+      }
+      if (row.isLate || st === 'LATE') late++;
+      if (st === 'ABSENT') absent++;
+      else if (st === 'ON_LEAVE' || st === 'LEAVE') onLeave++;
+      else if (st === 'PRESENT' || st === 'HALF_DAY') present++;
+    }
+
+    // C. CRM Leads Analytics
+    let won = 0;
+    let lost = 0;
+    let pending = 0;
+    let converted = 0;
+    for (const l of leadRows) {
+      const st = String(l.status || '').toUpperCase();
+      if (l.convertedAt || st === 'CONVERTED') converted++;
+      if (st === 'WON' || st === 'CLOSED_WON') won++;
+      else if (st === 'LOST' || st === 'CLOSED_LOST' || st === 'REJECTED') lost++;
+      else pending++;
+    }
+    const leadTrend = monthBuckets.map((b) => ({
+      label: b.label,
+      count: leadRows.filter((l) => {
+        const dt = new Date(l.createdAt);
+        return dt >= b.start && dt < b.end;
+      }).length,
+    }));
+    const curLeads = leadTrend[leadTrend.length - 1]?.count ?? 0;
+    const prevLeads = leadTrend[leadTrend.length - 2]?.count ?? 0;
+    const leadsGrowthPercent =
+      prevLeads > 0 ? Number((((curLeads - prevLeads) / prevLeads) * 100).toFixed(1)) : null;
+
+    // E. Revenue Analytics (only when real invoice records exist)
+    const revenueSeries = monthBuckets.map((b) => {
+      const amount = invoiceRows
+        .filter((inv) => {
+          const dt = new Date(inv.issueDate);
+          return dt >= b.start && dt < b.end;
+        })
+        .reduce((sum, inv) => sum + Number(inv.paidAmount || inv.totalAmount || 0), 0);
+      return { label: b.label, amount: Number(amount.toFixed(2)) };
+    });
+    const hasRevenueData = invoiceRows.length > 0 && revenueSeries.some((r) => r.amount > 0);
+    const currentMonthRevenue = revenueSeries[revenueSeries.length - 1]?.amount ?? 0;
+    const previousMonthRevenue = revenueSeries[revenueSeries.length - 2]?.amount ?? 0;
+
+    return {
+      kpis: {
+        totalUsers,
+        totalEmployees,
+        activeEmployees,
+        activeTeams,
+        totalProjects,
+        activeProjects,
+        totalCrmLeads,
+        attendanceToday,
+        pendingLeaveRequests,
+        unreadNotifications,
+        employeeGrowthPercent,
+        leadsGrowthPercent,
+      },
+      employeeGrowth,
+      attendanceAnalytics: {
+        range: attendanceRange,
+        present,
+        absent,
+        late,
+        onLeave,
+      },
+      leadsAnalytics: {
+        total: totalCrmLeads,
+        won,
+        lost,
+        pending,
+        converted,
+        trend: leadTrend,
+      },
+      projectAnalytics: {
+        total: totalProjects,
+        active: activeProjects,
+        completed: completedProjects,
+        pending: pendingProjects,
+        overdue: overdueProjects,
+      },
+      revenueAnalytics: hasRevenueData
+        ? {
+            available: true,
+            currency: 'INR',
+            currentMonthRevenue,
+            previousMonthRevenue,
+            series: revenueSeries,
+          }
+        : {
+            available: false,
+            currency: 'INR',
+            currentMonthRevenue: 0,
+            previousMonthRevenue: 0,
+            series: [],
+          },
+    };
+  }
+
+  async listRequests(ctx: WorkspaceContext, query: any = {}) {
+    const statusFilter = String(query?.status || '').toUpperCase();
+    const empWhere = this.employeeScope(ctx);
+
+    const [leaveRequests, overtimeRequests, projectRequests] = await Promise.all([
+      this.prisma.leaveRequest.findMany({
+        where: {
+          customerId: ctx.customerId,
+          employee: empWhere,
+          ...(statusFilter ? { status: statusFilter as any } : {}),
+        },
+        include: {
+          employee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+          leaveType: { select: { name: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+      }),
+      this.prisma.overtimeRequest.findMany({
+        where: {
+          customerId: ctx.customerId,
+          employee: empWhere,
+          ...(statusFilter ? { status: statusFilter as any } : {}),
+        },
+        include: {
+          employee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 30,
+      }),
+      this.prisma.hrmProject.findMany({
+        where: {
+          customerId: ctx.customerId,
+          deletedAt: null,
+          approvalStatus: statusFilter === 'PENDING'
+            ? 'PENDING_APPROVAL'
+            : statusFilter === 'APPROVED'
+              ? 'APPROVED'
+              : statusFilter === 'REJECTED'
+                ? 'REJECTED'
+                : { in: ['PENDING_APPROVAL', 'APPROVED', 'REJECTED', 'CHANGES_REQUESTED'] },
+        },
+        include: {
+          createdByEmployee: { select: { id: true, firstName: true, lastName: true, employeeCode: true } },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 25,
+      }),
+    ]);
+
+    const items = [
+      ...leaveRequests.map((l) => ({
+        id: l.id,
+        requestType: 'LEAVE',
+        sourceModule: 'Attendance & Leaves',
+        title: `${l.leaveType?.name || 'Leave'} Request (${l.days}d)`,
+        description: l.reason || `${new Date(l.fromDate).toLocaleDateString()} – ${new Date(l.toDate).toLocaleDateString()}`,
+        requesterName: l.employee ? `${l.employee.firstName} ${l.employee.lastName}`.trim() : 'Employee',
+        requesterCode: l.employee?.employeeCode || '',
+        status: l.status,
+        decisionReason: l.rejectionReason || null,
+        createdAt: l.createdAt,
+      })),
+      ...overtimeRequests.map((o) => ({
+        id: o.id,
+        requestType: 'OVERTIME',
+        sourceModule: 'Attendance & Leaves',
+        title: `Overtime Request (${o.startTime}–${o.endTime})`,
+        description: o.reason || `Overtime on ${new Date(o.overtimeDate).toLocaleDateString()}`,
+        requesterName: o.employee ? `${o.employee.firstName} ${o.employee.lastName}`.trim() : 'Employee',
+        requesterCode: o.employee?.employeeCode || '',
+        status: o.status,
+        decisionReason: o.rejectionReason || null,
+        createdAt: o.createdAt,
+      })),
+      ...projectRequests.map((p) => ({
+        id: p.id,
+        requestType: 'PROJECT_APPROVAL',
+        sourceModule: 'Projects',
+        title: `Project Approval: ${p.name}`,
+        description: p.description || `Project Code ${p.code}`,
+        requesterName: p.createdByEmployee
+          ? `${p.createdByEmployee.firstName} ${p.createdByEmployee.lastName}`.trim()
+          : 'Developer',
+        requesterCode: p.createdByEmployee?.employeeCode || '',
+        status: p.approvalStatus === 'PENDING_APPROVAL' ? 'PENDING' : p.approvalStatus,
+        decisionReason: p.rejectionReason || null,
+        createdAt: p.createdAt,
+      })),
+    ].sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+
+    return {
+      items,
+      pendingCount: items.filter((i) => i.status === 'PENDING').length,
+    };
+  }
+
+  async decideRequest(
+    ctx: WorkspaceContext,
+    rawType: string,
+    id: number,
+    body: { action?: string; reason?: string },
+  ) {
+    const type = String(rawType || '').toUpperCase();
+    const action = String(body?.action || '').toUpperCase();
+    const reason = (body?.reason || '').trim();
+
+    if (!['APPROVE', 'REJECT', 'REQUEST_INFO'].includes(action)) {
+      throw new BadRequestException('Invalid decision action. Expected APPROVE, REJECT, or REQUEST_INFO.');
+    }
+    if ((action === 'REJECT' || action === 'REQUEST_INFO') && !reason) {
+      throw new BadRequestException('A reason or note is required for this decision.');
+    }
+
+    if (type === 'OVERTIME') {
+      if (action === 'REQUEST_INFO') {
+        throw new BadRequestException('Overtime requests only support APPROVE or REJECT.');
+      }
+      return this.decideOvertime(
+        ctx,
+        id,
+        action === 'APPROVE' ? 'APPROVED' : 'REJECTED',
+        reason,
+      );
+    }
+
+    if (type === 'LEAVE') {
+      const leave = await this.prisma.leaveRequest.findFirst({
+        where: { id, customerId: ctx.customerId },
+        include: { employee: { select: { userId: true, firstName: true, lastName: true } } },
+      });
+      if (!leave) throw new NotFoundException(`Leave request #${id} not found`);
+
+      const nextStatus =
+        action === 'APPROVE' ? 'APPROVED' : action === 'REJECT' ? 'REJECTED' : 'PENDING';
+      const updated = await this.prisma.leaveRequest.update({
+        where: { id },
+        data: {
+          status: nextStatus as any,
+          approvedById: ctx.userId,
+          approvedAt: action === 'APPROVE' ? new Date() : leave.approvedAt,
+          rejectionReason: reason || null,
+        },
+      });
+
+      if (leave.employee?.userId) {
+        await this.notificationService
+          .sendPushNotification({
+            userId: leave.employee.userId,
+            customerId: ctx.customerId,
+            title:
+              action === 'APPROVE'
+                ? 'Leave Request Approved'
+                : action === 'REJECT'
+                  ? 'Leave Request Rejected'
+                  : 'Additional Info Requested for Leave',
+            body:
+              action === 'APPROVE'
+                ? 'Your leave request has been approved.'
+                : reason,
+            type: 'LEAVE_DECISION',
+            data: { requestType: 'LEAVE', requestId: String(id), action },
+          })
+          .catch(() => null);
+      }
+
+      return updated;
+    }
+
+    if (type === 'PROJECT_APPROVAL') {
+      const project = await this.prisma.hrmProject.findFirst({
+        where: { id, customerId: ctx.customerId, deletedAt: null },
+        include: { createdByEmployee: { select: { userId: true } } },
+      });
+      if (!project) throw new NotFoundException(`Project #${id} not found`);
+
+      const nextApproval =
+        action === 'APPROVE'
+          ? 'APPROVED'
+          : action === 'REJECT'
+            ? 'REJECTED'
+            : 'CHANGES_REQUESTED';
+
+      const updated = await this.prisma.hrmProject.update({
+        where: { id },
+        data: {
+          approvalStatus: nextApproval as any,
+          status: action === 'APPROVE' ? HrmProjectStatus.ACTIVE : project.status,
+          rejectionReason: reason || null,
+        },
+      });
+
+      if (project.createdByEmployee?.userId) {
+        await this.notificationService
+          .sendPushNotification({
+            userId: project.createdByEmployee.userId,
+            customerId: ctx.customerId,
+            title:
+              action === 'APPROVE'
+                ? `Project Approved: ${project.name}`
+                : action === 'REJECT'
+                  ? `Project Rejected: ${project.name}`
+                  : `Changes Requested: ${project.name}`,
+            body: reason || `Project "${project.name}" status updated to ${nextApproval}.`,
+            type: 'PROJECT_APPROVAL',
+            data: { requestType: 'PROJECT_APPROVAL', projectId: String(id), action },
+          })
+          .catch(() => null);
+      }
+
+      return updated;
+    }
+
+    throw new BadRequestException(`Unsupported request type: ${rawType}`);
   }
 }
