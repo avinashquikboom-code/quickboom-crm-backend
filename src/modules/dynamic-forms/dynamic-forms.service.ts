@@ -496,6 +496,21 @@ export class DynamicFormsService {
       throw new BadRequestException('Form has no version to publish');
     }
 
+    const version = await this.getVersionWithSchema(targetVersionId);
+    const totalFields = (version?.sections || []).reduce(
+      (sum: number, s: any) => sum + (s.fields?.length || 0),
+      0,
+    ) + (version?.fields?.length || 0);
+    if (!version || totalFields === 0) {
+      throw new BadRequestException(
+        'Cannot publish an empty form. Add at least one field before publishing.',
+      );
+    }
+
+    const activeSlug = form.slug?.trim()
+      ? form.slug
+      : await this.ensureUniqueSlug(form.name);
+
     const now = new Date();
     await this.prisma.$transaction(async (tx) => {
       await tx.dynamicFormVersion.update({
@@ -505,6 +520,7 @@ export class DynamicFormsService {
       await tx.dynamicForm.update({
         where: { id: formId },
         data: {
+          slug: activeSlug,
           status: 'PUBLISHED',
           activeVersionId: targetVersionId,
           publishedAt: now,
@@ -759,9 +775,23 @@ export class DynamicFormsService {
       throw new NotFoundException('Form not found or not published');
     }
     if (form.status === 'CLOSED') {
+      const closedMsg = (form.settingsJson as any)?.closedMessage;
       throw new BadRequestException({
         code: 'FORM_CLOSED',
-        message: 'This form is currently closed and no longer accepting submissions.',
+        message:
+          closedMsg ||
+          'This form is currently closed and no longer accepting submissions.',
+        formName: form.name,
+      });
+    }
+    const expiresAt = (form.settingsJson as any)?.expiresAt;
+    if (expiresAt && new Date(expiresAt).getTime() <= Date.now()) {
+      const closedMsg = (form.settingsJson as any)?.closedMessage;
+      throw new BadRequestException({
+        code: 'FORM_EXPIRED',
+        message:
+          closedMsg ||
+          'This form has expired and is no longer accepting submissions.',
         formName: form.name,
       });
     }
@@ -879,7 +909,17 @@ export class DynamicFormsService {
       throw new NotFoundException('Form not found or not published');
     }
     if (form.status === 'CLOSED') {
-      throw new BadRequestException('This form is closed and no longer accepting submissions.');
+      throw new BadRequestException(
+        (form.settingsJson as any)?.closedMessage ||
+          'This form is closed and no longer accepting submissions.',
+      );
+    }
+    const expiresAt = (form.settingsJson as any)?.expiresAt;
+    if (expiresAt && new Date(expiresAt).getTime() <= Date.now()) {
+      throw new BadRequestException(
+        (form.settingsJson as any)?.closedMessage ||
+          'This form has expired and is no longer accepting submissions.',
+      );
     }
     if (!form.activeVersionId) {
       throw new BadRequestException('Form has no active published version');
