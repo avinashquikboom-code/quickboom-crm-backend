@@ -171,6 +171,9 @@ model Customer {
   dataCaptureEmployeeQuotas   DataCaptureEmployeeQuota[]
 
   @@index([deletedAt])
+  dynamicForms                DynamicForm[]
+  dynamicFormSubmissions      DynamicFormSubmission[]
+
   @@index([isActive])
   @@index([assignedEmployeeId])
   @@index([createdByEmployeeId])
@@ -412,6 +415,9 @@ model User {
   hopkidCashApproved                 HopKidGiftCoupon[]          @relation("HopKidCashApprovedBy")
   hopkidCashProcessed                HopKidGiftCoupon[]          @relation("HopKidCashProcessedBy")
   hopkidCouponAuditLogs              HopKidCouponAuditLog[]      @relation("HopKidCouponAuditChangedBy")
+  dynamicFormsCreated                DynamicForm[]               @relation("DynamicFormCreatedBy")
+  dynamicFormSubmissionNotes         DynamicFormSubmissionNote[] @relation("DynamicFormNoteAuthor")
+  dynamicFormAssignmentsAssigned     DynamicFormAssignment[]     @relation("DynamicFormAssignedBy")
 
   @@index([customerId])
   @@index([email])
@@ -841,6 +847,7 @@ model PipelineStage {
   pipeline    Pipeline @relation(fields: [pipelineId], references: [id], onDelete: Cascade)
 
   @@index([pipelineId])
+
   @@index([isActive])
 }
 
@@ -1384,6 +1391,7 @@ model BranchGeofence {
   salaryPolicies     SalaryPolicy[]
 
   @@index([customerId])
+
   @@index([isActive])
 }
 
@@ -1562,6 +1570,7 @@ model Employee {
   issueAssignmentPrev         HrmProjectIssueAssignmentHistory[] @relation("IssueAssignPrev")
   issueAssignmentNext         HrmProjectIssueAssignmentHistory[] @relation("IssueAssignNext")
   issueAssignmentActor        HrmProjectIssueAssignmentHistory[] @relation("IssueAssignActor")
+  dynamicFormAssignments      DynamicFormAssignment[]
 
   @@unique([customerId, employeeCode])
   @@index([customerId])
@@ -1707,6 +1716,7 @@ model PublicHoliday {
   @@index([customerId])
   @@index([officeId])
   @@index([date])
+
   @@index([isActive])
 }
 
@@ -1808,6 +1818,7 @@ model AttendancePolicy {
 
   @@index([customerId])
   @@index([officeId])
+
   @@index([isActive])
 }
 
@@ -1842,6 +1853,7 @@ model LeavePolicy {
 
   @@index([customerId])
   @@index([officeId])
+
   @@index([isActive])
 }
 
@@ -1876,6 +1888,7 @@ model SalaryPolicy {
 
   @@index([customerId])
   @@index([officeId])
+
   @@index([isActive])
 }
 
@@ -1904,6 +1917,7 @@ model ClaimPolicy {
 
   @@index([customerId])
   @@index([officeId])
+
   @@index([isActive])
 }
 
@@ -3188,6 +3202,7 @@ model CustomPlanOption {
   deletedAt            DateTime?
 
   @@index([category])
+
   @@index([isActive])
   @@index([deletedAt])
   @@map("custom_plan_options")
@@ -3668,6 +3683,7 @@ model InfluencerCategory {
   deletedAt   DateTime?
   influencers Influencer[]
 
+
   @@index([isActive])
   @@index([sortOrder])
   @@map("influencer_categories")
@@ -3900,6 +3916,7 @@ model AiServiceConfig {
   deletedAt      DateTime?
 
   @@index([code])
+
   @@index([isActive])
   @@map("ai_service_configs")
 }
@@ -4094,6 +4111,7 @@ model EmailTemplate {
 
   @@index([key])
   @@index([customerId])
+
   @@index([isActive])
   @@index([deletedAt])
   @@map("email_templates")
@@ -4460,6 +4478,7 @@ model SendDetailsDocument {
 
   @@index([customerId])
   @@index([category])
+
   @@index([isActive])
   @@index([deletedAt])
   @@map("send_details_documents")
@@ -7702,4 +7721,234 @@ model DevChatNotificationPreference {
   employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
 
   @@map("dev_chat_notification_preferences")
+}
+
+// ---------------------------------------------------------------------------
+// HOPKID Universal Dynamic Form Builder
+// ---------------------------------------------------------------------------
+
+enum DynamicFormStatus {
+  DRAFT
+  PUBLISHED
+  CLOSED
+  ARCHIVED
+}
+
+enum DynamicFormSubmissionStatus {
+  PENDING
+  UNDER_REVIEW
+  SHORTLISTED
+  APPROVED
+  REJECTED
+  ARCHIVED
+}
+
+model DynamicForm {
+  id              Int                 @id @default(autoincrement())
+  customerId      Int
+  name            String
+  slug            String              @unique
+  description     String?             @db.Text
+  category        String              @default("General")
+  formType        String              @default("General")
+  status          DynamicFormStatus   @default(DRAFT)
+  isTemplate      Boolean             @default(false)
+  layoutMode      String              @default("SINGLE_PAGE")
+  activeVersionId Int?
+  draftVersionId  Int?
+  submissionCount Int                 @default(0)
+  viewCount       Int                 @default(0)
+  settingsJson    Json                @default("{}")
+  designJson      Json                @default("{}")
+  createdById     Int?
+  updatedById     Int?
+  publishedAt     DateTime?
+  closedAt        DateTime?
+  archivedAt      DateTime?
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+
+  customer    Customer                @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  createdBy   User?                   @relation("DynamicFormCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  versions    DynamicFormVersion[]
+  submissions DynamicFormSubmission[]
+
+  @@index([customerId, status])
+  @@index([customerId, category])
+  @@index([slug])
+  @@map("dynamic_forms")
+}
+
+model DynamicFormVersion {
+  id            Int       @id @default(autoincrement())
+  formId        Int
+  versionNumber Int
+  title         String
+  description   String?   @db.Text
+  layoutMode    String    @default("SINGLE_PAGE")
+  settingsJson  Json      @default("{}")
+  designJson    Json      @default("{}")
+  isPublished   Boolean   @default(false)
+  createdById   Int?
+  publishedAt   DateTime?
+  createdAt     DateTime  @default(now())
+
+  form        DynamicForm             @relation(fields: [formId], references: [id], onDelete: Cascade)
+  sections    DynamicFormSection[]
+  fields      DynamicFormField[]
+  submissions DynamicFormSubmission[]
+
+  @@unique([formId, versionNumber])
+  @@index([formId, isPublished])
+  @@map("dynamic_form_versions")
+}
+
+model DynamicFormSection {
+  id               Int     @id @default(autoincrement())
+  versionId        Int
+  sectionKey       String
+  title            String
+  description      String? @db.Text
+  orderIndex       Int     @default(0)
+  isCollapsible    Boolean @default(false)
+  isVisible        Boolean @default(true)
+  conditionalLogic Json?
+  settingsJson     Json    @default("{}")
+
+  version DynamicFormVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  fields  DynamicFormField[]
+
+  @@index([versionId, orderIndex])
+  @@map("dynamic_form_sections")
+}
+
+model DynamicFormField {
+  id               Int     @id @default(autoincrement())
+  versionId        Int
+  sectionId        Int?
+  fieldKey         String
+  fieldType        String
+  label            String
+  placeholder      String?
+  helpText         String? @db.Text
+  description      String? @db.Text
+  isRequired       Boolean @default(false)
+  defaultValue     String? @db.Text
+  optionsJson      Json?
+  validationJson   Json    @default("{}")
+  conditionalLogic Json?
+  width            String  @default("full")
+  orderIndex       Int     @default(0)
+  isHidden         Boolean @default(false)
+  isReadOnly       Boolean @default(false)
+  settingsJson     Json    @default("{}")
+
+  version DynamicFormVersion  @relation(fields: [versionId], references: [id], onDelete: Cascade)
+  section DynamicFormSection? @relation(fields: [sectionId], references: [id], onDelete: SetNull)
+
+  @@index([versionId, orderIndex])
+  @@index([sectionId, orderIndex])
+  @@map("dynamic_form_fields")
+}
+
+model DynamicFormSubmission {
+  id               Int                         @id @default(autoincrement())
+  submissionCode   String                      @unique
+  formId           Int
+  versionId        Int
+  customerId       Int
+  status           DynamicFormSubmissionStatus @default(PENDING)
+  answersJson      Json
+  consentJson      Json                        @default("{}")
+  metadataJson     Json                        @default("{}")
+  submittedByName  String?
+  submittedByEmail String?
+  submittedByPhone String?
+  ipAddress        String?
+  userAgent        String?                     @db.Text
+  submittedAt      DateTime                    @default(now())
+  updatedAt        DateTime                    @updatedAt
+
+  form        DynamicForm                 @relation(fields: [formId], references: [id], onDelete: Cascade)
+  version     DynamicFormVersion          @relation(fields: [versionId], references: [id], onDelete: Restrict)
+  customer    Customer                    @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  files       DynamicFormSubmissionFile[]
+  notes       DynamicFormSubmissionNote[]
+  assignments DynamicFormAssignment[]
+
+  @@index([formId, status, submittedAt])
+  @@index([customerId, submittedAt])
+  @@index([submittedByEmail])
+  @@map("dynamic_form_submissions")
+}
+
+model DynamicFormSubmissionFile {
+  id           Int      @id @default(autoincrement())
+  submissionId Int
+  fieldKey     String
+  fileName     String
+  mimeType     String
+  fileSize     Int
+  storageKey   String
+  storageUrl   String
+  isPrivate    Boolean  @default(true)
+  createdAt    DateTime @default(now())
+
+  submission DynamicFormSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+
+  @@index([submissionId, fieldKey])
+  @@map("dynamic_form_submission_files")
+}
+
+model DynamicFormSubmissionNote {
+  id           Int      @id @default(autoincrement())
+  submissionId Int
+  authorUserId Int?
+  authorName   String
+  note         String   @db.Text
+  createdAt    DateTime @default(now())
+
+  submission DynamicFormSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  author     User?                 @relation("DynamicFormNoteAuthor", fields: [authorUserId], references: [id], onDelete: SetNull)
+
+  @@index([submissionId, createdAt])
+  @@map("dynamic_form_submission_notes")
+}
+
+model DynamicFormAssignment {
+  id           Int      @id @default(autoincrement())
+  submissionId Int
+  employeeId   Int
+  assignedById Int?
+  note         String?  @db.Text
+  assignedAt   DateTime @default(now())
+
+  submission DynamicFormSubmission @relation(fields: [submissionId], references: [id], onDelete: Cascade)
+  employee   Employee              @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  assignedBy User?                 @relation("DynamicFormAssignedBy", fields: [assignedById], references: [id], onDelete: SetNull)
+
+  @@index([submissionId, assignedAt])
+  @@index([employeeId, assignedAt])
+  @@map("dynamic_form_assignments")
+}
+
+model DynamicFormTemplate {
+  id           Int      @id @default(autoincrement())
+  customerId   Int?
+  slug         String   @unique
+  name         String
+  category     String
+  formType     String
+  description  String?  @db.Text
+  isSystem     Boolean  @default(false)
+  schemaJson   Json
+  designJson   Json     @default("{}")
+  settingsJson Json     @default("{}")
+  createdById  Int?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([customerId, category])
+  @@index([isSystem])
+  @@map("dynamic_form_templates")
 }

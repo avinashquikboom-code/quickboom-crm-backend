@@ -72,6 +72,7 @@ import { GeneralSettingsModule } from './modules/general-settings/general-settin
 import { SendDetailsModule } from './modules/send-details/send-details.module';
 import { BusinessGrowthModule } from './modules/business-growth/business-growth.module';
 import { CompanyAdminModule } from './modules/company-admin/company-admin.module';
+import { DynamicFormsModule } from './modules/dynamic-forms/dynamic-forms.module';
 import { AppController } from './app.controller';
 
 @Module({
@@ -152,6 +153,7 @@ import { AppController } from './app.controller';
     SendDetailsModule,
     BusinessGrowthModule,
     CompanyAdminModule,
+    DynamicFormsModule,
   ],
   controllers: [AppController],
   providers: [
