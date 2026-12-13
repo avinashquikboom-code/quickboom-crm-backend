@@ -489,12 +489,15 @@ export class CalendarAutomationService {
 
     const previousStartDate = sub.calendarScheduledStartDate;
 
-    // Cancel only unstarted PENDING/SCHEDULED works for this subscription so already-started/completed works are preserved.
+    // Cancel unstarted works (SCHEDULED and ASSIGNED) for this subscription so
+    // the calendar can be regenerated with the new dates.  Works that have
+    // actually started (IN_PROGRESS, SUBMITTED, etc.) or are completed are
+    // preserved — only the not-yet-started entries are rescheduled.
     await this.prisma.work.updateMany({
       where: {
         customerId,
         subscriptionId: sub.id,
-        status: WorkStatus.SCHEDULED,
+        status: { in: [WorkStatus.SCHEDULED, WorkStatus.ASSIGNED] },
       },
       data: { status: WorkStatus.CANCELLED },
     });
@@ -555,7 +558,7 @@ export class CalendarAutomationService {
       where: {
         customerId,
         subscriptionId: sub.id,
-        status: WorkStatus.SCHEDULED,
+        status: { in: [WorkStatus.SCHEDULED, WorkStatus.ASSIGNED] },
       },
       data: { status: WorkStatus.CANCELLED },
     });
