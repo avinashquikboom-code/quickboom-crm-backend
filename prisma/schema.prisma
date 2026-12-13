@@ -46,6 +46,9 @@ model Customer {
   leadId                      Int?                           @unique
   department                  String?
   notes                       String?
+  calendarAutoScheduleEnabled Boolean?
+  calendarDelayDays           Int?
+  calendarCustomStartDate     DateTime?
   attendancePolicies          AttendancePolicy[]
   auditLogs                   AuditLog[]
   branchGeofences             BranchGeofence[]
@@ -194,9 +197,11 @@ model Plan {
   userLimit         Int?
   leadLimit         Int?
   storageLimit      BigInt?
-  features          Json
-  isActive          Boolean                @default(true)
-  createdAt         DateTime               @default(now())
+  features                    Json
+  isActive                    Boolean                @default(true)
+  calendarAutoScheduleEnabled Boolean?
+  calendarDelayDays           Int?
+  createdAt                   DateTime               @default(now())
   updatedAt         DateTime               @updatedAt
   deletedAt         DateTime?
   subscriptions     CustomerSubscription[]
@@ -234,8 +239,13 @@ model CustomerSubscription {
   customFeatures     Json?
   customLeadLimit    Int?
   customPrice        Float?
-  customStorageLimit BigInt?
-  customUserLimit    Int?
+  customStorageLimit         BigInt?
+  customUserLimit            Int?
+  calendarScheduledStartDate DateTime?
+  calendarDelayDaysSnapshot  Int?
+  calendarConfigSource       String?
+  calendarGenerationStatus   String?                   @default("PENDING")
+  calendarLastGeneratedAt    DateTime?
   payments           PaymentHistory[]
   monthlySchedules   MonthlySchedule[]
   customPlanOrders   CustomPlanOrder[]
@@ -3350,9 +3360,12 @@ model GeneralSetting {
   primaryColor          String?   @default("#163A2E")
   secondaryColor        String?   @default("#204C3D")
   paleColor             String?   @default("#E8F1EC")
-  configVersion         String    @default("1.0.0")
-  lastSyncedAt          DateTime?
-  updatedByUserId       Int?
+  configVersion                 String    @default("1.0.0")
+  lastSyncedAt                  DateTime?
+  updatedByUserId               Int?
+  calendarAutoScheduleEnabled   Boolean   @default(true)
+  calendarDefaultDelayDays      Int       @default(2)
+  calendarApplyToNewCustomers   Boolean   @default(true)
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
@@ -7951,4 +7964,23 @@ model DynamicFormTemplate {
   @@index([customerId, category])
   @@index([isSystem])
   @@map("dynamic_form_templates")
+}
+
+model CustomerCalendarScheduleLog {
+  id                Int       @id @default(autoincrement())
+  customerId        Int
+  subscriptionId    Int?
+  action            String
+  previousStartDate DateTime?
+  newStartDate      DateTime?
+  delayDays         Int?
+  configSource      String?
+  status            String    @default("SUCCESS")
+  notes             String?   @db.Text
+  actorUserId       Int?
+  createdAt         DateTime  @default(now())
+
+  @@index([customerId, createdAt])
+  @@index([subscriptionId, createdAt])
+  @@map("customer_calendar_schedule_logs")
 }

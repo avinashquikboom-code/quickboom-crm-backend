@@ -1,0 +1,481 @@
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { PrismaService } from '../../prisma/prisma.service';
+import { WorkService } from '../work/work.service';
+import { WorkStatus } from '@prisma/client';
+
+@Injectable()
+export class CalendarAutomationService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly workService: WorkService,
+  ) {}
+
+  async getSettings() {
+    const [globalSetting, plans, customerOverrides] = await Promise.all([
+      this.prisma.generalSetting.findFirst({
+        where: { singletonKey: 'DEFAULT' },
+      }),
+      this.prisma.plan.findMany({
+        where: { deletedAt: null },
+        orderBy: { id: 'asc' },
+        select: {
+          id: true,
+          name: true,
+          code: true,
+          isActive: true,
+          calendarAutoScheduleEnabled: true,
+          calendarDelayDays: true,
+        },
+      }),
+      this.prisma.customer.findMany({
+        where: {
+          deletedAt: null,
+          OR: [
+            { calendarDelayDays: { not: null } },
+            { calendarAutoScheduleEnabled: { not: null } },
+            { calendarCustomStartDate: { not: null } },
+          ],
+        },
+        orderBy: { id: 'asc' },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          phone: true,
+          calendarAutoScheduleEnabled: true,
+          calendarDelayDays: true,
+          calendarCustomStartDate: true,
+        },
+      }),
+    ]);
+
+    const enabled = globalSetting?.calendarAutoScheduleEnabled ?? true;
+    const defaultDelayDays = globalSetting?.calendarDefaultDelayDays ?? 2;
+    const applyToNewCustomers =
+      globalSetting?.calendarApplyToNewCustomers ?? true;
+
+    return {
+      global: {
+        enabled,
+        defaultDelayDays,
+        applyToNewCustomers,
+      },
+      plans: plans.map((p) => ({
+        ...p,
+        effectiveEnabled: p.calendarAutoScheduleEnabled ?? enabled,
+        effectiveDelayDays: p.calendarDelayDays ?? defaultDelayDays,
+      })),
+      customerOverrides,
+    };
+  }
+
+  async updateGlobalSettings(
+    dto: {
+      enabled?: boolean;
+      defaultDelayDays?: number;
+      applyToNewCustomers?: boolean;
+    },
+    actorUserId?: number,
+  ) {
+    if (
+      dto.defaultDelayDays !== undefined &&
+      (dto.defaultDelayDays < 0 || dto.defaultDelayDays > 365)
+    ) {
+      throw new BadRequestException(
+        'defaultDelayDays must be between 0 and 365.',
+      );
+    }
+
+    const updated = await this.prisma.generalSetting.upsert({
+      where: { singletonKey: 'DEFAULT' },
+      update: {
+        ...(dto.enabled !== undefined
+          ? { calendarAutoScheduleEnabled: dto.enabled }
+          : {}),
+        ...(dto.defaultDelayDays !== undefined
+          ? { calendarDefaultDelayDays: Math.floor(dto.defaultDelayDays) }
+          : {}),
+        ...(dto.applyToNewCustomers !== undefined
+          ? { calendarApplyToNewCustomers: dto.applyToNewCustomers }
+          : {}),
+        updatedByUserId: actorUserId ?? null,
+      },
+      create: {
+        singletonKey: 'DEFAULT',
+        calendarAutoScheduleEnabled: dto.enabled ?? true,
+        calendarDefaultDelayDays:
+          dto.defaultDelayDays !== undefined
+            ? Math.floor(dto.defaultDelayDays)
+            : 2,
+        calendarApplyToNewCustomers: dto.applyToNewCustomers ?? true,
+        updatedByUserId: actorUserId ?? null,
+      },
+    });
+
+    return {
+      enabled: updated.calendarAutoScheduleEnabled,
+      defaultDelayDays: updated.calendarDefaultDelayDays,
+      applyToNewCustomers: updated.calendarApplyToNewCustomers,
+    };
+  }
+
+  async updatePlanConfig(
+    planId: number,
+    dto: { enabled?: boolean | null; delayDays?: number | null },
+  ) {
+    const plan = await this.prisma.plan.findFirst({
+      where: { id: planId, deletedAt: null },
+    });
+    if (!plan) throw new NotFoundException(`Plan #${planId} not found.`);
+
+    if (
+      dto.delayDays !== undefined &&
+      dto.delayDays !== null &&
+      (dto.delayDays < 0 || dto.delayDays > 365)
+    ) {
+      throw new BadRequestException('delayDays must be between 0 and 365.');
+    }
+
+    return this.prisma.plan.update({
+      where: { id: planId },
+      data: {
+        ...(dto.enabled !== undefined
+          ? { calendarAutoScheduleEnabled: dto.enabled }
+          : {}),
+        ...(dto.delayDays !== undefined
+          ? {
+              calendarDelayDays:
+                dto.delayDays === null ? null : Math.floor(dto.delayDays),
+            }
+          : {}),
+      },
+      select: {
+        id: true,
+        name: true,
+        code: true,
+        calendarAutoScheduleEnabled: true,
+        calendarDelayDays: true,
+      },
+    });
+  }
+
+  async updateCustomerConfig(
+    customerId: number,
+    dto: {
+      enabled?: boolean | null;
+      delayDays?: number | null;
+      customStartDate?: string | null;
+    },
+    actorUserId?: number,
+  ) {
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null },
+    });
+    if (!customer) {
+      throw new NotFoundException(`Customer #${customerId} not found.`);
+    }
+
+    if (
+      dto.delayDays !== undefined &&
+      dto.delayDays !== null &&
+      (dto.delayDays < 0 || dto.delayDays > 365)
+    ) {
+      throw new BadRequestException('delayDays must be between 0 and 365.');
+    }
+
+    let parsedCustomDate: Date | null | undefined = undefined;
+    if (dto.customStartDate !== undefined) {
+      if (dto.customStartDate === null || dto.customStartDate === '') {
+        parsedCustomDate = null;
+      } else {
+        const d = new Date(dto.customStartDate);
+        if (Number.isNaN(d.getTime())) {
+          throw new BadRequestException('Invalid customStartDate.');
+        }
+        parsedCustomDate = new Date(
+          Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 10, 0, 0, 0),
+        );
+      }
+    }
+
+    const updated = await this.prisma.customer.update({
+      where: { id: customerId },
+      data: {
+        ...(dto.enabled !== undefined
+          ? { calendarAutoScheduleEnabled: dto.enabled }
+          : {}),
+        ...(dto.delayDays !== undefined
+          ? {
+              calendarDelayDays:
+                dto.delayDays === null ? null : Math.floor(dto.delayDays),
+            }
+          : {}),
+        ...(parsedCustomDate !== undefined
+          ? { calendarCustomStartDate: parsedCustomDate }
+          : {}),
+      },
+      select: {
+        id: true,
+        name: true,
+        calendarAutoScheduleEnabled: true,
+        calendarDelayDays: true,
+        calendarCustomStartDate: true,
+      },
+    });
+
+    await this.prisma.customerCalendarScheduleLog.create({
+      data: {
+        customerId,
+        action: 'CONFIG_UPDATED',
+        newStartDate: updated.calendarCustomStartDate,
+        delayDays: updated.calendarDelayDays,
+        configSource: 'CUSTOMER',
+        status: 'SUCCESS',
+        notes: 'Admin updated customer-level calendar scheduling override',
+        actorUserId: actorUserId ?? null,
+      },
+    });
+
+    return updated;
+  }
+
+  async getCustomerScheduleOverview(customerId: number) {
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null },
+      select: {
+        id: true,
+        name: true,
+        calendarAutoScheduleEnabled: true,
+        calendarDelayDays: true,
+        calendarCustomStartDate: true,
+      },
+    });
+    if (!customer) {
+      throw new NotFoundException(`Customer #${customerId} not found.`);
+    }
+
+    const [sub, firstWork, history, globalSetting] = await Promise.all([
+      this.prisma.customerSubscription.findFirst({
+        where: { customerId, deletedAt: null, status: 'ACTIVE' },
+        orderBy: { createdAt: 'desc' },
+        include: { plan: true },
+      }),
+      this.prisma.work.findFirst({
+        where: { customerId, status: { not: WorkStatus.CANCELLED } },
+        orderBy: { scheduledDate: 'asc' },
+        select: { scheduledDate: true },
+      }),
+      this.prisma.customerCalendarScheduleLog.findMany({
+        where: { customerId },
+        orderBy: { createdAt: 'desc' },
+        take: 25,
+      }),
+      this.prisma.generalSetting.findFirst({
+        where: { singletonKey: 'DEFAULT' },
+      }),
+    ]);
+
+    const effectiveDelay =
+      sub?.calendarDelayDaysSnapshot ??
+      customer.calendarDelayDays ??
+      sub?.plan?.calendarDelayDays ??
+      globalSetting?.calendarDefaultDelayDays ??
+      2;
+
+    return {
+      customer,
+      subscriptionId: sub?.id ?? null,
+      planName: sub?.plan?.name ?? null,
+      planPurchaseDate: sub?.createdAt ?? null,
+      planActivationDate: sub?.startDate ?? sub?.createdAt ?? null,
+      calendarScheduledDate: sub?.calendarScheduledStartDate ?? null,
+      actualCalendarStartDate: firstWork?.scheduledDate ?? null,
+      delayDays: effectiveDelay,
+      configSource:
+        sub?.calendarConfigSource ??
+        (customer.calendarDelayDays !== null ||
+        customer.calendarCustomStartDate !== null
+          ? 'CUSTOMER'
+          : sub?.plan?.calendarDelayDays !== null &&
+              sub?.plan?.calendarDelayDays !== undefined
+            ? 'PLAN'
+            : 'GLOBAL'),
+      generationStatus:
+        sub?.calendarGenerationStatus ??
+        (firstWork ? 'GENERATED' : sub ? 'PENDING' : 'NO_ACTIVE_PLAN'),
+      lastGeneratedAt: sub?.calendarLastGeneratedAt ?? null,
+      history,
+    };
+  }
+
+  async rescheduleCustomerCalendar(
+    customerId: number,
+    dto: {
+      newStartDate?: string;
+      delayDays?: number;
+      immediate?: boolean;
+      notes?: string;
+    },
+    actorUserId?: number,
+  ) {
+    const sub = await this.prisma.customerSubscription.findFirst({
+      where: { customerId, deletedAt: null, status: 'ACTIVE' },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!sub) {
+      throw new NotFoundException(
+        'No active subscription found for this customer.',
+      );
+    }
+
+    const now = new Date();
+    let targetDate: Date;
+    let resolvedDelay = sub.calendarDelayDaysSnapshot ?? 2;
+
+    if (dto.immediate) {
+      targetDate = new Date(
+        Date.UTC(
+          now.getUTCFullYear(),
+          now.getUTCMonth(),
+          now.getUTCDate(),
+          10,
+          0,
+          0,
+          0,
+        ),
+      );
+      resolvedDelay = 0;
+    } else if (dto.newStartDate) {
+      const parsed = new Date(dto.newStartDate);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new BadRequestException('Invalid newStartDate.');
+      }
+      targetDate = new Date(
+        Date.UTC(
+          parsed.getUTCFullYear(),
+          parsed.getUTCMonth(),
+          parsed.getUTCDate(),
+          10,
+          0,
+          0,
+          0,
+        ),
+      );
+    } else if (typeof dto.delayDays === 'number') {
+      const base = sub.startDate ? new Date(sub.startDate) : new Date(sub.createdAt);
+      targetDate = new Date(
+        Date.UTC(
+          base.getUTCFullYear(),
+          base.getUTCMonth(),
+          base.getUTCDate() + Math.floor(dto.delayDays),
+          10,
+          0,
+          0,
+          0,
+        ),
+      );
+      resolvedDelay = Math.floor(dto.delayDays);
+    } else {
+      throw new BadRequestException(
+        'Provide newStartDate, delayDays, or immediate=true.',
+      );
+    }
+
+    const previousStartDate = sub.calendarScheduledStartDate;
+
+    // Cancel only unstarted PENDING/SCHEDULED works for this subscription so already-started/completed works are preserved.
+    await this.prisma.work.updateMany({
+      where: {
+        customerId,
+        subscriptionId: sub.id,
+        status: WorkStatus.SCHEDULED,
+      },
+      data: { status: WorkStatus.CANCELLED },
+    });
+
+    await this.prisma.customerSubscription.update({
+      where: { id: sub.id },
+      data: {
+        calendarScheduledStartDate: targetDate,
+        calendarDelayDaysSnapshot: resolvedDelay,
+        calendarConfigSource: 'MANUAL',
+        calendarGenerationStatus: 'PENDING',
+      },
+    });
+
+    const genResult = await this.workService.generatePlanSchedules(
+      customerId,
+      sub.id,
+    );
+
+    await this.prisma.customerCalendarScheduleLog.create({
+      data: {
+        customerId,
+        subscriptionId: sub.id,
+        action: dto.immediate ? 'IMMEDIATE_TRIGGER' : 'RESCHEDULED',
+        previousStartDate,
+        newStartDate: targetDate,
+        delayDays: resolvedDelay,
+        configSource: 'MANUAL',
+        status: genResult.success ? 'SUCCESS' : 'FAILED',
+        notes:
+          dto.notes ||
+          (dto.immediate
+            ? 'Immediate calendar generation triggered by Admin'
+            : 'Calendar rescheduled by Admin'),
+        actorUserId: actorUserId ?? null,
+      },
+    });
+
+    return {
+      success: genResult.success,
+      scheduledStartDate: targetDate,
+      createdCount: genResult.createdCount,
+    };
+  }
+
+  async cancelPendingSchedule(customerId: number, actorUserId?: number) {
+    const sub = await this.prisma.customerSubscription.findFirst({
+      where: { customerId, deletedAt: null, status: 'ACTIVE' },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!sub) {
+      throw new NotFoundException(
+        'No active subscription found for this customer.',
+      );
+    }
+
+    await this.prisma.work.updateMany({
+      where: {
+        customerId,
+        subscriptionId: sub.id,
+        status: WorkStatus.SCHEDULED,
+      },
+      data: { status: WorkStatus.CANCELLED },
+    });
+
+    await this.prisma.customerSubscription.update({
+      where: { id: sub.id },
+      data: { calendarGenerationStatus: 'CANCELLED' },
+    });
+
+    await this.prisma.customerCalendarScheduleLog.create({
+      data: {
+        customerId,
+        subscriptionId: sub.id,
+        action: 'CANCELLED',
+        previousStartDate: sub.calendarScheduledStartDate,
+        configSource: 'MANUAL',
+        status: 'SUCCESS',
+        notes: 'Pending calendar scheduling cancelled by Admin',
+        actorUserId: actorUserId ?? null,
+      },
+    });
+
+    return { success: true };
+  }
+}

@@ -2767,6 +2767,18 @@ assignedEmployee: ${item.assignedEmployee}`);
       };
     }
 
+    if (
+      targetSub.calendarGenerationStatus === 'CANCELLED'
+    ) {
+      this.logger.log(`[PLAN_SCHEDULE] skipped subscriptionId=${targetSub.id} reason=cancelled_by_admin`);
+      return {
+        success: false,
+        message: 'Calendar scheduling was cancelled for this subscription.',
+        createdCount: 0,
+        schedules: [],
+      };
+    }
+
     // Only paid (ACTIVE) subscriptions get a content calendar. TRIAL / PENDING / PAST_DUE are
     // unpaid or failed purchases; activation paths set ACTIVE before calling this.
     if (targetSub.status !== SubscriptionStatus.ACTIVE) {
@@ -2815,7 +2827,78 @@ assignedEmployee: ${item.assignedEmployee}`);
       };
     }
 
-    // 1. Get the actual purchase/subscription start date from backend/database
+    // 1. Resolve calendar scheduling configuration (Priority: Customer > Plan > Global Default 2 days)
+    const globalSetting = this.prisma.generalSetting?.findFirst
+      ? await this.prisma.generalSetting.findFirst({ where: { singletonKey: 'DEFAULT' } }).catch(() => null)
+      : null;
+
+    const resolvedConfig = (() => {
+      const cust = targetSub.customer;
+      const plan = targetSub.plan;
+      const globalEnabled = globalSetting?.calendarAutoScheduleEnabled ?? true;
+      const globalDelay =
+        typeof globalSetting?.calendarDefaultDelayDays === 'number'
+          ? globalSetting.calendarDefaultDelayDays
+          : 2;
+
+      if (
+        cust?.calendarCustomStartDate ||
+        typeof cust?.calendarDelayDays === 'number' ||
+        typeof cust?.calendarAutoScheduleEnabled === 'boolean'
+      ) {
+        return {
+          enabled: cust?.calendarAutoScheduleEnabled ?? plan?.calendarAutoScheduleEnabled ?? globalEnabled,
+          delayDays:
+            typeof cust?.calendarDelayDays === 'number'
+              ? cust.calendarDelayDays
+              : typeof plan?.calendarDelayDays === 'number'
+                ? plan.calendarDelayDays
+                : globalDelay,
+          customStartDate: cust?.calendarCustomStartDate ? new Date(cust.calendarCustomStartDate) : null,
+          source: 'CUSTOMER',
+        };
+      }
+      if (
+        typeof plan?.calendarDelayDays === 'number' ||
+        typeof plan?.calendarAutoScheduleEnabled === 'boolean'
+      ) {
+        return {
+          enabled: plan?.calendarAutoScheduleEnabled ?? globalEnabled,
+          delayDays: typeof plan?.calendarDelayDays === 'number' ? plan.calendarDelayDays : globalDelay,
+          customStartDate: null,
+          source: 'PLAN',
+        };
+      }
+      return {
+        enabled: globalEnabled,
+        delayDays: globalDelay,
+        customStartDate: null,
+        source: 'GLOBAL',
+      };
+    })();
+
+    if (!resolvedConfig.enabled && !targetSub.calendarScheduledStartDate) {
+      if (this.prisma.customerSubscription?.update) {
+        await this.prisma.customerSubscription
+          .update({
+            where: { id: targetSub.id },
+            data: {
+              calendarDelayDaysSnapshot: resolvedConfig.delayDays,
+              calendarConfigSource: resolvedConfig.source,
+              calendarGenerationStatus: 'DISABLED',
+            },
+          })
+          .catch(() => null);
+      }
+      return {
+        success: false,
+        message: 'Automatic calendar scheduling is disabled for this configuration.',
+        createdCount: 0,
+        schedules: [],
+      };
+    }
+
+    // 2. Get the actual purchase/subscription start date from backend/database
     const rawPurchaseDate = targetSub.createdAt
       ? new Date(targetSub.createdAt)
       : (targetSub.startDate ? new Date(targetSub.startDate) : new Date());
@@ -2825,20 +2908,22 @@ assignedEmployee: ${item.assignedEmployee}`);
     const pDay = rawPurchaseDate.getUTCDate();
     const purchaseDateStr = `${pYear}-${String(pMonth + 1).padStart(2, '0')}-${String(pDay).padStart(2, '0')}`;
 
-    // 2. Calculate: scheduleStartDate = purchaseDate + 2 calendar days
+    // 3. Calculate: scheduleStartDate = activationDate + configuredDelayDays (default 2 days)
     let scheduleStartDate: Date;
-    if (targetSub.startDate) {
+    if (targetSub.calendarScheduledStartDate) {
+      scheduleStartDate = new Date(targetSub.calendarScheduledStartDate);
+    } else if (resolvedConfig.customStartDate) {
+      scheduleStartDate = resolvedConfig.customStartDate;
+    } else if (targetSub.startDate) {
       const subStart = new Date(targetSub.startDate);
       const subStartStr = `${subStart.getUTCFullYear()}-${String(subStart.getUTCMonth() + 1).padStart(2, '0')}-${String(subStart.getUTCDate()).padStart(2, '0')}`;
       if (subStartStr !== purchaseDateStr) {
-        // targetSub.startDate is already an advanced schedule start date
         scheduleStartDate = subStart;
       } else {
-        // targetSub.startDate equals purchaseDate -> strictly advance by 2 calendar days
-        scheduleStartDate = new Date(Date.UTC(pYear, pMonth, pDay + 2, 10, 0, 0, 0));
+        scheduleStartDate = new Date(Date.UTC(pYear, pMonth, pDay + resolvedConfig.delayDays, 10, 0, 0, 0));
       }
     } else {
-      scheduleStartDate = new Date(Date.UTC(pYear, pMonth, pDay + 2, 10, 0, 0, 0));
+      scheduleStartDate = new Date(Date.UTC(pYear, pMonth, pDay + resolvedConfig.delayDays, 10, 0, 0, 0));
     }
 
     const sYear = scheduleStartDate.getUTCFullYear();
@@ -3051,6 +3136,36 @@ assignedEmployee: ${item.assignedEmployee}`);
     }, { maxWait: 10000, timeout: 30000 });
 
     if (totalCreated > 0) {
+      if (this.prisma.customerSubscription?.update) {
+        await this.prisma.customerSubscription
+          .update({
+            where: { id: targetSub.id },
+            data: {
+              calendarScheduledStartDate: scheduleStartDate,
+              calendarDelayDaysSnapshot: resolvedConfig.delayDays,
+              calendarConfigSource: resolvedConfig.source,
+              calendarGenerationStatus: 'GENERATED',
+              calendarLastGeneratedAt: new Date(),
+            },
+          })
+          .catch(() => null);
+      }
+      if (this.prisma.customerCalendarScheduleLog?.create) {
+        await this.prisma.customerCalendarScheduleLog
+          .create({
+            data: {
+              customerId: numCustomerId,
+              subscriptionId: targetSub.id,
+              action: 'AUTO_SCHEDULED',
+              newStartDate: scheduleStartDate,
+              delayDays: resolvedConfig.delayDays,
+              configSource: resolvedConfig.source,
+              status: 'SUCCESS',
+              notes: `Generated ${totalCreated} calendar activities (${resolvedConfig.source}, delay=${resolvedConfig.delayDays}d)`,
+            },
+          })
+          .catch(() => null);
+      }
       this.notifySchedule({ customerId: numCustomerId, subscriptionId: targetSub.id }, 'GENERATED', { customer: true });
     }
 
