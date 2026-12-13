@@ -1,6 +1,6 @@
 -- Admin-Controlled Customer Calendar Auto-Scheduling Configuration & Audit Logs
 
-ALTER TABLE "Customer"
+ALTER TABLE "customers"
   ADD COLUMN IF NOT EXISTS "calendarAutoScheduleEnabled" BOOLEAN,
   ADD COLUMN IF NOT EXISTS "calendarDelayDays" INTEGER,
   ADD COLUMN IF NOT EXISTS "calendarCustomStartDate" TIMESTAMP(3);
