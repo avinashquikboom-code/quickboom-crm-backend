@@ -67,6 +67,13 @@ describe('CalendarAutomationService', () => {
         success: true,
         createdCount: 4,
       }),
+      reconcilePlanSchedules: jest.fn().mockResolvedValue({
+        success: true,
+        updatedCount: 4,
+        createdCount: 0,
+        preservedCount: 0,
+        deduplicatedCount: 0,
+      }),
     };
 
     return {
@@ -123,13 +130,18 @@ describe('CalendarAutomationService', () => {
     );
   });
 
-  it('triggers immediate rescheduling and cancels pending unstarted work safely', async () => {
+  it('triggers immediate rescheduling via reconciliation without duplicating works', async () => {
     const { service, prisma, workService } = makeService();
     const res = await service.rescheduleCustomerCalendar(5, { immediate: true }, 1);
     expect(res.success).toBe(true);
-    expect(res.createdCount).toBe(4);
-    expect(prisma.work.updateMany).toHaveBeenCalled();
-    expect(workService.generatePlanSchedules).toHaveBeenCalledWith(5, 99);
+    expect(res.updatedCount).toBe(4);
+    expect(res.createdCount).toBe(0);
+    expect(prisma.work.updateMany).not.toHaveBeenCalled();
+    expect(workService.reconcilePlanSchedules).toHaveBeenCalledWith(
+      5,
+      99,
+      expect.any(Date),
+    );
     expect(prisma.customerCalendarScheduleLog.create).toHaveBeenCalledWith(
       expect.objectContaining({
         data: expect.objectContaining({ action: 'IMMEDIATE_TRIGGER', delayDays: 0 }),
