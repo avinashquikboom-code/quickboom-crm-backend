@@ -79,6 +79,22 @@ export class CalendarAutomationController {
     return this.service.updateCustomerConfig(customerId, body, user?.id);
   }
 
+  @Put('customers/:customerId/calendar-schedule/config')
+  @ApiOperation({ summary: 'Update per-customer calendar scheduling settings' })
+  updateCustomerScheduleConfig(
+    @CurrentUser() user: any,
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Body()
+    body: {
+      enabled?: boolean | null;
+      delayDays?: number | null;
+      customStartDate?: string | null;
+    },
+  ) {
+    this.assertAdmin(user);
+    return this.service.updateCustomerConfig(customerId, body, user?.id);
+  }
+
   @Get('customers/:customerId/calendar-schedule')
   @ApiOperation({ summary: 'Get customer calendar scheduling overview and history' })
   getCustomerSchedule(

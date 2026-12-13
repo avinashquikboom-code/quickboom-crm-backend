@@ -202,6 +202,8 @@ export class CalendarAutomationService {
       }
     }
 
+    const previousStartDate = customer.calendarCustomStartDate ?? null;
+
     const updated = await this.prisma.customer.update({
       where: { id: customerId },
       data: {
@@ -231,11 +233,12 @@ export class CalendarAutomationService {
       data: {
         customerId,
         action: 'CONFIG_UPDATED',
+        previousStartDate,
         newStartDate: updated.calendarCustomStartDate,
         delayDays: updated.calendarDelayDays,
         configSource: 'CUSTOMER',
         status: 'SUCCESS',
-        notes: 'Admin updated customer-level calendar scheduling override',
+        notes: 'Admin updated customer-level calendar scheduling settings',
         actorUserId: actorUserId ?? null,
       },
     });
@@ -286,12 +289,52 @@ export class CalendarAutomationService {
       globalSetting?.calendarDefaultDelayDays ??
       2;
 
+    const activationBase = sub?.startDate ?? sub?.createdAt ?? null;
+    const calculatedScheduledStartDate = (() => {
+      if (customer.calendarCustomStartDate) {
+        return customer.calendarCustomStartDate;
+      }
+      if (!activationBase) return null;
+      const base = new Date(activationBase);
+      if (Number.isNaN(base.getTime())) return null;
+      return new Date(
+        Date.UTC(
+          base.getUTCFullYear(),
+          base.getUTCMonth(),
+          base.getUTCDate() + effectiveDelay,
+          10,
+          0,
+          0,
+          0,
+        ),
+      );
+    })();
+
+    const actorIds = Array.from(
+      new Set(
+        history
+          .map((h) => h.actorUserId)
+          .filter((id): id is number => typeof id === 'number' && id > 0),
+      ),
+    );
+    const actors =
+      actorIds.length > 0 && this.prisma.user?.findMany
+        ? await this.prisma.user
+            .findMany({
+              where: { id: { in: actorIds } },
+              select: { id: true, firstName: true, lastName: true, email: true },
+            })
+            .catch(() => [])
+        : [];
+    const actorMap = new Map(actors.map((u) => [u.id, u]));
+
     return {
       customer,
       subscriptionId: sub?.id ?? null,
       planName: sub?.plan?.name ?? null,
       planPurchaseDate: sub?.createdAt ?? null,
-      planActivationDate: sub?.startDate ?? sub?.createdAt ?? null,
+      planActivationDate: activationBase,
+      calculatedScheduledStartDate,
       calendarScheduledDate: sub?.calendarScheduledStartDate ?? null,
       actualCalendarStartDate: firstWork?.scheduledDate ?? null,
       delayDays: effectiveDelay,
@@ -308,7 +351,19 @@ export class CalendarAutomationService {
         sub?.calendarGenerationStatus ??
         (firstWork ? 'GENERATED' : sub ? 'PENDING' : 'NO_ACTIVE_PLAN'),
       lastGeneratedAt: sub?.calendarLastGeneratedAt ?? null,
-      history,
+      history: history.map((h) => {
+        const actor = h.actorUserId ? actorMap.get(h.actorUserId) : null;
+        const fullName = actor
+          ? [actor.firstName, actor.lastName].filter(Boolean).join(' ').trim()
+          : '';
+        return {
+          ...h,
+          updatedBy:
+            fullName ||
+            actor?.email ||
+            (h.actorUserId ? `Admin #${h.actorUserId}` : 'System'),
+        };
+      }),
     };
   }
 
@@ -366,6 +421,9 @@ export class CalendarAutomationService {
         ),
       );
     } else if (typeof dto.delayDays === 'number') {
+      if (dto.delayDays < 0 || dto.delayDays > 365) {
+        throw new BadRequestException('delayDays must be between 0 and 365.');
+      }
       const base = sub.startDate ? new Date(sub.startDate) : new Date(sub.createdAt);
       targetDate = new Date(
         Date.UTC(
