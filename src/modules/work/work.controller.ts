@@ -677,8 +677,7 @@ resultCount: ${Array.isArray(result) ? result.length : 0}`);
   @ApiOperation({ summary: 'Admin: edit a calendar item (date, content, assignee, status, notes, remarks)' })
   async adminEditCalendarItem(@Req() req: any, @Param('id') id: string, @Body() body: AdminCalendarEditInput) {
     this.requirePlatformAdmin(req);
-    const customerId = req?.customerId ? Number(req.customerId) : undefined;
-    return this.workChangeRequestService.adminEditWork(customerId, Number(id), body || {}, this.actorOf(req.user));
+    return this.workChangeRequestService.adminEditWork(undefined, Number(id), body || {}, this.actorOf(req.user));
   }
 
   @Post(':id/change-requests')
