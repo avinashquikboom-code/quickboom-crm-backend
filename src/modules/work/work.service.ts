@@ -3146,21 +3146,21 @@ assignedEmployee: ${item.assignedEmployee}`);
       return [...existingWorks, ...createdItems];
     }, { maxWait: 10000, timeout: 30000 });
 
+    if (this.prisma.customerSubscription?.update) {
+      await this.prisma.customerSubscription
+        .update({
+          where: { id: targetSub.id },
+          data: {
+            calendarScheduledStartDate: scheduleStartDate,
+            calendarDelayDaysSnapshot: resolvedConfig.delayDays,
+            calendarConfigSource: resolvedConfig.source,
+            calendarGenerationStatus: 'GENERATED',
+            calendarLastGeneratedAt: new Date(),
+          },
+        })
+        .catch(() => null);
+    }
     if (totalCreated > 0) {
-      if (this.prisma.customerSubscription?.update) {
-        await this.prisma.customerSubscription
-          .update({
-            where: { id: targetSub.id },
-            data: {
-              calendarScheduledStartDate: scheduleStartDate,
-              calendarDelayDaysSnapshot: resolvedConfig.delayDays,
-              calendarConfigSource: resolvedConfig.source,
-              calendarGenerationStatus: 'GENERATED',
-              calendarLastGeneratedAt: new Date(),
-            },
-          })
-          .catch(() => null);
-      }
       if (this.prisma.customerCalendarScheduleLog?.create) {
         await this.prisma.customerCalendarScheduleLog
           .create({
