@@ -305,7 +305,7 @@ export class CalendarAutomationService {
       throw new NotFoundException(`Customer #${customerId} not found.`);
     }
 
-    const [sub, firstWork, history, globalSetting] = await Promise.all([
+    const [sub, firstWork, history, globalSetting, subWorks] = await Promise.all([
       this.prisma.customerSubscription.findFirst({
         where: { customerId, deletedAt: null, status: 'ACTIVE' },
         orderBy: { createdAt: 'desc' },
@@ -324,6 +324,14 @@ export class CalendarAutomationService {
       this.prisma.generalSetting.findFirst({
         where: { singletonKey: 'DEFAULT' },
       }),
+      this.prisma.work?.findMany
+        ? this.prisma.work
+            .findMany({
+              where: { customerId },
+              select: { status: true, subscriptionId: true },
+            })
+            .catch(() => [])
+        : Promise.resolve([]),
     ]);
 
     const effectiveDelay =
@@ -372,6 +380,22 @@ export class CalendarAutomationService {
         : [];
     const actorMap = new Map(actors.map((u) => [u.id, u]));
 
+    const scopedWorks = sub
+      ? (subWorks || []).filter((w: any) => w.subscriptionId === sub.id)
+      : (subWorks || []);
+    const activityCounts = {
+      active: scopedWorks.filter(
+        (w: any) =>
+          w.status !== WorkStatus.CANCELLED && w.status !== WorkStatus.COMPLETED,
+      ).length,
+      completed: scopedWorks.filter(
+        (w: any) => w.status === WorkStatus.COMPLETED,
+      ).length,
+      cancelled: scopedWorks.filter(
+        (w: any) => w.status === WorkStatus.CANCELLED,
+      ).length,
+    };
+
     return {
       customer,
       subscriptionId: sub?.id ?? null,
@@ -382,6 +406,7 @@ export class CalendarAutomationService {
       calendarScheduledDate: sub?.calendarScheduledStartDate ?? null,
       actualCalendarStartDate: firstWork?.scheduledDate ?? null,
       delayDays: effectiveDelay,
+      activityCounts,
       configSource:
         sub?.calendarConfigSource ??
         (customer.calendarDelayDays !== null ||
@@ -489,19 +514,6 @@ export class CalendarAutomationService {
 
     const previousStartDate = sub.calendarScheduledStartDate;
 
-    // Cancel unstarted works (SCHEDULED and ASSIGNED) for this subscription so
-    // the calendar can be regenerated with the new dates.  Works that have
-    // actually started (IN_PROGRESS, SUBMITTED, etc.) or are completed are
-    // preserved — only the not-yet-started entries are rescheduled.
-    await this.prisma.work.updateMany({
-      where: {
-        customerId,
-        subscriptionId: sub.id,
-        status: { in: [WorkStatus.SCHEDULED, WorkStatus.ASSIGNED] },
-      },
-      data: { status: WorkStatus.CANCELLED },
-    });
-
     await this.prisma.customerSubscription.update({
       where: { id: sub.id },
       data: {
@@ -512,10 +524,34 @@ export class CalendarAutomationService {
       },
     });
 
-    const genResult = await this.workService.generatePlanSchedules(
-      customerId,
-      sub.id,
-    );
+    await this.prisma.customer
+      .update({
+        where: { id: customerId },
+        data: { calendarCustomStartDate: targetDate },
+      })
+      .catch(() => null);
+
+    const reconcileResult: any =
+      typeof (this.workService as any).reconcilePlanSchedules === 'function'
+        ? await (this.workService as any).reconcilePlanSchedules(
+            customerId,
+            sub.id,
+            targetDate,
+          )
+        : await this.workService.generatePlanSchedules(customerId, sub.id);
+
+    if (reconcileResult?.success) {
+      await this.prisma.customerSubscription.update({
+        where: { id: sub.id },
+        data: {
+          calendarScheduledStartDate: targetDate,
+          calendarDelayDaysSnapshot: resolvedDelay,
+          calendarConfigSource: 'MANUAL',
+          calendarGenerationStatus: 'GENERATED',
+          calendarLastGeneratedAt: new Date(),
+        },
+      });
+    }
 
     await this.prisma.customerCalendarScheduleLog.create({
       data: {
@@ -526,20 +562,23 @@ export class CalendarAutomationService {
         newStartDate: targetDate,
         delayDays: resolvedDelay,
         configSource: 'MANUAL',
-        status: genResult.success ? 'SUCCESS' : 'FAILED',
+        status: reconcileResult?.success ? 'SUCCESS' : 'FAILED',
         notes:
           dto.notes ||
           (dto.immediate
-            ? 'Immediate calendar generation triggered by Admin'
-            : 'Calendar rescheduled by Admin'),
+            ? `Immediate schedule reconciled (updated=${reconcileResult?.updatedCount ?? 0}, created=${reconcileResult?.createdCount ?? 0}, deduplicated=${reconcileResult?.deduplicatedCount ?? 0})`
+            : `Calendar reconciled (updated=${reconcileResult?.updatedCount ?? 0}, created=${reconcileResult?.createdCount ?? 0}, preserved=${reconcileResult?.preservedCount ?? 0}, deduplicated=${reconcileResult?.deduplicatedCount ?? 0})`),
         actorUserId: actorUserId ?? null,
       },
     });
 
     return {
-      success: genResult.success,
+      success: Boolean(reconcileResult?.success),
       scheduledStartDate: targetDate,
-      createdCount: genResult.createdCount,
+      updatedCount: reconcileResult?.updatedCount ?? 0,
+      createdCount: reconcileResult?.createdCount ?? 0,
+      preservedCount: reconcileResult?.preservedCount ?? 0,
+      deduplicatedCount: reconcileResult?.deduplicatedCount ?? 0,
     };
   }
 

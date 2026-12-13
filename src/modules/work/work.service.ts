@@ -231,7 +231,11 @@ export class WorkService {
       where.customerId = resolvedCustId;
     }
 
-    if (query.status) where.status = query.status;
+    if (query.status) {
+      where.status = query.status;
+    } else {
+      where.status = { not: WorkStatus.CANCELLED };
+    }
     if (query.workType) where.workType = query.workType;
 
     if (query.employeeId && !isNaN(Number(query.employeeId))) {
@@ -1413,7 +1417,10 @@ returnedSchedules: 0`);
           status: { not: WorkStatus.CANCELLED },
         },
       });
-      if (subWorkCount === 0) {
+      if (
+        subWorkCount === 0 &&
+        activeSubForCustomer.calendarGenerationStatus !== 'CANCELLED'
+      ) {
         try {
           await this.generatePlanSchedules(numCustomerId, activeSubForCustomer.id);
         } catch (e: any) {
@@ -1429,7 +1436,11 @@ returnedSchedules: 0`);
       ];
     }
 
-    if (query.status) where.status = query.status;
+    if (query.status) {
+      where.status = query.status;
+    } else {
+      where.status = { not: WorkStatus.CANCELLED };
+    }
 
     let targetDateStr: string | undefined;
     let targetYear: number | undefined;
@@ -3174,6 +3185,362 @@ assignedEmployee: ${item.assignedEmployee}`);
       message: `Successfully generated ${totalCreated} plan workflow activities for customer CUST-${numCustomerId}.`,
       createdCount: totalCreated,
       schedules: allGeneratedWorks,
+    };
+  }
+
+  /**
+   * Reconcile an existing subscription's calendar to a new start date without
+   * creating duplicate activities. Eligible pending records (SCHEDULED / ASSIGNED)
+   * are updated in place; COMPLETED / IN_PROGRESS records are preserved; any
+   * pre-existing duplicate pending copies are cancelled.
+   */
+  async reconcilePlanSchedules(
+    scopedCustomerId: number | string,
+    subscriptionId: number,
+    newStartDate: Date,
+  ) {
+    const numCustomerId = this.resolveCustomerId(scopedCustomerId);
+    if (!numCustomerId) {
+      return {
+        success: false,
+        message: 'Valid customer ID required.',
+        updatedCount: 0,
+        createdCount: 0,
+        preservedCount: 0,
+        deduplicatedCount: 0,
+      };
+    }
+
+    const targetSub = await this.prisma.customerSubscription.findFirst({
+      where: { id: subscriptionId, customerId: numCustomerId, deletedAt: null },
+      include: {
+        plan: true,
+        customer: {
+          include: {
+            assignedEmployeeRel: {
+              include: {
+                department: { select: { name: true } },
+                designation: { select: { name: true, crmMobileAccess: true } },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!targetSub || targetSub.status !== SubscriptionStatus.ACTIVE) {
+      return {
+        success: false,
+        message: 'Active subscription not found for calendar reconciliation.',
+        updatedCount: 0,
+        createdCount: 0,
+        preservedCount: 0,
+        deduplicatedCount: 0,
+      };
+    }
+
+    const effectiveFeatures = targetSub.customFeatures || targetSub.plan.features || [];
+    let deliverableQuotas = extractDeliverableQuotas(effectiveFeatures);
+    if (deliverableQuotas.length === 0) {
+      const reelCount = extractReelCount(effectiveFeatures);
+      if (reelCount > 0) {
+        deliverableQuotas.push({
+          serviceName: 'Reels',
+          totalQty: reelCount,
+          workType: WorkType.REEL,
+        });
+      }
+    }
+
+    if (deliverableQuotas.length === 0) {
+      return {
+        success: true,
+        message: 'No deliverable quotas configured in purchased plan.',
+        updatedCount: 0,
+        createdCount: 0,
+        preservedCount: 0,
+        deduplicatedCount: 0,
+      };
+    }
+
+    const scheduleStartDate = new Date(newStartDate);
+    const sYear = scheduleStartDate.getUTCFullYear();
+    const sMonth = scheduleStartDate.getUTCMonth();
+    const sDay = scheduleStartDate.getUTCDate();
+
+    let endDate = targetSub.endDate
+      ? new Date(targetSub.endDate)
+      : new Date(scheduleStartDate.getTime() + 30 * 86400000);
+    if (endDate <= scheduleStartDate) {
+      endDate = new Date(Date.UTC(sYear, sMonth + 1, sDay, 23, 59, 59, 999));
+    }
+
+    const quotaMonths = subscriptionQuotaMonths(
+      targetSub.billingCycle,
+      scheduleStartDate,
+      endDate,
+    );
+    const planActivities = generateCyclePlanWorkflowActivities(
+      scheduleStartDate,
+      endDate,
+      deliverableQuotas,
+      quotaMonths,
+    );
+
+    let updatedCount = 0;
+    let createdCount = 0;
+    let preservedCount = 0;
+    let deduplicatedCount = 0;
+
+    await this.prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${PLAN_SCHEDULE_LOCK_NAMESPACE}::int, ${Number(targetSub.id)}::int)`;
+
+        const entitlementMap = new Map<string, number>();
+        for (const q of deliverableQuotas) {
+          let entitlement = await tx.planEntitlement.findFirst({
+            where: { customerId: numCustomerId, serviceName: q.serviceName },
+          });
+          if (entitlement) {
+            entitlement = await tx.planEntitlement.update({
+              where: { id: entitlement.id },
+              data: {
+                planId: targetSub.planId,
+                totalQty: q.totalQty * quotaMonths,
+                validUntil: endDate,
+              },
+            });
+          } else {
+            entitlement = await tx.planEntitlement.create({
+              data: {
+                customerId: numCustomerId,
+                planId: targetSub.planId,
+                serviceName: q.serviceName,
+                totalQty: q.totalQty * quotaMonths,
+                usedQty: 0,
+                scheduledQty: 0,
+                validUntil: endDate,
+              },
+            });
+          }
+          entitlementMap.set(q.serviceName.toLowerCase(), entitlement.id);
+        }
+
+        const existingWorks = await tx.work.findMany({
+          where: {
+            customerId: numCustomerId,
+            subscriptionId: targetSub.id,
+            status: { not: WorkStatus.CANCELLED },
+          },
+          orderBy: { id: 'asc' },
+        });
+
+        const ownerEmployeeId = this.isSalesOrBpoEmployee(
+          targetSub.customer?.assignedEmployeeRel,
+        )
+          ? null
+          : targetSub.customer?.assignedEmployeeId || null;
+        const assignedTeamId = targetSub.customer?.assignedTeamId || null;
+        let teamMembers: any[] = [];
+        let teamLeaderId: number | null = null;
+        if (assignedTeamId) {
+          const team = await tx.team.findUnique({
+            where: { id: assignedTeamId },
+            include: {
+              members: {
+                include: {
+                  employee: {
+                    select: {
+                      id: true,
+                      firstName: true,
+                      lastName: true,
+                      designation: { select: { name: true } },
+                      department: { select: { name: true } },
+                    },
+                  },
+                },
+              },
+            },
+          });
+          if (team) {
+            teamLeaderId = team.leaderId;
+            teamMembers = team.members;
+          }
+        }
+
+        const groupedByKey = new Map<string, any[]>();
+        for (const w of existingWorks) {
+          const key = (w.generationKey || w.title || `work-${w.id}`)
+            .toLowerCase()
+            .trim();
+          const list = groupedByKey.get(key) || [];
+          list.push(w);
+          groupedByKey.set(key, list);
+        }
+
+        const statusPriority = (status: WorkStatus) => {
+          if (status === WorkStatus.COMPLETED) return 0;
+          if (status === WorkStatus.IN_PROGRESS) return 1;
+          if (
+            status === WorkStatus.CUSTOMER_REVIEW ||
+            status === WorkStatus.SUBMITTED ||
+            status === WorkStatus.PROCESSING ||
+            status === WorkStatus.APPROVED
+          ) {
+            return 2;
+          }
+          if (status === WorkStatus.ASSIGNED) return 3;
+          return 4;
+        };
+
+        const targetKeys = new Set<string>();
+        for (const act of planActivities) {
+          const key = act.title.toLowerCase().trim();
+          targetKeys.add(key);
+          const matches = (groupedByKey.get(key) || []).sort(
+            (a, b) =>
+              statusPriority(a.status) - statusPriority(b.status) || a.id - b.id,
+          );
+
+          if (matches.length > 0) {
+            const canonical = matches[0];
+            for (const extra of matches.slice(1)) {
+              if (
+                extra.status === WorkStatus.SCHEDULED ||
+                extra.status === WorkStatus.ASSIGNED
+              ) {
+                await tx.work.update({
+                  where: { id: extra.id },
+                  data: { status: WorkStatus.CANCELLED },
+                });
+                deduplicatedCount++;
+              }
+            }
+
+            if (
+              canonical.status === WorkStatus.SCHEDULED ||
+              canonical.status === WorkStatus.ASSIGNED
+            ) {
+              await tx.work.update({
+                where: { id: canonical.id },
+                data: {
+                  scheduledDate: act.scheduledDate,
+                  scheduledTime: act.scheduledTime,
+                  description: act.description,
+                  generationKey: key,
+                },
+              });
+              updatedCount++;
+            } else {
+              preservedCount++;
+            }
+          } else {
+            const entId = entitlementMap.get(act.serviceName.toLowerCase()) || null;
+            const assignedEmpId =
+              ownerEmployeeId ||
+              (assignedTeamId
+                ? this.resolveTeamMemberForActivity(
+                    act,
+                    teamMembers,
+                    teamLeaderId,
+                    createdCount,
+                  )
+                : null);
+
+            const createdWork = await tx.work.create({
+              data: {
+                customerId: numCustomerId,
+                subscriptionId: targetSub.id,
+                planId: targetSub.planId,
+                entitlementId: entId,
+                teamId: assignedTeamId,
+                assignedToId: assignedEmpId,
+                workType: act.workType,
+                title: act.title,
+                generationKey: key,
+                description: act.description,
+                scheduledDate: act.scheduledDate,
+                scheduledTime: act.scheduledTime,
+                priority: 'MEDIUM',
+                status: assignedEmpId ? WorkStatus.ASSIGNED : WorkStatus.SCHEDULED,
+              },
+            });
+
+            await tx.workTask.createMany({
+              data: [
+                {
+                  workId: createdWork.id,
+                  title: `1. Asset & Content Preparation`,
+                  stepOrder: 1,
+                  status: TaskStatus.PENDING,
+                  assignedToId: assignedEmpId,
+                },
+                {
+                  workId: createdWork.id,
+                  title: `2. Review & Client Approval`,
+                  stepOrder: 2,
+                  status: TaskStatus.PENDING,
+                  assignedToId: assignedEmpId,
+                },
+                {
+                  workId: createdWork.id,
+                  title: `3. Final Deliverable Execution`,
+                  stepOrder: 3,
+                  status: TaskStatus.PENDING,
+                  assignedToId: assignedEmpId,
+                },
+              ],
+            });
+            createdCount++;
+          }
+        }
+
+        // Cancel any obsolete unstarted works whose logical key is no longer in targetKeys
+        for (const [key, list] of groupedByKey.entries()) {
+          if (targetKeys.has(key)) continue;
+          for (const extra of list) {
+            if (
+              extra.status === WorkStatus.SCHEDULED ||
+              extra.status === WorkStatus.ASSIGNED
+            ) {
+              await tx.work.update({
+                where: { id: extra.id },
+                data: { status: WorkStatus.CANCELLED },
+              });
+              deduplicatedCount++;
+            }
+          }
+        }
+
+        for (const q of deliverableQuotas) {
+          const entId = entitlementMap.get(q.serviceName.toLowerCase());
+          if (entId) {
+            const activeCount = await tx.work.count({
+              where: {
+                customerId: numCustomerId,
+                subscriptionId: targetSub.id,
+                entitlementId: entId,
+                status: { not: WorkStatus.CANCELLED },
+              },
+            });
+            await tx.planEntitlement.update({
+              where: { id: entId },
+              data: {
+                scheduledQty: Math.min(activeCount, q.totalQty * quotaMonths),
+              },
+            });
+          }
+        }
+      },
+      { maxWait: 10000, timeout: 30000 },
+    );
+
+    return {
+      success: true,
+      updatedCount,
+      createdCount,
+      preservedCount,
+      deduplicatedCount,
     };
   }
 
