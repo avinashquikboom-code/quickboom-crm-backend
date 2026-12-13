@@ -243,7 +243,51 @@ export class CalendarAutomationService {
       },
     });
 
-    return updated;
+    // When the scheduling date or delay changed and the customer has an active
+    // subscription, reschedule the calendar so the saved settings take effect
+    // immediately instead of requiring a separate "Manual Reschedule" click.
+    const dateChanged =
+      parsedCustomDate !== undefined &&
+      (previousStartDate?.getTime?.() ?? null) !== (parsedCustomDate?.getTime?.() ?? null);
+    const delayChanged =
+      dto.delayDays !== undefined &&
+      (customer.calendarDelayDays ?? null) !==
+        (dto.delayDays === null ? null : Math.floor(dto.delayDays));
+
+    let rescheduleResult: { success: boolean; createdCount: number } | null = null;
+
+    if (dateChanged || delayChanged) {
+      const activeSub = await this.prisma.customerSubscription.findFirst({
+        where: { customerId, deletedAt: null, status: 'ACTIVE' },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      if (activeSub) {
+        try {
+          if (parsedCustomDate) {
+            rescheduleResult = await this.rescheduleCustomerCalendar(
+              customerId,
+              { newStartDate: parsedCustomDate.toISOString(), notes: 'Auto-rescheduled after config update' },
+              actorUserId,
+            );
+          } else if (delayChanged) {
+            rescheduleResult = await this.rescheduleCustomerCalendar(
+              customerId,
+              { delayDays: updated.calendarDelayDays ?? 2, notes: 'Auto-rescheduled after delay change' },
+              actorUserId,
+            );
+          }
+        } catch (err) {
+          // Log but don't fail the config save; the admin can manually reschedule.
+          console.error(`[CALENDAR_AUTO_RESCHEDULE] customerId=${customerId} error=${err?.message ?? err}`);
+        }
+      }
+    }
+
+    return {
+      ...updated,
+      ...(rescheduleResult ? { rescheduleResult } : {}),
+    };
   }
 
   async getCustomerScheduleOverview(customerId: number) {
