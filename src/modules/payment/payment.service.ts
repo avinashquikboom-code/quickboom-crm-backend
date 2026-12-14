@@ -6,7 +6,10 @@ import {
   ForbiddenException,
   Logger,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
+import { PaymentVerificationSettingsService } from '../payment-verification/payment-verification-settings.service';
+import { fetchAppStoreTransactionInfo } from '../payment-verification/app-store-server-api';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ScheduleService } from '../schedule/schedule.service';
 import { WorkService } from '../work/work.service';
@@ -23,7 +26,7 @@ import {
   RazorpayDynamicConfig,
   maskKeyId,
 } from '../integration-settings/integration-settings.service';
-import { PaymentMethod, SubscriptionStatus, InvoiceStatus, InstallmentStatus } from '@prisma/client';
+import { Prisma, PaymentMethod, SubscriptionStatus, InvoiceStatus, InstallmentStatus } from '@prisma/client';
 import {
   billingCycleDurationMonths,
   normalizeBillingCycle,
@@ -69,6 +72,7 @@ export class PaymentService {
     @Optional() private readonly invoiceService?: InvoiceService,
     @Optional() private readonly commissionService?: CommissionService,
     @Optional() private readonly planPurchaseNotificationsService?: PlanPurchaseNotificationsService,
+    @Optional() private readonly paymentVerificationSettings?: PaymentVerificationSettingsService,
   ) {}
 
   /**
@@ -1943,6 +1947,62 @@ export class PaymentService {
     return payload;
   }
 
+  /** Writes the App Store transaction record inside the same DB transaction as the payment it belongs to. */
+  private async recordAppStoreTransaction(
+    tx: Prisma.TransactionClient,
+    record: {
+      transactionId: string;
+      originalTransactionId: string | null;
+      productId: string;
+      bundleId: string;
+      environment: string;
+      purchaseType: string;
+      verificationStatus: string;
+      verificationMode: string;
+      signedTransactionInfo: string | null;
+      purchaseDate: unknown;
+      expiresDate: unknown;
+      customerId: number;
+      paymentHistoryId: number;
+    },
+  ) {
+    // Apple sends dates as epoch milliseconds.
+    const toDate = (value: unknown) => (value == null || value === '' ? null : new Date(Number(value)));
+    const data = {
+      originalTransactionId: record.originalTransactionId,
+      productId: record.productId,
+      bundleId: record.bundleId,
+      environment: record.environment,
+      purchaseType: record.purchaseType,
+      verificationStatus: record.verificationStatus,
+      verificationMode: record.verificationMode,
+      signedTransactionInfo: record.signedTransactionInfo,
+      purchaseDate: toDate(record.purchaseDate),
+      expiresDate: toDate(record.expiresDate),
+      customerId: record.customerId,
+      paymentHistoryId: record.paymentHistoryId,
+    };
+    await tx.appStoreTransaction.upsert({
+      where: { transactionId: record.transactionId },
+      create: { transactionId: record.transactionId, ...data },
+      update: data,
+    });
+  }
+
+  /**
+   * Lenient-mode helper: returns the decoded signed transaction when it verifies, otherwise null.
+   * A failed signature is logged and the store-reported purchase is still accepted (switch OFF).
+   */
+  private tryDecodeAppleJws(signedTransactionInfo?: string | null): Record<string, any> | null {
+    if (!signedTransactionInfo || !String(signedTransactionInfo).includes('.')) return null;
+    try {
+      return this.verifyAppleJws(String(signedTransactionInfo));
+    } catch (err: any) {
+      this.logger.warn(`[APPLE_IAP_JWS_UNVERIFIED] Signed transaction did not verify; using store-reported identifiers. ${err?.message}`);
+      return null;
+    }
+  }
+
   /**
    * Verifies StoreKit 2 / App Store transaction on backend and activates subscription or AI credits idempotently.
    */
@@ -1970,26 +2030,76 @@ export class PaymentService {
     });
     if (!activeCustomer) throw new NotFoundException('Active customer organization not found');
 
-    const expectedBundleId = process.env.APPLE_IAP_BUNDLE_ID || 'com.qbsuite.qbCustomer';
+    // "Restrict invalid payments" switch (Payment Verification settings, Super Admin).
+    // When App Store credentials are uploaded, Apple's App Store Server API is asked about every transaction.
+    //  - Apple confirms it: the purchase is VERIFIED and its records are written from Apple's response.
+    //  - Apple cannot confirm it (or no credentials are uploaded): switch ON rejects it; switch OFF accepts the
+    //    store-reported purchase as UNVERIFIED.
+    //  - When Apple does answer, that answer is final in both modes: a different transaction, product or bundle,
+    //    or a refunded/revoked transaction is always rejected.
+    const verificationPolicy = this.paymentVerificationSettings
+      ? await this.paymentVerificationSettings.getVerificationPolicy()
+      : null;
+    const restrictInvalidPayments = verificationPolicy?.restrictInvalidPayments === true;
+    const expectedBundleId =
+      verificationPolicy?.appStore?.bundleId || process.env.APPLE_IAP_BUNDLE_ID || 'com.qbsuite.qbCustomer';
     let verifiedTxId = String(dto.transactionId || '').trim();
     let verifiedOriginalTxId = String(dto.originalTransactionId || verifiedTxId).trim();
     let verifiedProductId = String(dto.productId || '').trim();
     let environment = String(dto.environment || 'Production');
+    let appleVerified = false;
+    let appleSignedTransaction: string | null = null;
+    let appleDecoded: Record<string, any> | null = null;
 
-    if (dto.signedTransactionInfo && String(dto.signedTransactionInfo).includes('.')) {
-      const decoded = this.verifyAppleJws(dto.signedTransactionInfo);
+    const adoptAppleTransaction = (decoded: Record<string, any>) => {
+      if (decoded.transactionId && String(decoded.transactionId) !== verifiedTxId) {
+        throw new BadRequestException('Apple returned a different transaction than the one submitted.');
+      }
       if (decoded.bundleId && decoded.bundleId !== expectedBundleId) {
         throw new BadRequestException(`Apple bundleId mismatch (${decoded.bundleId}).`);
       }
       if (decoded.revocationDate) {
         throw new BadRequestException('This Apple transaction has been refunded or revoked.');
       }
-      if (decoded.transactionId) verifiedTxId = String(decoded.transactionId);
+      if (decoded.productId && dto.productId && String(decoded.productId) !== String(dto.productId)) {
+        throw new BadRequestException('Product does not match the Apple transaction.');
+      }
       if (decoded.originalTransactionId) verifiedOriginalTxId = String(decoded.originalTransactionId);
       if (decoded.productId) verifiedProductId = String(decoded.productId);
       if (decoded.environment) environment = String(decoded.environment);
-    } else if (!dto.signedTransactionInfo) {
-      throw new BadRequestException('Signed StoreKit 2 transaction (signedTransactionInfo) is required for server verification.');
+      appleDecoded = decoded;
+    };
+
+    let lookupFailure: any = null;
+    let signedFromApple: string | null = null;
+    if (!verificationPolicy?.appStore) {
+      lookupFailure = new ServiceUnavailableException(
+        'Payment verification is not configured. Ask a Super Admin to upload the App Store credentials in IAP Settings.',
+      );
+    } else {
+      try {
+        signedFromApple = await fetchAppStoreTransactionInfo({
+          transactionId: verifiedTxId,
+          environment: verificationPolicy.environment,
+          credentials: verificationPolicy.appStore,
+        });
+      } catch (err) {
+        lookupFailure = err;
+      }
+    }
+
+    if (signedFromApple) {
+      adoptAppleTransaction(this.verifyAppleJws(signedFromApple));
+      appleVerified = true;
+      appleSignedTransaction = signedFromApple;
+    } else if (restrictInvalidPayments) {
+      throw lookupFailure ?? new ServiceUnavailableException('Apple could not confirm this purchase. Please try again.');
+    } else {
+      this.logger.warn(
+        `[APPLE_IAP_UNVERIFIED] Accepting store-reported purchase txId=${verifiedTxId} (switch off): ${lookupFailure?.message ?? 'no App Store response'}`,
+      );
+      const signedFromClient = this.tryDecodeAppleJws(dto.signedTransactionInfo);
+      if (signedFromClient) adoptAppleTransaction(signedFromClient);
     }
 
     if (!verifiedTxId || !verifiedProductId) {
@@ -2022,6 +2132,20 @@ export class PaymentService {
     }
 
     const purchaseType = dto.purchaseType || (verifiedProductId.includes('.aicredits.') ? 'AI_CREDITS' : 'SUBSCRIPTION');
+    const decodedForRecord = appleDecoded as Record<string, any> | null;
+    const appStoreRecord = {
+      transactionId: verifiedTxId,
+      originalTransactionId: verifiedOriginalTxId,
+      productId: verifiedProductId,
+      bundleId: expectedBundleId,
+      environment,
+      purchaseType,
+      verificationStatus: appleVerified ? 'VERIFIED' : 'UNVERIFIED',
+      verificationMode: restrictInvalidPayments ? 'STRICT' : 'LENIENT',
+      signedTransactionInfo: appleSignedTransaction,
+      purchaseDate: decodedForRecord?.purchaseDate ?? null,
+      expiresDate: decodedForRecord?.expiresDate ?? null,
+    };
 
     if (purchaseType === 'AI_CREDITS') {
       const packCredits = Number(dto.credits || verifiedProductId.split('.').pop() || 0);
@@ -2049,6 +2173,7 @@ export class PaymentService {
             transactionId: txnRef,
           },
         });
+        await this.recordAppStoreTransaction(tx, { ...appStoreRecord, customerId, paymentHistoryId: payment.id });
         const receiptNo = `REC-${new Date().getFullYear()}-${String(payment.id).padStart(6, '0')}`;
         await tx.paymentHistory.update({
           where: { id: payment.id },
@@ -2130,6 +2255,7 @@ export class PaymentService {
         },
       });
 
+      await this.recordAppStoreTransaction(tx, { ...appStoreRecord, customerId, paymentHistoryId: payment.id });
       const subscriptionDates = resolvePlanSubscriptionDates(payment.createdAt, durationMonths, dto.activationDate);
       let sub = await tx.customerSubscription.findFirst({
         where: { customerId, deletedAt: null },

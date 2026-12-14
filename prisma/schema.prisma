@@ -3337,6 +3337,48 @@ model PaymentSetting {
   @@map("payment_settings")
 }
 
+// Singleton: server-side verification of in-app purchases (App Store / Google Play).
+// Secret values (.p8 private key, Google service account JSON) are stored AES-GCM encrypted.
+model PaymentVerificationSetting {
+  id                                Int      @id @default(autoincrement())
+  singletonKey                      String   @unique @default("DEFAULT")
+  restrictInvalidPayments           Boolean  @default(false)
+  appStoreBundleId                  String?
+  appStoreEnvironment               String   @default("PRODUCTION") // "SANDBOX" | "PRODUCTION"
+  appStoreIssuerId                  String?
+  appStoreKeyId                     String?
+  appStorePrivateKeyEncrypted       String?
+  updatedByUserId                   Int?
+  createdAt                         DateTime @default(now())
+  updatedAt                         DateTime @updatedAt
+
+  @@map("payment_verification_settings")
+}
+
+// One row per App Store transaction the backend accepted. VERIFIED = confirmed by the App Store Server API.
+// UNVERIFIED = accepted from the store-reported purchase while "Restrict invalid payments" was OFF.
+model AppStoreTransaction {
+  id                    Int       @id @default(autoincrement())
+  transactionId         String    @unique
+  originalTransactionId String?
+  productId             String
+  bundleId              String
+  environment           String
+  purchaseType          String // SUBSCRIPTION | AI_CREDITS
+  verificationStatus    String // VERIFIED | UNVERIFIED
+  verificationMode      String // STRICT | LENIENT (switch state when accepted)
+  customerId            Int
+  paymentHistoryId      Int?
+  purchaseDate          DateTime?
+  expiresDate           DateTime?
+  signedTransactionInfo String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([customerId])
+  @@map("app_store_transactions")
+}
+
 model GeneralSetting {
   id                    Int       @id @default(autoincrement())
   singletonKey          String    @unique @default("DEFAULT")
