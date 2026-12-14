@@ -192,8 +192,100 @@ describe('BusinessGrowthService', () => {
     expect(res.kpis?.totalAdSpend).toBeNull();
   });
 
-  it('starts OAuth connect flow and disconnects cleanly', async () => {
-    const { service, integrationSettings } = makeService({
+  it('reuses a stored non-expired access token without calling refresh', async () => {
+    const futureExpiry = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+    const { service, oauthClient, businessClient } = makeService({
+      credentials: {
+        clientId: 'cid',
+        clientSecret: 'csec',
+        accessToken: 'cached-valid-token',
+        refreshToken: 'valid-refresh',
+      },
+      config: {
+        tokenStatus: 'CONNECTED',
+        accessTokenExpiresAt: futureExpiry,
+      },
+    });
+    businessClient.accounts.mockResolvedValue([{ name: 'accounts/100', accountName: 'Acme' }]);
+    businessClient.locations.mockResolvedValue([]);
+
+    const res = await service.getOverview();
+    expect(res.connectionStatus).toBe('CONNECTED');
+    expect(oauthClient.refresh).not.toHaveBeenCalled();
+  });
+
+  it('deduplicates simultaneous refresh calls and preserves existing refresh token', async () => {
+    const expired = new Date(Date.now() - 60 * 1000).toISOString();
+    const { service, oauthClient, integrationSettings, businessClient } = makeService({
+      credentials: {
+        clientId: 'cid',
+        clientSecret: 'csec',
+        accessToken: 'stale-token',
+        refreshToken: 'existing-refresh',
+      },
+      config: {
+        tokenStatus: 'CONNECTED',
+        accessTokenExpiresAt: expired,
+      },
+    });
+    oauthClient.refresh.mockResolvedValue({
+      access_token: 'new-access',
+      expires_in: 3600,
+      token_type: 'Bearer',
+    });
+    businessClient.accounts.mockResolvedValue([]);
+
+    await Promise.all([
+      service.getSettings(),
+      service.getSettings(),
+      service.getBusinessProfile(),
+    ]);
+
+    expect(oauthClient.refresh).toHaveBeenCalledTimes(1);
+    expect(integrationSettings.updateIntegrationConfig).toHaveBeenCalledWith(
+      'GOOGLE_BUSINESS_GROWTH',
+      expect.objectContaining({
+        credentials: expect.objectContaining({
+          accessToken: 'new-access',
+          refreshToken: 'existing-refresh',
+        }),
+      }),
+    );
+  });
+
+  it('retries once when Google API returns 401 and refreshes the token', async () => {
+    const futureExpiry = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+    const { service, oauthClient, businessClient } = makeService({
+      credentials: {
+        clientId: 'cid',
+        clientSecret: 'csec',
+        accessToken: 'revoked-early-access',
+        refreshToken: 'valid-refresh',
+      },
+      config: {
+        tokenStatus: 'CONNECTED',
+        accessTokenExpiresAt: futureExpiry,
+      },
+    });
+
+    businessClient.accounts
+      .mockRejectedValueOnce(new BadGatewayException({ message: 'Unauthorized', providerStatus: 401 }))
+      .mockResolvedValueOnce([{ name: 'accounts/100', accountName: 'Acme' }]);
+    businessClient.locations.mockResolvedValue([]);
+    oauthClient.refresh.mockResolvedValue({
+      access_token: 'fresh-after-401',
+      expires_in: 3600,
+      token_type: 'Bearer',
+    });
+
+    const res = await service.getBusinessProfile();
+    expect(res.connected).toBe(true);
+    expect(oauthClient.refresh).toHaveBeenCalledTimes(1);
+    expect(businessClient.accounts).toHaveBeenCalledTimes(2);
+  });
+
+  it('starts OAuth connect flow, exchanges callback code, and disconnects cleanly', async () => {
+    const { service, integrationSettings, oauthClient, businessClient } = makeService({
       credentials: { clientId: 'cid', clientSecret: 'csec' },
       config: { redirectUri: 'https://api.qbapp.online/api/v1/admin/business-growth/google/oauth/callback' },
     });
@@ -202,11 +294,42 @@ describe('BusinessGrowthService', () => {
     expect(connectRes.authorizationUrl).toContain('https://accounts.google.com');
     expect(connectRes.state).toBeTruthy();
 
+    oauthClient.exchangeCode.mockResolvedValue({
+      access_token: 'cb-access',
+      refresh_token: 'cb-refresh',
+      expires_in: 3600,
+      scope: 'https://www.googleapis.com/auth/adwords https://www.googleapis.com/auth/business.manage',
+    });
+    businessClient.accounts.mockResolvedValue([]);
+
+    const redirectUrl = await service.handleOAuthCallback({
+      code: 'auth-code-123',
+      state: connectRes.state,
+    });
+    expect(redirectUrl).toContain('/admin/business-growth?oauth=connected');
+    expect(integrationSettings.updateIntegrationConfig).toHaveBeenCalledWith(
+      'GOOGLE_BUSINESS_GROWTH',
+      expect.objectContaining({
+        isEnabled: true,
+        credentials: expect.objectContaining({
+          accessToken: 'cb-access',
+          refreshToken: 'cb-refresh',
+        }),
+        config: expect.objectContaining({
+          tokenStatus: 'CONNECTED',
+        }),
+      }),
+      1,
+    );
+
     const discRes = await service.disconnectGoogleOAuth('GOOGLE_BUSINESS_GROWTH', 1);
     expect(discRes).toEqual({ success: true, status: 'DISCONNECTED' });
     expect(integrationSettings.updateIntegrationConfig).toHaveBeenCalledWith(
       'GOOGLE_BUSINESS_GROWTH',
-      { isEnabled: false, credentials: { refreshToken: '' } },
+      expect.objectContaining({
+        isEnabled: false,
+        credentials: { accessToken: null, refreshToken: null },
+      }),
       1,
     );
   });

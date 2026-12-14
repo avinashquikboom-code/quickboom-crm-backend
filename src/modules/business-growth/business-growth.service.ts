@@ -33,6 +33,10 @@ export interface GoogleConnectionContext {
   selectedLocation: string | null;
   lastSyncedAt: string | null;
   lastAttemptedAt: string;
+  lastRefreshedAt: string | null;
+  accessTokenExpiresAt: string | null;
+  refreshCount: number;
+  scopes: string[];
   config: Record<string, any>;
   credentials: Record<string, any>;
 }
@@ -44,10 +48,13 @@ interface PendingOAuthState {
   expiresAt: number;
 }
 
+const TOKEN_EXPIRY_BUFFER_MS = 60_000;
+
 @Injectable()
 export class BusinessGrowthService {
   private readonly logger = new Logger(BusinessGrowthService.name);
   private readonly pendingStates = new Map<string, PendingOAuthState>();
+  private refreshInFlight: Promise<GoogleConnectionContext> | null = null;
   private lastSyncedAt: string | null = null;
   private lastAttemptedAt: string | null = null;
 
@@ -86,7 +93,25 @@ export class BusinessGrowthService {
     return fallback;
   }
 
-  private async resolveConnection(): Promise<GoogleConnectionContext> {
+  private tokenFingerprint(token: string): string {
+    return createHash('sha256').update(token).digest('hex').slice(0, 16);
+  }
+
+  private async resolveConnection(forceRefresh = false): Promise<GoogleConnectionContext> {
+    if (this.refreshInFlight) {
+      return this.refreshInFlight;
+    }
+
+    const pending = this._resolveConnectionInternal(forceRefresh).finally(() => {
+      if (this.refreshInFlight === pending) {
+        this.refreshInFlight = null;
+      }
+    });
+    this.refreshInFlight = pending;
+    return pending;
+  }
+
+  private async _resolveConnectionInternal(forceRefresh = false): Promise<GoogleConnectionContext> {
     const nowIso = new Date().toISOString();
     this.lastAttemptedAt = nowIso;
 
@@ -119,14 +144,25 @@ export class BusinessGrowthService {
         process.env.GOOGLE_BUSINESS_GROWTH_REFRESH_TOKEN ||
         '',
     ).trim();
+    const storedAccessToken = String(credentials.accessToken || '').trim();
+    const storedExpiresAt = config.accessTokenExpiresAt
+      ? String(config.accessTokenExpiresAt)
+      : null;
 
-    const baseCtx: Omit<GoogleConnectionContext, 'status' | 'errorCode' | 'message' | 'accessToken'> = {
+    const baseCtx: Omit<
+      GoogleConnectionContext,
+      'status' | 'errorCode' | 'message' | 'accessToken'
+    > = {
       accountName: config.accountName || null,
       selectedCustomerId: config.selectedCustomerId || null,
       selectedAccount: config.selectedAccount || null,
       selectedLocation: config.selectedLocation || null,
       lastSyncedAt: config.lastSyncedAt || this.lastSyncedAt,
       lastAttemptedAt: nowIso,
+      lastRefreshedAt: config.lastRefreshedAt || null,
+      accessTokenExpiresAt: storedExpiresAt,
+      refreshCount: Number(config.refreshCount || 0),
+      scopes: Array.isArray(config.scopes) ? config.scopes : GOOGLE_GROWTH_SCOPES,
       config,
       credentials,
     };
@@ -142,7 +178,7 @@ export class BusinessGrowthService {
       };
     }
 
-    if (!refreshToken) {
+    if (config.tokenStatus === 'DISCONNECTED' || (!refreshToken && !storedAccessToken)) {
       return {
         ...baseCtx,
         status: 'DISCONNECTED',
@@ -153,65 +189,194 @@ export class BusinessGrowthService {
       };
     }
 
-    try {
-      const tokenResp = await this.oauthClient.refresh(refreshToken, {
-        clientId,
-        clientSecret,
-        redirectUri,
-      });
-      if (!tokenResp?.access_token) {
+    // Reuse stored valid access token when not expired (with 60s safety buffer)
+    if (!forceRefresh && storedAccessToken && storedExpiresAt) {
+      const expiresMs = Date.parse(storedExpiresAt);
+      if (!Number.isNaN(expiresMs) && Date.now() < expiresMs - TOKEN_EXPIRY_BUFFER_MS) {
         return {
           ...baseCtx,
-          status: 'EXPIRED',
-          errorCode: 'TOKEN_EXPIRED',
-          message:
-            'Google OAuth did not return an access token. Please reconnect your Google account.',
-          accessToken: null,
+          status: 'CONNECTED',
+          errorCode: null,
+          message: null,
+          accessToken: storedAccessToken,
         };
       }
+    }
 
+    if (!refreshToken) {
       return {
         ...baseCtx,
-        status: 'CONNECTED',
-        errorCode: null,
-        message: null,
-        accessToken: tokenResp.access_token,
-      };
-    } catch (error: any) {
-      const resp = typeof error?.getResponse === 'function' ? error.getResponse() : null;
-      const providerStatus = resp?.providerStatus;
-      const oauthError = String(resp?.oauthError || '').toLowerCase();
-
-      this.logger.warn(
-        `[GOOGLE_GROWTH] OAuth token refresh failed status=${providerStatus ?? 'network'} oauthError=${oauthError || 'none'}`,
-      );
-
-      if (
-        providerStatus === 400 ||
-        providerStatus === 401 ||
-        oauthError === 'invalid_grant' ||
-        oauthError === 'unauthorized_client'
-      ) {
-        return {
-          ...baseCtx,
-          status: 'EXPIRED',
-          errorCode: 'TOKEN_EXPIRED',
-          message:
-            'Google authorization has expired or been revoked. Please reconnect your Google account.',
-          accessToken: null,
-        };
-      }
-
-      return {
-        ...baseCtx,
-        status: 'ERROR',
-        errorCode: 'GOOGLE_OAUTH_ERROR',
-        message: this.cleanMessage(
-          error,
-          'Unable to verify Google OAuth session. Check network connectivity and retry.',
-        ),
+        status: 'EXPIRED',
+        errorCode: 'TOKEN_EXPIRED',
+        message:
+          'Google access token expired and no refresh token is available. Please reconnect your Google account.',
         accessToken: null,
       };
+    }
+
+    // Do not repeatedly retry a known-revoked refresh token until a new token is saved/reconnected
+    const currentFingerprint = this.tokenFingerprint(refreshToken);
+    if (
+      !forceRefresh &&
+      config.tokenStatus === 'EXPIRED' &&
+      config.revokedTokenFingerprint === currentFingerprint
+    ) {
+      return {
+        ...baseCtx,
+        status: 'EXPIRED',
+        errorCode: 'TOKEN_EXPIRED',
+        message:
+          'Google authorization has expired or been revoked. Please reconnect your Google account.',
+        accessToken: null,
+      };
+    }
+
+    // Single-flight token refresh so parallel API requests share one refresh call
+    const refreshPromise = (async (): Promise<GoogleConnectionContext> => {
+      try {
+        const tokenResp = await this.oauthClient.refresh(refreshToken, {
+          clientId,
+          clientSecret,
+          redirectUri,
+        });
+
+        if (!tokenResp?.access_token) {
+          return {
+            ...baseCtx,
+            status: 'EXPIRED',
+            errorCode: 'TOKEN_EXPIRED',
+            message:
+              'Google OAuth did not return an access token. Please reconnect your Google account.',
+            accessToken: null,
+          };
+        }
+
+        const refreshedAtIso = new Date().toISOString();
+        const expiresInSec = Number(tokenResp.expires_in || 3600);
+        const newExpiresAtIso = new Date(
+          Date.now() + expiresInSec * 1000,
+        ).toISOString();
+        const nextRefreshToken = tokenResp.refresh_token || refreshToken;
+        const nextRefreshCount = baseCtx.refreshCount + 1;
+        const nextScopes = tokenResp.scope
+          ? tokenResp.scope.split(/\s+/).filter(Boolean)
+          : baseCtx.scopes;
+
+        await this.integrationSettings
+          .updateIntegrationConfig('GOOGLE_BUSINESS_GROWTH', {
+            isEnabled: true,
+            credentials: {
+              accessToken: tokenResp.access_token,
+              refreshToken: nextRefreshToken,
+            },
+            config: {
+              tokenStatus: 'CONNECTED',
+              accessTokenExpiresAt: newExpiresAtIso,
+              lastRefreshedAt: refreshedAtIso,
+              refreshCount: nextRefreshCount,
+              scopes: nextScopes,
+              revokedAt: null,
+              revokedTokenFingerprint: null,
+              lastSyncError: null,
+            },
+          })
+          .catch((err) => {
+            this.logger.warn(
+              `[GOOGLE_GROWTH] Unable to persist refreshed token metadata: ${err?.message || 'unknown'}`,
+            );
+          });
+
+        return {
+          ...baseCtx,
+          status: 'CONNECTED',
+          errorCode: null,
+          message: null,
+          accessToken: tokenResp.access_token,
+          accessTokenExpiresAt: newExpiresAtIso,
+          lastRefreshedAt: refreshedAtIso,
+          refreshCount: nextRefreshCount,
+          scopes: nextScopes,
+        };
+      } catch (error: any) {
+        const resp =
+          typeof error?.getResponse === 'function' ? error.getResponse() : null;
+        const providerStatus = resp?.providerStatus;
+        const oauthError = String(resp?.oauthError || '').toLowerCase();
+
+        this.logger.warn(
+          `[GOOGLE_GROWTH] OAuth token refresh failed status=${providerStatus ?? 'network'} oauthError=${oauthError || 'none'}`,
+        );
+
+        if (
+          providerStatus === 400 ||
+          providerStatus === 401 ||
+          oauthError === 'invalid_grant' ||
+          oauthError === 'unauthorized_client'
+        ) {
+          const revokedAtIso = new Date().toISOString();
+          await this.integrationSettings
+            .updateIntegrationConfig('GOOGLE_BUSINESS_GROWTH', {
+              credentials: { accessToken: null },
+              config: {
+                tokenStatus: 'EXPIRED',
+                revokedAt: revokedAtIso,
+                revokedTokenFingerprint: currentFingerprint,
+                lastSyncError:
+                  'Google authorization expired or was revoked (invalid_grant).',
+              },
+            })
+            .catch(() => null);
+
+          return {
+            ...baseCtx,
+            status: 'EXPIRED',
+            errorCode: 'TOKEN_EXPIRED',
+            message:
+              'Google authorization has expired or been revoked. Please reconnect your Google account.',
+            accessToken: null,
+          };
+        }
+
+        return {
+          ...baseCtx,
+          status: 'ERROR',
+          errorCode: 'GOOGLE_OAUTH_ERROR',
+          message: this.cleanMessage(
+            error,
+            'Unable to verify Google OAuth session. Check network connectivity and retry.',
+          ),
+          accessToken: null,
+        };
+      } finally {
+        this.refreshInFlight = null;
+      }
+    })();
+
+    this.refreshInFlight = refreshPromise;
+    return refreshPromise;
+  }
+
+  /**
+   * Executes a Google API operation with the current valid access token, and if
+   * Google rejects it with HTTP 401, forces a single token refresh and retries once.
+   */
+  private async withGoogleTokenRetry<T>(
+    initialToken: string,
+    fn: (token: string) => Promise<T>,
+  ): Promise<{ result: T; token: string }> {
+    try {
+      const result = await fn(initialToken);
+      return { result, token: initialToken };
+    } catch (err: any) {
+      const resp = typeof err?.getResponse === 'function' ? err.getResponse() : null;
+      if (resp?.providerStatus === 401) {
+        const refreshed = await this.resolveConnection(true);
+        if (refreshed.status === 'CONNECTED' && refreshed.accessToken) {
+          const retryResult = await fn(refreshed.accessToken);
+          return { result: retryResult, token: refreshed.accessToken };
+        }
+      }
+      throw err;
     }
   }
 
@@ -257,6 +422,8 @@ export class BusinessGrowthService {
         accountName: conn.accountName,
         lastSyncedAt: conn.lastSyncedAt,
         lastAttemptedAt: conn.lastAttemptedAt,
+        lastRefreshedAt: conn.lastRefreshedAt,
+        scopes: conn.scopes,
         services: {
           googleAds: { available: false, status: conn.status, accountsCount: 0 },
           businessProfile: { available: false, status: conn.status, locationsCount: 0 },
@@ -265,7 +432,7 @@ export class BusinessGrowthService {
       };
     }
 
-    const token = conn.accessToken;
+    let token = conn.accessToken;
     const { start, end } = this.dateRangeBounds('30d');
 
     let adsServiceState: Record<string, any> = {
@@ -290,21 +457,26 @@ export class BusinessGrowthService {
       };
     } else {
       try {
-        const accessible = await this.adsClient.accessibleCustomers(token);
-        const resourceNames = accessible?.resourceNames || [];
-        const customerIds = resourceNames
-          .map((r) => r.replace('customers/', '').trim())
-          .filter(Boolean);
-        const targetId = resolvedCustomerId?.replace(/-/g, '') || customerIds[0];
-        if (targetId) {
-          resolvedCustomerId = targetId;
-          adsCampaigns = await this.adsClient.campaigns(token, targetId, start, end);
-        }
+        const adsCall = await this.withGoogleTokenRetry(token, async (tok) => {
+          const accessible = await this.adsClient.accessibleCustomers(tok);
+          const resourceNames = accessible?.resourceNames || [];
+          const customerIds = resourceNames
+            .map((r) => r.replace('customers/', '').trim())
+            .filter(Boolean);
+          const targetId = resolvedCustomerId?.replace(/-/g, '') || customerIds[0];
+          const campaigns = targetId
+            ? await this.adsClient.campaigns(tok, targetId, start, end)
+            : [];
+          return { customerIds, targetId, campaigns };
+        });
+        token = adsCall.token;
+        resolvedCustomerId = adsCall.result.targetId || resolvedCustomerId;
+        adsCampaigns = adsCall.result.campaigns;
         adsServiceState = {
           available: true,
           status: 'CONNECTED',
-          accountsCount: customerIds.length,
-          customerIds,
+          accountsCount: adsCall.result.customerIds.length,
+          customerIds: adsCall.result.customerIds,
         };
       } catch (err: any) {
         adsServiceState = {
@@ -321,32 +493,48 @@ export class BusinessGrowthService {
     };
     let gbpLocations: any[] = [];
     let gbpReviewsSummary: { averageRating?: number; totalReviewCount?: number } = {};
+    let resolvedAccountRef = conn.selectedAccount;
+    let resolvedLocationRef = conn.selectedLocation;
 
     try {
-      const accounts = await this.businessClient.accounts(token);
-      const selectedAcc = conn.selectedAccount || accounts[0]?.name;
-      if (accounts[0]?.accountName && !resolvedAccountName) {
-        resolvedAccountName = accounts[0].accountName;
-      }
-      if (selectedAcc) {
-        gbpLocations = await this.businessClient.locations(token, selectedAcc);
-        const selectedLoc = conn.selectedLocation || gbpLocations[0]?.name;
-        if (selectedLoc) {
-          const rev = await this.reviewsClient
-            .list(token, selectedAcc, selectedLoc)
-            .catch(() => null);
-          if (rev) {
-            gbpReviewsSummary = {
-              averageRating: rev.averageRating,
-              totalReviewCount: rev.totalReviewCount,
-            };
+      const gbpCall = await this.withGoogleTokenRetry(token, async (tok) => {
+        const accounts = await this.businessClient.accounts(tok);
+        const selectedAcc = conn.selectedAccount || accounts[0]?.name;
+        const accountTitle = accounts[0]?.accountName || null;
+        let locations: any[] = [];
+        let reviewsSummary: { averageRating?: number; totalReviewCount?: number } = {};
+        let selectedLoc: string | null = null;
+        if (selectedAcc) {
+          locations = await this.businessClient.locations(tok, selectedAcc);
+          selectedLoc = conn.selectedLocation || locations[0]?.name || null;
+          if (selectedLoc) {
+            const rev = await this.reviewsClient
+              .list(tok, selectedAcc, selectedLoc)
+              .catch(() => null);
+            if (rev) {
+              reviewsSummary = {
+                averageRating: rev.averageRating,
+                totalReviewCount: rev.totalReviewCount,
+              };
+            }
           }
         }
+        return { accounts, selectedAcc, accountTitle, locations, selectedLoc, reviewsSummary };
+      });
+
+      token = gbpCall.token;
+      gbpLocations = gbpCall.result.locations;
+      gbpReviewsSummary = gbpCall.result.reviewsSummary;
+      resolvedAccountRef = gbpCall.result.selectedAcc || resolvedAccountRef;
+      resolvedLocationRef = gbpCall.result.selectedLoc || resolvedLocationRef;
+      if (gbpCall.result.accountTitle && !resolvedAccountName) {
+        resolvedAccountName = gbpCall.result.accountTitle;
       }
+
       gbpServiceState = {
         available: true,
         status: 'CONNECTED',
-        accountsCount: accounts.length,
+        accountsCount: gbpCall.result.accounts.length,
         locationsCount: gbpLocations.length,
       };
     } catch (err: any) {
@@ -371,8 +559,35 @@ export class BusinessGrowthService {
     ).length;
 
     const anyAvailable = adsServiceState.available || gbpServiceState.available;
-    if (anyAvailable) {
-      this.lastSyncedAt = new Date().toISOString();
+    const syncedNow = anyAvailable ? new Date().toISOString() : null;
+    if (syncedNow) {
+      this.lastSyncedAt = syncedNow;
+      await this.integrationSettings
+        .updateIntegrationConfig('GOOGLE_BUSINESS_GROWTH', {
+          config: {
+            lastSyncedAt: syncedNow,
+            lastAttemptedAt: conn.lastAttemptedAt,
+            lastSyncError: null,
+            ...(resolvedAccountName ? { accountName: resolvedAccountName } : {}),
+            ...(resolvedCustomerId ? { selectedCustomerId: resolvedCustomerId } : {}),
+            ...(resolvedAccountRef ? { selectedAccount: resolvedAccountRef } : {}),
+            ...(resolvedLocationRef ? { selectedLocation: resolvedLocationRef } : {}),
+          },
+        })
+        .catch(() => null);
+    } else {
+      const safeErr =
+        adsServiceState.error ||
+        gbpServiceState.error ||
+        'Connected Google account could not access Google Ads or Business Profile.';
+      await this.integrationSettings
+        .updateIntegrationConfig('GOOGLE_BUSINESS_GROWTH', {
+          config: {
+            lastAttemptedAt: conn.lastAttemptedAt,
+            lastSyncError: safeErr,
+          },
+        })
+        .catch(() => null);
     }
 
     return {
@@ -385,8 +600,10 @@ export class BusinessGrowthService {
           gbpServiceState.error ||
           'Connected Google account could not access Google Ads or Business Profile.',
       accountName: resolvedAccountName || resolvedCustomerId || 'Google Account',
-      lastSyncedAt: anyAvailable ? this.lastSyncedAt : conn.lastSyncedAt,
+      lastSyncedAt: syncedNow ?? conn.lastSyncedAt,
       lastAttemptedAt: conn.lastAttemptedAt,
+      lastRefreshedAt: conn.lastRefreshedAt,
+      scopes: conn.scopes,
       services: {
         googleAds: adsServiceState,
         businessProfile: gbpServiceState,
@@ -422,7 +639,10 @@ export class BusinessGrowthService {
     }
 
     try {
-      const accessible = await this.adsClient.accessibleCustomers(conn.accessToken);
+      const { result: accessible } = await this.withGoogleTokenRetry(
+        conn.accessToken,
+        (tok) => this.adsClient.accessibleCustomers(tok),
+      );
       const accounts = (accessible?.resourceNames || []).map((name) => ({
         resourceName: name,
         customerId: name.replace('customers/', ''),
@@ -455,23 +675,22 @@ export class BusinessGrowthService {
     }
 
     try {
-      const accessible = await this.adsClient.accessibleCustomers(conn.accessToken);
-      const firstCustomer = (accessible?.resourceNames || [])[0]?.replace(
-        'customers/',
-        '',
-      );
-      const targetId = conn.selectedCustomerId?.replace(/-/g, '') || firstCustomer;
-      if (!targetId) {
-        return { connected: true, status: 'CONNECTED', campaigns: [] };
-      }
-
       const { start, end } = this.dateRangeBounds('30d');
-      let campaigns = await this.adsClient.campaigns(
+      const { result: fetched } = await this.withGoogleTokenRetry(
         conn.accessToken,
-        targetId,
-        start,
-        end,
+        async (tok) => {
+          const accessible = await this.adsClient.accessibleCustomers(tok);
+          const firstCustomer = (accessible?.resourceNames || [])[0]?.replace(
+            'customers/',
+            '',
+          );
+          const targetId = conn.selectedCustomerId?.replace(/-/g, '') || firstCustomer;
+          if (!targetId) return [];
+          return this.adsClient.campaigns(tok, targetId, start, end);
+        },
       );
+
+      let campaigns = fetched;
       if (query.status && query.status !== 'ALL') {
         campaigns = campaigns.filter(
           (c) => String(c.status || '').toUpperCase() === query.status!.toUpperCase(),
@@ -542,18 +761,28 @@ export class BusinessGrowthService {
     }
 
     try {
-      const accounts = await this.businessClient.accounts(conn.accessToken);
-      const selectedAccount = conn.selectedAccount || accounts[0]?.name;
-      if (!selectedAccount) {
+      const { result } = await this.withGoogleTokenRetry(
+        conn.accessToken,
+        async (tok) => {
+          const accounts = await this.businessClient.accounts(tok);
+          const selectedAccount = conn.selectedAccount || accounts[0]?.name;
+          if (!selectedAccount) {
+            return { selectedAccount: null, locations: [] };
+          }
+          const locations = await this.businessClient.locations(tok, selectedAccount);
+          return { selectedAccount, locations };
+        },
+      );
+
+      if (!result.selectedAccount) {
         return { connected: true, profile: null, locations: [] };
       }
-      const locations = await this.businessClient.locations(
-        conn.accessToken,
-        selectedAccount,
-      );
+
       const targetLoc =
-        locations.find((l) => l.name === (locationId || conn.selectedLocation)) ||
-        locations[0] ||
+        result.locations.find(
+          (l) => l.name === (locationId || conn.selectedLocation),
+        ) ||
+        result.locations[0] ||
         null;
 
       const profile = targetLoc
@@ -571,7 +800,12 @@ export class BusinessGrowthService {
           }
         : null;
 
-      return { connected: true, account: selectedAccount, profile, locations };
+      return {
+        connected: true,
+        account: result.selectedAccount,
+        profile,
+        locations: result.locations,
+      };
     } catch (err: any) {
       const failure = this.formatServiceFailure('Google Business Profile', err);
       return {
@@ -623,21 +857,20 @@ export class BusinessGrowthService {
     }
 
     try {
-      const accounts = await this.businessClient.accounts(conn.accessToken);
-      const selectedAccount = conn.selectedAccount || accounts[0]?.name;
-      if (!selectedAccount) {
-        return {
-          connected: true,
-          reviews: [],
-          summary: { averageRating: null, totalReviewCount: 0, unansweredCount: 0 },
-        };
-      }
-      const locations = await this.businessClient.locations(
+      const { result } = await this.withGoogleTokenRetry(
         conn.accessToken,
-        selectedAccount,
+        async (tok) => {
+          const accounts = await this.businessClient.accounts(tok);
+          const selectedAccount = conn.selectedAccount || accounts[0]?.name;
+          if (!selectedAccount) return null;
+          const locations = await this.businessClient.locations(tok, selectedAccount);
+          const selectedLoc = conn.selectedLocation || locations[0]?.name;
+          if (!selectedLoc) return null;
+          return this.reviewsClient.list(tok, selectedAccount, selectedLoc);
+        },
       );
-      const selectedLoc = conn.selectedLocation || locations[0]?.name;
-      if (!selectedLoc) {
+
+      if (!result) {
         return {
           connected: true,
           reviews: [],
@@ -645,11 +878,6 @@ export class BusinessGrowthService {
         };
       }
 
-      const result = await this.reviewsClient.list(
-        conn.accessToken,
-        selectedAccount,
-        selectedLoc,
-      );
       const unansweredCount = (result.reviews || []).filter(
         (r: any) => !r.reviewReply?.comment,
       ).length;
@@ -682,22 +910,28 @@ export class BusinessGrowthService {
         conn.message || 'Google account is not connected.',
       );
     }
-    const accounts = await this.businessClient.accounts(conn.accessToken);
-    const selectedAccount = conn.selectedAccount || accounts[0]?.name;
-    const locations = selectedAccount
-      ? await this.businessClient.locations(conn.accessToken, selectedAccount)
-      : [];
-    const selectedLoc = conn.selectedLocation || locations[0]?.name;
-    if (!selectedAccount || !selectedLoc) {
-      throw new BadRequestException('No Google Business Profile location selected.');
-    }
-    return this.reviewsClient.reply(
+    const { result } = await this.withGoogleTokenRetry(
       conn.accessToken,
-      selectedAccount,
-      selectedLoc,
-      reviewId,
-      dto.replyText,
+      async (tok) => {
+        const accounts = await this.businessClient.accounts(tok);
+        const selectedAccount = conn.selectedAccount || accounts[0]?.name;
+        const locations = selectedAccount
+          ? await this.businessClient.locations(tok, selectedAccount)
+          : [];
+        const selectedLoc = conn.selectedLocation || locations[0]?.name;
+        if (!selectedAccount || !selectedLoc) {
+          throw new BadRequestException('No Google Business Profile location selected.');
+        }
+        return this.reviewsClient.reply(
+          tok,
+          selectedAccount,
+          selectedLoc,
+          reviewId,
+          dto.replyText,
+        );
+      },
     );
+    return result;
   }
 
   async generateAiReply(..._args: unknown[]) {
@@ -718,23 +952,24 @@ export class BusinessGrowthService {
     }
 
     try {
-      const accounts = await this.businessClient.accounts(conn.accessToken);
-      const selectedAccount = conn.selectedAccount || accounts[0]?.name;
-      const locations = selectedAccount
-        ? await this.businessClient.locations(conn.accessToken, selectedAccount)
-        : [];
-      const selectedLoc = conn.selectedLocation || locations[0]?.name;
-      if (!selectedLoc) {
+      const { start, end } = this.dateRangeBounds(dateRange);
+      const { result: data } = await this.withGoogleTokenRetry(
+        conn.accessToken,
+        async (tok) => {
+          const accounts = await this.businessClient.accounts(tok);
+          const selectedAccount = conn.selectedAccount || accounts[0]?.name;
+          const locations = selectedAccount
+            ? await this.businessClient.locations(tok, selectedAccount)
+            : [];
+          const selectedLoc = conn.selectedLocation || locations[0]?.name;
+          if (!selectedLoc) return null;
+          return this.performanceClient.daily(tok, selectedLoc, start, end);
+        },
+      );
+
+      if (!data) {
         return { connected: true, dailyMetrics: [] };
       }
-
-      const { start, end } = this.dateRangeBounds(dateRange);
-      const data = await this.performanceClient.daily(
-        conn.accessToken,
-        selectedLoc,
-        start,
-        end,
-      );
       return { connected: true, dateRange, start, end, performance: data };
     } catch (err: any) {
       const failure = this.formatServiceFailure('Google Performance', err);
@@ -753,9 +988,12 @@ export class BusinessGrowthService {
       connectionStatus: conn.status,
       errorCode: conn.errorCode,
       errorMessage: conn.message,
-      scopes: GOOGLE_GROWTH_SCOPES,
+      scopes: conn.scopes,
       lastSyncedAt: conn.lastSyncedAt,
       lastAttemptedAt: conn.lastAttemptedAt,
+      lastRefreshedAt: conn.lastRefreshedAt,
+      accessTokenExpiresAt: conn.accessTokenExpiresAt,
+      refreshCount: conn.refreshCount,
       googleAds: {
         connected: conn.status === 'CONNECTED',
         customerId: conn.selectedCustomerId || null,
@@ -844,17 +1082,37 @@ export class BusinessGrowthService {
         },
       );
 
-      if (tokens.refresh_token) {
-        await this.integrationSettings.updateIntegrationConfig(
-          'GOOGLE_BUSINESS_GROWTH',
-          {
-            isEnabled: true,
-            credentials: { refreshToken: tokens.refresh_token },
-            config: { lastSyncedAt: new Date().toISOString() },
+      const nowIso = new Date().toISOString();
+      const expiresInSec = Number(tokens.expires_in || 3600);
+      const expiresAtIso = new Date(Date.now() + expiresInSec * 1000).toISOString();
+      const preservedRefreshToken =
+        tokens.refresh_token || credentials.refreshToken || undefined;
+
+      await this.integrationSettings.updateIntegrationConfig(
+        'GOOGLE_BUSINESS_GROWTH',
+        {
+          isEnabled: true,
+          credentials: {
+            accessToken: tokens.access_token,
+            ...(preservedRefreshToken ? { refreshToken: preservedRefreshToken } : {}),
           },
-          entry.adminUserId,
-        );
-      }
+          config: {
+            tokenStatus: 'CONNECTED',
+            accessTokenExpiresAt: expiresAtIso,
+            lastRefreshedAt: nowIso,
+            revokedAt: null,
+            revokedTokenFingerprint: null,
+            lastSyncError: null,
+            scopes: tokens.scope
+              ? tokens.scope.split(/\s+/).filter(Boolean)
+              : GOOGLE_GROWTH_SCOPES,
+          },
+        },
+        entry.adminUserId,
+      );
+
+      // Trigger an initial synchronization using the new tokens (updates lastSyncedAt only if real sync succeeds)
+      await this.getOverview().catch(() => null);
 
       return `${frontendBase}/admin/business-growth?oauth=connected`;
     } catch {
@@ -867,7 +1125,13 @@ export class BusinessGrowthService {
       'GOOGLE_BUSINESS_GROWTH',
       {
         isEnabled: false,
-        credentials: { refreshToken: '' },
+        credentials: { accessToken: null, refreshToken: null },
+        config: {
+          tokenStatus: 'DISCONNECTED',
+          accessTokenExpiresAt: null,
+          revokedAt: null,
+          revokedTokenFingerprint: null,
+        },
       },
       adminUserId,
     );
