@@ -146,6 +146,46 @@ export class CommissionRulesService {
       orderBy: { createdAt: "desc" },
     });
   }
+
+  async remove(customerId: number, rawIds: number[]) {
+    this.tenant(customerId);
+    const ids = Array.from(
+      new Set(
+        (rawIds || [])
+          .map((v) => Number(v))
+          .filter((n) => Number.isSafeInteger(n) && n > 0),
+      ),
+    );
+    if (ids.length === 0) {
+      throw new BadRequestException("Select at least one configuration to delete.");
+    }
+
+    const existing = await this.prisma.commissionConfig.findMany({
+      where: { customerId, roleId: { not: null }, id: { in: ids } },
+      select: { id: true, name: true },
+    });
+    if (existing.length === 0) {
+      throw new NotFoundException("Commission configuration not found.");
+    }
+
+    const foundIds = existing.map((c) => c.id);
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.commissionSlab.deleteMany({
+        where: { customerId, configurationId: { in: foundIds } },
+      });
+      await tx.commissionConfig.deleteMany({
+        where: { customerId, id: { in: foundIds } },
+      });
+    });
+
+    return {
+      success: true,
+      deletedCount: foundIds.length,
+      deletedIds: foundIds,
+      skipped: [],
+    };
+  }
   private date(value: unknown, label: string): Date | null {
     if (value === null || value === undefined || value === "") return null;
     if (typeof value !== "string" || !Number.isFinite(+new Date(value)))
