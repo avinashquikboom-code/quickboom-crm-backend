@@ -153,15 +153,18 @@ export class NexusOrchestratorService {
       session.history = session.history.slice(-12);
     }
 
-    const preferred = providerPolicy?.primaryProvider === 'GEMINI' ? 'GEMINI' : 'OPENAI';
-    const fallback = providerPolicy?.fallbackProvider === 'DISABLED'
+    const preferred = this.parseNexusProvider(providerPolicy?.primaryProvider) ?? 'OPENAI';
+    const requestedFallback = this.parseNexusProvider(providerPolicy?.fallbackProvider);
+    const fallbackCandidate = providerPolicy?.fallbackProvider === 'DISABLED'
       ? null
-      : providerPolicy?.fallbackProvider === 'OPENAI' || providerPolicy?.fallbackProvider === 'GEMINI'
-        ? providerPolicy.fallbackProvider
-        : preferred === 'OPENAI' ? 'GEMINI' : 'OPENAI';
-    const runProvider = (provider: string) => provider === 'GEMINI'
-      ? this.executeWithGemini(user, customerId, userId, session, message)
-      : this.executeWithOpenAi(user, customerId, userId, session, message);
+      : requestedFallback ?? (preferred === 'OPENAI' ? 'GEMINI' : 'OPENAI');
+    // A fallback equal to the primary would run the same provider twice, so drop it.
+    const fallback = fallbackCandidate === preferred ? null : fallbackCandidate;
+    const runProvider = (provider: 'OPENAI' | 'GEMINI' | 'ANTHROPIC') => {
+      if (provider === 'GEMINI') return this.executeWithGemini(user, customerId, userId, session, message);
+      if (provider === 'ANTHROPIC') return this.executeWithAnthropic(user, customerId, userId, session, message);
+      return this.executeWithOpenAi(user, customerId, userId, session, message);
+    };
     const firstResult = await runProvider(preferred).catch((err) => {
       if (err instanceof NexusToolExecutionError) {
         return { answer: 'I could not retrieve that data from QB Suite right now. No result was assumed. Please retry in a moment.', provider: 'Nexus Operations Guard' };
@@ -2850,6 +2853,126 @@ export class NexusOrchestratorService {
     }
 
     return null;
+  }
+
+  // =========================================================================
+  // PROVIDER 3: ANTHROPIC CLAUDE (Messages API with native tool use)
+  // =========================================================================
+
+  private parseNexusProvider(value?: string): 'OPENAI' | 'GEMINI' | 'ANTHROPIC' | null {
+    return value === 'OPENAI' || value === 'GEMINI' || value === 'ANTHROPIC' ? value : null;
+  }
+
+  private async executeWithAnthropic(
+    user: any,
+    customerId: number,
+    userId: number,
+    session: SessionMemory,
+    message: string,
+  ): Promise<NexusResponse | null> {
+    const config = await this.integrationSettingsService.getAnthropicConfig().catch(() => null);
+    if (!config?.apiKey || config.isEnabled === false) return null;
+
+    const model = String(config.model || 'claude-sonnet-5-5').trim() || 'claude-sonnet-5-5';
+    const messages = this.toAnthropicMessages(session.history.slice(-6));
+    if (messages.length === 0) return null;
+
+    const tools = this.getToolDeclarations().map((t) => ({
+      name: t.name,
+      description: t.description,
+      input_schema: t.parameters,
+    }));
+
+    const systemPrompt = [
+      'You are QB Nexus, the centralized AI Operations Manager and Executive Copilot for QB Suite.',
+      'You have live access to tools that query and propose actions across CRM, HRM, Tasks, Data Capture, and Reports.',
+      'Only use the declared tools. If the request needs a capability not declared, clearly say it is not available in Nexus yet.',
+      'Rules:',
+      '1. NEVER invent data or claim you made database changes yourself. Use tools to query facts.',
+      '2. When the user asks to assign leads, change status, or create tasks, call the appropriate propose tool.',
+      '3. If a matching search finds no records, say so explicitly.',
+      '4. Be professional, concise, and helpful.',
+      '5. Format figures in INR (₹) and dates cleanly.',
+    ].join('\n');
+
+    const response = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-api-key': config.apiKey,
+        'anthropic-version': '2023-06-01',
+      },
+      body: JSON.stringify({
+        model,
+        max_tokens: Number(config.maxTokens) > 0 ? Number(config.maxTokens) : 1024,
+        system: systemPrompt,
+        messages,
+        tools,
+        tool_choice: { type: 'auto' },
+      }),
+      signal: AbortSignal.timeout(20000),
+    });
+
+    if (!response.ok) {
+      // Log the status only. The response body can echo request details.
+      this.logger.warn(`Anthropic tool completion failed (HTTP ${response.status})`);
+      return null;
+    }
+
+    const data: any = await response.json();
+    const blocks: any[] = Array.isArray(data?.content) ? data.content : [];
+
+    const toolUses = blocks.filter((block) => block?.type === 'tool_use');
+    if (toolUses.length > 0) {
+      const verifiedResults: Array<{ name: string; data: any }> = [];
+      for (const toolUse of toolUses) {
+        const fnName = String(toolUse.name || '');
+        const fnArgs = toolUse.input && typeof toolUse.input === 'object' ? toolUse.input : {};
+        const toolResult = await this.executeVerifiedTool(fnName, fnArgs, user, customerId, userId, session);
+        verifiedResults.push({ name: fnName, data: toolResult });
+        if (session.pendingAction) break;
+      }
+      return {
+        answer: this.renderVerifiedToolResults(verifiedResults),
+        provider: `Anthropic Claude (${model}) · verified database tools`,
+        pendingAction: session.pendingAction || null,
+        suggestions: this.generateFollowUpSuggestions(session),
+      };
+    }
+
+    const textAnswer = blocks
+      .filter((block) => block?.type === 'text')
+      .map((block) => String(block.text || ''))
+      .join('\n')
+      .trim();
+    if (textAnswer) {
+      if (this.isBusinessDataQuestion(message)) return null;
+      return {
+        answer: textAnswer,
+        provider: `Anthropic Claude (${model})`,
+        pendingAction: session.pendingAction || null,
+        suggestions: this.generateFollowUpSuggestions(session),
+      };
+    }
+
+    return null;
+  }
+
+  /** Anthropic needs alternating user/assistant turns, and the first turn must be from the user. */
+  private toAnthropicMessages(
+    history: Array<{ role: string; content: string }>,
+  ): Array<{ role: 'user' | 'assistant'; content: string }> {
+    const turns: Array<{ role: 'user' | 'assistant'; content: string }> = [];
+    for (const item of history) {
+      const content = String(item.content || '').trim();
+      if (!content) continue;
+      const role: 'user' | 'assistant' = item.role === 'assistant' ? 'assistant' : 'user';
+      const last = turns[turns.length - 1];
+      if (last && last.role === role) last.content += `\n\n${content}`;
+      else turns.push({ role, content });
+    }
+    while (turns.length > 0 && turns[0].role !== 'user') turns.shift();
+    return turns;
   }
 
   // =========================================================================

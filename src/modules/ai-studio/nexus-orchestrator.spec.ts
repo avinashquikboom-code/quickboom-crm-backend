@@ -22,7 +22,7 @@ describe('NexusOrchestratorService capability and safety boundaries', () => {
     leadActivityTimeline: { create: jest.fn() },
     auditLog: { create: jest.fn() },
   };
-  const integrations: any = { getOpenAiConfig: jest.fn(), getGeminiConfig: jest.fn() };
+  const integrations: any = { getOpenAiConfig: jest.fn(), getGeminiConfig: jest.fn(), getAnthropicConfig: jest.fn() };
   let service: NexusOrchestratorService;
 
   beforeEach(() => {
@@ -183,6 +183,81 @@ describe('NexusOrchestratorService capability and safety boundaries', () => {
       expect(String(fetchMock.mock.calls[1][0])).toContain('generativelanguage.googleapis.com');
       expect(response.answer).toBe('A quiet green morning.');
       expect(response.provider).toContain('Google Gemini');
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('sends Claude the Messages API request shape with tools and no key in the URL', async () => {
+    integrations.getOpenAiConfig.mockResolvedValue(null);
+    integrations.getGeminiConfig.mockResolvedValue(null);
+    integrations.getAnthropicConfig.mockResolvedValue({ apiKey: 'sk-ant-test', model: 'claude-sonnet-5-5', maxTokens: 512, isEnabled: true });
+    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
+      content: [{ type: 'text', text: 'Here is a short haiku.' }],
+      stop_reason: 'end_turn',
+    }), { status: 200 }));
+    try {
+      const response = await service.processMessage({ id: 8, customerId: 2, role: 'ADMIN' }, 'Write a short haiku.', undefined, undefined, { primaryProvider: 'ANTHROPIC', fallbackProvider: 'DISABLED' });
+      expect(fetchMock.mock.calls[0][0]).toBe('https://api.anthropic.com/v1/messages');
+      const headers = fetchMock.mock.calls[0][1]?.headers as Record<string, string>;
+      expect(headers['x-api-key']).toBe('sk-ant-test');
+      expect(headers['anthropic-version']).toBe('2023-06-01');
+      const body = JSON.parse(String(fetchMock.mock.calls[0][1]?.body));
+      expect(body.model).toBe('claude-sonnet-5-5');
+      expect(body.max_tokens).toBe(512);
+      expect(body.messages.at(-1)).toEqual({ role: 'user', content: 'Write a short haiku.' });
+      expect(body.tools.find((tool: any) => tool.name === 'crm_search_leads')?.input_schema?.type).toBe('object');
+      expect(response.answer).toBe('Here is a short haiku.');
+      expect(response.provider).toBe('Anthropic Claude (claude-sonnet-5-5)');
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('runs Claude tool use through the verified database tools', async () => {
+    integrations.getOpenAiConfig.mockResolvedValue(null);
+    integrations.getGeminiConfig.mockResolvedValue(null);
+    integrations.getAnthropicConfig.mockResolvedValue({ apiKey: 'sk-ant-test', model: 'claude-sonnet-5-5', isEnabled: true });
+    prisma.lead.count.mockResolvedValue(1);
+    prisma.lead.findMany.mockResolvedValue([{ id: 4, firstName: 'Sam', lastName: 'Lee', status: 'NEW', priority: 'HIGH', value: 0 }]);
+    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValueOnce(new Response(JSON.stringify({
+      content: [{ type: 'tool_use', id: 'toolu_1', name: 'crm_search_leads', input: { status: 'NEW' } }],
+      stop_reason: 'tool_use',
+    }), { status: 200 }));
+    try {
+      const response = await service.processMessage({ id: 8, customerId: 2, role: 'ADMIN' }, 'Show new leads', undefined, undefined, { primaryProvider: 'ANTHROPIC', fallbackProvider: 'DISABLED' });
+      expect(prisma.lead.count).toHaveBeenCalled();
+      expect(response.provider).toBe('Anthropic Claude (claude-sonnet-5-5) · verified database tools');
+      expect(response.answer).toBeTruthy();
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('falls back from a failed Claude request to the configured fallback provider', async () => {
+    integrations.getOpenAiConfig.mockResolvedValue(null);
+    integrations.getGeminiConfig.mockResolvedValue({ apiKey: 'gemini-test-key', model: 'gemini-2.5-flash', isEnabled: true });
+    integrations.getAnthropicConfig.mockResolvedValue({ apiKey: 'sk-ant-test', model: 'claude-sonnet-5-5', isEnabled: true });
+    const fetchMock = jest.spyOn(global, 'fetch')
+      .mockResolvedValueOnce(new Response('overloaded', { status: 529 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: 'Fallback answer.' }] } }] }), { status: 200 }));
+    try {
+      const response = await service.processMessage({ id: 8, customerId: 2, role: 'ADMIN' }, 'Write a short haiku.', undefined, undefined, { primaryProvider: 'ANTHROPIC', fallbackProvider: 'GEMINI' });
+      expect(fetchMock.mock.calls[0][0]).toBe('https://api.anthropic.com/v1/messages');
+      expect(String(fetchMock.mock.calls[1][0])).toContain('generativelanguage.googleapis.com');
+      expect(response.answer).toBe('Fallback answer.');
+    } finally {
+      fetchMock.mockRestore();
+    }
+  });
+
+  it('does not call the same provider twice when primary and fallback match', async () => {
+    integrations.getOpenAiConfig.mockResolvedValue(null);
+    integrations.getGeminiConfig.mockResolvedValue({ apiKey: 'gemini-test-key', model: 'gemini-2.5-flash', isEnabled: true });
+    const fetchMock = jest.spyOn(global, 'fetch').mockResolvedValue(new Response('unavailable', { status: 503 }));
+    try {
+      await service.processMessage({ id: 8, customerId: 2, role: 'ADMIN' }, 'Write a short haiku.', undefined, undefined, { primaryProvider: 'GEMINI', fallbackProvider: 'GEMINI' });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
     } finally {
       fetchMock.mockRestore();
     }

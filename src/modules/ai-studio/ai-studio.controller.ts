@@ -190,8 +190,12 @@ export class AiStudioController {
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
   @ApiOperation({ summary: 'Create a short-lived ElevenLabs voice session token for the authenticated user' })
-  async getNexusVoiceToken(@Req() req: any) {
-    return { statusCode: 200, success: true, data: await this.nexusVoice.getSessionToken(req.user) };
+  async getNexusVoiceToken(@Req() req: any, @Body() body: { primaryProvider?: string; fallbackProvider?: string } = {}) {
+    return {
+      statusCode: 200,
+      success: true,
+      data: await this.nexusVoice.getSessionToken(req.user, { primaryProvider: body?.primaryProvider, fallbackProvider: body?.fallbackProvider }),
+    };
   }
 
   @Post('admin/ai/nexus/voice/bind')
