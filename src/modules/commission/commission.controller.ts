@@ -54,6 +54,20 @@ export class CommissionController {
   @RequirePermissions({ module: 'COMMISSION', action: 'MANAGE' })
   updateConfiguration(@CurrentCustomer() tenant: string, @CurrentUser() user: any, @Param('id', ParseIntPipe) id: number, @Body() body: any) { return this.rulesService.save(Number(tenant), Number(user.id), body, id); }
 
+  @Delete('configs/rules/:id')
+  @RequirePermissions({ module: 'COMMISSION', action: 'MANAGE' })
+  @ApiOperation({ summary: 'Delete a role-based commission configuration' })
+  deleteConfiguration(@CurrentCustomer() tenant: string, @Param('id', ParseIntPipe) id: number) {
+    return this.rulesService.remove(Number(tenant), [id]);
+  }
+
+  @Post('configs/rules/bulk-delete')
+  @RequirePermissions({ module: 'COMMISSION', action: 'MANAGE' })
+  @ApiOperation({ summary: 'Bulk delete role-based commission configurations' })
+  bulkDeleteConfigurations(@CurrentCustomer() tenant: string, @Body() body: { ids?: number[] }) {
+    return this.rulesService.remove(Number(tenant), Array.isArray(body?.ids) ? body.ids : []);
+  }
+
   @Post('configs/preview')
   @RequirePermissions({ module: 'COMMISSION', action: 'VIEW' })
   preview(@CurrentCustomer() tenant: string, @Body() body: any) { return this.rulesService.select(Number(tenant), Number(body.roleId), Number(body.amount), new Date(body.date)); }
