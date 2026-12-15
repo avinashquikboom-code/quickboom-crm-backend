@@ -996,6 +996,127 @@ export class PosBillingService {
     return items;
   }
 
+  async deleteOrder(id: number, user: any) {
+    if (!isUserSuperAdmin(user) && !isUserAdmin(user)) {
+      throw new ForbiddenException(
+        'Admin or Super Admin permissions required to delete POS orders.',
+      );
+    }
+    const existing = await this.prisma.invoice.findFirst({
+      where: { id, deletedAt: null },
+    });
+    if (!existing) {
+      throw new NotFoundException(`POS Order #${id} not found.`);
+    }
+    await this.prisma.invoice.update({
+      where: { id },
+      data: { deletedAt: new Date() },
+    });
+    await this.prisma.auditLog.create({
+      data: {
+        customerId: existing.customerId,
+        userId: Number(user?.id) || null,
+        action: 'POS_ORDER_DELETED',
+        module: 'POS',
+        entityType: 'Invoice',
+        entityId: String(id),
+        details: { invoiceNo: existing.invoiceNo },
+      },
+    });
+    return { deleted: true, id };
+  }
+
+  async bulkDeleteOrders(ids: number[], user: any) {
+    if (!isUserSuperAdmin(user) && !isUserAdmin(user)) {
+      throw new ForbiddenException(
+        'Admin or Super Admin permissions required to delete POS orders.',
+      );
+    }
+    const validIds = (Array.isArray(ids) ? ids : [])
+      .map((x) => Number(x))
+      .filter((x) => Number.isInteger(x) && x > 0);
+    if (validIds.length === 0) {
+      throw new BadRequestException('At least one valid order ID is required.');
+    }
+    const res = await this.prisma.invoice.updateMany({
+      where: { id: { in: validIds }, deletedAt: null },
+      data: { deletedAt: new Date() },
+    });
+    return { deletedCount: res.count, ids: validIds };
+  }
+
+  async deleteReturn(id: number, user: any) {
+    if (!isUserSuperAdmin(user) && !isUserAdmin(user)) {
+      throw new ForbiddenException(
+        'Admin or Super Admin permissions required to delete sales returns.',
+      );
+    }
+    const existing = await this.prisma.posSalesReturn.findUnique({
+      where: { id },
+    });
+    if (!existing) {
+      throw new NotFoundException(`Sales Return #${id} not found.`);
+    }
+    await this.prisma.$transaction(async (tx) => {
+      await tx.posSalesReturn.delete({ where: { id } });
+      const remaining = await tx.posSalesReturn.findMany({
+        where: { invoiceId: existing.invoiceId, refundStatus: { not: 'CANCELLED' } },
+      });
+      const inv = await tx.invoice.findUnique({ where: { id: existing.invoiceId } });
+      if (inv) {
+        const remainingSum = round2(
+          remaining.reduce((s, r) => s + Number(r.returnAmount || 0), 0),
+        );
+        const nextStatus =
+          remainingSum <= 0.01
+            ? 'COMPLETED'
+            : remainingSum >= inv.totalAmount - 0.01
+              ? 'RETURNED'
+              : 'PARTIALLY_RETURNED';
+        await tx.invoice.update({
+          where: { id: inv.id },
+          data: { orderStatus: nextStatus },
+        });
+      }
+      await tx.auditLog.create({
+        data: {
+          customerId: existing.customerId,
+          userId: Number(user?.id) || null,
+          action: 'POS_SALES_RETURN_DELETED',
+          module: 'POS',
+          entityType: 'PosSalesReturn',
+          entityId: String(id),
+          details: { returnNo: existing.returnNo, invoiceId: existing.invoiceId },
+        },
+      });
+    });
+    return { deleted: true, id };
+  }
+
+  async bulkDeleteReturns(ids: number[], user: any) {
+    if (!isUserSuperAdmin(user) && !isUserAdmin(user)) {
+      throw new ForbiddenException(
+        'Admin or Super Admin permissions required to delete sales returns.',
+      );
+    }
+    const validIds = (Array.isArray(ids) ? ids : [])
+      .map((x) => Number(x))
+      .filter((x) => Number.isInteger(x) && x > 0);
+    if (validIds.length === 0) {
+      throw new BadRequestException('At least one valid return ID is required.');
+    }
+    let deletedCount = 0;
+    for (const id of validIds) {
+      try {
+        await this.deleteReturn(id, user);
+        deletedCount += 1;
+      } catch {
+        // Skip missing IDs
+      }
+    }
+    return { deletedCount, ids: validIds };
+  }
+
   async getReports(query: any, user: any) {
     this.assertAdminOrStaff(user);
     const isSuper = isUserSuperAdmin(user);
