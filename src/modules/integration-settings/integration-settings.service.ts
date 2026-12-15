@@ -623,7 +623,7 @@ export class IntegrationSettingsService {
           environment: "LIVE",
           credentials: { apiKey },
           config: {
-            model: process.env.ANTHROPIC_MODEL || "claude-sonnet-5",
+            model: process.env.ANTHROPIC_MODEL || "claude-sonnet-5-5",
             maxTokens: Number(process.env.ANTHROPIC_MAX_TOKENS) || 1024,
           },
           source: apiKey ? "ENV_FALLBACK" : "NONE",
@@ -1144,7 +1144,7 @@ export class IntegrationSettingsService {
     const temperature = Number(cfg.temperature);
     return {
       apiKey,
-      model: String(cfg.model || "claude-sonnet-5"),
+      model: String(cfg.model || "claude-sonnet-5-5"),
       integrationName: String(cfg.integrationName || "Claude AI"),
       maxTokens: Number.isFinite(maxTokens)
         ? Math.max(1, Math.min(64000, Math.floor(maxTokens)))
