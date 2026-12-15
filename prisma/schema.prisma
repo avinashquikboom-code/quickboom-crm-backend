@@ -1099,6 +1099,19 @@ model Invoice {
   paymentLinkExpiresAt    DateTime?
   paymentLinkAllowPartial Boolean                   @default(true)
   notes                   String?
+  source                  String?                   @default("SUBSCRIPTION")
+  storeName               String?
+  branchName              String?
+  salespersonId           Int?
+  salespersonName         String?
+  extraCharges            Float                     @default(0)
+  roundOff                Float                     @default(0)
+  orderStatus             String?                   @default("COMPLETED")
+  leadId                  Int?
+  idempotencyKey          String?                   @unique
+  isWalkIn                Boolean                   @default(false)
+  walkInName              String?
+  walkInPhone             String?
   createdAt               DateTime                  @default(now())
   updatedAt               DateTime                  @updatedAt
   deletedAt               DateTime?
@@ -1110,11 +1123,14 @@ model Invoice {
   installments            SubscriptionInstallment[]
   payments                InvoicePayment[]
   communicationLogs       InvoiceCommunicationLog[]
+  salesReturns            PosSalesReturn[]
 
   @@index([customerId])
   @@index([contactId])
   @@index([subscriptionId])
   @@index([status])
+  @@index([source])
+  @@index([issueDate])
   @@index([deletedAt])
 }
 
@@ -1176,14 +1192,22 @@ model InvoiceCommunicationLog {
 }
 
 model InvoiceItem {
-  id        Int     @id @default(autoincrement())
-  invoiceId Int
-  productId Int
-  quantity  Int
-  unitPrice Float
-  total     Float
-  invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
-  product   Product @relation(fields: [productId], references: [id])
+  id           Int      @id @default(autoincrement())
+  invoiceId    Int
+  productId    Int?
+  planId       Int?
+  itemName     String?
+  itemCode     String?
+  mrp          Float?
+  quantity     Int
+  unitPrice    Float
+  discount     Float    @default(0)
+  taxRate      Float    @default(0)
+  taxAmount    Float    @default(0)
+  billingCycle String?
+  total        Float
+  invoice      Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  product      Product? @relation(fields: [productId], references: [id])
 }
 
 model SupportTicket {
@@ -8025,4 +8049,55 @@ model CustomerCalendarScheduleLog {
   @@index([customerId, createdAt])
   @@index([subscriptionId, createdAt])
   @@map("customer_calendar_schedule_logs")
+}
+
+model PosHoldBill {
+  id               Int       @id @default(autoincrement())
+  tenantId         Int
+  holdNo           String    @unique
+  customerId       Int?
+  leadId           Int?
+  customerSnapshot Json?
+  storeName        String?
+  branchName       String?
+  salespersonId    Int?
+  salespersonName  String?
+  items            Json
+  discountType     String    @default("PERCENTAGE")
+  discountValue    Float     @default(0)
+  extraCharges     Float     @default(0)
+  estimatedTotal   Float     @default(0)
+  status           String    @default("HELD") // HELD | RESUMED | CONVERTED | CANCELLED
+  notes            String?   @db.Text
+  convertedInvoiceId Int?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([tenantId, status])
+  @@index([createdAt])
+  @@map("pos_hold_bills")
+}
+
+model PosSalesReturn {
+  id              Int      @id @default(autoincrement())
+  tenantId        Int
+  returnNo        String   @unique
+  invoiceId       Int
+  customerId      Int
+  items           Json
+  returnAmount    Float
+  refundMethod    String   @default("CASH")
+  refundStatus    String   @default("REFUNDED") // REFUNDED | PENDING | CANCELLED
+  reason          String?  @db.Text
+  processedById   Int?
+  processedByName String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@index([invoiceId])
+  @@index([customerId])
+  @@map("pos_sales_returns")
 }
