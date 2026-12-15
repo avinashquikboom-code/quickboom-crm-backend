@@ -199,6 +199,21 @@ export class PosController {
     return this.posBillingService.getOrderById(id, user);
   }
 
+  @Delete('orders/:id')
+  @ApiOperation({ summary: 'Soft-delete a single POS order / invoice' })
+  async deleteOrder(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.deleteOrder(id, user);
+  }
+
+  @Post('orders/bulk-delete')
+  @ApiOperation({ summary: 'Bulk soft-delete POS orders / invoices' })
+  async bulkDeleteOrders(@Body() body: any, @CurrentUser() user: any) {
+    return this.posBillingService.bulkDeleteOrders(body?.ids, user);
+  }
+
   @Post('hold-bills')
   @ApiOperation({ summary: 'Save a POS bill on hold without creating an invoice' })
   async createHoldBill(@Body() body: any, @CurrentUser() user: any) {
@@ -254,6 +269,21 @@ export class PosController {
   @ApiOperation({ summary: 'List POS sales returns' })
   async listReturns(@Query() query: any, @CurrentUser() user: any) {
     return this.posBillingService.listReturns(query, user);
+  }
+
+  @Delete('returns/:id')
+  @ApiOperation({ summary: 'Delete a single POS sales return' })
+  async deleteReturn(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.deleteReturn(id, user);
+  }
+
+  @Post('returns/bulk-delete')
+  @ApiOperation({ summary: 'Bulk delete POS sales returns' })
+  async bulkDeleteReturns(@Body() body: any, @CurrentUser() user: any) {
+    return this.posBillingService.bulkDeleteReturns(body?.ids, user);
   }
 
   @Get('reports')
