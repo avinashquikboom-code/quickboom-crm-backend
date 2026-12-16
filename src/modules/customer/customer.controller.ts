@@ -495,17 +495,23 @@ export class CustomerController {
   @Post('bulk-delete')
   @ApiOperation({ summary: 'Archive customers and cancel their unstarted schedules' })
   async bulkRemove(@Body() body: { ids?: Array<number | string>; reason?: string }, @CurrentUser() user: any) {
-    return this.customerService.bulkRemove(body?.ids || [], user, body?.reason);
+    return this.customerService.bulkDeleteCustomersPermanently(body?.ids || [], user, body?.reason);
+  }
+
+  @Get(`${NUMERIC_CUSTOMER_ID}/deletion-impact`)
+  @ApiOperation({ summary: 'Preview CRM leads that will be deleted together with this customer' })
+  async deletionImpact(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.customerService.getDeletionImpact(id, user);
   }
 
   @Delete(NUMERIC_CUSTOMER_ID)
-  @ApiOperation({ summary: 'Soft-delete customer (move to Recycle Bin) and cancel unstarted customer schedules' })
+  @ApiOperation({ summary: 'Permanently delete customer and its explicitly linked CRM lead (financial/audit records retained)' })
   async remove(
     @Param('id') id: string,
     @CurrentUser() user: any,
     @Body() body?: { reason?: string },
   ) {
-    return this.customerService.remove(id, user, body?.reason);
+    return this.customerService.deleteCustomerPermanently(id, user, body?.reason);
   }
 
   @Post([`${NUMERIC_CUSTOMER_ID}/restore`, `/admin/crm/customers/${NUMERIC_CUSTOMER_ID}/restore`])
