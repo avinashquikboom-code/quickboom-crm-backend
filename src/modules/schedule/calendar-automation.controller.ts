@@ -1,10 +1,12 @@
 import {
+  BadRequestException,
   Body,
   Controller,
   ForbiddenException,
   Get,
   Param,
   ParseIntPipe,
+  Patch,
   Post,
   Put,
   UseGuards,
@@ -120,6 +122,53 @@ export class CalendarAutomationController {
   ) {
     this.assertAdmin(user);
     return this.service.rescheduleCustomerCalendar(customerId, body, user?.id);
+  }
+
+  @Get('customers/:customerId/plan-dates')
+  @ApiOperation({ summary: 'List a customer\'s subscriptions with editable plan + calendar dates' })
+  listPlanDates(@CurrentUser() user: any, @Param('customerId', ParseIntPipe) customerId: number) {
+    this.assertAdmin(user);
+    return this.service.listPlanDates(customerId);
+  }
+
+  @Get('customers/:customerId/subscriptions/:subscriptionId/calendar')
+  @ApiOperation({ summary: 'Generated schedules (employee, status) and history of one subscription' })
+  getSubscriptionCalendar(
+    @CurrentUser() user: any,
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Param('subscriptionId', ParseIntPipe) subscriptionId: number,
+  ) {
+    this.assertAdmin(user);
+    return this.service.getSubscriptionCalendar(customerId, subscriptionId);
+  }
+
+  @Patch('customers/:customerId/subscriptions/:subscriptionId/dates')
+  @ApiOperation({ summary: 'Edit one subscription\'s start/end dates (reason required, audited)' })
+  updateSubscriptionDates(
+    @CurrentUser() user: any,
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Param('subscriptionId', ParseIntPipe) subscriptionId: number,
+    @Body() body: { startDate?: string; endDate?: string; recalculateEndDate?: boolean; reason?: string },
+  ) {
+    this.assertAdmin(user);
+    const name = [user?.firstName, user?.lastName].filter(Boolean).join(' ') || user?.email;
+    return this.service.updateSubscriptionDates(customerId, subscriptionId, body, user?.id, name);
+  }
+
+  @Post('customers/:customerId/subscriptions/:subscriptionId/calendar/reschedule')
+  @ApiOperation({ summary: 'Reschedule/generate the calendar of ONE subscription (reason required)' })
+  rescheduleSubscriptionCalendar(
+    @CurrentUser() user: any,
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Param('subscriptionId', ParseIntPipe) subscriptionId: number,
+    @Body() body: { newStartDate?: string; delayDays?: number; immediate?: boolean; reason?: string },
+  ) {
+    this.assertAdmin(user);
+    const reason = String(body?.reason ?? '').trim();
+    if (reason.length < 5) {
+      throw new BadRequestException('A reason (at least 5 characters) is required to change calendar dates.');
+    }
+    return this.service.rescheduleCustomerCalendar(customerId, body, user?.id, { subscriptionId, reason });
   }
 
   @Post('customers/:customerId/calendar-schedule/cancel')

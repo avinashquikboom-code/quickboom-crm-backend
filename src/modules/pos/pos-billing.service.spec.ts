@@ -279,4 +279,71 @@ describe('PosBillingService', () => {
     expect(payLaterRes.invoice.balanceAmount).toBe(500);
     expect(tx.invoicePayment.create).not.toHaveBeenCalled();
   });
+
+  it.each(['CASH', 'UPI', 'CARD', 'BANK_TRANSFER'])(
+    'supports arbitrary partial payment (₹5000 of ₹9999) via %s independently of Cash',
+    async (method) => {
+      const { prisma, tx } = makeMockPrisma();
+      prisma.invoice.findUnique.mockResolvedValue(null);
+      tx.customer.findFirst.mockResolvedValue({ id: 5, name: 'Walk-In Customer' });
+      tx.contact.findFirst.mockResolvedValue({ id: 12, customerId: 5 });
+      tx.invoice.create.mockImplementation(async ({ data }) => ({ id: 106, ...data }));
+      tx.invoicePayment.create.mockImplementation(async ({ data }) => ({ id: 206, ...data }));
+
+      const svc = new PosBillingService(prisma);
+      const res = await svc.createBill(
+        {
+          paymentMethod: method,
+          paymentStatusIntent: 'PARTIALLY_PAID',
+          paidAmount: 5000,
+          transactionRef: `${method}-REF-1`,
+          items: [{ name: 'Pro Plan', qty: 1, price: 9999 }],
+        },
+        superUser,
+      );
+
+      expect(res.invoice.status).toBe(InvoiceStatus.PARTIALLY_PAID);
+      expect(res.invoice.totalAmount).toBe(9999);
+      expect(res.invoice.paidAmount).toBe(5000);
+      expect(res.invoice.balanceAmount).toBe(4999);
+      expect(res.invoice.paymentMode).toBe(method);
+      expect(tx.invoicePayment.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          data: expect.objectContaining({
+            paymentMethod: method,
+            amount: 5000,
+            transactionRef: `${method}-REF-1`,
+          }),
+        }),
+      );
+    },
+  );
+
+  it('supports partial payment with MULTIPLE split components (e.g. ₹2000 CASH + ₹3000 UPI of ₹9999)', async () => {
+    const { prisma, tx } = makeMockPrisma();
+    prisma.invoice.findUnique.mockResolvedValue(null);
+    tx.customer.findFirst.mockResolvedValue({ id: 5, name: 'Walk-In Customer' });
+    tx.contact.findFirst.mockResolvedValue({ id: 12, customerId: 5 });
+    tx.invoice.create.mockImplementation(async ({ data }) => ({ id: 107, ...data }));
+    tx.invoicePayment.create.mockImplementation(async ({ data }) => ({ id: 207, ...data }));
+
+    const svc = new PosBillingService(prisma);
+    const res = await svc.createBill(
+      {
+        paymentStatusIntent: 'PARTIALLY_PAID',
+        payments: [
+          { paymentMethod: 'CASH', amount: 2000 },
+          { paymentMethod: 'UPI', amount: 3000, transactionRef: 'UTR-999' },
+        ],
+        items: [{ name: 'Pro Plan', qty: 1, price: 9999 }],
+      },
+      superUser,
+    );
+
+    expect(res.invoice.status).toBe(InvoiceStatus.PARTIALLY_PAID);
+    expect(res.invoice.paymentMode).toBe('MULTIPLE');
+    expect(res.invoice.paidAmount).toBe(5000);
+    expect(res.invoice.balanceAmount).toBe(4999);
+    expect(tx.invoicePayment.create).toHaveBeenCalledTimes(2);
+  });
 });

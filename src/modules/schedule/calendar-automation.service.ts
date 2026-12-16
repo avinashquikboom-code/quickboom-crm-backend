@@ -6,6 +6,9 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { WorkService } from '../work/work.service';
 import { WorkStatus } from '@prisma/client';
+import { validatePlanDateEdit, PlanDateEditInput } from './plan-date-edit.util';
+import { billingCycleDurationMonths } from '../subscription/billing-cycle.util';
+import { calculatePlanExpiry } from '../../common/utils/subscription-date.util';
 
 @Injectable()
 export class CalendarAutomationService {
@@ -445,15 +448,22 @@ export class CalendarAutomationService {
       notes?: string;
     },
     actorUserId?: number,
+    opts: { subscriptionId?: number; reason?: string } = {},
   ) {
+    // Per-subscription mode targets exactly that plan and never writes the customer-wide date.
     const sub = await this.prisma.customerSubscription.findFirst({
-      where: { customerId, deletedAt: null, status: 'ACTIVE' },
+      where: opts.subscriptionId
+        ? { id: opts.subscriptionId, customerId, deletedAt: null }
+        : { customerId, deletedAt: null, status: 'ACTIVE' },
       orderBy: { createdAt: 'desc' },
     });
     if (!sub) {
       throw new NotFoundException(
-        'No active subscription found for this customer.',
+        opts.subscriptionId ? 'Subscription not found for this customer.' : 'No active subscription found for this customer.',
       );
+    }
+    if (opts.subscriptionId && sub.status !== 'ACTIVE') {
+      throw new BadRequestException('Calendar scheduling can only be changed for an ACTIVE subscription (a pending/unpaid plan has no calendar yet).');
     }
 
     const now = new Date();
@@ -524,12 +534,14 @@ export class CalendarAutomationService {
       },
     });
 
-    await this.prisma.customer
-      .update({
-        where: { id: customerId },
-        data: { calendarCustomStartDate: targetDate },
-      })
-      .catch(() => null);
+    if (!opts.subscriptionId) {
+      await this.prisma.customer
+        .update({
+          where: { id: customerId },
+          data: { calendarCustomStartDate: targetDate },
+        })
+        .catch(() => null);
+    }
 
     const reconcileResult: any =
       typeof (this.workService as any).reconcilePlanSchedules === 'function'
@@ -564,10 +576,11 @@ export class CalendarAutomationService {
         configSource: 'MANUAL',
         status: reconcileResult?.success ? 'SUCCESS' : 'FAILED',
         notes:
-          dto.notes ||
+          (opts.reason ? `Reason: ${opts.reason} | ` : '') +
+          (dto.notes ||
           (dto.immediate
             ? `Immediate schedule reconciled (updated=${reconcileResult?.updatedCount ?? 0}, created=${reconcileResult?.createdCount ?? 0}, deduplicated=${reconcileResult?.deduplicatedCount ?? 0})`
-            : `Calendar reconciled (updated=${reconcileResult?.updatedCount ?? 0}, created=${reconcileResult?.createdCount ?? 0}, preserved=${reconcileResult?.preservedCount ?? 0}, deduplicated=${reconcileResult?.deduplicatedCount ?? 0})`),
+            : `Calendar reconciled (updated=${reconcileResult?.updatedCount ?? 0}, created=${reconcileResult?.createdCount ?? 0}, preserved=${reconcileResult?.preservedCount ?? 0}, deduplicated=${reconcileResult?.deduplicatedCount ?? 0})`)),
         actorUserId: actorUserId ?? null,
       },
     });
@@ -579,6 +592,156 @@ export class CalendarAutomationService {
       createdCount: reconcileResult?.createdCount ?? 0,
       preservedCount: reconcileResult?.preservedCount ?? 0,
       deduplicatedCount: reconcileResult?.deduplicatedCount ?? 0,
+    };
+  }
+
+  private subscriptionSource(sub: any): string {
+    if ((sub.invoices || []).some((i: any) => String(i.source).toUpperCase() === 'POS')) return 'POS';
+    if (sub.proposalId) return 'PROPOSAL';
+    if ((sub.customPlanOrders || []).length > 0 || sub.customPrice != null) return 'CUSTOM';
+    return 'CUSTOMER_APP';
+  }
+
+  /** All subscriptions of a customer with their independently editable dates. */
+  async listPlanDates(customerId: number) {
+    const customer = await this.prisma.customer.findFirst({ where: { id: customerId, deletedAt: null }, select: { id: true } });
+    if (!customer) throw new NotFoundException(`Customer #${customerId} not found.`);
+    const subs = await this.prisma.customerSubscription.findMany({
+      where: { customerId, deletedAt: null },
+      orderBy: { createdAt: 'desc' },
+      include: {
+        plan: { select: { name: true, code: true } },
+        invoices: { where: { deletedAt: null }, select: { source: true } },
+        customPlanOrders: { select: { id: true }, take: 1 },
+      },
+    });
+    return subs.map((s: any) => ({
+      id: s.id,
+      planName: s.plan?.name ?? 'Plan',
+      planCode: s.plan?.code ?? null,
+      status: s.status,
+      billingCycle: s.billingCycle,
+      source: this.subscriptionSource(s),
+      startDate: s.startDate,
+      endDate: s.endDate,
+      suggestedEndDate: calculatePlanExpiry(s.startDate, billingCycleDurationMonths(s.billingCycle)),
+      calendarScheduledStartDate: s.calendarScheduledStartDate,
+      calendarDelayDays: s.calendarDelayDaysSnapshot,
+      calendarGenerationStatus: s.calendarGenerationStatus,
+      calendarLastGeneratedAt: s.calendarLastGeneratedAt,
+      canEditPlanDates: s.status !== 'CANCELED',
+      canEditCalendar: s.status === 'ACTIVE',
+    }));
+  }
+
+  /** Generated schedules of one subscription (employee + status) and which can still be moved. */
+  async getSubscriptionCalendar(customerId: number, subscriptionId: number) {
+    const sub = await this.prisma.customerSubscription.findFirst({
+      where: { id: subscriptionId, customerId, deletedAt: null },
+      select: { id: true },
+    });
+    if (!sub) throw new NotFoundException('Subscription not found for this customer.');
+    const [works, history] = await Promise.all([
+      this.prisma.work.findMany({
+        where: { customerId, subscriptionId },
+        orderBy: [{ scheduledDate: 'asc' }, { id: 'asc' }],
+        select: {
+          id: true,
+          title: true,
+          scheduledDate: true,
+          status: true,
+          assignedTo: { select: { id: true, firstName: true, lastName: true } },
+        },
+      }),
+      this.prisma.customerCalendarScheduleLog.findMany({
+        where: { customerId, subscriptionId },
+        orderBy: { createdAt: 'desc' },
+        take: 25,
+      }),
+    ]);
+    const movable = (st: WorkStatus) => st === WorkStatus.SCHEDULED || st === WorkStatus.ASSIGNED;
+    const rows = works.map((w: any) => ({
+      id: w.id,
+      title: w.title,
+      scheduledDate: w.scheduledDate,
+      status: w.status,
+      assignedTo: w.assignedTo ? { id: w.assignedTo.id, name: [w.assignedTo.firstName, w.assignedTo.lastName].filter(Boolean).join(' ') } : null,
+      reschedulable: movable(w.status),
+    }));
+    return {
+      subscriptionId,
+      schedules: rows,
+      counts: {
+        total: rows.length,
+        reschedulable: rows.filter((r) => r.reschedulable).length,
+        preserved: rows.filter((r) => !r.reschedulable && r.status !== WorkStatus.CANCELLED).length,
+        cancelled: rows.filter((r) => r.status === WorkStatus.CANCELLED).length,
+      },
+      history,
+    };
+  }
+
+  /**
+   * Edits ONE subscription's start/end dates. Does not create a subscription, does not touch
+   * schedules, payments or the customer-level calendar settings.
+   */
+  async updateSubscriptionDates(customerId: number, subscriptionId: number, dto: PlanDateEditInput, actorUserId?: number, actorName?: string) {
+    const sub = await this.prisma.customerSubscription.findFirst({
+      where: { id: subscriptionId, customerId, deletedAt: null },
+    });
+    if (!sub) throw new NotFoundException('Subscription not found for this customer.');
+
+    const edit = validatePlanDateEdit(sub, dto);
+    const updated = await this.prisma.customerSubscription.update({
+      where: { id: sub.id },
+      data: { startDate: edit.startDate, endDate: edit.endDate },
+    });
+
+    const details = {
+      subscriptionId: sub.id,
+      oldStartDate: sub.startDate,
+      newStartDate: edit.startDate,
+      oldEndDate: sub.endDate,
+      newEndDate: edit.endDate,
+      endDateOverride: edit.endIsOverride,
+      reason: edit.reason,
+    };
+    await this.prisma.customerCalendarScheduleLog.create({
+      data: {
+        customerId,
+        subscriptionId: sub.id,
+        action: 'PLAN_DATES_UPDATED',
+        previousStartDate: sub.startDate,
+        newStartDate: edit.startDate,
+        configSource: 'MANUAL',
+        status: 'SUCCESS',
+        notes: `Reason: ${edit.reason} | plan period ${sub.startDate.toISOString().slice(0, 10)}..${sub.endDate.toISOString().slice(0, 10)} -> ${edit.startDate.toISOString().slice(0, 10)}..${edit.endDate.toISOString().slice(0, 10)}${edit.endIsOverride ? ' (end date override)' : ''}`,
+        actorUserId: actorUserId ?? null,
+      },
+    });
+    await this.prisma.auditLog
+      .create({
+        data: {
+          customerId,
+          userId: actorUserId ?? null,
+          userName: actorName ?? null,
+          action: 'UPDATE',
+          module: 'Subscriptions',
+          description: `Plan dates changed for subscription #${sub.id}`,
+          entityType: 'CustomerSubscription',
+          entityId: String(sub.id),
+          details: details as any,
+        },
+      })
+      .catch(() => null); // audit trail is mirrored; the schedule log above is the durable record
+
+    return {
+      success: true,
+      subscription: { id: updated.id, startDate: updated.startDate, endDate: updated.endDate, status: updated.status },
+      suggestedEndDate: edit.suggestedEndDate,
+      // Plan dates and calendar are separate: tell the admin if the calendar was left as is.
+      calendarUnchanged: true,
+      message: 'Plan dates updated. Calendar schedules were not changed; reschedule the calendar separately if needed.',
     };
   }
 
