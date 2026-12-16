@@ -4032,7 +4032,14 @@ export class LeadService {
                 data: { userId: customerUser.id, roleId: customerRole.id },
               });
             }
-            const setupLinkData: any = {};
+            const configuredDefault = resolveCustomerDefaultTempPassword();
+            const tempHash = await bcrypt.hash(configuredDefault, 10);
+            const setupLinkData: any = {
+              passwordHash: tempHash,
+              isVerified: true,
+              mustChangePassword: true,
+              ...(customer.isActive !== false ? { isActive: true } : {}),
+            };
             if (!customerUser.customerId)
               setupLinkData.customerId = customer.id;
             if (normalizedPhone && !customerUser.phone) {
@@ -4051,12 +4058,12 @@ export class LeadService {
             ) {
               loginPhoneAvailable = true;
             }
-            if (Object.keys(setupLinkData).length) {
-              await this.prisma.user.update({
-                where: { id: customerUser.id },
-                data: setupLinkData,
-              });
-            }
+            await this.prisma.user.update({
+              where: { id: customerUser.id },
+              data: setupLinkData,
+            });
+            passwordSetupRequired = false;
+            tempPasswordProvisioned = true;
             accountProvisioned = Boolean(customerRole);
             if (!customerRole)
               provisioningError =
