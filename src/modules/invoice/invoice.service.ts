@@ -1,3 +1,5 @@
+import { ModuleRef } from '@nestjs/core';
+import { syncPosInvoicePayment } from '../subscription/pos-plan-sync.util';
 import { Injectable, NotFoundException, UnauthorizedException, ForbiddenException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
@@ -58,6 +60,7 @@ export class InvoiceService {
     @Optional() private readonly emailService?: EmailService,
     @Optional() private readonly whatsappService?: WhatsappService,
     @Optional() private readonly financialMetrics?: FinancialMetricsService,
+    @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
 
   private parsePlanActivationFromNotes(notes?: string | null): Date | null {
@@ -219,6 +222,12 @@ export class InvoiceService {
 
         // If an admin intentionally deleted this invoice, do NOT recreate it
         if (matchingInvoices.some((inv) => inv.deletedAt !== null)) {
+          continue;
+        }
+
+        // POS invoices are the source of truth (their PaymentHistory/InvoicePayment links are created
+        // at sale time) and must never be recomputed from plan list prices.
+        if (matchingInvoices.some((inv) => (inv as any).source === 'POS')) {
           continue;
         }
 
@@ -1667,6 +1676,21 @@ export class InvoiceService {
         nextInstallmentAmount: dto.nextInstallmentAmount != null ? Number(dto.nextInstallmentAmount) : updatedCalc.balanceAmount <= 0.01 ? null : updatedCalc.balanceAmount,
       },
     });
+
+    // POS plan sale: mirror the payment into PaymentHistory and activate the plan once fully paid.
+    if ((invoice as any).source === 'POS' && String(created.status).toUpperCase() === 'CONFIRMED') {
+      const sync = await syncPosInvoicePayment(this.prisma, invoice.id, created);
+      if (sync.activated && sync.subscriptionId) {
+        try {
+          // Resolved lazily: SubscriptionModule already imports InvoiceModule (avoids a module cycle).
+          const { SubscriptionService } = require('../subscription/subscription.service');
+          const subs = this.moduleRef?.get(SubscriptionService, { strict: false });
+          await subs?.finalizePosPlanPurchase?.(sync.subscriptionId, true);
+        } catch (_) {
+          // side effects must never fail a recorded payment
+        }
+      }
+    }
 
     return { payment: created, invoiceStatus: updatedCalc.status, paidAmount: updatedCalc.paidAmount, balanceAmount: updatedCalc.balanceAmount };
   }

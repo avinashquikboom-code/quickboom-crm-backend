@@ -667,6 +667,29 @@ export class SubscriptionService {
       });
     }
 
+    // POS plan sales: the POS Invoice is authoritative for totals, balance and document links.
+    for (const p of payments) {
+      const posInv: any = invoices.find((inv: any) => inv.source === 'POS' && p.orderNumber && inv.invoiceNo === p.orderNumber);
+      if (!posInv) continue;
+      const order = combinedOrders.find((o) => o.orderId === `ORD-PAY-${p.id}`);
+      if (!order) continue;
+      const balance = Math.max(0, Number(posInv.balanceAmount || 0));
+      const fullyPaid = balance <= 0.01 && posInv.status === 'PAID';
+      const invoiceReady = fullyPaid;
+      Object.assign(order, {
+        source: 'POS',
+        totalAmount: Number(posInv.totalAmount),
+        paidAmount: Number(posInv.paidAmount),
+        remainingAmount: balance,
+        paymentStatus: fullyPaid ? 'FULLY_PAID' : (Number(posInv.paidAmount) > 0 ? 'PARTIALLY_PAID' : 'PENDING'),
+        invoiceAvailable: invoiceReady,
+        invoiceId: invoiceReady ? posInv.id : null,
+        invoiceNumber: posInv.invoiceNo,
+        invoiceDownloadUrl: invoiceReady ? `/invoices/${posInv.id}/download` : null,
+        invoiceLockReason: invoiceReady ? null : 'Available after complete payment',
+      });
+    }
+
     // Map custom plan orders
     for (const co of customOrders) {
       const isPaid = co.status === 'PAID' || co.status === 'ACTIVATED';
@@ -2343,6 +2366,36 @@ export class SubscriptionService {
     }
 
     return this.getAdminCustomerSubscriptions(numCustomerId);
+  }
+
+  /**
+   * Post-commit side effects for a plan sold through POS: schedules/work generation and the
+   * customer's plan-activated notification. Safe to call repeatedly; never throws to the caller.
+   */
+  async finalizePosPlanPurchase(subscriptionId: number, activated: boolean) {
+    const sub = await this.prisma.customerSubscription.findUnique({ where: { id: Number(subscriptionId) }, include: { plan: true } });
+    if (!sub) return;
+    if (activated) {
+      try {
+        if (this.scheduleService) await this.scheduleService.generateSchedulesForSubscription(sub.id, { force: true });
+        if (this.workService) await this.workService.generatePlanSchedules(sub.customerId, sub.id);
+      } catch (err: any) {
+        this.logger.warn(`[POS_PLAN_SCHEDULE_WARN] ${err?.message}`);
+      }
+    }
+    try {
+      await this.notificationService?.sendPushNotification({
+        customerId: sub.customerId,
+        title: activated ? '🎉 Plan Activated Successfully!' : 'Plan purchase recorded',
+        body: activated
+          ? `Your ${sub.plan?.name} plan has been activated successfully. Thank you for choosing QB Suite!`
+          : `Your ${sub.plan?.name} plan will activate once the payment is complete.`,
+        type: activated ? 'PLAN_ACTIVATED' : 'PLAN_PAYMENT_PENDING',
+        data: { type: activated ? 'PLAN_ACTIVATED' : 'PLAN_PAYMENT_PENDING', subscriptionId: String(sub.id), planId: String(sub.planId), planName: sub.plan?.name || '' },
+      });
+    } catch (err: any) {
+      this.logger.warn(`[POS_PLAN_NOTIFY_WARN] ${err?.message}`);
+    }
   }
 
   /**
