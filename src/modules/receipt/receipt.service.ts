@@ -203,6 +203,58 @@ export class ReceiptService {
       }
     }
 
+    // 5. POS InvoicePayment lookup by receiptNo, transactionRef, or invoiceNo
+    if (!record && this.prisma.invoicePayment) {
+      const invPay = await this.prisma.invoicePayment.findFirst({
+        where: {
+          OR: [
+            { receiptNo: rawId },
+            { transactionRef: rawId },
+            { invoice: { invoiceNo: rawId, deletedAt: null } },
+          ],
+        },
+        include: {
+          paymentHistory: {
+            include: {
+              customer: true,
+              subscription: { include: { plan: true } },
+            },
+          },
+          invoice: {
+            include: { customer: true, subscription: { include: { plan: true } } },
+          },
+        },
+        orderBy: { paymentDate: 'desc' },
+      });
+
+      if (invPay?.paymentHistory && !invPay.paymentHistory.deletedAt) {
+        record = invPay.paymentHistory;
+      } else if (invPay && invPay.invoice && !invPay.invoice.deletedAt) {
+        const inv = invPay.invoice;
+        const payStatus = String(invPay.status || 'CONFIRMED').toUpperCase();
+        const totalAmt = Number(invPay.amount || 0);
+        const invTot = Number(inv.totalAmount || 0);
+        const taxAmt = invTot > 0 ? Math.round(((totalAmt * Number(inv.taxAmount || 0)) / invTot) * 100) / 100 : 0;
+        record = {
+          id: invPay.id,
+          customerId: invPay.customerId,
+          customer: inv.customer,
+          subscription: inv.subscription,
+          status: payStatus === 'CONFIRMED' ? 'SUCCESS' : payStatus,
+          planName: inv.planName || inv.subscription?.plan?.name || 'POS Purchase',
+          billingCycle: inv.billingCycle || inv.subscription?.billingCycle || 'ONE_TIME',
+          amount: Math.round((totalAmt - taxAmt) * 100) / 100,
+          taxAmount: taxAmt,
+          totalAmount: totalAmt,
+          paymentMethod: invPay.paymentMethod || 'CASH',
+          transactionId: invPay.transactionRef || invPay.receiptNo || `POS-PAY-${invPay.id}`,
+          orderNumber: inv.invoiceNo,
+          invoiceUrl: invPay.receiptNo || inv.invoiceNo,
+          createdAt: invPay.paymentDate || invPay.createdAt,
+        };
+      }
+    }
+
     // If still not found, log debug and throw 404
     if (!record) {
       this.logger.warn(

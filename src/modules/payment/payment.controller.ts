@@ -14,6 +14,8 @@ import {
   VerifyRazorpayPaymentDto,
   SendPaymentReminderDto,
   VerifyAppleIapDto,
+  CreateBalanceOrderDto,
+  VerifyBalancePaymentDto,
 } from './dto/payment.dto';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CustomerGuard } from '../../common/guards/customer.guard';
@@ -60,6 +62,25 @@ export class PaymentController {
   ) {
     const customerId = req?.customerId || user?.customerId;
     return this.paymentService.verifyRazorpayPayment(user, dto, customerId);
+  }
+
+  @Post('balance/order')
+  @UseGuards(JwtAuthGuard, CustomerGuard, PermissionsGuard)
+  @RequirePermissions({ module: 'CUSTOMER_PLANS', action: 'CREATE' })
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Create a Razorpay order for the outstanding balance of the customer\'s own plan' })
+  async createBalanceOrder(@CurrentUser() user: any, @Req() req: any, @Body() dto: CreateBalanceOrderDto) {
+    const customerId = req?.customerId || user?.customerId;
+    return this.paymentService.createBalanceOrder(user, dto, customerId);
+  }
+
+  @Post('balance/verify')
+  @UseGuards(JwtAuthGuard, CustomerGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Verify signature + gateway order, then settle the plan balance (idempotent)' })
+  async verifyBalancePayment(@CurrentUser() user: any, @Req() req: any, @Body() dto: VerifyBalancePaymentDto) {
+    const customerId = req?.customerId || user?.customerId;
+    return this.paymentService.verifyBalancePayment(user, dto, customerId);
   }
 
   @Post('offline/order')

@@ -163,6 +163,16 @@ export class CustomerController {
     return this.customerService.getCustomerProposals(cid);
   }
 
+  @Get(['my-plans', '/customer/my-plans'])
+  @ApiOperation({ summary: 'All plans (POS, proposals, app purchases) of the authenticated customer' })
+  async getMyPlans(@CurrentUser() user: any) {
+    const cid = Number(user?.customerId);
+    if (!cid || isNaN(cid)) {
+      throw new ForbiddenException('Valid customer context required');
+    }
+    return this.customerService.getCustomerPlans(cid);
+  }
+
   @Get(['pos-proposal', '/customer/pos-proposal'])
   @ApiOperation({ summary: 'Admin POS proposal offered to the authenticated customer (saved snapshot)' })
   async getMyPosProposal(@CurrentUser() user: any) {

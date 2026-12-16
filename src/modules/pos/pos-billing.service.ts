@@ -367,9 +367,16 @@ export class PosBillingService {
       const roundOff = round2(grandTotal - rawTotal);
 
       // Build payment legs (supports Single, Multiple/Split, Partial, and Pay Later)
-      const incomingPayments = Array.isArray(body?.payments)
-        ? body.payments.filter((p: any) => Number(p?.amount || 0) > 0)
-        : [];
+      const rawIncoming = Array.isArray(body?.payments) ? body.payments : [];
+      for (const p of rawIncoming) {
+        if (Number(p?.amount || 0) < 0) {
+          throw new BadRequestException('Payment component amount cannot be negative.');
+        }
+      }
+      const incomingPayments = rawIncoming.filter((p: any) => Number(p?.amount || 0) > 0);
+      const paymentStatusIntent = body?.paymentStatusIntent
+        ? String(body.paymentStatusIntent).toUpperCase()
+        : null;
 
       let paymentLegs: Array<{
         paymentMethod: string;
@@ -387,16 +394,19 @@ export class PosBillingService {
         }));
       } else {
         const singleMethod = String(body?.paymentMethod || 'CASH').toUpperCase();
-        if (singleMethod !== 'PAY_LATER') {
+        if (singleMethod !== 'PAY_LATER' && paymentStatusIntent !== 'PAY_LATER') {
+          if (body?.paidAmount !== undefined && body?.paidAmount !== null && Number(body.paidAmount) < 0) {
+            throw new BadRequestException('Paid amount cannot be negative.');
+          }
           const singleAmt =
             body?.paidAmount !== undefined && body?.paidAmount !== null
-              ? Math.max(0, round2(body.paidAmount))
+              ? round2(body.paidAmount)
               : grandTotal;
           if (singleAmt > 0) {
             paymentLegs = [
               {
                 paymentMethod: singleMethod,
-                amount: Math.min(grandTotal, singleAmt),
+                amount: singleAmt,
                 transactionRef: body?.transactionRef
                   ? String(body.transactionRef).trim()
                   : null,
@@ -407,10 +417,27 @@ export class PosBillingService {
         }
       }
 
-      const paidAmount = Math.min(
-        grandTotal,
-        round2(paymentLegs.reduce((s, p) => s + p.amount, 0)),
-      );
+      const rawPaidSum = round2(paymentLegs.reduce((s, p) => s + p.amount, 0));
+      if (rawPaidSum > grandTotal + 0.01) {
+        throw new BadRequestException(
+          `Paid amount (₹${rawPaidSum}) cannot exceed total payable amount (₹${grandTotal}).`,
+        );
+      }
+      if (paymentStatusIntent === 'PARTIALLY_PAID') {
+        if (rawPaidSum <= 0 || rawPaidSum >= grandTotal - 0.01) {
+          throw new BadRequestException(
+            `Partially Paid requires an amount greater than ₹0 and less than ₹${grandTotal}.`,
+          );
+        }
+      } else if (paymentStatusIntent === 'FULL_PAID') {
+        if (Math.abs(rawPaidSum - grandTotal) > 0.01) {
+          throw new BadRequestException(
+            `Full Paid requires the received amount (₹${rawPaidSum}) to match total payable (₹${grandTotal}).`,
+          );
+        }
+      }
+
+      const paidAmount = Math.min(grandTotal, rawPaidSum);
       const balanceAmount = Math.max(0, round2(grandTotal - paidAmount));
 
       let status: InvoiceStatus = InvoiceStatus.PENDING;

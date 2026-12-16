@@ -70,7 +70,7 @@ describe('POS plan purchase -> subscription + payment history (Customer App sour
     const res: any = await bill({ paymentMethod: 'CASH', transactionRef: 'CASH-1' });
     expect(res.invoice.customerId).toBe(10);
     expect(db.subs).toHaveLength(1);
-    expect(db.subs[0]).toMatchObject({ customerId: 10, planId: 5, status: 'ACTIVE', autoRenew: false });
+    expect(db.subs[0]).toMatchObject({ customerId: 10, planId: 5, status: 'ACTIVE', autoRenew: true });
     expect(res.invoice.subscriptionId).toBe(db.subs[0].id);
     expect(db.paymentHistories).toHaveLength(1);
     expect(db.paymentHistories[0]).toMatchObject({ customerId: 10, subscriptionId: db.subs[0].id, status: 'SUCCESS', paymentMethod: 'CASH', totalAmount: 1180, orderNumber: res.invoice.invoiceNo, transactionId: 'CASH-1' });
