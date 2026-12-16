@@ -1,3 +1,4 @@
+import { LeadDeletionActor, markCapturesLeadDeleted } from "../data-capture/lead-deletion-sync.util";
 import { createStageOutbox } from "./lead-stage-outbox";
 import {
   getBusinessDate,
@@ -4503,20 +4504,27 @@ export class LeadRepository {
     return transitionId;
   }
 
-  async softDelete(customerId: number | string, id: number | string) {
+  /**
+   * Soft-deletes a lead and, in the same transaction, marks the Data Capture record linked through
+   * DataCapturePlace.importedLeadId as LEAD_DELETED (captured data is preserved).
+   */
+  async softDelete(customerId: number | string, id: number | string, actor?: LeadDeletionActor) {
     const numCustomerId = Number(customerId);
     const numId = Number(id);
     const where: any = { id: numId };
     if (!isNaN(numCustomerId) && numCustomerId > 0) {
       where.customerId = numCustomerId;
     }
-    return this.prisma.lead.updateMany({
-      where,
-      data: { deletedAt: new Date() },
+    return this.runWithCaptureSync(async (db) => {
+      const deletedAt = new Date();
+      const matching = await db.lead?.findMany?.({ where: { ...where, deletedAt: null }, select: { id: true } });
+      const result = await db.lead.updateMany({ where, data: { deletedAt } });
+      await markCapturesLeadDeleted(db, (matching || []).map((l: any) => l.id), actor, deletedAt);
+      return result;
     });
   }
 
-  async bulkSoftDelete(ids: number[], customerId?: number | string) {
+  async bulkSoftDelete(ids: number[], customerId?: number | string, actor?: LeadDeletionActor) {
     if (!ids || ids.length === 0) return { count: 0 };
     const numCustomerId = Number(customerId);
     const where: any = {
@@ -4526,10 +4534,19 @@ export class LeadRepository {
     if (!isNaN(numCustomerId) && numCustomerId > 0) {
       where.customerId = numCustomerId;
     }
-    return this.prisma.lead.updateMany({
-      where,
-      data: { deletedAt: new Date() },
+    return this.runWithCaptureSync(async (db) => {
+      const deletedAt = new Date();
+      const matching = await db.lead?.findMany?.({ where, select: { id: true } });
+      const result = await db.lead.updateMany({ where, data: { deletedAt } });
+      await markCapturesLeadDeleted(db, (matching || []).map((l: any) => l.id), actor, deletedAt);
+      return result;
     });
+  }
+
+  private runWithCaptureSync<T>(work: (db: any) => Promise<T>): Promise<T> {
+    return typeof (this.prisma as any).$transaction === "function"
+      ? (this.prisma as any).$transaction((tx: any) => work(tx))
+      : work(this.prisma);
   }
 
   async addNote(

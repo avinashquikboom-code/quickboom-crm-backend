@@ -1,3 +1,4 @@
+import { actorFromUser, markCapturesLeadDeleted } from '../data-capture/lead-deletion-sync.util';
 import { buildPosProposalOffer, findCustomerPosProposal, pickPosProposal } from '../pos/pos-proposal-offer';
 import {
   Injectable,
@@ -4544,6 +4545,8 @@ export class CustomerService {
       // Its timeline/reminders/contacts cascade with it. A lead that owns POS proposals is only
       // soft-deleted so quote/billing history is not cascade-deleted.
       if (existing.leadId) {
+        // Data Capture record that produced this lead keeps its data but becomes LEAD_DELETED.
+        await markCapturesLeadDeleted(tx, [existing.leadId], actorFromUser(user), now, 'CUSTOMER_DELETE');
         const proposalCount = tx.posProposal?.count
           ? await tx.posProposal.count({ where: { leadId: existing.leadId } })
           : 0;

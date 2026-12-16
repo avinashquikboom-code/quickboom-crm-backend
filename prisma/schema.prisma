@@ -2709,6 +2709,9 @@ model DataCapturePlace {
   notes            String?
   isImported       Boolean            @default(false)
   importedLeadId   Int?
+  leadDeletedAt    DateTime? // set when the linked CRM lead is deleted (status LEAD_DELETED)
+  leadDeletedById  Int?
+  previousLeadIds  Json? // history of earlier CRM leads this capture was imported into
   captureRequestId String?
   sourceRecordId   String?
   createdFrom      RecordCreatedFrom?
@@ -2721,6 +2724,7 @@ model DataCapturePlace {
   @@index([jobId])
   @@index([customerId])
   @@index([googlePlaceId])
+  @@index([importedLeadId])
   @@index([status])
   @@index([captureRequestId])
   @@index([createdFrom])

@@ -1,3 +1,4 @@
+import { actorFromUser } from "../data-capture/lead-deletion-sync.util";
 import { pickPosProposal } from "../pos/pos-proposal-offer";
 import {
   BadRequestException,
@@ -5595,7 +5596,7 @@ export class LeadService {
       }
     }
 
-    const res = await this.leadRepository.softDelete(customerId, id);
+    const res = await this.leadRepository.softDelete(customerId, id, actorFromUser(user));
     await this.leadRepository
       .logTimeline(
         lead.id,
@@ -5710,6 +5711,7 @@ export class LeadService {
       await this.leadRepository.bulkSoftDelete(
         eligibleIdsToDelete,
         isSuperAdmin ? undefined : numCustomerId,
+        actorFromUser(user),
       );
 
       const deleteTimestamp = new Date();
