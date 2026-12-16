@@ -5,7 +5,12 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { InvoiceStatus } from '@prisma/client';
+import { Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { SubscriptionService } from '../subscription/subscription.service';
+import { syncPosInvoiceRefund, syncPosPlanPurchase } from '../subscription/pos-plan-sync.util';
+import { billingCycleDurationMonths, normalizeBillingCycle } from '../subscription/billing-cycle.util';
+import { calculatePlanExpiry } from '../../common/utils/subscription-date.util';
 import {
   isUserAdmin,
   isUserAdminOrStaff,
@@ -64,7 +69,10 @@ function resolveDatePresetRange(
 
 @Injectable()
 export class PosBillingService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    @Optional() private readonly subscriptionService?: SubscriptionService,
+  ) {}
 
   private assertAdminOrStaff(user: any) {
     if (!isUserSuperAdmin(user) && !isUserAdminOrStaff(user)) {
@@ -164,15 +172,9 @@ export class PosBillingService {
         throw new NotFoundException(`Lead #${leadId} not found.`);
       }
 
+      // Link strictly through the Customer.leadId foreign key, never by email/phone/name.
       customer = await tx.customer.findFirst({
-        where: {
-          deletedAt: null,
-          OR: [
-            { leadId: lead.id },
-            ...(lead.email ? [{ email: lead.email }] : []),
-            ...(lead.phone ? [{ phone: lead.phone }] : []),
-          ],
-        },
+        where: { deletedAt: null, leadId: lead.id },
       });
 
       if (!customer) {
@@ -244,6 +246,15 @@ export class PosBillingService {
 
     if (validItems.length === 0) {
       throw new BadRequestException('At least one valid item is required to complete a POS bill.');
+    }
+
+    // A subscription plan can only be sold to an existing customer, one plan per bill.
+    const planLines = validItems.filter((i: any) => Number.isInteger(Number(i?.planId)) && Number(i.planId) > 0);
+    if (planLines.length > 1) {
+      throw new BadRequestException('A POS bill can include only one subscription plan.');
+    }
+    if (planLines.length === 1 && !(Number.isInteger(Number(body?.customerId)) && Number(body.customerId) > 0) && !(Number.isInteger(Number(body?.leadId)) && Number(body.leadId) > 0)) {
+      throw new BadRequestException('Select an existing customer to sell a subscription plan.');
     }
 
     const idempotencyKey = body?.idempotencyKey
@@ -426,6 +437,11 @@ export class PosBillingService {
       const branchName =
         String(body?.branchName || '').trim() || 'Main Branch';
 
+      const hasBalance = balanceAmount > 0.01;
+      const fallbackInstDate = hasBalance
+        ? (body?.nextInstallmentDate ? new Date(body.nextInstallmentDate) : calculatePlanExpiry(now, 1))
+        : null;
+
       const createdInvoice = await tx.invoice.create({
         data: {
           customerId: customer.id,
@@ -433,7 +449,7 @@ export class PosBillingService {
           invoiceNo,
           status,
           issueDate: now,
-          dueDate: now,
+          dueDate: fallbackInstDate || now,
           subTotal,
           taxAmount: taxTotal,
           discount: totalDiscount,
@@ -444,6 +460,9 @@ export class PosBillingService {
           balanceAmount,
           paymentMode: paymentModeLabel,
           lastPaymentDate: paidAmount > 0 ? now : null,
+          nextInstallmentDate: fallbackInstDate,
+          nextInstallmentAmount: hasBalance ? balanceAmount : null,
+          billingCycle: planLines.length === 1 ? String(planLines[0].cycle || planLines[0].billingCycle || 'MONTHLY').toUpperCase() : 'ONE_TIME',
           planName: itemCreateRows.map((r) => r.itemName).slice(0, 3).join(', '),
           notes: body?.notes ? String(body.notes) : null,
           source: 'POS',
@@ -496,6 +515,29 @@ export class PosBillingService {
         createdPayments.push(payRow);
       }
 
+      // Subscription plan purchase: create/activate the subscription and PaymentHistory from this bill.
+      let planSync: any = null;
+      if (planLines.length === 1) {
+        if (isWalkIn) throw new BadRequestException('Select an existing customer to sell a subscription plan.');
+        const planRaw = planLines[0];
+        const planRow = itemCreateRows.find((r) => r.planId === Number(planRaw.planId));
+        planSync = await syncPosPlanPurchase(tx, {
+          invoice: createdInvoice,
+          legs: createdPayments,
+          item: {
+            planId: Number(planRaw.planId),
+            cycle: planRaw.cycle || planRaw.billingCycle,
+            startDate: planRaw.startDate || null,
+            endDate: planRaw.endDate || null,
+            autoRenew: body?.autoRenew !== false && planRaw?.autoRenew !== false,
+            nextInstallmentDate: body?.nextInstallmentDate || null,
+          },
+          itemBase: round2((planRow?.unitPrice || 0) * (planRow?.quantity || 1)),
+          itemDiscount: planRow?.discount || 0,
+          actorId: salespersonId,
+        });
+      }
+
       if (
         Number.isInteger(Number(body?.holdBillId)) &&
         Number(body.holdBillId) > 0
@@ -528,10 +570,18 @@ export class PosBillingService {
         },
       });
 
-      return { ...createdInvoice, payments: createdPayments };
+      return { ...createdInvoice, subscriptionId: planSync?.subscription?.id ?? null, payments: createdPayments, _planSync: planSync };
     });
 
-    return { invoice, deduplicated: false };
+    const { _planSync: planSync, ...invoiceOut } = invoice as any;
+    if (planSync?.subscription) {
+      try {
+        await this.subscriptionService?.finalizePosPlanPurchase?.(planSync.subscription.id, planSync.activated);
+      } catch (_) {
+        // schedule generation / notification failures must never undo a completed payment
+      }
+    }
+    return { invoice: invoiceOut, subscription: planSync?.subscription ?? null, deduplicated: false };
   }
 
   async listOrders(query: any, user: any) {
@@ -939,6 +989,9 @@ export class PosBillingService {
         where: { id: invoice.id },
         data: { orderStatus: nextOrderStatus },
       });
+      if (nextOrderStatus === 'RETURNED') {
+        await syncPosInvoiceRefund(tx, invoice.id, (invoice as any).subscriptionId);
+      }
 
       await tx.auditLog.create({
         data: {
@@ -1278,5 +1331,63 @@ export class PosBillingService {
         (a, b) => b.amount - a.amount,
       ),
     };
+  }
+
+  /**
+   * Safely reconciles existing POS subscription invoices that are missing
+   * nextBillingDate / nextBillingAmount / nextInstallmentDate using their
+   * linked CustomerSubscription or plan billing cycle (never invents dates for
+   * one-time, cancelled, or expired purchases).
+   */
+  async reconcilePosSubscriptionInvoices(user: any) {
+    this.assertAdminOrStaff(user);
+    const invoices = await this.prisma.invoice.findMany({
+      where: {
+        deletedAt: null,
+        source: 'POS',
+        status: { not: InvoiceStatus.CANCELLED },
+      },
+      include: {
+        subscription: { include: { plan: true, installments: true } },
+        items: true,
+      },
+    });
+
+    let updatedCount = 0;
+    for (const inv of invoices) {
+      const sub = inv.subscription;
+      const planItem = (inv.items || []).find((it: any) => Number(it.planId) > 0);
+      const rawCycle = String(inv.billingCycle || sub?.billingCycle || planItem?.billingCycle || '').toUpperCase();
+      if (!sub && !planItem) continue;
+      if (rawCycle === 'ONE_TIME') continue;
+
+      const subStatus = String(sub?.status || '').toUpperCase();
+      if (sub && (subStatus === 'CANCELED' || subStatus === 'EXPIRED')) continue;
+
+      const cycle = normalizeBillingCycle(rawCycle || 'MONTHLY');
+      const months = billingCycleDurationMonths(cycle);
+      const baseStart = sub?.startDate ? new Date(sub.startDate) : new Date(inv.issueDate);
+      const nextDate = sub?.endDate ? new Date(sub.endDate) : calculatePlanExpiry(baseStart, months);
+      const balance = Math.max(0, round2(inv.balanceAmount ?? Number(inv.totalAmount || 0) - Number(inv.paidAmount || 0)));
+      const hasBalance = inv.status !== InvoiceStatus.PAID && balance > 0.01;
+
+      const patch: any = {};
+      if (!inv.billingCycle) patch.billingCycle = String(cycle);
+      if (!inv.nextBillingDate && (!sub || sub.autoRenew !== false)) {
+        patch.nextBillingDate = nextDate;
+        patch.nextBillingAmount = round2(inv.totalAmount);
+      }
+      if (hasBalance && !inv.nextInstallmentDate) {
+        patch.nextInstallmentDate = nextDate;
+        patch.nextInstallmentAmount = balance;
+      }
+
+      if (Object.keys(patch).length > 0) {
+        await this.prisma.invoice.update({ where: { id: inv.id }, data: patch });
+        updatedCount += 1;
+      }
+    }
+
+    return { scanned: invoices.length, updatedCount };
   }
 }

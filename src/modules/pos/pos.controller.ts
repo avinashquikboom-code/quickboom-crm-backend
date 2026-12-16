@@ -291,4 +291,10 @@ export class PosController {
   async getReports(@Query() query: any, @CurrentUser() user: any) {
     return this.posBillingService.getReports(query, user);
   }
+
+  @Post('reconcile-billing')
+  @ApiOperation({ summary: 'Backfill missing next billing/installment dates on existing POS subscription invoices' })
+  async reconcileBilling(@CurrentUser() user: any) {
+    return this.posBillingService.reconcilePosSubscriptionInvoices(user);
+  }
 }

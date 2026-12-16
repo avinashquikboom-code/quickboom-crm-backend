@@ -2983,6 +2983,9 @@ enum PaymentMethod {
   CASH
   CREDIT_CARD
   OTHER
+  UPI
+  NET_BANKING
+  CHEQUE
 }
 
 enum TrackingType {

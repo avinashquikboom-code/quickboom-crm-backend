@@ -209,12 +209,28 @@ export class FinancialMetricsService {
         : null;
 
     const billingCycle = inv.billingCycle || sub?.billingCycle || null;
-    const computedNextBilling = sub
-      ? computeNextBillingFromSubscription(sub)
-      : { nextBillingDate: null, nextBillingAmount: null };
-    const nextBillingDate = inv.nextBillingDate || computedNextBilling.nextBillingDate;
+    const isCancelledOrOneTime =
+      status === InvoiceStatus.CANCELLED ||
+      String(billingCycle || '').toUpperCase() === 'ONE_TIME';
+    const subInactive =
+      sub &&
+      (['CANCELED', 'EXPIRED'].includes(String(sub.status || '').toUpperCase()) ||
+        sub.autoRenew === false);
+
+    const computedNextBilling =
+      !isCancelledOrOneTime && !subInactive && sub
+        ? computeNextBillingFromSubscription(sub)
+        : { nextBillingDate: null, nextBillingAmount: null };
+    const nextBillingDate =
+      isCancelledOrOneTime || subInactive
+        ? null
+        : inv.nextBillingDate || computedNextBilling.nextBillingDate;
     const nextBillingAmount =
-      inv.nextBillingAmount != null ? Number(inv.nextBillingAmount) : computedNextBilling.nextBillingAmount;
+      isCancelledOrOneTime || subInactive
+        ? null
+        : inv.nextBillingAmount != null
+          ? Number(inv.nextBillingAmount)
+          : computedNextBilling.nextBillingAmount;
 
     return {
       subTotal,
