@@ -966,6 +966,25 @@ export class AuthService {
       user = await this.resolveCustomerPhoneAccount(user, phoneDigits, password);
     }
 
+    if (!user && isCustomerLogin && rawInput.includes('@')) {
+      // The customer's own email may differ from the login User email (e.g. account created from the
+      // lead email). Resolve ONLY an unambiguous portal account of that customer; password is still verified.
+      const linked = await this.prisma.user.findMany({
+        where: {
+          deletedAt: null,
+          employee: { is: null },
+          customer: { email: { equals: rawInput, mode: 'insensitive' }, deletedAt: null },
+        },
+        include: {
+          customer: true,
+          employee: { include: { department: true, designation: true } },
+          userRoles: { include: { role: true } },
+        },
+        take: 2,
+      });
+      if (linked.length === 1) user = linked[0];
+    }
+
     if (!user && isCustomerLogin) {
       throw await this.customerLoginMissingException(rawInput);
     }

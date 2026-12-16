@@ -152,6 +152,19 @@ d('CustomerLoginProvisioningService (local DB)', () => {
     expect(fresh).toMatchObject({ loginProvisioningStatus: 'PROVISIONED', loginProvisioningError: null, loginProvisioningAttempts: 2 });
   });
 
+  it('reuses the customer\'s existing portal user created under a different (lead) email — no duplicate', async () => {
+    const c = await newCustomer('diffemail');
+    const leadEmail = `${tag}-lead-diff@prov.test`;
+    const u0 = await prisma.user.create({
+      data: { email: leadEmail, firstName: 'A', lastName: 'B', passwordHash: await hashCustomerPassword('rand'), isVerified: false, isActive: true, customerId: c.id },
+    });
+    const r = await svc.provision(params(c, { loginEmail: c.email }));
+    expect(r.success).toBe(true);
+    expect(r.userId).toBe(u0.id);
+    expect(await prisma.user.count({ where: { customerId: c.id } })).toBe(1);
+    expect(await bcrypt.compare(DEFAULT_PW, (await prisma.user.findUnique({ where: { id: u0.id } }))!.passwordHash)).toBe(true);
+  });
+
   it('PENDING when neither valid email nor phone exists', async () => {
     const c = await newCustomer('nocontact', { email: null });
     const r = await svc.provision(params(c, { loginEmail: null, phone: null }));

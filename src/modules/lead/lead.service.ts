@@ -3952,8 +3952,14 @@ export class LeadService {
         const provisioned = await this.getLoginProvisioning().provision({
           customerId: customer.id,
           leadId,
-          loginEmail: validLoginEmail,
-          phone: normalizedPhone,
+          // The customer's own email is what the customer types in the app; the lead email is the fallback.
+          loginEmail: (() => {
+            const ce = customer?.email
+              ? ContactExtractor.normalizeEmail(String(customer.email).trim())
+              : null;
+            return ce && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ce) ? ce : validLoginEmail;
+          })(),
+          phone: normalizedPhone || (customer?.phone ? ContactExtractor.normalizePhoneNumber(customer.phone) : null),
           firstName:
             updatedLead.firstName || customer?.name?.split(" ")[0] || "Customer",
           lastName:

@@ -148,6 +148,17 @@ export class CustomerLoginProvisioningService {
         include: { userRoles: true },
       });
     }
+    if (!user) {
+      // Reuse the customer's own portal account (created earlier under a different email, e.g. the
+      // lead email) instead of creating a duplicate. Only when it is unambiguous.
+      const own: any[] = !tx.user.findMany ? [] : await tx.user.findMany({
+        where: { customerId, deletedAt: null, employee: null },
+        include: { userRoles: true },
+        orderBy: { id: 'asc' },
+        take: 2,
+      });
+      if (own.length === 1) user = own[0];
+    }
 
     if (user) {
       const linkedEmployee = tx.employee?.findFirst
