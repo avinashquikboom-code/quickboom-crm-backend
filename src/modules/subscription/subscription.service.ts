@@ -487,6 +487,7 @@ export class SubscriptionService {
       this.prisma.invoice.findMany({
         where: { customerId: numCustomerId, deletedAt: null },
         orderBy: { createdAt: 'desc' },
+        include: { payments: { orderBy: { paymentDate: 'asc' } } },
       }),
     ]);
 
@@ -533,7 +534,7 @@ export class SubscriptionService {
               notes: `Subscription payment for ${p.planName || 'CRM Plan'}. Total Paid: ₹${totAmt}, Balance: ₹0. Order: ${p.orderNumber || p.id}`,
             },
           });
-          invoices.push(newInv);
+          invoices.push({ ...newInv, payments: [] });
         }
       }
     }
@@ -676,12 +677,44 @@ export class SubscriptionService {
       const balance = Math.max(0, Number(posInv.balanceAmount || 0));
       const fullyPaid = balance <= 0.01 && posInv.status === 'PAID';
       const invoiceReady = fullyPaid;
+      const posPayments = Array.isArray(posInv.payments) ? posInv.payments : [];
+      const posInstallments: any[] = posPayments.map((leg: any, idx: number) => {
+        const legPaid = String(leg.status || 'CONFIRMED').toUpperCase() === 'CONFIRMED';
+        const legReceipt = leg.receiptNo || leg.transactionRef || order.receiptNumber || posInv.invoiceNo;
+        return {
+          number: idx + 1,
+          title: `Payment #${idx + 1} (${leg.paymentMethod || 'POS'})`,
+          amount: Number(leg.amount || 0),
+          paymentMethod: leg.paymentMethod || 'POS',
+          transactionRef: leg.transactionRef || null,
+          status: legPaid ? 'PAID' : String(leg.status || 'PENDING').toUpperCase(),
+          receiptAvailable: legPaid,
+          receiptId: legPaid ? legReceipt : null,
+          receiptNumber: legPaid ? legReceipt : null,
+          downloadUrl: legPaid ? `/receipts/${encodeURIComponent(legReceipt)}/download` : null,
+          lockReason: legPaid ? null : 'Payment pending verification',
+        };
+      });
+      if (balance > 0.01) {
+        posInstallments.push({
+          number: posInstallments.length + 1,
+          title: 'Remaining Outstanding Balance',
+          amount: balance,
+          status: 'PENDING',
+          receiptAvailable: false,
+          receiptId: null,
+          receiptNumber: null,
+          downloadUrl: null,
+          lockReason: 'Available after payment',
+        });
+      }
       Object.assign(order, {
         source: 'POS',
         totalAmount: Number(posInv.totalAmount),
         paidAmount: Number(posInv.paidAmount),
         remainingAmount: balance,
         paymentStatus: fullyPaid ? 'FULLY_PAID' : (Number(posInv.paidAmount) > 0 ? 'PARTIALLY_PAID' : 'PENDING'),
+        paymentMethod: posInv.paymentMode || order.paymentMethod,
         invoiceAvailable: invoiceReady,
         invoiceId: invoiceReady ? posInv.id : null,
         invoiceNumber: posInv.invoiceNo,
@@ -690,6 +723,7 @@ export class SubscriptionService {
         subscriptionId: posInv.subscriptionId || order.subscriptionId || null,
         calendarGenerationStatus: (p.subscription as any)?.calendarGenerationStatus || null,
         calendarScheduledStartDate: (p.subscription as any)?.calendarScheduledStartDate || null,
+        ...(posInstallments.length > 0 ? { installments: posInstallments } : {}),
       });
     }
 
