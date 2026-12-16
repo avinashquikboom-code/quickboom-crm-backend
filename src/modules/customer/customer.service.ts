@@ -551,6 +551,20 @@ export function extractUpcomingCall(
   };
 }
 
+
+/** Platform-level Admin (plain ADMIN role). Tenant/Customer admins are intentionally excluded. */
+function isPlatformAdmin(user: any): boolean {
+  const raw: any[] = [user?.role, user?.roleType, ...(Array.isArray(user?.roles) ? user.roles : [])];
+  for (const ur of Array.isArray(user?.userRoles) ? user.userRoles : []) raw.push(ur?.role?.type, ur?.role?.name);
+  return raw.some((r) => {
+    const v = typeof r === 'string' ? r : r?.type || r?.name || '';
+    return String(v).toUpperCase().replace(/[\s_-]+/g, '') === 'ADMIN';
+  });
+}
+function canDeleteCustomers(user: any): boolean {
+  return isUserSuperAdmin(user) || isPlatformAdmin(user);
+}
+
 @Injectable()
 export class CustomerService {
   private readonly logger = new Logger(CustomerService.name);
@@ -4064,6 +4078,31 @@ export class CustomerService {
   }
 
   /**
+   * Pre-deletion preview for the confirmation dialog: how many CRM leads are explicitly linked
+   * (Customer.leadId) and will be deleted with the customer. Admin / Super Admin only.
+   */
+  async getDeletionImpact(id: number | string, user?: any) {
+    if (!canDeleteCustomers(user)) {
+      throw new ForbiddenException('Only Admin or Super Admin can delete customers.');
+    }
+    const numericId = this.parseCustomerId(id);
+    const customer = await this.prisma.customer.findUnique({
+      where: { id: numericId },
+      select: { id: true, name: true, leadId: true, permanentlyDeletedAt: true },
+    });
+    if (!customer || customer.permanentlyDeletedAt) {
+      throw new NotFoundException(`Customer #${id} not found.`);
+    }
+    const leads = customer.leadId
+      ? await this.prisma.lead.findMany({
+          where: { id: customer.leadId, deletedAt: null },
+          select: { id: true, title: true, firstName: true, lastName: true, status: true },
+        })
+      : [];
+    return { customerId: customer.id, linkedLeadCount: leads.length, linkedLeads: leads };
+  }
+
+  /**
    * SOFT DELETE (moves customer to Recycle Bin).
    * Preserves the customer record, financial history, completed work, and audit logs.
    * Revokes active sessions/refresh tokens and cancels pending schedules/work/subscriptions.
@@ -4454,8 +4493,8 @@ export class CustomerService {
     reason?: string,
     options?: { requireSoftDeleted?: boolean },
   ) {
-    if (!isUserSuperAdmin(user)) {
-      throw new ForbiddenException('Only Super Admin can permanently delete customers.');
+    if (!canDeleteCustomers(user)) {
+      throw new ForbiddenException('Only Admin or Super Admin can permanently delete customers.');
     }
     const deletionReason = String(reason || '').trim();
     if (!deletionReason) {
@@ -4498,7 +4537,30 @@ export class CustomerService {
       Number(installmentCount) > 0 ||
       Number(commissionCount) > 0;
 
+    let linkedLeadsDeleted = 0;
+    let linkedLeadsRetained = 0;
     await this.prisma.$transaction(async (tx) => {
+      // 0. Hard-delete the CRM lead explicitly linked via Customer.leadId (never by name/email/phone).
+      // Its timeline/reminders/contacts cascade with it. A lead that owns POS proposals is only
+      // soft-deleted so quote/billing history is not cascade-deleted.
+      if (existing.leadId) {
+        const proposalCount = tx.posProposal?.count
+          ? await tx.posProposal.count({ where: { leadId: existing.leadId } })
+          : 0;
+        if (Number(proposalCount) > 0) {
+          const r = await tx.lead.updateMany({
+            where: { id: existing.leadId, deletedAt: null },
+            data: { deletedAt: now },
+          });
+          linkedLeadsRetained = r.count;
+        } else {
+          // Unlink first so the FK never blocks, then remove the lead row.
+          await tx.customer.update({ where: { id: numericId }, data: { leadId: null } });
+          const r = await tx.lead.deleteMany({ where: { id: existing.leadId } });
+          linkedLeadsDeleted = r.count;
+        }
+      }
+
       // 1. Revoke & delete auth credentials, sessions, and tokens
       await tx.userRole?.deleteMany?.({ where: { user: { customerId: numericId } } });
       await tx.userDeviceToken?.deleteMany?.({ where: { user: { customerId: numericId } } });
@@ -4572,7 +4634,7 @@ export class CustomerService {
           source: 'ADMIN_PANEL',
           action: 'PERMANENT_DELETE',
           module: 'CUSTOMERS',
-          description: `Customer ${numericId} (${existing.name}) permanently deleted by Super Admin. Reason: ${deletionReason}`,
+          description: `Customer ${numericId} (${existing.name}) permanently deleted by ${actorName}. Linked leads deleted: ${linkedLeadsDeleted}. Reason: ${deletionReason}`,
           entityType: 'Customer',
           entityId: String(numericId),
           method: 'DELETE',
@@ -4580,6 +4642,9 @@ export class CustomerService {
             reason: deletionReason,
             customerName: existing.name,
             preservedFinancialRecords: hasFinancialRecords,
+            leadId: existing.leadId ?? null,
+            linkedLeadsDeleted,
+            linkedLeadsRetained,
             paymentCount,
             invoiceCount,
             installmentCount,
@@ -4596,8 +4661,33 @@ export class CustomerService {
       success: true,
       deletionStatus: 'PERMANENTLY_DELETED',
       preservedFinancialRecords: hasFinancialRecords,
+      linkedLeadsDeleted,
+      linkedLeadsRetained,
       deletionReason,
     };
+  }
+
+  /**
+   * Admin "Delete Customer": permanent delete of the customer (financial/audit records retained)
+   * together with its explicitly linked CRM lead. Admin / Super Admin only; no Recycle Bin step.
+   */
+  async deleteCustomerPermanently(id: number | string, user?: any, reason?: string) {
+    return this.permanentDeleteCustomer(id, user, reason, { requireSoftDeleted: false });
+  }
+
+  async bulkDeleteCustomersPermanently(ids: Array<number | string>, user?: any, reason?: string) {
+    if (!Array.isArray(ids) || ids.length === 0) {
+      throw new BadRequestException('At least one customer ID is required.');
+    }
+    if (!canDeleteCustomers(user)) {
+      throw new ForbiddenException('Only Admin or Super Admin can delete customers.');
+    }
+    const numericIds = Array.from(new Set(ids.map((i) => this.parseCustomerId(i))));
+    const results: any[] = [];
+    for (const cid of numericIds) {
+      results.push({ id: cid, ...(await this.deleteCustomerPermanently(cid, user, reason)) });
+    }
+    return { success: true, archivedCount: results.length, deletedCount: results.length, results };
   }
 
   /**
