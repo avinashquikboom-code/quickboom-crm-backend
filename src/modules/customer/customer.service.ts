@@ -11,6 +11,7 @@ import {
   Optional,
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
+import { resolveCustomerDefaultTempPassword } from '../../common/utils/customer-default-password.util';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Prisma, RoleType, CommissionStatus, ScheduleStatus, SubscriptionStatus, TaskStatus, WorkStatus } from '@prisma/client';
 import {
@@ -6287,6 +6288,172 @@ export class CustomerService {
       });
       throw error;
     }
+  }
+
+  /**
+   * Authorized Admin action to initialize the configured temporary default
+   * password for an existing customer account that does not yet have an active
+   * password set (never overwrites existing verified credentials).
+   */
+  async initializeCustomerTempPassword(id: string | number, actor: any) {
+    const customerId = await this.resolveOrMaterializeCustomerId(id);
+    this.assertAdminCustomerPasswordAccess(actor, customerId);
+
+    const tempPassword = resolveCustomerDefaultTempPassword();
+    if (!tempPassword) {
+      throw new BadRequestException(
+        'Temporary customer default password is not configured on the server.',
+      );
+    }
+
+    const { customer, authUser } = await this.findCustomerWithAuthAccount(customerId);
+
+    if (authUser) {
+      const userRecord = await this.prisma.user.findUnique({
+        where: { id: authUser.id },
+        select: { id: true, passwordHash: true, isVerified: true, customerId: true },
+      });
+      const hasPassword =
+        typeof userRecord?.passwordHash === 'string' &&
+        userRecord.passwordHash.trim().length > 0;
+      if (hasPassword && userRecord?.isVerified) {
+        throw new ConflictException(
+          'Customer already has an active password. Existing credentials cannot be overwritten by temporary password initialization.',
+        );
+      }
+
+      const passwordHash = await bcrypt.hash(tempPassword, 10);
+      await this.prisma.$transaction(async (tx) => {
+        await tx.user.update({
+          where: { id: authUser.id },
+          data: {
+            passwordHash,
+            isVerified: true,
+            ...(customer.isActive !== false ? { isActive: true } : {}),
+            ...(userRecord?.customerId == null ? { customerId: customer.id } : {}),
+            mustChangePassword: true,
+          },
+        });
+        await tx.refreshToken.updateMany({
+          where: { userId: authUser.id, isRevoked: false },
+          data: { isRevoked: true },
+        });
+        await tx.session.deleteMany({
+          where: { userId: authUser.id },
+        });
+      });
+
+      await this.logCustomerPasswordAudit({
+        adminUserId: actor?.id,
+        customerId: customer.id,
+        action: 'CUSTOMER_TEMP_PASSWORD_INITIALIZED',
+        status: 'SUCCESS',
+        details: {
+          targetUserId: authUser.id,
+          accountCreated: false,
+          mustChangePassword: true,
+        },
+      });
+
+      return {
+        success: true,
+        message: 'Temporary default password initialized. Customer must change password on first login.',
+        customerId: customer.id,
+        userId: authUser.id,
+        accountCreated: false,
+        mustChangePassword: true,
+      };
+    }
+
+    const rawEmail = String(customer.email || '').trim().toLowerCase();
+    const validEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(rawEmail) ? rawEmail : null;
+    const phoneDigits = String(customer.phone || '').replace(/\D/g, '');
+    const loginEmail =
+      validEmail ||
+      (phoneDigits.length >= 10 ? `mobile-${phoneDigits}@customer.quikboom.local` : null);
+
+    if (!loginEmail) {
+      throw new BadRequestException(
+        'Customer email or a valid 10-digit mobile number is required to initialize login access.',
+      );
+    }
+
+    const passwordHash = await bcrypt.hash(tempPassword, 10);
+    const createdUserId = await this.prisma.$transaction(async (tx) => {
+      const existingEmail = await tx.user.findFirst({
+        where: { email: { equals: loginEmail, mode: 'insensitive' }, deletedAt: null },
+        select: { id: true },
+      });
+      if (existingEmail) {
+        throw new ConflictException(
+          'A login account with this identifier already exists. Duplicate accounts cannot be created.',
+        );
+      }
+
+      const cleanPhone = String(customer.phone || '').trim() || null;
+      let safePhone: string | null = cleanPhone;
+      if (cleanPhone) {
+        const phoneOwner = await tx.user.findFirst({
+          where: { phone: cleanPhone, deletedAt: null },
+          select: { id: true },
+        });
+        if (phoneOwner) safePhone = null;
+      }
+
+      let customerRole = await tx.role.findFirst({
+        where: { customerId: customer.id, type: RoleType.CUSTOMER_ADMIN, deletedAt: null },
+      });
+      if (!customerRole) {
+        customerRole = await tx.role.create({
+          data: {
+            customerId: customer.id,
+            name: 'Customer Administrator',
+            type: RoleType.CUSTOMER_ADMIN,
+            description: 'Customer portal access',
+          },
+        });
+      }
+
+      const parts = String(customer.name || 'Customer').trim().split(/\s+/);
+      const created = await tx.user.create({
+        data: {
+          customerId: customer.id,
+          email: loginEmail,
+          phone: safePhone,
+          firstName: parts[0] || 'Customer',
+          lastName: parts.slice(1).join(' '),
+          passwordHash,
+          isActive: customer.isActive !== false,
+          isVerified: true,
+          mustChangePassword: true,
+        },
+      });
+      await tx.userRole.create({
+        data: { userId: created.id, roleId: customerRole.id },
+      });
+      return created.id;
+    });
+
+    await this.logCustomerPasswordAudit({
+      adminUserId: actor?.id,
+      customerId: customer.id,
+      action: 'CUSTOMER_TEMP_PASSWORD_INITIALIZED',
+      status: 'SUCCESS',
+      details: {
+        targetUserId: createdUserId,
+        accountCreated: true,
+        mustChangePassword: true,
+      },
+    });
+
+    return {
+      success: true,
+      message: 'Customer login created with temporary default password. Password change required on first login.',
+      customerId: customer.id,
+      userId: createdUserId,
+      accountCreated: true,
+      mustChangePassword: true,
+    };
   }
 
   async generateCustomerCalendarSchedulePdf(

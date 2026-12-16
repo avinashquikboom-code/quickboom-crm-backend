@@ -639,5 +639,14 @@ export class CustomerController {
       actionType: 'RESET',
     });
   }
+
+  @Post([`${NUMERIC_CUSTOMER_ID}/initialize-temp-password`, `admin/customers/${NUMERIC_CUSTOMER_ID}/initialize-temp-password`])
+  @ApiOperation({ summary: 'Admin initializes configured temporary default password for a customer without an active password' })
+  async initializeTempPassword(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.initializeCustomerTempPassword(id, user);
+  }
 }
 
