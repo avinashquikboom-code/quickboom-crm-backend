@@ -222,6 +222,21 @@ export class DataCaptureController {
     return this.dataCaptureService.importToLeads(customerId, user, dto, req);
   }
 
+  /**
+   * POST /api/v1/data-capture/reconcile-deleted-leads
+   * Marks Imported records whose linked CRM lead was deleted as LEAD_DELETED (dry run by default).
+   */
+  @Post('reconcile-deleted-leads')
+  @RequirePermissions({ module: 'DATA_CAPTURE', action: 'EDIT' })
+  @ApiOperation({ summary: 'Reconcile Data Capture statuses for deleted CRM leads (dryRun=true by default)' })
+  async reconcileDeletedLeads(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Body() body: { dryRun?: boolean },
+  ) {
+    return this.dataCaptureService.reconcileDeletedLeadStatuses(customerId, user, { dryRun: body?.dryRun });
+  }
+
   @Post('csv/preview')
   @UseInterceptors(FileInterceptor('file', {
     storage: memoryStorage(),
