@@ -9,9 +9,8 @@ import {
 } from "@nestjs/common";
 import { ModuleRef } from "@nestjs/core";
 import { LeadStatus } from "@prisma/client";
-import * as bcrypt from "bcrypt";
 import * as crypto from "crypto";
-import { resolveCustomerDefaultTempPassword } from "../../common/utils/customer-default-password.util";
+import { CustomerLoginProvisioningService } from "../customer/customer-login-provisioning.service";
 import { resolveCreatedFrom } from "../../common/utils/platform.util";
 import { LeadRepository } from "./lead.repository";
 import { NotificationService } from "../notification/notification.service";
@@ -151,6 +150,13 @@ export class LeadService {
     @Optional() private readonly moduleRef?: ModuleRef,
     @Optional() private readonly financialMetrics?: FinancialMetricsService,
   ) {}
+
+  private loginProvisioningSvc?: CustomerLoginProvisioningService;
+  private getLoginProvisioning(): CustomerLoginProvisioningService {
+    return (this.loginProvisioningSvc ??= new CustomerLoginProvisioningService(
+      this.prisma,
+    ));
+  }
 
   private getNotificationService(): NotificationService | null {
     if (!this.moduleRef) return null;
@@ -3575,6 +3581,7 @@ export class LeadService {
     accountProvisioned?: boolean;
     loginIdentifiers?: { email: boolean; mobile: boolean };
     provisioningError?: string;
+    provisioningStatus?: string;
     loginStatus?: string;
     lead?: { id: number; stage: string };
     customer?: {
@@ -3931,326 +3938,44 @@ export class LeadService {
         );
       }
 
-      // 4. Create or Link Customer User Account
+      // 4. Create or link the customer login account and initialize the configured
+      // temporary default password (shared service; never overwrites a real password).
       let userCreated = false;
       let userExisted = false;
       let accountProvisioned = false;
       let loginPhoneAvailable = false;
-      let passwordSetupRequired = false;
       let tempPasswordProvisioned = false;
       let provisioningError: string | undefined;
+      let provisioningStatus: string = "PENDING";
 
-      const phoneDigitsOnly = normalizedPhone
-        ? normalizedPhone.replace(/\D/g, "")
-        : "";
-      const effectiveLoginEmail =
-        validLoginEmail ||
-        (phoneDigitsOnly.length >= 10
-          ? `mobile-${phoneDigitsOnly}@customer.quikboom.local`
-          : null);
-
-      if (effectiveLoginEmail) {
-        let customerUser: any = validLoginEmail
-          ? await this.prisma.user.findFirst({
-              where: {
-                email: { equals: validLoginEmail, mode: "insensitive" },
-                deletedAt: null,
-              },
-              include: { userRoles: { include: { role: true } } },
-            })
-          : null;
-
-        // Email is the stable account identity. A phone match with a different
-        // email must never cause another tenant's account to be reassigned.
-        if (!customerUser && normalizedPhone) {
-          customerUser = await this.prisma.user.findFirst({
-            where: { phone: normalizedPhone, deletedAt: null },
-            include: { userRoles: { include: { role: true } } },
-          });
-          if (
-            customerUser &&
-            validLoginEmail &&
-            String(customerUser.email).toLowerCase() !== validLoginEmail
-          ) {
-            provisioningError =
-              "The lead mobile number is already linked to a different login email.";
-            customerUser = null;
-          }
-        }
-
-        if (customerUser) {
-          userExisted = true;
-          const linkedEmployee = this.prisma.employee
-            ? await this.prisma.employee.findFirst({
-                where: { userId: customerUser.id },
-                select: { id: true, customerId: true },
-              })
-            : null;
-          const belongsToAnotherTenant = Boolean(
-            (linkedEmployee &&
-              Number(linkedEmployee.customerId) !== Number(customer.id)) ||
-            (customerUser.customerId &&
-              Number(customerUser.customerId) !== Number(customer.id)),
-          );
-          if (belongsToAnotherTenant) {
-            this.logger.warn(
-              `[LEAD_WON_CONVERSION] Existing login user #${customerUser.id} belongs to another tenant; not reassigning it to customer #${customer.id}.`,
-            );
-            provisioningError =
-              "This email already belongs to another customer account. Contact support to link it safely.";
-          } else if (!customerUser.isActive) {
-            provisioningError =
-              "The existing login account is inactive and was not reactivated.";
-          } else if (!customerUser.isVerified) {
-            passwordSetupRequired = true;
-            let customerRole: any = this.prisma.role
-              ? await this.prisma.role.findFirst({
-                  where: {
-                    customerId: customer.id,
-                    type: "CUSTOMER_ADMIN",
-                    deletedAt: null,
-                  },
-                })
-              : null;
-            if (!customerRole && this.prisma.role?.create) {
-              customerRole = await this.prisma.role.create({
-                data: {
-                  customerId: customer.id,
-                  name: "Customer Administrator",
-                  type: "CUSTOMER_ADMIN",
-                  description: "Customer portal access",
-                },
-              });
-            }
-            const hasRole = (customerUser.userRoles || []).some(
-              (entry: any) =>
-                Number(entry.roleId ?? entry.role?.id) ===
-                Number(customerRole?.id),
-            );
-            if (customerRole && !hasRole && this.prisma.userRole?.create) {
-              await this.prisma.userRole.create({
-                data: { userId: customerUser.id, roleId: customerRole.id },
-              });
-            }
-            const configuredDefault = resolveCustomerDefaultTempPassword();
-            const tempHash = await bcrypt.hash(configuredDefault, 10);
-            const setupLinkData: any = {
-              passwordHash: tempHash,
-              isVerified: true,
-              mustChangePassword: true,
-              ...(customer.isActive !== false ? { isActive: true } : {}),
-            };
-            if (!customerUser.customerId)
-              setupLinkData.customerId = customer.id;
-            if (normalizedPhone && !customerUser.phone) {
-              const phoneConflict = await this.prisma.user.findFirst({
-                where: { phone: normalizedPhone, deletedAt: null },
-                select: { id: true },
-              });
-              if (!phoneConflict) {
-                setupLinkData.phone = normalizedPhone;
-                loginPhoneAvailable = true;
-              }
-            } else if (
-              customerUser.phone &&
-              ContactExtractor.normalizePhoneNumber(customerUser.phone) ===
-                normalizedPhone
-            ) {
-              loginPhoneAvailable = true;
-            }
-            await this.prisma.user.update({
-              where: { id: customerUser.id },
-              data: setupLinkData,
-            });
-            passwordSetupRequired = false;
-            tempPasswordProvisioned = true;
-            accountProvisioned = Boolean(customerRole);
-            if (!customerRole)
-              provisioningError =
-                "Customer role could not be provisioned for this workspace.";
-          } else {
-            let customerRole: any = this.prisma.role
-              ? await this.prisma.role.findFirst({
-                  where: {
-                    customerId: customer.id,
-                    type: "CUSTOMER_ADMIN",
-                    deletedAt: null,
-                  },
-                })
-              : null;
-            if (!customerRole && this.prisma.role?.create) {
-              customerRole = await this.prisma.role.create({
-                data: {
-                  customerId: customer.id,
-                  name: "Customer Administrator",
-                  type: "CUSTOMER_ADMIN",
-                  description: "Customer portal access",
-                },
-              });
-            }
-            const alreadyHasCustomerRole = (customerUser.userRoles || []).some(
-              (entry: any) =>
-                Number(entry.roleId ?? entry.role?.id) ===
-                Number(customerRole?.id),
-            );
-            if (
-              customerRole &&
-              !alreadyHasCustomerRole &&
-              this.prisma.userRole?.create
-            ) {
-              await this.prisma.userRole.create({
-                data: { userId: customerUser.id, roleId: customerRole.id },
-              });
-            }
-            const userUpdateData: any = {};
-            if (!customerUser.customerId)
-              userUpdateData.customerId = customer.id;
-            if (normalizedPhone) {
-              const existingPhone = customerUser.phone
-                ? ContactExtractor.normalizePhoneNumber(customerUser.phone)
-                : null;
-              if (existingPhone === normalizedPhone) {
-                loginPhoneAvailable = true;
-              } else if (!customerUser.phone) {
-                const phoneConflict = await this.prisma.user.findFirst({
-                  where: { phone: normalizedPhone, deletedAt: null },
-                  select: { id: true },
-                });
-                if (!phoneConflict) {
-                  userUpdateData.phone = normalizedPhone;
-                  loginPhoneAvailable = true;
-                }
-              }
-            }
-            if (Object.keys(userUpdateData).length) {
-              await this.prisma.user.update({
-                where: { id: customerUser.id },
-                data: userUpdateData,
-              });
-            }
-            accountProvisioned = Boolean(customerRole);
-            if (!customerRole)
-              provisioningError =
-                "Customer role could not be provisioned for this workspace.";
-            this.logger.log(
-              `[LEAD_WON_CONVERSION] Linked existing login user #${customerUser.id} to Customer #${customer.id}`,
-            );
-          }
-        } else {
-          let safePhone: string | null = normalizedPhone;
-          if (safePhone) {
-            const phoneConflict = await this.prisma.user.findFirst({
-              where: { phone: safePhone },
-              select: { id: true },
-            });
-            if (phoneConflict) {
-              safePhone = null;
-            }
-          }
-          loginPhoneAvailable = Boolean(safePhone);
-
-          // Use configured backend default temporary password when present; otherwise seed an unguessable secret.
-          const configuredDefault = resolveCustomerDefaultTempPassword();
-          const hasConfiguredDefault = Boolean(configuredDefault);
-          const initialSecret =
-            configuredDefault || crypto.randomBytes(48).toString("base64url");
-          const passwordHash = await bcrypt.hash(initialSecret, 10);
-          const firstName =
-            updatedLead.firstName ||
-            customer?.name?.split(" ")[0] ||
-            "Customer";
-          const lastName =
+      {
+        const provisioned = await this.getLoginProvisioning().provision({
+          customerId: customer.id,
+          leadId,
+          loginEmail: validLoginEmail,
+          phone: normalizedPhone,
+          firstName:
+            updatedLead.firstName || customer?.name?.split(" ")[0] || "Customer",
+          lastName:
             updatedLead.lastName ||
             customer?.name?.split(" ").slice(1).join(" ") ||
-            "";
-
-          let customerRole: any = this.prisma.role
-            ? await this.prisma.role.findFirst({
-                where: {
-                  customerId: customer.id,
-                  type: "CUSTOMER_ADMIN",
-                  deletedAt: null,
-                },
-              })
-            : null;
-          if (!customerRole && this.prisma.role?.create) {
-            customerRole = await this.prisma.role.create({
-              data: {
-                customerId: customer.id,
-                name: "Customer Administrator",
-                type: "CUSTOMER_ADMIN",
-                description: "Customer portal access",
-              },
-            });
-          }
-
-          customerUser = await this.prisma.user.create({
-            data: {
-              customerId: customer.id,
-              email: effectiveLoginEmail,
-              phone: safePhone,
-              firstName,
-              lastName,
-              passwordHash,
-              isActive: true,
-              isVerified: hasConfiguredDefault,
-              mustChangePassword: true,
-            },
-          });
-
-          if (customerRole && this.prisma.userRole) {
-            await this.prisma.userRole.create({
-              data: {
-                userId: customerUser.id,
-                roleId: customerRole.id,
-              },
-            });
-          }
-
-          userCreated = true;
-          passwordSetupRequired = !hasConfiguredDefault;
-          tempPasswordProvisioned = hasConfiguredDefault;
-          accountProvisioned = Boolean(customerRole);
-          if (!customerRole)
-            provisioningError =
-              "Customer role could not be provisioned for this workspace.";
-          if (this.prisma.auditLog?.create) {
-            await this.prisma.auditLog
-              .create({
-                data: {
-                  customerId: customer.id,
-                  userId: customerUser.id,
-                  action: hasConfiguredDefault
-                    ? "CUSTOMER_TEMP_PASSWORD_PROVISIONED"
-                    : "CUSTOMER_ACCOUNT_PROVISIONED",
-                  module: "Customers",
-                  entityType: "Customer",
-                  entityId: String(customer.id),
-                  details: {
-                    leadId,
-                    userId: customerUser.id,
-                    mustChangePassword: true,
-                    tempPasswordProvisioned: hasConfiguredDefault,
-                  },
-                },
-              })
-              .catch(() => null);
-          }
-          this.logger.log(
-            hasConfiguredDefault
-              ? `[LEAD_WON_CONVERSION] Created Customer User login account #${customerUser.id} with temporary default password (mustChangePassword=true).`
-              : `[LEAD_WON_CONVERSION] Created Customer User login account #${customerUser.id}; password setup is required.`,
+            "",
+          customerActive: customer.isActive !== false,
+          source: "LEAD_WON",
+        });
+        userCreated = provisioned.userCreated;
+        userExisted = provisioned.userExisted;
+        accountProvisioned = provisioned.success;
+        loginPhoneAvailable = provisioned.loginPhoneAvailable;
+        tempPasswordProvisioned = provisioned.passwordInitialized;
+        provisioningError = provisioned.error;
+        provisioningStatus = provisioned.status;
+        if (!provisioned.success) {
+          this.logger.warn(
+            `[LEAD_WON_CONVERSION] Lead #${leadId} converted but login provisioning ${provisioned.status}: ${provisioned.error} (retry: POST /customers/${customer.id}/retry-login-provisioning)`,
           );
         }
-      } else {
-        provisioningError = normalizedEmail
-          ? "The lead email is not a valid login email address."
-          : "A valid email address or mobile number is required to provision the customer login account.";
-        this.logger.log(
-          `[LEAD_WON_CONVERSION] Lead #${leadId} cannot provision login without valid email or mobile.`,
-        );
       }
-
       // 5. Update Lead convertedAt, status, and convertedByEmployeeId
       const wonAtTimestamp = updatedLead.convertedAt || new Date();
       if (this.prisma.lead) {
@@ -4293,14 +4018,13 @@ export class LeadService {
           `PlanAssignment: ${planAssignment?.status || "SKIPPED"}, POSProposal: ${posProposalLink?.status || "SKIPPED"}`,
       );
 
-      const loginStatus = !effectiveLoginEmail
-        ? "EMAIL_REQUIRED"
-        : provisioningError
-          ? "PROVISIONING_BLOCKED"
-          : tempPasswordProvisioned
-            ? "TEMP_PASSWORD_READY"
-            : passwordSetupRequired
-              ? "PASSWORD_SETUP_REQUIRED"
+      const loginStatus =
+        provisioningStatus === "PENDING"
+          ? "EMAIL_REQUIRED"
+          : provisioningStatus === "FAILED"
+            ? "PROVISIONING_FAILED"
+            : tempPasswordProvisioned
+              ? "TEMP_PASSWORD_READY"
               : "EXISTING_ACCOUNT";
 
       return {
@@ -4337,6 +4061,7 @@ export class LeadService {
           mobile: Boolean(loginPhoneAvailable && accountProvisioned),
         },
         provisioningError,
+        provisioningStatus,
         loginStatus,
         assignedEmployeeId: customer.assignedEmployeeId || ownerEmpId,
         createdByEmployeeId: customer.createdByEmployeeId || createdByEmpId,

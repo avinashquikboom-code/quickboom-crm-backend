@@ -182,6 +182,15 @@ model Customer {
   @@index([createdByEmployeeId])
   @@index([assignedTeamId])
   @@index([mobileRoleId])
+  // Portal-login provisioning state for customers created from a WON lead.
+  // PENDING (needs contact data) | PROVISIONED | FAILED (retryable). Never stores the password.
+  loginProvisioningStatus     String?
+  loginProvisioningError      String?
+  loginProvisioningAttempts   Int                            @default(0)
+  loginProvisionedAt          DateTime?
+  loginProvisioningUpdatedAt  DateTime?
+
+  @@index([loginProvisioningStatus])
   @@map("customers")
 }
 

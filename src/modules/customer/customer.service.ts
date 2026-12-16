@@ -11,7 +11,9 @@ import {
   Optional,
 } from '@nestjs/common';
 import * as bcrypt from 'bcrypt';
-import { resolveCustomerDefaultTempPassword } from '../../common/utils/customer-default-password.util';
+import { resolveCustomerDefaultTempPassword, hashCustomerPassword } from '../../common/utils/customer-default-password.util';
+import { ContactExtractor } from '../../common/utils/contact-extractor.util';
+import { CustomerLoginProvisioningService } from './customer-login-provisioning.service';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Prisma, RoleType, CommissionStatus, ScheduleStatus, SubscriptionStatus, TaskStatus, WorkStatus } from '@prisma/client';
 import {
@@ -2722,6 +2724,7 @@ export class CustomerService {
         });
         linkedCount++;
         reconciled.push({ leadId: lead.id, customerId: target.id, action: 'LINKED' });
+        await this.provisionBackfilledLogin(target.id);
       } else {
         const fullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ').trim();
         const customerName = (lead.companyName || lead.title || fullName || `Customer #${lead.id}`).trim();
@@ -2762,6 +2765,7 @@ export class CustomerService {
         }
         createdCount++;
         reconciled.push({ leadId: lead.id, customerId: created.id, action: 'CREATED' });
+        await this.provisionBackfilledLogin(created.id);
       }
       } catch (err: any) {
         // One bad record must not abort the run; it is reported for manual review.
@@ -2791,6 +2795,19 @@ export class CustomerService {
    * 2. INACTIVE — WON lead/customer without active plan
    * 3. UPCOMING — reserved for unconverted FINAL_CALL leads (not customer rows)
    */
+  /** Backfilled/linked WON customers must get the same login provisioning as live conversions. */
+  private async provisionBackfilledLogin(customerId: number) {
+    try {
+      const customer = await this.prisma.customer.findFirst({
+        where: { id: customerId, deletedAt: null },
+        include: { originLead: true },
+      });
+      if (customer) await this.provisionLoginForCustomer(customer, 'BACKFILL');
+    } catch (err: any) {
+      this.logger.warn(`[BACKFILL] Login provisioning failed for customer #${customerId}: ${err?.message}`);
+    }
+  }
+
   public computeCustomerStatus(
     c: any,
     _finalCallStageIds?: Set<number>,
@@ -6290,6 +6307,150 @@ export class CustomerService {
     }
   }
 
+  private loginProvisioningSvc?: CustomerLoginProvisioningService;
+  private getLoginProvisioning(): CustomerLoginProvisioningService {
+    return (this.loginProvisioningSvc ??= new CustomerLoginProvisioningService(this.prisma));
+  }
+
+  /** Valid login email / phone for a lead-converted customer (customer record first, then origin lead). */
+  private loginIdentityFor(customer: any, lead?: any) {
+    const pickEmail = (raw: any) => {
+      const e = raw ? ContactExtractor.normalizeEmail(String(raw).trim()) : null;
+      return e &&
+        e.includes('@') &&
+        e.split('@')[1]?.includes('.') &&
+        !/fake|example\.com|test@test/i.test(e)
+        ? e
+        : null;
+    };
+    const rawPhone = customer?.phone || lead?.phone || null;
+    return {
+      loginEmail: pickEmail(customer?.email) || pickEmail(lead?.email),
+      phone: rawPhone ? ContactExtractor.normalizePhoneNumber(rawPhone) : null,
+    };
+  }
+
+  private async provisionLoginForCustomer(
+    customer: any,
+    source: 'BACKFILL' | 'RETRY' | 'REPAIR',
+  ) {
+    const lead = customer.originLead || null;
+    const { loginEmail, phone } = this.loginIdentityFor(customer, lead);
+    const parts = String(customer.name || 'Customer').trim().split(/\s+/);
+    return this.getLoginProvisioning().provision({
+      customerId: customer.id,
+      leadId: customer.leadId ?? null,
+      loginEmail,
+      phone,
+      firstName: lead?.firstName || parts[0] || 'Customer',
+      lastName: lead?.lastName || parts.slice(1).join(' '),
+      customerActive: customer.isActive !== false,
+      source,
+    });
+  }
+
+  /**
+   * Admin retry of login provisioning for ONE customer (after FAILED / PENDING).
+   * Safe to repeat: existing real passwords are never overwritten.
+   */
+  async retryLoginProvisioning(id: string | number, actor: any) {
+    const customerId = await this.resolveOrMaterializeCustomerId(id);
+    this.assertAdminCustomerPasswordAccess(actor, customerId);
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null },
+      include: { originLead: true },
+    });
+    if (!customer) throw new NotFoundException('Customer not found');
+    const result = await this.provisionLoginForCustomer(customer, 'RETRY');
+    await this.logCustomerPasswordAudit({
+      adminUserId: actor?.id,
+      customerId,
+      action: 'CUSTOMER_LOGIN_PROVISIONING_RETRY',
+      status: result.success ? 'SUCCESS' : 'FAILED',
+      details: { provisioningStatus: result.status, error: result.error ?? null },
+    });
+    return {
+      success: result.success,
+      customerId,
+      provisioningStatus: result.status,
+      passwordInitialized: result.passwordInitialized,
+      accountCreated: result.userCreated,
+      mustChangePassword: result.success ? true : undefined,
+      error: result.error,
+    };
+  }
+
+  /**
+   * Find lead-converted customers whose portal login was never set up (no portal user, blank
+   * password hash, or never-verified lead account) and — unless dryRun — provision them.
+   * Super Admin: all tenants (or tenantId). Other admins: own tenant only.
+   * Customers that already have a real password are untouched.
+   */
+  async repairLoginProvisioning(
+    actor: any,
+    options?: { dryRun?: boolean; tenantId?: number; limit?: number },
+  ) {
+    const superAdmin = isUserSuperAdmin(actor);
+    if (!superAdmin && !isUserAdmin(actor)) {
+      throw new ForbiddenException('Access denied: admin permission is required.');
+    }
+    const dryRun = options?.dryRun !== false;
+    const limit = Math.min(Math.max(Number(options?.limit) || 500, 1), 2000);
+    const customers = await this.prisma.customer.findMany({
+      where: {
+        leadId: { not: null },
+        deletedAt: null,
+        isDeleted: false,
+        NOT: SYSTEM_CUSTOMER_EXCLUSIONS,
+        ...(!superAdmin && actor?.customerId ? { id: Number(actor.customerId) } : {}),
+        ...(superAdmin && options?.tenantId ? { id: Number(options.tenantId) } : {}),
+      },
+      include: {
+        originLead: true,
+        users: {
+          where: { deletedAt: null, employee: null },
+          select: { id: true, passwordHash: true, isVerified: true },
+        },
+      },
+      orderBy: { id: 'asc' },
+      take: limit,
+    });
+
+    const candidates = customers.filter((c: any) => {
+      const users: any[] = c.users || [];
+      if (!users.length) return true;
+      return users.every(
+        (u) => !String(u.passwordHash || '').trim() || !u.isVerified,
+      );
+    });
+
+    const repaired: number[] = [];
+    const failed: Array<{ customerId: number; error?: string }> = [];
+    if (!dryRun) {
+      for (const c of candidates) {
+        const r = await this.provisionLoginForCustomer(c, 'REPAIR');
+        if (r.success) repaired.push(c.id);
+        else failed.push({ customerId: c.id, error: r.error });
+      }
+      await this.logCustomerPasswordAudit({
+        adminUserId: actor?.id,
+        customerId: Number(actor?.customerId) || candidates[0]?.id || 0,
+        action: 'CUSTOMER_LOGIN_PROVISIONING_REPAIR',
+        status: failed.length ? 'FAILED' : 'SUCCESS',
+        details: { repaired: repaired.length, failed: failed.length },
+      });
+    }
+    return {
+      dryRun,
+      scanned: customers.length,
+      needsProvisioning: candidates.map((c: any) => c.id),
+      needsProvisioningCount: candidates.length,
+      repairedCount: repaired.length,
+      repaired,
+      failed,
+    };
+  }
+
   /**
    * Authorized Admin action to initialize the configured temporary default
    * password for an existing customer account that does not yet have an active
@@ -6322,7 +6483,7 @@ export class CustomerService {
         );
       }
 
-      const passwordHash = await bcrypt.hash(tempPassword, 10);
+      const passwordHash = await hashCustomerPassword(tempPassword);
       await this.prisma.$transaction(async (tx) => {
         await tx.user.update({
           where: { id: authUser.id },
@@ -6378,7 +6539,7 @@ export class CustomerService {
       );
     }
 
-    const passwordHash = await bcrypt.hash(tempPassword, 10);
+    const passwordHash = await hashCustomerPassword(tempPassword);
     const createdUserId = await this.prisma.$transaction(async (tx) => {
       const existingEmail = await tx.user.findFirst({
         where: { email: { equals: loginEmail, mode: 'insensitive' }, deletedAt: null },

@@ -262,6 +262,15 @@ export class CustomerController {
     return this.customerService.backfillWonLeads(user, body);
   }
 
+  @Post('repair-login-provisioning')
+  @ApiOperation({ summary: 'Audit (dryRun, default) or repair lead-converted customers whose login password was never provisioned. Never overwrites an existing password.' })
+  async repairLoginProvisioning(
+    @CurrentUser() user: any,
+    @Body() body?: { dryRun?: boolean; tenantId?: number; limit?: number },
+  ) {
+    return this.customerService.repairLoginProvisioning(user, body);
+  }
+
   @Post('reconcile-pos-proposals')
   @ApiOperation({ summary: 'Audit (dryRun, default) or link Admin POS proposals to customers converted from CLOSED_WON leads' })
   async reconcilePosProposals(
@@ -648,5 +657,13 @@ export class CustomerController {
   ) {
     return this.customerService.initializeCustomerTempPassword(id, user);
   }
-}
 
+  @Post([`${NUMERIC_CUSTOMER_ID}/retry-login-provisioning`, `admin/customers/${NUMERIC_CUSTOMER_ID}/retry-login-provisioning`])
+  @ApiOperation({ summary: 'Retry login (default password) provisioning for a lead-converted customer whose provisioning FAILED/PENDING' })
+  async retryLoginProvisioning(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.retryLoginProvisioning(id, user);
+  }
+}
