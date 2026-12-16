@@ -38,6 +38,19 @@ describe('customer my-plans read model', () => {
     expect(e).toMatchObject({ paymentStatus: 'PAYMENT_PENDING', paidAmount: 0, balanceAmount: 1180, canPayNow: true });
   });
 
+  it('lists every payment separately; only successful ones have a receipt', () => {
+    const e: any = buildSubscriptionEntry(
+      posSub({ status: 'PENDING', payments: [
+        { id: 1, status: 'SUCCESS', totalAmount: 4999, paymentId: 'POS-5-1', createdAt: day(-2), paymentMethod: 'UPI' },
+        { id: 2, status: 'FAILED', totalAmount: 5000, paymentId: 'pay_x', createdAt: day(-1), paymentMethod: 'RAZORPAY' },
+        { id: 3, status: 'SUCCESS', totalAmount: 100, paymentId: 'POS-5-3', createdAt: day(0), paymentMethod: 'CASH' },
+      ] }, { status: 'PARTIALLY_PAID', totalAmount: 9999, payments: [{ id: 9, status: 'PENDING_VERIFICATION', amount: 50, paymentMethod: 'UPI', paymentDate: day(0) }, { id: 1, status: 'CONFIRMED', amount: 4999, paymentHistoryId: 1 }] }),
+      NOW,
+    );
+    expect(e.payments.map((p: any) => [p.status, p.receiptId])).toEqual([['SUCCESS', 'POS-5-1'], ['FAILED', null], ['SUCCESS', 'POS-5-3'], ['PENDING_VERIFICATION', null]]);
+    expect(e.receipts.map((r: any) => r.receiptId)).toEqual(['POS-5-1', 'POS-5-3']);
+  });
+
   it('refunded payment amounts are not counted as received', () => {
     const e = buildSubscriptionEntry(posSub({ status: 'PENDING' }, { payments: [{ status: 'CONFIRMED', amount: 1180, refundedAmount: 1180 }] }), NOW);
     expect(e.paidAmount).toBe(0);

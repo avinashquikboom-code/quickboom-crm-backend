@@ -48,6 +48,39 @@ export function featureLabels(raw: any): string[] {
     .filter(Boolean);
 }
 
+/**
+ * Every payment transaction of a plan, oldest first: gateway/PaymentHistory rows plus POS legs still
+ * awaiting verification. Only SUCCESS rows have a receipt (receiptId = the unique per-payment id).
+ */
+export function buildPaymentList(sub: any, posInvoice: any | null) {
+  const rows = (sub.payments || []).map((p: any) => ({
+    id: `ph-${p.id}`,
+    paymentHistoryId: p.id,
+    receiptId: upper(p.status) === 'SUCCESS' ? p.paymentId || p.transactionId || null : null,
+    amount: round2(p.totalAmount),
+    date: iso(p.createdAt),
+    method: p.paymentMethod ?? null,
+    status: upper(p.status),
+    transactionId: p.transactionId ?? null,
+    orderNumber: p.orderNumber ?? null,
+  }));
+  for (const leg of posInvoice?.payments || []) {
+    if (leg.paymentHistoryId || upper(leg.status || 'CONFIRMED') === 'CONFIRMED') continue; // already represented above
+    rows.push({
+      id: `ip-${leg.id}`,
+      paymentHistoryId: null,
+      receiptId: null,
+      amount: round2(leg.amount),
+      date: iso(leg.paymentDate || leg.createdAt),
+      method: leg.paymentMethod ?? null,
+      status: upper(leg.status),
+      transactionId: leg.transactionRef ?? null,
+      orderNumber: posInvoice.invoiceNo ?? null,
+    });
+  }
+  return rows.sort((a: any, b: any) => +new Date(a.date || 0) - +new Date(b.date || 0));
+}
+
 export function resolveSource(sub: any, posInvoice: any | null): PlanSource {
   if (posInvoice) return 'POS';
   if (sub.proposalId) return 'PROPOSAL';
@@ -202,7 +235,9 @@ export function buildSubscriptionEntry(sub: any, now = new Date()) {
     message: closed ? `This plan is ${status === 'CANCELLED' ? 'cancelled' : 'expired'}.` : null,
     calendarStatus: sub.calendarGenerationStatus || null,
     calendarReady: cal === 'GENERATED' || cal === 'COMPLETED' || Boolean(sub.calendarLastGeneratedAt),
+    payments: buildPaymentList(sub, posInvoice),
     receipts: successful.map((p: any) => ({
+      receiptId: p.paymentId || p.transactionId || null,
       paymentHistoryId: p.id,
       amount: round2(p.totalAmount),
       date: iso(p.createdAt),
@@ -254,6 +289,7 @@ export function buildPosProposalEntry(proposal: any, subscription?: { status?: s
     message: offer.message || null,
     calendarStatus: null,
     calendarReady: false,
+    payments: [],
     receipts: [],
   };
 }
@@ -303,6 +339,7 @@ export function buildLeadProposalEntry(p: any, now = new Date()) {
     message: expired ? 'This proposal has expired.' : closed ? 'This proposal is no longer open for payment.' : null,
     calendarStatus: null,
     calendarReady: false,
+    payments: [],
     receipts: [],
   };
 }

@@ -7,8 +7,9 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { WorkService } from '../work/work.service';
 import { WorkStatus } from '@prisma/client';
 import { validatePlanDateEdit, PlanDateEditInput } from './plan-date-edit.util';
+import { normalizePolicy, resolvePartialPaymentPolicy } from '../subscription/partial-payment-policy.util';
 import { billingCycleDurationMonths } from '../subscription/billing-cycle.util';
-import { calculatePlanExpiry } from '../../common/utils/subscription-date.util';
+import { calculateDefaultNextPaymentDate, calculatePlanExpiry } from '../../common/utils/subscription-date.util';
 
 @Injectable()
 export class CalendarAutomationService {
@@ -32,6 +33,8 @@ export class CalendarAutomationService {
           isActive: true,
           calendarAutoScheduleEnabled: true,
           calendarDelayDays: true,
+          partialPaymentActivationPolicy: true,
+          partialPaymentCalendarPolicy: true,
         },
       }),
       this.prisma.customer.findMany({
@@ -66,12 +69,19 @@ export class CalendarAutomationService {
         enabled,
         defaultDelayDays,
         applyToNewCustomers,
+        partialPaymentActivationPolicy: resolvePartialPaymentPolicy(globalSetting).activationPolicy,
+        partialPaymentCalendarPolicy: resolvePartialPaymentPolicy(globalSetting).calendarPolicy,
       },
-      plans: plans.map((p) => ({
-        ...p,
-        effectiveEnabled: p.calendarAutoScheduleEnabled ?? enabled,
-        effectiveDelayDays: p.calendarDelayDays ?? defaultDelayDays,
-      })),
+      plans: plans.map((p) => {
+        const eff = resolvePartialPaymentPolicy(globalSetting, p);
+        return {
+          ...p,
+          effectiveEnabled: p.calendarAutoScheduleEnabled ?? enabled,
+          effectiveDelayDays: p.calendarDelayDays ?? defaultDelayDays,
+          effectivePartialActivation: eff.activationPolicy,
+          effectivePartialCalendar: eff.calendarOnPartial ? 'PARTIAL_PAYMENT' : 'FULL_PAYMENT',
+        };
+      }),
       customerOverrides,
     };
   }
@@ -81,9 +91,16 @@ export class CalendarAutomationService {
       enabled?: boolean;
       defaultDelayDays?: number;
       applyToNewCustomers?: boolean;
+      partialPaymentActivationPolicy?: string;
+      partialPaymentCalendarPolicy?: string;
     },
     actorUserId?: number,
   ) {
+    const act = this.parsePolicyField(dto.partialPaymentActivationPolicy, false);
+    const cal = this.parsePolicyField(dto.partialPaymentCalendarPolicy, false);
+    if (act === 'FULL_PAYMENT' && cal === 'PARTIAL_PAYMENT') {
+      throw new BadRequestException('Calendar cannot start on partial payment while activation requires full payment.');
+    }
     if (
       dto.defaultDelayDays !== undefined &&
       (dto.defaultDelayDays < 0 || dto.defaultDelayDays > 365)
@@ -105,9 +122,13 @@ export class CalendarAutomationService {
         ...(dto.applyToNewCustomers !== undefined
           ? { calendarApplyToNewCustomers: dto.applyToNewCustomers }
           : {}),
+        ...(act ? { partialPaymentActivationPolicy: act } : {}),
+        ...(cal ? { partialPaymentCalendarPolicy: cal } : {}),
         updatedByUserId: actorUserId ?? null,
       },
       create: {
+        ...(act ? { partialPaymentActivationPolicy: act } : {}),
+        ...(cal ? { partialPaymentCalendarPolicy: cal } : {}),
         singletonKey: 'DEFAULT',
         calendarAutoScheduleEnabled: dto.enabled ?? true,
         calendarDefaultDelayDays:
@@ -123,13 +144,34 @@ export class CalendarAutomationService {
       enabled: updated.calendarAutoScheduleEnabled,
       defaultDelayDays: updated.calendarDefaultDelayDays,
       applyToNewCustomers: updated.calendarApplyToNewCustomers,
+      partialPaymentActivationPolicy: updated.partialPaymentActivationPolicy,
+      partialPaymentCalendarPolicy: updated.partialPaymentCalendarPolicy,
     };
+  }
+
+  /** undefined = not provided; null = clear (plan override only); invalid value = 400. */
+  private parsePolicyField(value: unknown, allowNull: boolean) {
+    if (value === undefined) return undefined;
+    if (value === null || value === '') {
+      if (allowNull) return null;
+      throw new BadRequestException('A policy value is required.');
+    }
+    const p = normalizePolicy(value);
+    if (!p) throw new BadRequestException('Policy must be FULL_PAYMENT or PARTIAL_PAYMENT.');
+    return p;
   }
 
   async updatePlanConfig(
     planId: number,
-    dto: { enabled?: boolean | null; delayDays?: number | null },
+    dto: {
+      enabled?: boolean | null;
+      delayDays?: number | null;
+      partialPaymentActivationPolicy?: string | null;
+      partialPaymentCalendarPolicy?: string | null;
+    },
   ) {
+    const act = this.parsePolicyField(dto.partialPaymentActivationPolicy, true);
+    const cal = this.parsePolicyField(dto.partialPaymentCalendarPolicy, true);
     const plan = await this.prisma.plan.findFirst({
       where: { id: planId, deletedAt: null },
     });
@@ -143,9 +185,20 @@ export class CalendarAutomationService {
       throw new BadRequestException('delayDays must be between 0 and 365.');
     }
 
+    const general = await this.prisma.generalSetting.findFirst({ where: { singletonKey: 'DEFAULT' } });
+    const effective = resolvePartialPaymentPolicy(general, {
+      partialPaymentActivationPolicy: act !== undefined ? act : (plan as any).partialPaymentActivationPolicy,
+      partialPaymentCalendarPolicy: cal !== undefined ? cal : (plan as any).partialPaymentCalendarPolicy,
+    });
+    if (effective.calendarPolicy === 'PARTIAL_PAYMENT' && !effective.activateOnPartial) {
+      throw new BadRequestException('Calendar cannot start on partial payment while activation requires full payment.');
+    }
+
     return this.prisma.plan.update({
       where: { id: planId },
       data: {
+        ...(act !== undefined ? { partialPaymentActivationPolicy: act } : {}),
+        ...(cal !== undefined ? { partialPaymentCalendarPolicy: cal } : {}),
         ...(dto.enabled !== undefined
           ? { calendarAutoScheduleEnabled: dto.enabled }
           : {}),
@@ -696,6 +749,32 @@ export class CalendarAutomationService {
       where: { id: sub.id },
       data: { startDate: edit.startDate, endDate: edit.endDate },
     });
+
+    if (edit.startChanged) {
+      const cycleMonths = billingCycleDurationMonths(sub.billingCycle);
+      const recalculatedNextDate = calculateDefaultNextPaymentDate(edit.startDate, cycleMonths);
+      await this.prisma.invoice
+        ?.updateMany?.({
+          where: {
+            subscriptionId: sub.id,
+            deletedAt: null,
+            balanceAmount: { gt: 0.01 },
+            status: { not: 'CANCELLED' },
+          },
+          data: { nextInstallmentDate: recalculatedNextDate },
+        })
+        ?.catch(() => null);
+      await this.prisma.subscriptionInstallment
+        ?.updateMany?.({
+          where: {
+            subscriptionId: sub.id,
+            installmentNumber: { gt: 1 },
+            status: { in: ['DUE', 'UPCOMING', 'OVERDUE'] },
+          },
+          data: { dueDate: recalculatedNextDate },
+        })
+        ?.catch(() => null);
+    }
 
     const details = {
       subscriptionId: sub.id,

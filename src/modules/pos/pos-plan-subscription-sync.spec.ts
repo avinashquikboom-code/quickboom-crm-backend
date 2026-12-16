@@ -75,7 +75,7 @@ describe('POS plan purchase -> subscription + payment history (Customer App sour
     expect(db.paymentHistories).toHaveLength(1);
     expect(db.paymentHistories[0]).toMatchObject({ customerId: 10, subscriptionId: db.subs[0].id, status: 'SUCCESS', paymentMethod: 'CASH', totalAmount: 1180, orderNumber: res.invoice.invoiceNo, transactionId: 'CASH-1' });
     expect(db.invoicePayments[0].paymentHistoryId).toBe(db.paymentHistories[0].id); // same records, no parallel system
-    expect(finalize).toHaveBeenCalledWith(db.subs[0].id, true);
+    expect(finalize).toHaveBeenCalledWith(db.subs[0].id, true, true);
   });
 
   it('UPI and card (split) payments each become one PaymentHistory with the right method', async () => {
@@ -88,7 +88,7 @@ describe('POS plan purchase -> subscription + payment history (Customer App sour
     await bill({ paymentMethod: 'PAY_LATER' });
     expect(db.subs[0].status).toBe('PENDING');
     expect(db.paymentHistories).toHaveLength(0);
-    expect(finalize).toHaveBeenCalledWith(db.subs[0].id, false);
+    expect(finalize).toHaveBeenCalledWith(db.subs[0].id, false, false);
   });
 
   it('partial payment keeps the plan PENDING; paying the balance activates it once, without duplicates', async () => {

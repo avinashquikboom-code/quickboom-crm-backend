@@ -10,7 +10,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { SubscriptionService } from '../subscription/subscription.service';
 import { syncPosInvoiceRefund, syncPosPlanPurchase } from '../subscription/pos-plan-sync.util';
 import { billingCycleDurationMonths, normalizeBillingCycle } from '../subscription/billing-cycle.util';
-import { calculatePlanExpiry } from '../../common/utils/subscription-date.util';
+import { calculateDefaultNextPaymentDate, calculatePlanExpiry } from '../../common/utils/subscription-date.util';
 import {
   isUserAdmin,
   isUserAdminOrStaff,
@@ -465,8 +465,14 @@ export class PosBillingService {
         String(body?.branchName || '').trim() || 'Main Branch';
 
       const hasBalance = balanceAmount > 0.01;
+      const firstPlanMonths =
+        planLines.length === 1
+          ? billingCycleDurationMonths(planLines[0].cycle || planLines[0].billingCycle || 'MONTHLY')
+          : 1;
       const fallbackInstDate = hasBalance
-        ? (body?.nextInstallmentDate ? new Date(body.nextInstallmentDate) : calculatePlanExpiry(now, 1))
+        ? (body?.nextInstallmentDate
+            ? new Date(body.nextInstallmentDate)
+            : calculateDefaultNextPaymentDate(now, firstPlanMonths))
         : null;
 
       const createdInvoice = await tx.invoice.create({
@@ -603,7 +609,7 @@ export class PosBillingService {
     const { _planSync: planSync, ...invoiceOut } = invoice as any;
     if (planSync?.subscription) {
       try {
-        await this.subscriptionService?.finalizePosPlanPurchase?.(planSync.subscription.id, planSync.activated);
+        await this.subscriptionService?.finalizePosPlanPurchase?.(planSync.subscription.id, planSync.activated, planSync.calendarDue);
       } catch (_) {
         // schedule generation / notification failures must never undo a completed payment
       }

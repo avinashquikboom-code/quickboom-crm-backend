@@ -1,7 +1,8 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { InvoiceStatus, PaymentMethod, SubscriptionStatus } from '@prisma/client';
+import { decideLifecycle, loadPartialPaymentPolicy } from './partial-payment-policy.util';
 import { billingCycleDurationMonths, normalizeBillingCycle } from './billing-cycle.util';
-import { calculatePlanExpiry, parseCalendarDateInput, resolvePlanSubscriptionDates } from '../../common/utils/subscription-date.util';
+import { calculateDefaultNextPaymentDate, calculatePlanExpiry, parseCalendarDateInput, resolvePlanSubscriptionDates } from '../../common/utils/subscription-date.util';
 
 /**
  * Single place where a POS bill becomes a CustomerSubscription + PaymentHistory.
@@ -114,8 +115,11 @@ export async function syncPosPlanPurchase(
   }
 
   const fullyPaid = invoice.status === InvoiceStatus.PAID;
-  const status = fullyPaid ? SubscriptionStatus.ACTIVE : SubscriptionStatus.PENDING;
   const confirmedPaid = round2(legs.filter((l) => String(l.status || 'CONFIRMED').toUpperCase() === 'CONFIRMED').reduce((s, l) => s + Number(l.amount || 0), 0));
+  // Activation follows the configured partial-payment policy and needs real confirmed money.
+  const policy = await loadPartialPaymentPolicy(db, plan.id);
+  const decision = decideLifecycle({ fullyPaid, confirmedPaid, policy, currentStatus: 'PENDING' });
+  const status = decision.activate ? SubscriptionStatus.ACTIVE : SubscriptionStatus.PENDING;
 
   const autoRenew = item.autoRenew !== false;
   const sub = await db.customerSubscription.create({
@@ -141,7 +145,7 @@ export async function syncPosPlanPurchase(
   const hasBalance = !fullyPaid && balanceAmt > 0.01;
   const nextInstDate = hasBalance
     ? (item.nextInstallmentDate ? parseCalendarDateInput(item.nextInstallmentDate) : null) ||
-      calculatePlanExpiry(startDate, 1)
+      calculateDefaultNextPaymentDate(startDate, months)
     : null;
   const nextInstAmount = hasBalance ? balanceAmt : null;
   const nextBillingDate = autoRenew ? endDate : null;
@@ -171,7 +175,7 @@ export async function syncPosPlanPurchase(
       details: { invoiceId: invoice.id, invoiceNo: invoice.invoiceNo, planId: plan.id, status, paid: confirmedPaid },
     },
   });
-  return { subscription: sub, activated: status === SubscriptionStatus.ACTIVE, duplicate: false };
+  return { subscription: sub, activated: status === SubscriptionStatus.ACTIVE, calendarDue: decision.calendarDue, duplicate: false };
 }
 
 /**
@@ -182,19 +186,24 @@ export async function syncPosInvoicePayment(db: any, invoiceId: number, payment:
   const invoice = await db.invoice.findFirst({ where: { id: invoiceId, deletedAt: null } });
   if (!invoice || invoice.source !== 'POS' || !invoice.subscriptionId) return { activated: false };
   const sub = await db.customerSubscription.findUnique({ where: { id: invoice.subscriptionId }, include: { plan: true } });
-  if (!sub) return { activated: false };
+  if (!sub) return { activated: false, calendarDue: false };
   await createPaymentHistoryForLeg(db, invoice, payment, sub.plan ? { id: sub.plan.id, name: sub.plan.name } : null, sub.id, sub.billingCycle);
   const fullyPaid = invoice.status === InvoiceStatus.PAID;
-  const paid = round2(Number(sub.paidAmount || 0) + (String(payment.status || 'CONFIRMED').toUpperCase() === 'CONFIRMED' ? Number(payment.amount || 0) : 0));
-  let activated = false;
+  const isConfirmed = String(payment.status || 'CONFIRMED').toUpperCase() === 'CONFIRMED';
+  const paid = round2(Number(sub.paidAmount || 0) + (isConfirmed ? Number(payment.amount || 0) : 0));
+  const policy = await loadPartialPaymentPolicy(db, sub.planId);
+  const decision = decideLifecycle({
+    fullyPaid,
+    confirmedPaid: paid,
+    policy,
+    currentStatus: sub.status,
+    calendarGenerated: Boolean(sub.calendarLastGeneratedAt) || String(sub.calendarGenerationStatus || '').toUpperCase() === 'GENERATED',
+  });
   const data: any = { paidAmount: paid };
-  if (fullyPaid && sub.status === SubscriptionStatus.PENDING) {
-    data.status = SubscriptionStatus.ACTIVE;
-    activated = true;
-  }
+  if (decision.activate) data.status = SubscriptionStatus.ACTIVE;
   await db.customerSubscription.update({ where: { id: sub.id }, data });
-  if (activated && sub.startDate <= new Date()) await expireOtherActive(db, sub.customerId, sub.id);
-  return { activated, subscriptionId: sub.id, customerId: sub.customerId, planName: sub.plan?.name };
+  if (decision.activate && sub.startDate <= new Date()) await expireOtherActive(db, sub.customerId, sub.id);
+  return { activated: decision.activate, calendarDue: decision.calendarDue, subscriptionId: sub.id, customerId: sub.customerId, planName: sub.plan?.name };
 }
 
 /** Full POS return/refund: cancel the linked subscription and mark its payment rows refunded. */

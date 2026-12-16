@@ -48,6 +48,8 @@ export class CalendarAutomationController {
       enabled?: boolean;
       defaultDelayDays?: number;
       applyToNewCustomers?: boolean;
+      partialPaymentActivationPolicy?: string;
+      partialPaymentCalendarPolicy?: string;
     },
   ) {
     this.assertAdmin(user);
@@ -59,7 +61,7 @@ export class CalendarAutomationController {
   updatePlanConfig(
     @CurrentUser() user: any,
     @Param('planId', ParseIntPipe) planId: number,
-    @Body() body: { enabled?: boolean | null; delayDays?: number | null },
+    @Body() body: { enabled?: boolean | null; delayDays?: number | null; partialPaymentActivationPolicy?: string | null; partialPaymentCalendarPolicy?: string | null },
   ) {
     this.assertAdmin(user);
     return this.service.updatePlanConfig(planId, body);
