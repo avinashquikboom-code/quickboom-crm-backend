@@ -11,6 +11,7 @@ import { ModuleRef } from "@nestjs/core";
 import { LeadStatus } from "@prisma/client";
 import * as bcrypt from "bcrypt";
 import * as crypto from "crypto";
+import { resolveCustomerDefaultTempPassword } from "../../common/utils/customer-default-password.util";
 import { resolveCreatedFrom } from "../../common/utils/platform.util";
 import { LeadRepository } from "./lead.repository";
 import { NotificationService } from "../notification/notification.service";
@@ -3936,16 +3937,28 @@ export class LeadService {
       let accountProvisioned = false;
       let loginPhoneAvailable = false;
       let passwordSetupRequired = false;
+      let tempPasswordProvisioned = false;
       let provisioningError: string | undefined;
 
-      if (validLoginEmail) {
-        let customerUser: any = await this.prisma.user.findFirst({
-          where: {
-            email: { equals: validLoginEmail, mode: "insensitive" },
-            deletedAt: null,
-          },
-          include: { userRoles: { include: { role: true } } },
-        });
+      const phoneDigitsOnly = normalizedPhone
+        ? normalizedPhone.replace(/\D/g, "")
+        : "";
+      const effectiveLoginEmail =
+        validLoginEmail ||
+        (phoneDigitsOnly.length >= 10
+          ? `mobile-${phoneDigitsOnly}@customer.quikboom.local`
+          : null);
+
+      if (effectiveLoginEmail) {
+        let customerUser: any = validLoginEmail
+          ? await this.prisma.user.findFirst({
+              where: {
+                email: { equals: validLoginEmail, mode: "insensitive" },
+                deletedAt: null,
+              },
+              include: { userRoles: { include: { role: true } } },
+            })
+          : null;
 
         // Email is the stable account identity. A phone match with a different
         // email must never cause another tenant's account to be reassigned.
@@ -3956,6 +3969,7 @@ export class LeadService {
           });
           if (
             customerUser &&
+            validLoginEmail &&
             String(customerUser.email).toLowerCase() !== validLoginEmail
           ) {
             provisioningError =
@@ -4128,13 +4142,11 @@ export class LeadService {
           }
           loginPhoneAvailable = Boolean(safePhone);
 
-          // Use configured backend default password when present; otherwise seed an unguessable secret.
-          const configuredDefault =
-            process.env.CUSTOMER_DEFAULT_PASSWORD?.trim();
+          // Use configured backend default temporary password when present; otherwise seed an unguessable secret.
+          const configuredDefault = resolveCustomerDefaultTempPassword();
+          const hasConfiguredDefault = Boolean(configuredDefault);
           const initialSecret =
-            configuredDefault && configuredDefault.length >= 6
-              ? configuredDefault
-              : crypto.randomBytes(48).toString("base64url");
+            configuredDefault || crypto.randomBytes(48).toString("base64url");
           const passwordHash = await bcrypt.hash(initialSecret, 10);
           const firstName =
             updatedLead.firstName ||
@@ -4168,13 +4180,14 @@ export class LeadService {
           customerUser = await this.prisma.user.create({
             data: {
               customerId: customer.id,
-              email: validLoginEmail,
+              email: effectiveLoginEmail,
               phone: safePhone,
               firstName,
               lastName,
               passwordHash,
               isActive: true,
-              isVerified: false,
+              isVerified: hasConfiguredDefault,
+              mustChangePassword: true,
             },
           });
 
@@ -4188,21 +4201,46 @@ export class LeadService {
           }
 
           userCreated = true;
-          passwordSetupRequired = true;
+          passwordSetupRequired = !hasConfiguredDefault;
+          tempPasswordProvisioned = hasConfiguredDefault;
           accountProvisioned = Boolean(customerRole);
           if (!customerRole)
             provisioningError =
               "Customer role could not be provisioned for this workspace.";
+          if (this.prisma.auditLog?.create) {
+            await this.prisma.auditLog
+              .create({
+                data: {
+                  customerId: customer.id,
+                  userId: customerUser.id,
+                  action: hasConfiguredDefault
+                    ? "CUSTOMER_TEMP_PASSWORD_PROVISIONED"
+                    : "CUSTOMER_ACCOUNT_PROVISIONED",
+                  module: "Customers",
+                  entityType: "Customer",
+                  entityId: String(customer.id),
+                  details: {
+                    leadId,
+                    userId: customerUser.id,
+                    mustChangePassword: true,
+                    tempPasswordProvisioned: hasConfiguredDefault,
+                  },
+                },
+              })
+              .catch(() => null);
+          }
           this.logger.log(
-            `[LEAD_WON_CONVERSION] Created Customer User login account #${customerUser.id}; password setup is required.`,
+            hasConfiguredDefault
+              ? `[LEAD_WON_CONVERSION] Created Customer User login account #${customerUser.id} with temporary default password (mustChangePassword=true).`
+              : `[LEAD_WON_CONVERSION] Created Customer User login account #${customerUser.id}; password setup is required.`,
           );
         }
       } else {
         provisioningError = normalizedEmail
           ? "The lead email is not a valid login email address."
-          : "A valid email address is required to provision the customer login account.";
+          : "A valid email address or mobile number is required to provision the customer login account.";
         this.logger.log(
-          `[LEAD_WON_CONVERSION] Lead #${leadId} cannot provision login without valid email.`,
+          `[LEAD_WON_CONVERSION] Lead #${leadId} cannot provision login without valid email or mobile.`,
         );
       }
 
@@ -4248,13 +4286,15 @@ export class LeadService {
           `PlanAssignment: ${planAssignment?.status || "SKIPPED"}, POSProposal: ${posProposalLink?.status || "SKIPPED"}`,
       );
 
-      const loginStatus = !validLoginEmail
+      const loginStatus = !effectiveLoginEmail
         ? "EMAIL_REQUIRED"
         : provisioningError
           ? "PROVISIONING_BLOCKED"
-          : passwordSetupRequired
-            ? "PASSWORD_SETUP_REQUIRED"
-            : "EXISTING_ACCOUNT";
+          : tempPasswordProvisioned
+            ? "TEMP_PASSWORD_READY"
+            : passwordSetupRequired
+              ? "PASSWORD_SETUP_REQUIRED"
+              : "EXISTING_ACCOUNT";
 
       return {
         success: accountProvisioned,

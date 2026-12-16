@@ -5,6 +5,8 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  HttpException,
+  HttpStatus,
   Logger,
   Optional,
   Inject,
@@ -57,6 +59,46 @@ import {
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
   private readonly refreshGraceCache = new Map<string, { response: any; expiresAt: number }>();
+  private readonly loginAttempts = new Map<string, { count: number; resetAt: number }>();
+  private static readonly LOGIN_RATE_LIMIT_MAX = 15;
+  private static readonly LOGIN_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+
+  private assertLoginRateLimit(identifier: string) {
+    if (!identifier) return;
+    const now = Date.now();
+    const entry = this.loginAttempts.get(identifier);
+    if (entry && entry.resetAt > now && entry.count >= AuthService.LOGIN_RATE_LIMIT_MAX) {
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          message: 'Too many failed login attempts. Please wait a few minutes before trying again.',
+          code: 'TOO_MANY_LOGIN_ATTEMPTS',
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (entry && entry.resetAt <= now) {
+      this.loginAttempts.delete(identifier);
+    }
+  }
+
+  private recordFailedLoginAttempt(identifier: string) {
+    if (!identifier) return;
+    const now = Date.now();
+    const entry = this.loginAttempts.get(identifier);
+    if (!entry || entry.resetAt <= now) {
+      this.loginAttempts.set(identifier, {
+        count: 1,
+        resetAt: now + AuthService.LOGIN_RATE_LIMIT_WINDOW_MS,
+      });
+    } else {
+      entry.count += 1;
+    }
+  }
+
+  private clearLoginAttempts(identifier: string) {
+    if (identifier) this.loginAttempts.delete(identifier);
+  }
 
   constructor(
     private prisma: PrismaService,
@@ -697,6 +739,7 @@ export class AuthService {
 
     const rawInput = (email || '').trim();
     const normalizedEmail = rawInput.toLowerCase();
+    this.assertLoginRateLimit(normalizedEmail);
     const emailLookupVariants = this.getEmailLookupVariants(normalizedEmail);
     const emailConditions = emailLookupVariants.map((e) => ({
       email: { equals: e, mode: 'insensitive' as const },
@@ -970,6 +1013,7 @@ export class AuthService {
       isPasswordValid = await bcrypt.compare(password.trim(), user.passwordHash);
     }
     if (!isPasswordValid) {
+      this.recordFailedLoginAttempt(normalizedEmail);
       // A lead-converted login that was never verified or has no password hash yet.
       if (
         isCustomerLogin &&
@@ -992,6 +1036,8 @@ export class AuthService {
         error: 'Unauthorized',
       });
     }
+
+    this.clearLoginAttempts(normalizedEmail);
 
     // Never issue tokens for a deleted / mid-deletion workspace, whatever the User row says.
     await assertCustomerAccountActive(this.prisma, user);
