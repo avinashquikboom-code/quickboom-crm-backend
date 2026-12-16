@@ -210,6 +210,9 @@ model Plan {
   isActive                    Boolean                @default(true)
   calendarAutoScheduleEnabled Boolean?
   calendarDelayDays           Int?
+  /// null = inherit the global GeneralSetting policy
+  partialPaymentActivationPolicy String?
+  partialPaymentCalendarPolicy   String?
   createdAt                   DateTime               @default(now())
   updatedAt         DateTime               @updatedAt
   deletedAt         DateTime?
@@ -3447,6 +3450,9 @@ model GeneralSetting {
   updatedByUserId               Int?
   calendarAutoScheduleEnabled   Boolean   @default(true)
   calendarDefaultDelayDays      Int       @default(2)
+  /// FULL_PAYMENT (default) | PARTIAL_PAYMENT: when a partly paid plan may activate / start its calendar. Plan columns override.
+  partialPaymentActivationPolicy String   @default("FULL_PAYMENT")
+  partialPaymentCalendarPolicy   String   @default("FULL_PAYMENT")
   calendarApplyToNewCustomers   Boolean   @default(true)
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt

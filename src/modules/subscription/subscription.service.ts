@@ -28,12 +28,14 @@ import { CommissionService } from '../commission/commission.service';
 import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-notifications.service';
 import { extractDeliverableQuotas } from '../../common/utils/plan-deliverable.util';
 import { cancelUnstartedWorkForSubscriptions } from '../../common/utils/subscription-work-lifecycle.util';
+import { computeAmounts, pickPosInvoice, resolveSource } from '../customer/customer-plans.util';
 import {
   billingCycleDurationMonths,
   normalizeBillingCycle,
   resolvePlanPriceForCycle,
 } from './billing-cycle.util';
 import {
+  calculateDefaultNextPaymentDate,
   calculatePlanExpiry,
   calculateSubscriptionStartDate,
   calculateSubscriptionDates,
@@ -286,16 +288,29 @@ export class SubscriptionService {
     }
     const numCustomerId = Number(customerId);
 
+    const subInclude = {
+      plan: true,
+      customPlanOrders: {
+        orderBy: { createdAt: 'desc' as const },
+        take: 1,
+      },
+      invoices: {
+        where: { deletedAt: null },
+        include: { payments: true },
+      },
+      installments: {
+        where: { deletedAt: null },
+        include: { paymentHistory: { select: { status: true } } },
+      },
+      payments: {
+        where: { deletedAt: null },
+      },
+    };
+
     const activeSub: any = await this.prisma.customerSubscription.findFirst({
       where: { customerId: numCustomerId, status: SubscriptionStatus.ACTIVE, deletedAt: null },
       orderBy: { createdAt: 'desc' },
-      include: {
-        plan: true,
-        customPlanOrders: {
-          orderBy: { createdAt: 'desc' },
-          take: 1,
-        },
-      },
+      include: subInclude,
     });
 
     const sub: any = activeSub || (await this.prisma.customerSubscription.findFirst({
@@ -305,13 +320,7 @@ export class SubscriptionService {
         deletedAt: null,
       },
       orderBy: { createdAt: 'desc' },
-      include: {
-        plan: true,
-        customPlanOrders: {
-          orderBy: { createdAt: 'desc' },
-          take: 1,
-        },
-      },
+      include: subInclude,
     }));
 
     if (!sub) {
@@ -378,51 +387,114 @@ export class SubscriptionService {
       statusMessage = `Your plan expires in ${daysRemaining} days.`;
     }
 
-    const payments = this.prisma.paymentHistory?.findMany
-      ? await this.prisma.paymentHistory.findMany({
-          where: { subscriptionId: sub.id, status: { in: ['SUCCESS', 'PAID', 'COMPLETED'] } },
-          select: { totalAmount: true },
-        })
+    const posInvoice = pickPosInvoice(sub);
+    const purchaseSource = resolveSource(sub, posInvoice);
+    const canonicalAmounts = computeAmounts(sub, posInvoice);
+
+    const directPayments = Array.isArray(sub.payments)
+      ? sub.payments.filter((p: any) => ['SUCCESS', 'PAID', 'COMPLETED'].includes(String(p.status || '').toUpperCase()))
       : [];
-    const paidFromHistory = Array.isArray(payments)
-      ? payments.reduce((sum: number, p: any) => sum + Number(p.totalAmount || 0), 0)
-      : 0;
-    const paidAmount = Math.max(Number(sub.paidAmount || 0), paidFromHistory);
-    const totalAmount = Number(sub.originalAmount ?? effectivePrice);
-    const pendingAmount = Math.max(0, totalAmount - paidAmount);
-    const paymentStatus = pendingAmount <= 0 && totalAmount > 0
-      ? 'PAID'
-      : paidAmount > 0
-        ? 'PARTIALLY_PAID'
-        : isExpired
+    const paidFromHistory = directPayments.reduce(
+      (sum: number, p: any) => sum + Number(p.totalAmount || 0),
+      0,
+    );
+
+    const totalAmount =
+      posInvoice || canonicalAmounts.total > 0
+        ? canonicalAmounts.total
+        : Number(sub.originalAmount ?? effectivePrice);
+    const paidAmount = posInvoice
+      ? canonicalAmounts.paid
+      : Math.max(canonicalAmounts.paid, Number(sub.paidAmount || 0), paidFromHistory);
+    const pendingAmount = Math.max(0, Math.round((totalAmount - paidAmount + Number.EPSILON) * 100) / 100);
+
+    const refundCheckInvoice =
+      posInvoice ||
+      (Array.isArray(sub.invoices)
+        ? sub.invoices.find(
+            (i: any) => !i.deletedAt && String(i.source || '').toUpperCase() === 'POS',
+          )
+        : null) ||
+      null;
+
+    const hasRefundedOnly =
+      refundCheckInvoice &&
+      Array.isArray(refundCheckInvoice.payments) &&
+      refundCheckInvoice.payments.length > 0 &&
+      refundCheckInvoice.payments.every((p: any) => String(p.status || '').toUpperCase() === 'REFUNDED');
+
+    const today = new Date();
+    const startOfTodayUtc = new Date(
+      Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate(), 0, 0, 0, 0),
+    );
+    const nextScheduledPaymentDate =
+      pendingAmount > 0.01 && !hasRefundedOnly
+        ? canonicalAmounts.nextDueDate ||
+          calculateDefaultNextPaymentDate(
+            sub.startDate,
+            sub.duration || billingCycleDurationMonths(sub.billingCycle),
+          ).toISOString()
+        : null;
+
+    const unpaidInstallments = Array.isArray(sub.installments)
+      ? sub.installments.filter(
+          (i: any) =>
+            !i.deletedAt &&
+            !['PAID', 'CANCELLED'].includes(String(i.status || '').toUpperCase()),
+        )
+      : [];
+    const hasOverdueInstallment = unpaidInstallments.some(
+      (i: any) =>
+        String(i.status || '').toUpperCase() === 'OVERDUE' ||
+        (i.dueDate && new Date(i.dueDate) < startOfTodayUtc),
+    );
+    const isNextDueOverdue =
+      pendingAmount > 0.01 &&
+      nextScheduledPaymentDate != null &&
+      new Date(nextScheduledPaymentDate) < startOfTodayUtc;
+
+    const paymentStatus = hasRefundedOnly
+      ? 'REFUNDED'
+      : pendingAmount <= 0.01 && totalAmount > 0
+        ? 'PAID'
+        : hasOverdueInstallment || isNextDueOverdue || isExpired
           ? 'OVERDUE'
-          : 'PENDING';
+          : paidAmount > 0
+            ? 'PARTIALLY_PAID'
+            : 'PENDING';
 
     return {
       id: sub.id,
+      subscriptionId: sub.id,
+      orderId: posInvoice?.invoiceNo ?? latestCustomOrder?.orderNumber ?? null,
+      invoiceId: posInvoice?.id ?? null,
       customerId: sub.customerId,
       planId: sub.planId,
       proposalId: sub.proposalId ?? null,
+      purchaseSource,
       planName,
       planCode: sub.plan?.code || 'CUSTOM',
       planType,
       status: derivedStatus,
+      subscriptionStatus: derivedStatus,
       rawStatus: sub.status,
       billingCycle: sub.billingCycle || SubscriptionBillingCycle.MONTHLY,
       startDate: sub.startDate,
       purchaseDate: sub.startDate,
       expiryDate: sub.endDate,
       endDate: sub.endDate,
-      dueDate: sub.endDate,
+      dueDate: nextScheduledPaymentDate,
+      nextPaymentDue: nextScheduledPaymentDate,
       duration: sub.duration || 1,
       durationUnit: sub.durationUnit || 'MONTH',
       daysRemaining,
       reminder,
       statusMessage,
-      price: effectivePrice,
+      price: posInvoice ? totalAmount : effectivePrice,
       totalAmount,
       paidAmount,
       pendingAmount,
+      outstandingBalance: pendingAmount,
       paymentStatus,
       purchasedPrice: effectivePrice,
       basePrice: sub.billingCycle === SubscriptionBillingCycle.YEARLY ? planYearlyPrice : planMonthlyPrice,
@@ -2464,10 +2536,11 @@ export class SubscriptionService {
    * Post-commit side effects for a plan sold through POS: schedules/work generation and the
    * customer's plan-activated notification. Safe to call repeatedly; never throws to the caller.
    */
-  async finalizePosPlanPurchase(subscriptionId: number, activated: boolean) {
+  async finalizePosPlanPurchase(subscriptionId: number, activated: boolean, calendarDue: boolean = activated) {
     const sub = await this.prisma.customerSubscription.findUnique({ where: { id: Number(subscriptionId) }, include: { plan: true } });
     if (!sub) return;
-    if (activated) {
+    // Calendar generation follows the partial-payment calendar policy, independent of activation.
+    if (calendarDue && sub.status === 'ACTIVE') {
       try {
         if (this.scheduleService) await this.scheduleService.generateSchedulesForSubscription(sub.id, { force: true });
         if (this.workService) await this.workService.generatePlanSchedules(sub.customerId, sub.id);
@@ -2475,6 +2548,7 @@ export class SubscriptionService {
         this.logger.warn(`[POS_PLAN_SCHEDULE_WARN] ${err?.message}`);
       }
     }
+    if (!activated && calendarDue) return; // calendar start only: no misleading "pending payment" notice
     try {
       await this.notificationService?.sendPushNotification({
         customerId: sub.customerId,
@@ -3384,11 +3458,7 @@ export class SubscriptionService {
       const remainingBal = Math.max(0, Math.round((fullTotalAmount - clampedPaid) * 100) / 100);
       const invoiceStatus = isFullyPaid ? InvoiceStatus.PAID : InvoiceStatus.PARTIALLY_PAID;
       const secondDue = !isFullyPaid
-        ? (() => {
-            const d = new Date(startDate);
-            d.setDate(d.getDate() + 30);
-            return d;
-          })()
+        ? calculateDefaultNextPaymentDate(startDate, durationMonths)
         : null;
       const nextBillingAmt = sub.autoRenew ? fullTotalAmount : null;
 

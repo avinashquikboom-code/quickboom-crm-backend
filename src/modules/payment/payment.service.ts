@@ -34,6 +34,7 @@ import {
 } from '../subscription/billing-cycle.util';
 import { extractDeliverableQuotas } from '../../common/utils/plan-deliverable.util';
 import {
+  calculateDefaultNextPaymentDate,
   calculatePlanExpiry,
   resolvePlanSubscriptionDates,
   resolveSubscriptionActivationDate,
@@ -622,8 +623,7 @@ export class PaymentService {
         const halfTotal = Math.round(fullTotalAmount * 0.5 * 100) / 100;
         const halfBase = Math.round((halfTotal / 1.18) * 100) / 100;
         const halfTax = Math.round((halfTotal - halfBase) * 100) / 100;
-        const secondDueDate = new Date(startDate);
-        secondDueDate.setDate(secondDueDate.getDate() + 30);
+        const secondDueDate = calculateDefaultNextPaymentDate(startDate, durationMonths);
 
         await tx.subscriptionInstallment.create({
           data: {
@@ -701,11 +701,7 @@ export class PaymentService {
       });
 
       const secondInstallmentDue = !isFullyPaid
-        ? (() => {
-            const d = new Date(startDate);
-            d.setDate(d.getDate() + 30);
-            return d;
-          })()
+        ? calculateDefaultNextPaymentDate(startDate, durationMonths)
         : null;
 
       const invoiceStatus = isFullyPaid ? InvoiceStatus.PAID : InvoiceStatus.PARTIALLY_PAID;

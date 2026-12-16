@@ -323,3 +323,29 @@ export function generateMonthlyScheduleIntervals(
 
   return intervals;
 }
+
+/**
+ * Default next scheduled payment date for a subscription with an outstanding balance.
+ * - 1-month subscription: 15 calendar days after the plan activation/start date
+ *   (e.g., 18 Dec 2026 -> 02 Jan 2027).
+ * - Multi-month billing cycles: 30 calendar days after the plan start date.
+ */
+export function calculateDefaultNextPaymentDate(
+  startDate: Date | string,
+  durationMonths = 1,
+): Date {
+  const start = new Date(startDate);
+  const months = Number(durationMonths) || 1;
+  const offsetDays = months <= 1 ? 15 : 30;
+  return new Date(
+    Date.UTC(
+      start.getUTCFullYear(),
+      start.getUTCMonth(),
+      start.getUTCDate() + offsetDays,
+      0,
+      0,
+      0,
+      0,
+    ),
+  );
+}

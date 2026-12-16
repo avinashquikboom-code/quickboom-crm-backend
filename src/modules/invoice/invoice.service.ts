@@ -1632,6 +1632,12 @@ export class InvoiceService {
       throw new BadRequestException(`Payment amount (₹${amount}) exceeds remaining balance (₹${calc.balanceAmount}).`);
     }
 
+    // The same reference on the same invoice is a duplicate submission, not a new payment.
+    const ref = String(dto.transactionRef || '').trim();
+    if (ref && existingPayments.some((p: any) => String(p.transactionRef || '').trim().toLowerCase() === ref.toLowerCase() && !['FAILED', 'REVERSED'].includes(String(p.status).toUpperCase()))) {
+      throw new BadRequestException(`A payment with reference "${ref}" is already recorded on this invoice.`);
+    }
+
     const paymentMode = dto.paymentMode || (isOnlinePaymentMethod(dto.paymentMethod) ? 'ONLINE' : 'OFFLINE');
     const receiptNo = `QUIKBOOM-RECEIPT-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
     const paymentDate = dto.paymentDate ? new Date(dto.paymentDate) : new Date();
@@ -1652,6 +1658,20 @@ export class InvoiceService {
         recordedById: user?.id ? Number(user.id) : null,
       },
     });
+
+    await this.prisma.auditLog
+      .create({
+        data: {
+          customerId: invoice.customerId,
+          userId: user?.id ? Number(user.id) : null,
+          action: 'INVOICE_PAYMENT_RECORDED',
+          module: 'Invoices',
+          entityType: 'Invoice',
+          entityId: String(invoice.id),
+          details: { paymentId: created.id, amount, paymentMethod: created.paymentMethod, transactionRef: created.transactionRef, receiptNo, balanceBefore: calc.balanceAmount },
+        },
+      })
+      .catch(() => null);
 
     const allPayments = [created, ...existingPayments];
     const updatedCalc = this.financialMetrics
@@ -1680,12 +1700,12 @@ export class InvoiceService {
     // POS plan sale: mirror the payment into PaymentHistory and activate the plan once fully paid.
     if ((invoice as any).source === 'POS' && String(created.status).toUpperCase() === 'CONFIRMED') {
       const sync = await syncPosInvoicePayment(this.prisma, invoice.id, created);
-      if (sync.activated && sync.subscriptionId) {
+      if ((sync.activated || sync.calendarDue) && sync.subscriptionId) {
         try {
           // Resolved lazily: SubscriptionModule already imports InvoiceModule (avoids a module cycle).
           const { SubscriptionService } = require('../subscription/subscription.service');
           const subs = this.moduleRef?.get(SubscriptionService, { strict: false });
-          await subs?.finalizePosPlanPurchase?.(sync.subscriptionId, true);
+          await subs?.finalizePosPlanPurchase?.(sync.subscriptionId, Boolean(sync.activated), Boolean(sync.calendarDue));
         } catch (_) {
           // side effects must never fail a recorded payment
         }
