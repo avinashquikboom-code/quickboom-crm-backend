@@ -216,4 +216,67 @@ describe('PosBillingService', () => {
       data: { orderStatus: 'RETURNED' },
     });
   });
+
+  it('validates FULL_PAID, PARTIALLY_PAID, overpayment, negative, and PAY_LATER rules server-side', async () => {
+    const { prisma, tx } = makeMockPrisma();
+    prisma.invoice.findUnique.mockResolvedValue(null);
+    tx.customer.findFirst.mockResolvedValue({ id: 5, name: 'Walk-In Customer' });
+    tx.contact.findFirst.mockResolvedValue({ id: 12, customerId: 5 });
+    tx.invoice.create.mockImplementation(async ({ data }) => ({ id: 105, ...data }));
+    tx.invoicePayment.create.mockImplementation(async ({ data }) => ({ id: 205, ...data }));
+
+    const svc = new PosBillingService(prisma);
+
+    // Reject negative amount
+    await expect(
+      svc.createBill(
+        { paymentMethod: 'CASH', paidAmount: -50, items: [{ name: 'Item', qty: 1, price: 500 }] },
+        superUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // Reject overpayment
+    await expect(
+      svc.createBill(
+        { paymentMethod: 'UPI', paidAmount: 600, items: [{ name: 'Item', qty: 1, price: 500 }] },
+        superUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // Reject PARTIALLY_PAID with full amount
+    await expect(
+      svc.createBill(
+        {
+          paymentMethod: 'UPI',
+          paymentStatusIntent: 'PARTIALLY_PAID',
+          paidAmount: 500,
+          items: [{ name: 'Item', qty: 1, price: 500 }],
+        },
+        superUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // Reject FULL_PAID with partial amount
+    await expect(
+      svc.createBill(
+        {
+          paymentMethod: 'CASH',
+          paymentStatusIntent: 'FULL_PAID',
+          paidAmount: 200,
+          items: [{ name: 'Item', qty: 1, price: 500 }],
+        },
+        superUser,
+      ),
+    ).rejects.toThrow(BadRequestException);
+
+    // PAY_LATER creates PENDING invoice with 0 paid and no payment rows
+    const payLaterRes = await svc.createBill(
+      { paymentMethod: 'PAY_LATER', items: [{ name: 'Item', qty: 1, price: 500 }] },
+      superUser,
+    );
+    expect(payLaterRes.invoice.status).toBe(InvoiceStatus.PENDING);
+    expect(payLaterRes.invoice.paidAmount).toBe(0);
+    expect(payLaterRes.invoice.balanceAmount).toBe(500);
+    expect(tx.invoicePayment.create).not.toHaveBeenCalled();
+  });
 });

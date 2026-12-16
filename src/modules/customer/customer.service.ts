@@ -1,5 +1,6 @@
 import { actorFromUser, markCapturesLeadDeleted } from '../data-capture/lead-deletion-sync.util';
 import { buildPosProposalOffer, findCustomerPosProposal, pickPosProposal } from '../pos/pos-proposal-offer';
+import { buildLeadProposalEntry, buildPosProposalEntry, buildSubscriptionEntry, sortEntries } from './customer-plans.util';
 import {
   Injectable,
   NotFoundException,
@@ -6007,6 +6008,50 @@ export class CustomerService {
       select: { status: true },
     });
     return { success: true, data: buildPosProposalOffer(proposal, subscription) };
+  }
+
+  /**
+   * Every plan the authenticated customer has, whatever its channel (customer app, Admin POS bill,
+   * Admin POS proposal, lead proposal, custom plan). Read-only: reuses existing records, creates none.
+   * `customerId` must come from the authenticated session, never from client input.
+   */
+  async getCustomerPlans(customerId: number) {
+    const now = new Date();
+    const subs = await this.prisma.customerSubscription.findMany({
+      where: { customerId, deletedAt: null },
+      orderBy: { createdAt: 'desc' },
+      include: {
+        plan: true,
+        customPlanOrders: { select: { id: true } },
+        invoices: { where: { deletedAt: null }, include: { payments: true } },
+        installments: { where: { deletedAt: null }, include: { paymentHistory: { select: { status: true } } } },
+        payments: true,
+      },
+    });
+    const entries: any[] = subs.map((s) => buildSubscriptionEntry(s, now));
+
+    const latestSub = subs[0];
+    const posProposal = await findCustomerPosProposal(this.prisma, customerId);
+    if (posProposal) {
+      const e = buildPosProposalEntry(posProposal, latestSub ? { status: latestSub.status } : null);
+      if (e) entries.push(e);
+    }
+    const leadProposals = await this.getCustomerProposals(customerId);
+    for (const p of leadProposals) {
+      const e = buildLeadProposalEntry(p, now);
+      if (e) entries.push(e);
+    }
+
+    const plans = sortEntries(entries);
+    return {
+      success: true,
+      data: {
+        plans,
+        hasAnyPlan: plans.length > 0,
+        hasActivePlan: plans.some((p) => p.isActive),
+        hasPendingPayment: plans.some((p) => p.canPayNow),
+      },
+    };
   }
 
   async getCustomerProposalPdf(customerId: number, proposalId: number): Promise<Buffer> {

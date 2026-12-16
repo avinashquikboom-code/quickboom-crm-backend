@@ -39,6 +39,8 @@ import {
   resolveSubscriptionActivationDate,
 } from '../../common/utils/subscription-date.util';
 import * as crypto from 'crypto';
+import { ModuleRef } from '@nestjs/core';
+import { computeAmounts, pickPosInvoice } from '../customer/customer-plans.util';
 const Razorpay = require('razorpay');
 import { EmailService } from '../email/email.service';
 import { EmailTemplateService, renderEmailTemplate } from '../email/email-template.service';
@@ -73,6 +75,7 @@ export class PaymentService {
     @Optional() private readonly commissionService?: CommissionService,
     @Optional() private readonly planPurchaseNotificationsService?: PlanPurchaseNotificationsService,
     @Optional() private readonly paymentVerificationSettings?: PaymentVerificationSettingsService,
+    @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
 
   /**
@@ -2412,6 +2415,196 @@ export class PaymentService {
       throw new BadRequestException('The plan in this proposal is no longer available. Please contact your account manager for a new proposal.');
     }
     return plan;
+  }
+
+  // ==========================================
+  // Outstanding-balance payment (partially paid POS invoice / installment plan)
+  // ==========================================
+
+  /**
+   * Resolves what a balance payment settles, from server records only: the customer's own subscription
+   * -> its POS invoice (whole outstanding balance) or its next unpaid installment.
+   */
+  private async resolveBalanceTarget(customerId: number, subscriptionIdRaw: unknown) {
+    const subscriptionId = Number(subscriptionIdRaw);
+    if (!subscriptionId || isNaN(subscriptionId)) throw new BadRequestException('A valid subscriptionId is required.');
+    const sub = await this.prisma.customerSubscription.findFirst({
+      where: { id: subscriptionId, customerId, deletedAt: null },
+      include: {
+        plan: true,
+        invoices: { where: { deletedAt: null }, include: { payments: true } },
+        installments: { where: { deletedAt: null }, include: { paymentHistory: { select: { status: true } } } },
+        payments: true,
+      },
+    });
+    // Same response for "not found" and "someone else's": ownership is never revealed.
+    if (!sub) throw new NotFoundException('Subscription not found.');
+    if (sub.status === SubscriptionStatus.CANCELED || sub.status === SubscriptionStatus.EXPIRED) {
+      throw new BadRequestException('This plan is no longer open for payment.');
+    }
+    const posInvoice = pickPosInvoice(sub);
+    const amounts = computeAmounts(sub, posInvoice);
+    if (amounts.basis === 'PAYMENTS' || amounts.balance <= 0.01) {
+      throw new BadRequestException('There is no outstanding balance on this plan.');
+    }
+    if (posInvoice) {
+      return { sub, kind: 'INVOICE' as const, invoice: posInvoice, installment: null, amountDue: amounts.balance };
+    }
+    const next = (sub.installments || [])
+      .filter((i: any) => String(i.status).toUpperCase() !== 'PAID' && String(i.status).toUpperCase() !== 'CANCELLED')
+      .sort((a: any, b: any) => a.installmentNumber - b.installmentNumber)[0];
+    if (!next) throw new BadRequestException('There is no outstanding balance on this plan.');
+    return { sub, kind: 'INSTALLMENT' as const, invoice: null, installment: next, amountDue: Number(next.totalAmount) };
+  }
+
+  async createBalanceOrder(user: any, dto: { subscriptionId: number | string }, customerId?: number) {
+    const cid = Number(customerId ?? user?.customerId);
+    if (!cid || isNaN(cid)) throw new ForbiddenException('User does not belong to any customer organization');
+    const target = await this.resolveBalanceTarget(cid, dto.subscriptionId);
+    const amountInPaise = Math.round(target.amountDue * 100);
+    const { instance, config } = await this.getRazorpayClient();
+    let order: any;
+    try {
+      order = await instance.orders.create({
+        amount: amountInPaise,
+        currency: 'INR',
+        receipt: `bal_${cid}_${Date.now().toString(36)}`,
+        notes: {
+          customerId: String(cid),
+          kind: 'BALANCE',
+          subscriptionId: String(target.sub.id),
+          ...(target.invoice ? { invoiceId: String(target.invoice.id) } : {}),
+          ...(target.installment ? { installmentId: String(target.installment.id) } : {}),
+        },
+      });
+      if (!order?.id) throw new Error('Razorpay returned an empty order response.');
+    } catch (err: any) {
+      const desc = err?.error?.description || err?.message || 'Failed to create payment order.';
+      this.logger.error(`[BALANCE_ORDER_FAILED] customer=${cid} sub=${target.sub.id} ${desc}`);
+      throw new BadRequestException(`Payment order could not be created: ${desc}`);
+    }
+    const customer = await this.prisma.customer.findUnique({ where: { id: cid } });
+    return {
+      success: true,
+      orderId: order.id,
+      amount: amountInPaise,
+      totalAmountRupees: target.amountDue,
+      currency: 'INR',
+      razorpayKeyId: config.keyId,
+      subscriptionId: target.sub.id,
+      planName: target.sub.plan?.name,
+      customer: {
+        id: cid,
+        name: customer?.companyName || customer?.name || 'QuikBoom Customer',
+        email: customer?.email || user?.email || '',
+        phone: customer?.phone || user?.phone || '',
+      },
+    };
+  }
+
+  async verifyBalancePayment(
+    user: any,
+    dto: { subscriptionId: number | string; razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string },
+    customerId?: number,
+  ) {
+    const cid = Number(customerId ?? user?.customerId);
+    if (!cid || isNaN(cid)) throw new ForbiddenException('User does not belong to any customer organization');
+    const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = dto;
+
+    // 1. Gateway signature (HMAC) - the Flutter callback alone is never proof of payment.
+    const rzp = await this.integrationSettingsService.getRazorpayConfig();
+    if (!rzp.isConfigured || !rzp.isEnabled || !rzp.keySecret) {
+      throw new BadRequestException('Razorpay payment gateway is not available.');
+    }
+    const expected = crypto.createHmac('sha256', rzp.keySecret).update(`${orderId}|${paymentId}`).digest('hex');
+    if (expected !== signature) {
+      this.logger.error(`[BALANCE_SIGNATURE_MISMATCH] order=${orderId} payment=${paymentId} customer=${cid}`);
+      throw new BadRequestException('Payment signature verification failed. Transaction rejected.');
+    }
+
+    // 2. The order must be the one we created for this customer + subscription, and be fully paid for the amount we compute now.
+    const target = await this.resolveBalanceTarget(cid, dto.subscriptionId).catch(async (err) => {
+      // After a first successful verify the balance is gone: a retry of the same payment must still answer idempotently.
+      const done = await this.prisma.invoicePayment.findFirst({ where: { customerId: cid, gatewayPaymentId: paymentId } });
+      if (done) return null;
+      throw err;
+    });
+    if (!target) return { success: true, alreadyProcessed: true, subscriptionId: Number(dto.subscriptionId) };
+
+    let order: any;
+    try {
+      const { instance } = await this.getRazorpayClient();
+      order = await instance.orders.fetch(orderId);
+    } catch (err: any) {
+      this.logger.error(`[BALANCE_VERIFY] Could not fetch Razorpay order ${orderId}: ${err?.message}`);
+      throw new BadRequestException('Payment received, but the order could not be confirmed yet. Please retry shortly.');
+    }
+    const notes = order?.notes || {};
+    const orderOk =
+      String(notes.kind) === 'BALANCE' &&
+      String(notes.customerId) === String(cid) &&
+      String(notes.subscriptionId) === String(target.sub.id) &&
+      Number(order?.amount) === Math.round(target.amountDue * 100) &&
+      Number(order?.amount_paid ?? order?.amount) >= Number(order?.amount);
+    if (!orderOk) {
+      this.logger.error(
+        `[BALANCE_ORDER_MISMATCH] order=${orderId} customer=${cid} sub=${target.sub.id} orderAmount=${order?.amount} expected=${Math.round(target.amountDue * 100)} notes=${JSON.stringify(notes)}`,
+      );
+      throw new BadRequestException('The payment does not match this plan balance. Please contact support.');
+    }
+
+    // 3. Settle exactly once (verify + webhook / double tap serialise on the gateway payment id).
+    return this.prisma.$transaction(
+      async (tx: any) => {
+        await lockPaymentForActivation(tx, paymentId);
+        const existing = await tx.invoicePayment.findFirst({ where: { customerId: cid, gatewayPaymentId: paymentId } });
+        if (existing) {
+          return { success: true, alreadyProcessed: true, subscriptionId: target.sub.id, invoiceId: existing.invoiceId };
+        }
+        const paidAt = new Date();
+        if (target.kind === 'INVOICE' && target.invoice && this.invoiceService) {
+          const result: any = await this.invoiceService.recordPayment(
+            cid,
+            target.invoice.id,
+            {
+              amount: target.amountDue,
+              paymentMode: 'ONLINE',
+              paymentMethod: 'RAZORPAY',
+              paymentDate: paidAt.toISOString(),
+              transactionRef: `TXN-${paymentId}`,
+              gatewayPaymentId: paymentId,
+              remarks: 'Customer App balance payment',
+            } as any,
+            user,
+          );
+          await this.prisma.invoicePayment.update({
+            where: { id: result.payment.id },
+            data: { gatewayPaymentId: paymentId, gatewayOrderId: orderId },
+          });
+          return {
+            success: true,
+            subscriptionId: target.sub.id,
+            invoiceId: target.invoice.id,
+            paidAmount: result.paidAmount,
+            balanceAmount: result.balanceAmount,
+            invoiceStatus: result.invoiceStatus,
+          };
+        }
+        if (target.kind === 'INSTALLMENT' && target.installment && this.moduleRef) {
+          const { InstallmentService } = require('../subscription/installment.service');
+          const installments = this.moduleRef.get(InstallmentService, { strict: false });
+          const res = await installments.payInstallment(cid, target.installment.id, {
+            amount: target.amountDue,
+            paymentMethod: PaymentMethod.RAZORPAY,
+            transactionId: `TXN-${paymentId}`,
+            orderId,
+          });
+          return { success: true, subscriptionId: target.sub.id, installmentId: target.installment.id, ...res };
+        }
+        throw new BadRequestException('This balance cannot be settled online.');
+      },
+      { timeout: 60000, maxWait: 10000 },
+    );
   }
 
   /** The paid Razorpay order must be this customer's order for this proposal and amount. */

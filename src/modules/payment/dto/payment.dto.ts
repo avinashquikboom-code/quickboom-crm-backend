@@ -258,3 +258,27 @@ export class VerifyAppleIapDto {
   @IsString()
   environment?: string;
 }
+
+/** Pay the outstanding balance of one of the authenticated customer's own plans. Amount is never client-supplied. */
+export class CreateBalanceOrderDto {
+  @ApiProperty({ example: 101, description: 'CustomerSubscription id owned by the authenticated customer' })
+  @IsNotEmpty()
+  subscriptionId: number | string;
+}
+
+export class VerifyBalancePaymentDto extends CreateBalanceOrderDto {
+  @ApiProperty({ example: 'order_NxXXXXXXXXXXXX' })
+  @IsNotEmpty()
+  @IsString()
+  razorpay_order_id: string;
+
+  @ApiProperty({ example: 'pay_NxXXXXXXXXXXXX' })
+  @IsNotEmpty()
+  @IsString()
+  razorpay_payment_id: string;
+
+  @ApiProperty({ example: 'signature_hash_hex' })
+  @IsNotEmpty()
+  @IsString()
+  razorpay_signature: string;
+}

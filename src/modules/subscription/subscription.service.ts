@@ -551,7 +551,7 @@ export class SubscriptionService {
 
       const purchaseDate = p.createdAt;
       const sub = p.subscription;
-      const durationMonths = billingCycle === SubscriptionBillingCycle.YEARLY ? 12 : 1;
+      const durationMonths = billingCycleDurationMonths(billingCycle);
       // Order details activation date is the stored subscription start date.
       const startDate = sub?.startDate
         ? new Date(sub.startDate)
@@ -631,7 +631,7 @@ export class SubscriptionService {
         planName: p.planName || p.subscription?.plan?.name || currentSub?.plan?.name || 'Standard Package',
         planType: 'DEFAULT',
         billingCycle,
-        billingDuration: billingCycle === SubscriptionBillingCycle.YEARLY ? 'YEARLY' : 'MONTHLY',
+        billingDuration: billingCycle,
         amount: baseAmount,
         subtotal: baseAmount,
         discount: 0,
@@ -687,6 +687,64 @@ export class SubscriptionService {
         invoiceNumber: posInv.invoiceNo,
         invoiceDownloadUrl: invoiceReady ? `/invoices/${posInv.id}/download` : null,
         invoiceLockReason: invoiceReady ? null : 'Available after complete payment',
+        subscriptionId: posInv.subscriptionId || order.subscriptionId || null,
+        calendarGenerationStatus: (p.subscription as any)?.calendarGenerationStatus || null,
+        calendarScheduledStartDate: (p.subscription as any)?.calendarScheduledStartDate || null,
+      });
+    }
+
+    // Include POS invoices that have no PaymentHistory row (e.g. one-time product sales or Pay-Later POS orders).
+    for (const inv of invoices as any[]) {
+      if (inv.source !== 'POS') continue;
+      const alreadyMapped = combinedOrders.some((o) => o.orderNumber === inv.invoiceNo || o.invoiceNumber === inv.invoiceNo);
+      if (alreadyMapped) continue;
+
+      const totalAmt = Number(inv.totalAmount || 0);
+      const paidAmt = Number(inv.paidAmount || 0);
+      const balanceAmt = Math.max(0, Number(inv.balanceAmount ?? totalAmt - paidAmt));
+      const fullyPaid = balanceAmt <= 0.01 && inv.status === 'PAID';
+      const isCancelled = inv.status === 'CANCELLED';
+
+      combinedOrders.push({
+        id: inv.id,
+        orderId: `POS-INV-${inv.id}`,
+        orderNumber: inv.invoiceNo,
+        source: 'POS',
+        planId: null,
+        planName: inv.planName || 'POS Purchase',
+        planType: 'POS',
+        billingCycle: inv.billingCycle || 'ONE_TIME',
+        billingDuration: inv.billingCycle || 'ONE_TIME',
+        amount: Number(inv.subTotal || totalAmt),
+        subtotal: Number(inv.subTotal || totalAmt),
+        discount: Number(inv.discount || 0),
+        taxAmount: Number(inv.taxAmount || 0),
+        totalAmount: totalAmt,
+        paidAmount: paidAmt,
+        remainingAmount: balanceAmt,
+        status: isCancelled ? 'CANCELLED' : (fullyPaid ? 'PAID' : (paidAmt > 0 ? 'PARTIALLY_PAID' : 'PENDING')),
+        paymentStatus: isCancelled ? 'CANCELLED' : (fullyPaid ? 'FULLY_PAID' : (paidAmt > 0 ? 'PARTIALLY_PAID' : 'PENDING')),
+        paymentMethod: inv.paymentMode || 'POS',
+        transactionId: inv.invoiceNo,
+        purchaseDate: inv.issueDate,
+        activationDate: inv.issueDate,
+        startDate: inv.issueDate,
+        expiryDate: inv.dueDate,
+        customerName: customer?.name || 'Customer Account',
+        customerEmail: customer?.email || '',
+        features: [],
+        receiptAvailable: paidAmt > 0,
+        receiptId: paidAmt > 0 ? inv.invoiceNo : null,
+        receiptNumber: paidAmt > 0 ? inv.invoiceNo : null,
+        documentNumber: inv.invoiceNo,
+        receiptDownloadUrl: paidAmt > 0 ? `/invoices/${inv.id}/download` : null,
+        receiptLockReason: paidAmt > 0 ? null : 'Payment required',
+        invoiceAvailable: fullyPaid,
+        invoiceId: fullyPaid ? inv.id : null,
+        invoiceNumber: inv.invoiceNo,
+        invoiceDownloadUrl: fullyPaid ? `/invoices/${inv.id}/download` : null,
+        invoiceLockReason: fullyPaid ? null : 'Available after complete payment',
+        installments: [],
       });
     }
 
