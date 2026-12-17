@@ -81,3 +81,54 @@ export async function isUserOfDeletedCustomer(prisma: any, user: any): Promise<b
 export async function assertCustomerAccountActive(prisma: any, user: any): Promise<void> {
   if (await isUserOfDeletedCustomer(prisma, user)) throw customerAccountDeletedException();
 }
+
+export const CUSTOMER_LEAD_NOT_WON_MESSAGE =
+  'Your account is not activated yet. Your lead must be marked as WON before you can access the Customer App.';
+
+export function isLeadStageWon(lead: any): boolean {
+  if (!lead) return false;
+  if (lead.stage?.isWon === true) return true;
+  const stageKey = String(lead.stage?.key || '').trim().toUpperCase();
+  const status = String(lead.status || '').trim().toUpperCase();
+  return stageKey === 'WON' || stageKey === 'CLOSED_WON' || status === 'WON';
+}
+
+/**
+ * Enforces that any Customer App user linked to a CRM Lead can only authenticate and
+ * access protected endpoints when that Lead is in the WON stage.
+ */
+export async function assertCustomerLeadWon(prisma: any, user: any): Promise<void> {
+  if (!user || user.employee || isPlatformAdmin(user)) return;
+  if (typeof prisma?.lead?.findFirst !== 'function') return;
+
+  let leadId: number | null =
+    user.customer?.leadId != null ? Number(user.customer.leadId) : null;
+
+  if (!leadId && user.customerId && typeof prisma?.customer?.findUnique === 'function') {
+    const cust = await prisma.customer.findUnique({
+      where: { id: Number(user.customerId) },
+      select: { leadId: true },
+    });
+    leadId = cust?.leadId != null ? Number(cust.leadId) : null;
+  }
+
+  if (!leadId || !Number.isInteger(leadId) || leadId <= 0) return;
+
+  const lead = await prisma.lead.findFirst({
+    where: { id: leadId, deletedAt: null },
+    select: {
+      id: true,
+      status: true,
+      stage: { select: { key: true, isWon: true } },
+    },
+  });
+
+  if (!lead || !isLeadStageWon(lead)) {
+    throw new ForbiddenException({
+      statusCode: 403,
+      message: CUSTOMER_LEAD_NOT_WON_MESSAGE,
+      code: 'LEAD_NOT_WON',
+      error: 'Forbidden',
+    });
+  }
+}
