@@ -106,9 +106,10 @@ describe('customer my-plans read model', () => {
       ...over,
     });
 
-    it('admin POS proposal sent but unpaid -> PAYMENT_PENDING, payable with GST total', () => {
+    it('admin POS proposal sent but unpaid -> PAYMENT_PENDING, payable at the POS net total (no GST added)', () => {
       const e: any = buildPosProposalEntry(posProposal());
-      expect(e).toMatchObject({ entryType: 'PROPOSAL', paymentStatus: 'PAYMENT_PENDING', subscriptionStatus: 'PROPOSAL_SENT', canPayNow: true, totalAmount: 1180 });
+      expect(e).toMatchObject({ entryType: 'PROPOSAL', paymentStatus: 'PAYMENT_PENDING', subscriptionStatus: 'PROPOSAL_SENT', canPayNow: true, totalAmount: 1000 });
+      expect(e.pricing).toMatchObject({ originalPrice: 1000, taxAmount: 0, finalPayable: 1000 });
       expect(e.payAction).toMatchObject({ type: 'POS_PROPOSAL', proposalId: 7 });
     });
 
