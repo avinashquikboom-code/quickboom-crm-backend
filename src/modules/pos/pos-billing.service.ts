@@ -1103,8 +1103,8 @@ export class PosBillingService {
     return {
       deleted: result.deletedCount > 0,
       id,
-      cancelledSubscriptionIds: result.cancelledSubscriptionIds,
-      cancelledWorkCount: result.cancelledWorkCount,
+      deletedSubscriptionIds: result.deletedSubscriptionIds,
+      deletedWorkCount: result.deletedWorkCount,
     };
   }
 
@@ -1127,8 +1127,8 @@ export class PosBillingService {
     return {
       deletedCount: result.deletedCount,
       ids: result.deletedIds,
-      cancelledSubscriptionIds: result.cancelledSubscriptionIds,
-      cancelledWorkCount: result.cancelledWorkCount,
+      deletedSubscriptionIds: result.deletedSubscriptionIds,
+      deletedWorkCount: result.deletedWorkCount,
     };
   }
 

@@ -951,10 +951,10 @@ export class InvoiceService {
 
     return {
       success: true,
-      message: 'Invoice deleted successfully',
+      message: 'Invoice deleted permanently',
       deletedId: numId,
-      cancelledSubscriptionIds: result.cancelledSubscriptionIds,
-      cancelledWorkCount: result.cancelledWorkCount,
+      deletedSubscriptionIds: result.deletedSubscriptionIds,
+      deletedWorkCount: result.deletedWorkCount,
     };
   }
 
@@ -1017,11 +1017,11 @@ export class InvoiceService {
 
     return {
       success: true,
-      message: `${result.deletedCount} ${result.deletedCount === 1 ? 'invoice' : 'invoices'} deleted successfully.`,
+      message: `${result.deletedCount} ${result.deletedCount === 1 ? 'invoice' : 'invoices'} deleted permanently.`,
       deletedCount: result.deletedCount,
       deletedIds: result.deletedIds,
-      cancelledSubscriptionIds: result.cancelledSubscriptionIds,
-      cancelledWorkCount: result.cancelledWorkCount,
+      deletedSubscriptionIds: result.deletedSubscriptionIds,
+      deletedWorkCount: result.deletedWorkCount,
     };
   }
 
