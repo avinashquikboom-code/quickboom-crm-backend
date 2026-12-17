@@ -167,6 +167,30 @@ export class CalendarAutomationController {
     return this.service.updateSubscriptionDates(customerId, subscriptionId, body, user?.id, name);
   }
 
+  @Patch('customers/:customerId/subscriptions/:subscriptionId/purchase-date')
+  @ApiOperation({ summary: 'Set one subscription\'s business purchase date (audited; payments/invoices untouched)' })
+  updatePurchaseDate(
+    @CurrentUser() user: any,
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Param('subscriptionId', ParseIntPipe) subscriptionId: number,
+    @Body() body: { purchaseDate?: string; reason?: string },
+  ) {
+    this.assertAdmin(user);
+    const name = [user?.firstName, user?.lastName].filter(Boolean).join(' ') || user?.email;
+    return this.service.updatePurchaseDate(customerId, subscriptionId, body || {}, user?.id, name);
+  }
+
+  @Get('customers/:customerId/subscriptions/:subscriptionId/purchase-date/history')
+  @ApiOperation({ summary: 'Purchase date change history of one subscription' })
+  purchaseDateHistory(
+    @CurrentUser() user: any,
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Param('subscriptionId', ParseIntPipe) subscriptionId: number,
+  ) {
+    this.assertAdmin(user);
+    return this.service.getPurchaseDateHistory(customerId, subscriptionId);
+  }
+
   @Post('customers/:customerId/subscriptions/:subscriptionId/calendar/reschedule')
   @ApiOperation({ summary: 'Reschedule/generate the calendar of ONE subscription (reason required)' })
   rescheduleSubscriptionCalendar(

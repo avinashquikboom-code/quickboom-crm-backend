@@ -477,7 +477,7 @@ export class SubscriptionService {
       rawStatus: sub.status,
       billingCycle: sub.billingCycle || SubscriptionBillingCycle.MONTHLY,
       startDate: sub.startDate,
-      purchaseDate: sub.startDate,
+      purchaseDate: (sub as any).purchaseDate ?? sub.startDate,
       expiryDate: sub.endDate,
       endDate: sub.endDate,
       dueDate: nextScheduledPaymentDate,
@@ -619,8 +619,9 @@ export class SubscriptionService {
       const taxAmount = Number(p.taxAmount || (baseAmount * 0.18));
       const totalAmount = Number(p.totalAmount || (baseAmount + taxAmount));
 
-      const purchaseDate = p.createdAt;
       const sub = p.subscription;
+      // Admin-set business purchase date wins; the payment timestamp (p.createdAt) is never altered.
+      const purchaseDate = (sub as any)?.purchaseDate ?? p.createdAt;
       const durationMonths = billingCycleDurationMonths(billingCycle);
       // Order details activation date is the stored subscription start date.
       const startDate = sub?.startDate
@@ -1932,7 +1933,7 @@ export class SubscriptionService {
         planId: s.planId,
         planName: s.plan?.name || (s.planId ? `Plan #${s.planId}` : 'Not Purchased'),
         startDate: s.startDate,
-        purchaseDate: s.startDate,
+        purchaseDate: s.purchaseDate ?? s.startDate,
         expiryDate: s.endDate,
         endDate: s.endDate,
         duration: s.duration || 1,
