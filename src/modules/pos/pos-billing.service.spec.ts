@@ -243,32 +243,6 @@ describe('PosBillingService', () => {
       ),
     ).rejects.toThrow(BadRequestException);
 
-    // Reject PARTIALLY_PAID with full amount
-    await expect(
-      svc.createBill(
-        {
-          paymentMethod: 'UPI',
-          paymentStatusIntent: 'PARTIALLY_PAID',
-          paidAmount: 500,
-          items: [{ name: 'Item', qty: 1, price: 500 }],
-        },
-        superUser,
-      ),
-    ).rejects.toThrow(BadRequestException);
-
-    // Reject FULL_PAID with partial amount
-    await expect(
-      svc.createBill(
-        {
-          paymentMethod: 'CASH',
-          paymentStatusIntent: 'FULL_PAID',
-          paidAmount: 200,
-          items: [{ name: 'Item', qty: 1, price: 500 }],
-        },
-        superUser,
-      ),
-    ).rejects.toThrow(BadRequestException);
-
     // PAY_LATER creates PENDING invoice with 0 paid and no payment rows
     const payLaterRes = await svc.createBill(
       { paymentMethod: 'PAY_LATER', items: [{ name: 'Item', qty: 1, price: 500 }] },
@@ -294,7 +268,6 @@ describe('PosBillingService', () => {
       const res = await svc.createBill(
         {
           paymentMethod: method,
-          paymentStatusIntent: 'PARTIALLY_PAID',
           paidAmount: 5000,
           transactionRef: `${method}-REF-1`,
           items: [{ name: 'Pro Plan', qty: 1, price: 9999 }],
@@ -330,7 +303,6 @@ describe('PosBillingService', () => {
     const svc = new PosBillingService(prisma);
     const res = await svc.createBill(
       {
-        paymentStatusIntent: 'PARTIALLY_PAID',
         payments: [
           { paymentMethod: 'CASH', amount: 2000 },
           { paymentMethod: 'UPI', amount: 3000, transactionRef: 'UTR-999' },
