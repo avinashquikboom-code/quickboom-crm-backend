@@ -836,7 +836,10 @@ export class CalendarAutomationService {
             balanceAmount: { gt: 0.01 },
             status: { not: 'CANCELLED' },
           },
-          data: { nextInstallmentDate: recalculatedNextDate },
+          data: {
+            nextInstallmentDate: recalculatedNextDate,
+            nextBillingDate: edit.endDate,
+          },
         })
         ?.catch(() => null);
       await this.prisma.subscriptionInstallment
@@ -844,9 +847,20 @@ export class CalendarAutomationService {
           where: {
             subscriptionId: sub.id,
             installmentNumber: { gt: 1 },
-            status: { in: ['DUE', 'UPCOMING', 'OVERDUE'] },
+            status: { in: ['PENDING', 'OVERDUE'] },
           },
           data: { dueDate: recalculatedNextDate },
+        })
+        ?.catch(() => null);
+    } else if (edit.endDate.getTime() !== new Date(sub.endDate).getTime()) {
+      await this.prisma.invoice
+        ?.updateMany?.({
+          where: {
+            subscriptionId: sub.id,
+            deletedAt: null,
+            status: { not: 'CANCELLED' },
+          },
+          data: { nextBillingDate: edit.endDate },
         })
         ?.catch(() => null);
     }

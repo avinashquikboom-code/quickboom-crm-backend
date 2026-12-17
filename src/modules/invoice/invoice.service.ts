@@ -121,7 +121,24 @@ export class InvoiceService {
     customerId: number;
     issueDate: Date;
     notes?: string | null;
+    subscription?: any;
   }): Promise<{ purchaseDate: Date; activationDate: Date; expiryDate: Date }> {
+    if (inv.subscription) {
+      const sub = inv.subscription;
+      const purchaseDate = new Date(sub.purchaseDate ?? sub.startDate ?? inv.issueDate);
+      const activationDate = new Date(sub.startDate ?? purchaseDate);
+      const durationMonths =
+        sub.billingCycle === 'YEARLY'
+          ? 12
+          : sub.billingCycle === 'HALF_YEARLY'
+            ? 6
+            : sub.billingCycle === 'QUARTERLY'
+              ? 3
+              : 1;
+      const expiryDate = resolveSubscriptionExpiryDate(activationDate, durationMonths, sub.endDate);
+      return { purchaseDate, activationDate, expiryDate };
+    }
+
     const purchaseDate = new Date(inv.issueDate);
     let activationDate = this.parsePlanActivationFromNotes(inv.notes);
     let expiryDate: Date | null = null;
@@ -237,7 +254,7 @@ export class InvoiceService {
         let fullTax = Number(firstPay.taxAmount) || 0;
         let fullTotal = roundCurrency(fullBase + fullTax);
 
-        if (sub) {
+        if (sub && sub.proposalId == null && firstPay.taxAmount == null) {
           const cycle = String(sub.billingCycle || firstPay.billingCycle || 'MONTHLY').toUpperCase();
           const planBase =
             sub.customPrice != null && Number(sub.customPrice) > 0
@@ -262,8 +279,13 @@ export class InvoiceService {
           fullTotal = roundCurrency(
             paymentsGroup.reduce((sum, p) => sum + Number(p.totalAmount || p.amount || 0), 0),
           );
-          fullBase = roundCurrency(fullTotal / 1.18);
-          fullTax = roundCurrency(fullTotal - fullBase);
+          if (firstPay.taxAmount != null || sub?.proposalId != null) {
+            fullTax = Number(firstPay.taxAmount ?? 0);
+            fullBase = roundCurrency(Math.max(0, fullTotal - fullTax));
+          } else {
+            fullBase = roundCurrency(fullTotal / 1.18);
+            fullTax = roundCurrency(fullTotal - fullBase);
+          }
         }
 
         const effectivePaid = Math.min(totalPaid, fullTotal);
@@ -859,8 +881,16 @@ export class InvoiceService {
     }
 
     const totalAmount = Number(dto.totalAmount) || 0;
-    const subTotal = Number(dto.subTotal) || Math.round((totalAmount / 1.18) * 100) / 100;
-    const taxAmount = Number(dto.taxAmount) || Math.round((totalAmount - subTotal) * 100) / 100;
+    const subTotal =
+      dto.subTotal !== undefined && dto.subTotal !== null
+        ? Number(dto.subTotal)
+        : dto.taxAmount !== undefined && dto.taxAmount !== null
+          ? Math.round((totalAmount - Number(dto.taxAmount)) * 100) / 100
+          : Math.round((totalAmount / 1.18) * 100) / 100;
+    const taxAmount =
+      dto.taxAmount !== undefined && dto.taxAmount !== null
+        ? Number(dto.taxAmount)
+        : Math.round((totalAmount - subTotal) * 100) / 100;
     const now = new Date();
     const issueDate = dto.issueDate ? new Date(dto.issueDate) : now;
     const dueDate = dto.dueDate ? new Date(dto.dueDate) : new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);

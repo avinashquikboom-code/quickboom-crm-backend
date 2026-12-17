@@ -75,6 +75,9 @@ export class FinancialMetricsService {
     const discountAmount = roundCurrency(Number(sub?.discountAmount || 0));
     let totalAmount = roundCurrency(Number(inv.totalAmount || 0));
 
+    const isPosOriginated =
+      String(inv.source || '').toUpperCase() === 'POS' || sub?.proposalId != null;
+
     if (items.length > 0) {
       const itemsSubtotal = roundCurrency(
         items.reduce(
@@ -85,12 +88,14 @@ export class FinancialMetricsService {
       );
       if (itemsSubtotal > 0) {
         subTotal = itemsSubtotal;
-        if (taxAmount <= 0 && totalAmount > subTotal) {
+        if (!isPosOriginated && inv.taxAmount == null && totalAmount > subTotal) {
           taxAmount = roundCurrency(totalAmount - subTotal);
         }
-        totalAmount = roundCurrency(Math.max(0, subTotal - discountAmount + taxAmount));
+        if (!isPosOriginated) {
+          totalAmount = roundCurrency(Math.max(0, subTotal - discountAmount + taxAmount));
+        }
       }
-    } else if (sub && Number(inv.totalAmount || 0) <= 0) {
+    } else if (sub && Number(inv.totalAmount || 0) <= 0 && !isPosOriginated) {
       const cycle = String(sub.billingCycle || inv.billingCycle || 'MONTHLY').toUpperCase();
       const planBase =
         sub.customPrice != null && Number(sub.customPrice) > 0
@@ -109,8 +114,12 @@ export class FinancialMetricsService {
     }
 
     if (totalAmount > 0 && subTotal <= 0) {
-      subTotal = roundCurrency(totalAmount / 1.18);
-      taxAmount = roundCurrency(totalAmount - subTotal);
+      if (isPosOriginated || inv.taxAmount != null) {
+        subTotal = roundCurrency(Math.max(0, totalAmount - taxAmount));
+      } else {
+        subTotal = roundCurrency(totalAmount / 1.18);
+        taxAmount = roundCurrency(totalAmount - subTotal);
+      }
     }
 
     const invoicePayments = Array.isArray(inv.payments) ? inv.payments : [];
@@ -193,19 +202,21 @@ export class FinancialMetricsService {
 
     const nextInstallmentRow = Array.isArray(sub?.installments)
       ? sub.installments.find((inst: any) =>
-          ['PENDING', 'PARTIAL', 'OVERDUE'].includes(String(inst.status || '').toUpperCase()),
+          ['PENDING', 'OVERDUE'].includes(String(inst.status || '').toUpperCase()),
         )
       : null;
 
     const nextInstallmentDate =
-      balanceAmount > 0.01 ? inv.nextInstallmentDate || nextInstallmentRow?.dueDate || null : null;
+      balanceAmount > 0.01 ? nextInstallmentRow?.dueDate || inv.nextInstallmentDate || null : null;
     const nextInstallmentAmount =
       balanceAmount > 0.01
-        ? inv.nextInstallmentAmount != null
-          ? Number(inv.nextInstallmentAmount)
+        ? nextInstallmentRow?.totalAmount != null
+          ? Number(nextInstallmentRow.totalAmount)
           : nextInstallmentRow?.amount != null
             ? Number(nextInstallmentRow.amount)
-            : balanceAmount
+            : inv.nextInstallmentAmount != null
+              ? Number(inv.nextInstallmentAmount)
+              : balanceAmount
         : null;
 
     const billingCycle = inv.billingCycle || sub?.billingCycle || null;
@@ -224,13 +235,15 @@ export class FinancialMetricsService {
     const nextBillingDate =
       isCancelledOrOneTime || subInactive
         ? null
-        : inv.nextBillingDate || computedNextBilling.nextBillingDate;
+        : computedNextBilling.nextBillingDate || inv.nextBillingDate || null;
     const nextBillingAmount =
       isCancelledOrOneTime || subInactive
         ? null
-        : inv.nextBillingAmount != null
-          ? Number(inv.nextBillingAmount)
-          : computedNextBilling.nextBillingAmount;
+        : computedNextBilling.nextBillingAmount != null
+          ? Number(computedNextBilling.nextBillingAmount)
+          : inv.nextBillingAmount != null
+            ? Number(inv.nextBillingAmount)
+            : null;
 
     return {
       subTotal,
