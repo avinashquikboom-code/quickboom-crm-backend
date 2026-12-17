@@ -328,10 +328,8 @@ export class SubscriptionService {
       return null;
     }
 
-    const latestCustomOrder = sub.customPlanOrders?.[0] || await this.prisma.customPlanOrder.findFirst({
-      where: { customerId: numCustomerId, deletedAt: null },
-      orderBy: { createdAt: 'desc' },
-    });
+    const latestCustomOrder = sub.customPlanOrders?.[0] || null;
+    const posInvoice = pickPosInvoice(sub);
 
     const daysRemaining = calculateDaysRemaining(sub.endDate);
     const derivedStatus = deriveSubscriptionStatus(sub.status, sub.endDate);
@@ -359,8 +357,7 @@ export class SubscriptionService {
     const isCustomPlan = Boolean(
       latestCustomOrder ||
       sub.plan?.code === 'CUSTOM' ||
-      sub.customFeatures ||
-      sub.customPrice !== null,
+      (!posInvoice && !sub.proposalId && (sub.customFeatures || sub.customPrice !== null)),
     );
 
     const planType = isCustomPlan ? 'CUSTOM' : 'DEFAULT';
@@ -388,7 +385,6 @@ export class SubscriptionService {
       statusMessage = `Your plan expires in ${daysRemaining} days.`;
     }
 
-    const posInvoice = pickPosInvoice(sub);
     const purchaseSource = resolveSource(sub, posInvoice);
     const canonicalAmounts = computeAmounts(sub, posInvoice);
 

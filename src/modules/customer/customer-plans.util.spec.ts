@@ -2,6 +2,7 @@ import {
   buildLeadProposalEntry,
   buildPosProposalEntry,
   buildSubscriptionEntry,
+  selectCanonicalPlanEntries,
   sortEntries,
 } from './customer-plans.util';
 
@@ -195,5 +196,24 @@ describe('customer my-plans read model', () => {
       { subscriptionStatus: 'EXPIRED', purchaseDate: day(-3).toISOString() },
     ]);
     expect(list.map((x) => x.subscriptionStatus)).toEqual(['ACTIVE', 'PROPOSAL_SENT', 'EXPIRED', 'CANCELLED']);
+  });
+
+  it('selectCanonicalPlanEntries picks POS first, then offline/app, and excludes cancelled/expired/duplicate cards', () => {
+    const pos = buildSubscriptionEntry(posSub({ id: 101, createdAt: day(-1) }), NOW);
+    const app = buildSubscriptionEntry(
+      { id: 102, planId: 1, plan, status: 'ACTIVE', billingCycle: 'MONTHLY', startDate: day(-2), endDate: day(28), createdAt: day(0), invoices: [], customPlanOrders: [], payments: [{ id: 1, status: 'SUCCESS', totalAmount: 999, createdAt: day(0) }], installments: [] },
+      NOW,
+    );
+    const expired = buildSubscriptionEntry(posSub({ id: 103, status: 'ACTIVE', endDate: day(-1) }), NOW);
+    const cancelled = buildSubscriptionEntry(posSub({ id: 104, status: 'CANCELED' }), NOW);
+
+    // 1. Both POS and App exist -> POS card only
+    expect(selectCanonicalPlanEntries([app, pos, expired, cancelled]).map((x) => x.subscriptionId)).toEqual([101]);
+
+    // 2. POS deleted -> App/offline card only
+    expect(selectCanonicalPlanEntries([app, expired, cancelled]).map((x) => x.subscriptionId)).toEqual([102]);
+
+    // 3. Only expired/cancelled exist -> empty
+    expect(selectCanonicalPlanEntries([expired, cancelled])).toEqual([]);
   });
 });

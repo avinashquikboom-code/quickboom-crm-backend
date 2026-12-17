@@ -259,4 +259,44 @@ describe('My Active Plan (getCurrentSubscription) vs Your Plans (buildSubscripti
     expect(current.paymentStatus).toBe('OVERDUE');
     expect(current.nextPaymentDue).toBe(pastDue.toISOString());
   });
+
+  it('does not turn Basic POS/App subscription into MY CUSTOM PLAN when an unrelated CustomPlanOrder exists', async () => {
+    const start = new Date('2026-12-10T00:00:00Z');
+    const end = new Date('2027-01-10T00:00:00Z');
+    const sub = {
+      id: 83,
+      customerId: 170,
+      planId: 2,
+      plan: { id: 2, name: 'Basic', code: 'BASIC', monthlyPrice: 11799, yearlyPrice: 117990, features: [] },
+      status: SubscriptionStatus.PENDING,
+      billingCycle: SubscriptionBillingCycle.MONTHLY,
+      startDate: start,
+      endDate: end,
+      duration: 1,
+      customPlanOrders: [],
+      customPrice: null,
+      customFeatures: null,
+      payments: [],
+      installments: [],
+      invoices: [
+        {
+          id: 500,
+          source: 'POS',
+          status: 'PENDING',
+          invoiceNo: 'POS-2026-83',
+          totalAmount: 11799,
+          paidAmount: 0,
+          balanceAmount: 11799,
+          payments: [],
+        },
+      ],
+    };
+
+    const svc = makeServiceWithSub(sub);
+    const current: any = await svc.getCurrentSubscription(170);
+    expect(current.planName).toBe('Basic');
+    expect(current.planType).toBe('DEFAULT');
+    expect(current.isCustomized).toBe(false);
+    expect(current.totalAmount).toBe(11799);
+  });
 });

@@ -376,3 +376,39 @@ export function sortEntries<T extends { subscriptionStatus: string; purchaseDate
       +new Date(b.purchaseDate || 0) - +new Date(a.purchaseDate || 0),
   );
 }
+
+/**
+ * Selects the single valid current subscription entry (POS first, otherwise Customer App / Offline)
+ * plus any open pending proposal not already represented by that subscription.
+ * Excludes deleted, cancelled, expired, or superseded subscriptions.
+ */
+export function selectCanonicalPlanEntries<
+  T extends {
+    entryType: string;
+    source: string;
+    subscriptionStatus: string;
+    subscriptionId?: number | null;
+    proposalId?: number | null;
+    canPayNow?: boolean;
+    purchaseDate: string | null;
+  },
+>(entries: T[]): T[] {
+  const sorted = sortEntries(entries);
+  const validSubs = sorted.filter(
+    (e) =>
+      e.entryType === 'SUBSCRIPTION' &&
+      e.subscriptionStatus !== 'CANCELLED' &&
+      e.subscriptionStatus !== 'EXPIRED',
+  );
+  const posSub = validSubs.find((e) => e.source === 'POS');
+  const selectedSub = posSub || validSubs[0] || null;
+
+  if (selectedSub) {
+    return [selectedSub];
+  }
+
+  const openProposal = sorted.find(
+    (e) => e.entryType === 'PROPOSAL' && e.canPayNow === true,
+  );
+  return openProposal ? [openProposal] : [];
+}
