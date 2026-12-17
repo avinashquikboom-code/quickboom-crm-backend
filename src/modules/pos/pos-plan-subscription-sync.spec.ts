@@ -233,4 +233,50 @@ describe('POS plan purchase -> subscription + payment history (Customer App sour
       expect(b.items).toHaveLength(0);
     });
   });
+
+  describe('POS proposal -> CRM Lead stage synchronization', () => {
+    it('moves a NEW lead to PROPOSAL_SENT and logs POS_PROPOSAL_SENT, without downgrading WON leads', async () => {
+      const stages = [
+        { id: 1, customerId: null, key: 'NEW', name: 'New', sortOrder: 1, isActive: true },
+        { id: 4, customerId: null, key: 'PROPOSAL_SENT', name: 'Proposal Sent', sortOrder: 4, isActive: true },
+        { id: 9, customerId: null, key: 'WON', name: 'Won', sortOrder: 9, isActive: true },
+      ];
+      const leads = [
+        { id: 301, customerId: 1, status: 'NEW', stageId: 1, stage: stages[0], companyName: 'Lead A', deletedAt: null },
+        { id: 302, customerId: 1, status: 'WON', stageId: 9, stage: stages[2], companyName: 'Lead Won', deletedAt: null },
+      ];
+      const timelines: any[] = [];
+      db.customers.push(
+        { id: 31, name: 'Lead A', deletedAt: null, isActive: true, leadId: 301 },
+        { id: 32, name: 'Lead Won', deletedAt: null, isActive: true, leadId: 302 },
+      );
+      api.lead = {
+        findFirst: jest.fn(async ({ where }: any) => leads.find((l) => l.id === where.id && !l.deletedAt) || null),
+        update: jest.fn(async ({ where, data }: any) => {
+          const l = leads.find((x) => x.id === where.id)!;
+          Object.assign(l, data);
+          if (data.stageId) l.stage = stages.find((s) => s.id === data.stageId)!;
+          return l;
+        }),
+      };
+      api.leadStage = { findMany: jest.fn(async () => stages) };
+      api.leadActivityTimeline = { create: jest.fn(async ({ data }: any) => { timelines.push(data); return data; }) };
+
+      // 1. NEW lead moves to PROPOSAL_SENT
+      await service.createBill({ customerId: 31, leadId: 301, items: [plan()], idempotencyKey: 'prop-lead-a' }, admin);
+      expect(leads[0].status).toBe('PROPOSAL_SENT');
+      expect(leads[0].stageId).toBe(4);
+      expect(timelines).toHaveLength(1);
+      expect(timelines[0]).toMatchObject({ leadId: 301, action: 'POS_PROPOSAL_SENT' });
+
+      // 2. Retry with same idempotencyKey does not duplicate timeline/proposal
+      await service.createBill({ customerId: 31, leadId: 301, items: [plan()], idempotencyKey: 'prop-lead-a' }, admin);
+      expect(timelines).toHaveLength(1);
+
+      // 3. WON lead is never downgraded to PROPOSAL_SENT
+      await service.createBill({ customerId: 32, leadId: 302, items: [plan()], idempotencyKey: 'prop-lead-won' }, admin);
+      expect(leads[1].status).toBe('WON');
+      expect(leads[1].stageId).toBe(9);
+    });
+  });
 });
