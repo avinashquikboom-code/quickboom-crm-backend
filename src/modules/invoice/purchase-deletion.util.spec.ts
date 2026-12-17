@@ -4,7 +4,7 @@ import { hardDeletePurchasesGlobal } from './purchase-deletion.util';
 describe('hardDeletePurchasesGlobal', () => {
   it('permanently deletes invoice, exclusive PaymentHistory, orphaned subscription, installments, and unstarted work while preserving AuditLog snapshot', async () => {
     const invoiceDeleteMany = jest.fn().mockResolvedValue({ count: 1 });
-    const phUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+    const phDeleteMany = jest.fn().mockResolvedValue({ count: 1 });
     const subDeleteMany = jest.fn().mockResolvedValue({ count: 1 });
     const instDeleteMany = jest.fn().mockResolvedValue({ count: 2 });
     const workTaskDeleteMany = jest.fn().mockResolvedValue({ count: 3 });
@@ -38,7 +38,7 @@ describe('hardDeletePurchasesGlobal', () => {
       },
       paymentHistory: {
         findMany: jest.fn().mockResolvedValue([{ id: 300 }]),
-        updateMany: phUpdateMany,
+        deleteMany: phDeleteMany,
       },
       appStoreTransaction: { findFirst: jest.fn().mockResolvedValue(null) },
       invoicePayment: { findMany: jest.fn().mockResolvedValue([]) },
@@ -89,10 +89,8 @@ describe('hardDeletePurchasesGlobal', () => {
     );
 
     expect(invoiceDeleteMany).toHaveBeenCalledWith({ where: { id: { in: [10] } } });
-    // payment transaction is retained (soft-deleted), never hard-deleted
-    expect(phUpdateMany).toHaveBeenCalledWith({
+    expect(phDeleteMany).toHaveBeenCalledWith({
       where: { id: { in: [300] } },
-      data: { deletedAt: expect.any(Date) },
     });
     expect(subDeleteMany).toHaveBeenCalledWith({ where: { id: { in: [77] } } });
     expect(workTaskDeleteMany).toHaveBeenCalledWith({ where: { workId: { in: [501] } } });
@@ -101,7 +99,7 @@ describe('hardDeletePurchasesGlobal', () => {
 
   it('preserves shared PaymentHistory and shared subscription referenced by another invoice', async () => {
     const subDeleteMany = jest.fn();
-    const phUpdateMany = jest.fn();
+    const phDeleteMany = jest.fn();
     const tx: any = {
       invoice: {
         findMany: jest
@@ -123,7 +121,7 @@ describe('hardDeletePurchasesGlobal', () => {
       },
       paymentHistory: {
         findMany: jest.fn().mockResolvedValue([{ id: 400 }]),
-        updateMany: phUpdateMany,
+        deleteMany: phDeleteMany,
       },
       appStoreTransaction: { findFirst: jest.fn().mockResolvedValue(null) },
       invoicePayment: {
@@ -141,7 +139,7 @@ describe('hardDeletePurchasesGlobal', () => {
     expect(res.deletedSubscriptionIds).toEqual([]);
     expect(res.deletedPaymentHistoryCount).toBe(0);
     expect(subDeleteMany).not.toHaveBeenCalled();
-    expect(phUpdateMany).not.toHaveBeenCalled();
+    expect(phDeleteMany).not.toHaveBeenCalled();
   });
 
   it('blocks permanent deletion when linked to an AppStoreTransaction', async () => {
@@ -171,8 +169,8 @@ describe('hardDeletePurchasesGlobal', () => {
     );
   });
 
-  it('also retires the Purchase History row whose number only matches the derived invoice number (#QB-… -> INV-2026-…)', async () => {
-    const phUpdateMany = jest.fn().mockResolvedValue({ count: 1 });
+  it('also deletes the Purchase History row whose number only matches the derived invoice number (#QB-… -> INV-2026-…)', async () => {
+    const phDeleteMany = jest.fn().mockResolvedValue({ count: 1 });
     const tx: any = {
       invoice: {
         findMany: jest.fn().mockResolvedValueOnce([
@@ -196,7 +194,7 @@ describe('hardDeletePurchasesGlobal', () => {
             { id: 900, customerId: 170, orderNumber: '#QB-ABC123', invoiceUrl: null, createdAt: new Date('2026-03-01') },
             { id: 901, customerId: 170, orderNumber: '#QB-OTHER9', invoiceUrl: null, createdAt: new Date('2026-03-02') },
           ]),
-        updateMany: phUpdateMany,
+        deleteMany: phDeleteMany,
       },
       invoicePayment: { findMany: jest.fn().mockResolvedValue([]) },
       subscriptionInstallment: { deleteMany: jest.fn() },
@@ -207,15 +205,14 @@ describe('hardDeletePurchasesGlobal', () => {
     const res = await hardDeletePurchasesGlobal(prisma, [20], { id: 1 });
 
     expect(res.deletedPaymentHistoryCount).toBe(1);
-    // only the matching purchase is retired; the unrelated purchase (901) is untouched
-    expect(phUpdateMany).toHaveBeenCalledWith({
+    // only the matching purchase is deleted; the unrelated purchase (901) is untouched
+    expect(phDeleteMany).toHaveBeenCalledWith({
       where: { id: { in: [900] } },
-      data: { deletedAt: expect.any(Date) },
     });
   });
 
   it('does not treat "Order: 1" as a reference to order 12', async () => {
-    const phUpdateMany = jest.fn();
+    const phDeleteMany = jest.fn();
     const tx: any = {
       invoice: {
         findMany: jest.fn().mockResolvedValueOnce([
@@ -230,7 +227,7 @@ describe('hardDeletePurchasesGlobal', () => {
           .mockResolvedValueOnce([
             { id: 1, customerId: 170, orderNumber: null, invoiceUrl: null, createdAt: new Date('2026-01-01') },
           ]),
-        updateMany: phUpdateMany,
+        deleteMany: phDeleteMany,
       },
       invoicePayment: { findMany: jest.fn().mockResolvedValue([]) },
       subscriptionInstallment: { deleteMany: jest.fn() },
@@ -239,6 +236,6 @@ describe('hardDeletePurchasesGlobal', () => {
     const prisma: any = { $transaction: jest.fn(async (cb: any) => cb(tx)) };
     const res = await hardDeletePurchasesGlobal(prisma, [21], { id: 1 });
     expect(res.deletedPaymentHistoryCount).toBe(0);
-    expect(phUpdateMany).not.toHaveBeenCalled();
+    expect(phDeleteMany).not.toHaveBeenCalled();
   });
 });

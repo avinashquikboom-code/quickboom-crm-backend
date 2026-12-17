@@ -48,9 +48,9 @@ export interface GlobalPurchaseDeleteResult {
  * 4. Identifies orphaned `CustomerSubscription`s (no other Invoice references them)
  *    and removes their unstarted Work/WorkTask calendar schedules, schedule logs,
  *    installments, and custom plan orders.
- * 5. Soft-deletes (deletedAt) only exclusive `PaymentHistory` rows (never shared with other
- *    invoices). The transaction rows are retained for accounting/refund evidence but vanish from
- *    customer Orders / Purchase History and can no longer be reconciled back into an invoice.
+ * 5. Permanently deletes only exclusive `PaymentHistory` rows (never shared with other
+ *    invoices), so the purchase leaves customer Orders / Purchase History and cannot be
+ *    reconciled back into an invoice.
  * 6. Permanently deletes `Invoice` rows (cascades InvoiceItem, InvoicePayment,
  *    InvoiceCommunicationLog, PosSalesReturn) and orphaned `CustomerSubscription`s.
  */
@@ -331,16 +331,14 @@ export async function hardDeletePurchasesGlobal(
         where: { id: { in: foundIds } },
       });
 
-      // 6. Retire exclusive PaymentHistory rows (soft delete: the transaction record is preserved for
-      //    accounting, refunds and audit, but hidden from customer purchase history & reconciliation).
+      // 6. Permanently delete exclusive PaymentHistory rows (hard delete; shared rows are never touched).
       let deletedPaymentHistoryCount = 0;
       if (
         exclusivePaymentHistoryIds.length > 0 &&
-        tx.paymentHistory?.updateMany
+        tx.paymentHistory?.deleteMany
       ) {
-        const phRes = await tx.paymentHistory.updateMany({
+        const phRes = await tx.paymentHistory.deleteMany({
           where: { id: { in: exclusivePaymentHistoryIds } },
-          data: { deletedAt: now },
         });
         deletedPaymentHistoryCount = Number(
           phRes?.count ?? exclusivePaymentHistoryIds.length,
@@ -357,7 +355,7 @@ export async function hardDeletePurchasesGlobal(
       logger.log(
         `[PURCHASE_DELETE] outcome=SUCCESS actor=${actorName}(${actorId ?? 'n/a'}) module=${moduleName} ` +
           `invoiceIds=[${foundIds.join(',')}] subscriptionIds=[${orphanSubIds.join(',')}] ` +
-          `works=${deletedWorkCount} paymentRowsRetired=${deletedPaymentHistoryCount} at=${now.toISOString()}`,
+          `works=${deletedWorkCount} paymentRowsDeleted=${deletedPaymentHistoryCount} at=${now.toISOString()}`,
       );
 
       return {
