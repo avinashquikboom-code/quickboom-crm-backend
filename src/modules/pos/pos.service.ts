@@ -1823,6 +1823,13 @@ export class PosService {
             previousStage: stageResult.fromStage ?? null,
             newStage: stageResult.toStage ?? null,
             sentById: Number(user?.id) || null,
+            sentByName:
+              [user?.firstName, user?.lastName].filter(Boolean).join(' ') ||
+              user?.name ||
+              user?.email ||
+              null,
+            proposalStatus: sent && proposal.status === 'DRAFT' ? 'SENT' : proposal.status,
+            posReference: `POS-PROPOSAL:${proposal.proposalNumber}`,
           },
         },
       });
