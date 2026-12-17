@@ -120,7 +120,7 @@ export class AccountDeletionWorker implements OnModuleInit, OnModuleDestroy {
         }
         return;
       case 'PERMANENT_DELETE':
-        await this.customers.permanentDeleteCustomer(cid, actor, reason);
+        await this.customers.permanentDeleteCustomer(cid, actor, reason, { confirm: true });
         return;
     }
   }

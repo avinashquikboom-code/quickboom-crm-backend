@@ -16,6 +16,7 @@ import { LeadStageEmailDeliveryService } from './lead-stage-email-delivery.servi
 import { LeadPlanProposalService } from './lead-plan-proposal.service';
 import { EmailModule } from '../email/email.module';
 import { InvoiceModule } from '../invoice/invoice.module';
+import { DataDependencyAuditService } from '../customer/data-dependency-audit.service';
 
 @Module({
   imports: [
@@ -29,7 +30,7 @@ import { InvoiceModule } from '../invoice/invoice.module';
     InvoiceModule,
   ],
   controllers: [LeadController],
-  providers: [LeadService, LeadRepository, LeadStageOutboxWorker, LeadStageWhatsappDeliveryService, LeadStageEmailDeliveryService, LeadPlanProposalService, VisitorLeadActionsGuard, CrmEmployeeAccessGuard],
+  providers: [LeadService, LeadRepository, LeadStageOutboxWorker, LeadStageWhatsappDeliveryService, LeadStageEmailDeliveryService, LeadPlanProposalService, VisitorLeadActionsGuard, CrmEmployeeAccessGuard, DataDependencyAuditService],
   exports: [LeadService, LeadRepository, LeadStageWhatsappDeliveryService, LeadStageEmailDeliveryService, LeadPlanProposalService],
 })
 export class LeadModule {}

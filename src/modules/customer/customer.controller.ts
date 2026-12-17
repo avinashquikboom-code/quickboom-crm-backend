@@ -32,6 +32,7 @@ import { isUserSuperAdmin, isUserAdmin, isUserAdminOrStaff } from '../../common/
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
 import { CustomerMobilePermissionService } from './customer-mobile-permission.service';
+import { DataDependencyAuditService } from './data-dependency-audit.service';
 
 /** Numeric PK (or negative synthetic lead ID) — prevents /customer/:id from capturing paths like /customer/influencers */
 const NUMERIC_CUSTOMER_ID = ':id(-?\\d+)';
@@ -52,6 +53,7 @@ export class CustomerController {
     private readonly workService: WorkService,
     private readonly aiCreditService: AiCreditService,
     private readonly customerMobilePermissionService: CustomerMobilePermissionService,
+    private readonly dataAuditService: DataDependencyAuditService,
   ) {}
 
   @Get(['calendar', '/customer/calendar'])
@@ -503,9 +505,21 @@ export class CustomerController {
   }
 
   @Post('bulk-delete')
-  @ApiOperation({ summary: 'Archive customers and cancel their unstarted schedules' })
-  async bulkRemove(@Body() body: { ids?: Array<number | string>; reason?: string }, @CurrentUser() user: any) {
-    return this.customerService.bulkDeleteCustomersPermanently(body?.ids || [], user, body?.reason);
+  @ApiOperation({ summary: 'Permanently hard-delete customers (Super Admin only)' })
+  async bulkRemove(
+    @Body() body: { ids?: Array<number | string>; reason?: string; confirm?: boolean; confirmation?: string },
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.bulkDeleteCustomersPermanently(body?.ids || [], user, body?.reason, {
+      confirm: body?.confirm,
+      confirmation: body?.confirmation,
+    });
+  }
+
+  @Get(`${NUMERIC_CUSTOMER_ID}/data-audit`)
+  @ApiOperation({ summary: 'Read-only database-wide dependency audit and hard-delete preview for a customer' })
+  async dataAudit(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.dataAuditService.auditCustomer(id, user);
   }
 
   @Get(`${NUMERIC_CUSTOMER_ID}/deletion-impact`)
@@ -515,13 +529,16 @@ export class CustomerController {
   }
 
   @Delete(NUMERIC_CUSTOMER_ID)
-  @ApiOperation({ summary: 'Permanently delete customer and its explicitly linked CRM lead (financial/audit records retained)' })
+  @ApiOperation({ summary: 'Permanently hard-delete customer and its explicitly linked CRM lead (Super Admin only)' })
   async remove(
     @Param('id') id: string,
     @CurrentUser() user: any,
-    @Body() body?: { reason?: string },
+    @Body() body?: { reason?: string; confirm?: boolean; confirmation?: string },
   ) {
-    return this.customerService.deleteCustomerPermanently(id, user, body?.reason);
+    return this.customerService.deleteCustomerPermanently(id, user, body?.reason, {
+      confirm: body?.confirm,
+      confirmation: body?.confirmation,
+    });
   }
 
   @Post([`${NUMERIC_CUSTOMER_ID}/restore`, `/admin/crm/customers/${NUMERIC_CUSTOMER_ID}/restore`])
@@ -534,24 +551,29 @@ export class CustomerController {
   }
 
   @Delete([`${NUMERIC_CUSTOMER_ID}/permanent`, `/admin/crm/customers/${NUMERIC_CUSTOMER_ID}/permanent`])
-  @ApiOperation({ summary: 'Permanently delete a customer while preserving financial and audit retention records' })
+  @ApiOperation({ summary: 'Permanently hard-delete a customer while preserving financial and audit retention records' })
   async permanentDeleteCustomer(
     @Param('id') id: string,
     @CurrentUser() user: any,
-    @Body() body?: { reason?: string },
+    @Body() body?: { reason?: string; confirm?: boolean; confirmation?: string },
   ) {
     return this.customerService.permanentDeleteCustomer(id, user, body?.reason, {
       requireSoftDeleted: true,
+      confirm: body?.confirm,
+      confirmation: body?.confirmation,
     });
   }
 
   @Post(['recycle-bin/bulk-permanent-delete', '/admin/crm/customers/recycle-bin/bulk-permanent-delete'])
-  @ApiOperation({ summary: 'Permanently delete multiple soft-deleted customers from the Recycle Bin' })
+  @ApiOperation({ summary: 'Permanently hard-delete multiple soft-deleted customers from the Recycle Bin' })
   async bulkPermanentDeleteCustomers(
-    @Body() body: { ids?: Array<number | string>; reason?: string },
+    @Body() body: { ids?: Array<number | string>; reason?: string; confirm?: boolean; confirmation?: string },
     @CurrentUser() user: any,
   ) {
-    return this.customerService.bulkPermanentDeleteCustomers(body?.ids || [], user, body?.reason);
+    return this.customerService.bulkPermanentDeleteCustomers(body?.ids || [], user, body?.reason, {
+      confirm: body?.confirm,
+      confirmation: body?.confirmation,
+    });
   }
 
   @Get([`${NUMERIC_CUSTOMER_ID}/reset-summary`, `admin/customers/${NUMERIC_CUSTOMER_ID}/reset-summary`])
