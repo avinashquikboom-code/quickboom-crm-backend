@@ -6457,70 +6457,17 @@ export class CustomerService {
 
         const cleanPhone = String(customer.phone || '').trim() || null;
 
-        targetUserId = await this.prisma.$transaction(async (tx) => {
-          const conflictingEmail = await tx.user.findFirst({
-            where: { email: normalizedEmail, deletedAt: null },
-            select: { id: true, customerId: true },
-          });
-          if (conflictingEmail) {
-            throw new ConflictException(
-              'A login account with this email address already exists. Duplicate accounts cannot be created.',
-            );
-          }
-
-          let safePhone: string | null = cleanPhone;
-          if (cleanPhone) {
-            const phoneOwner = await tx.user.findFirst({
-              where: { phone: cleanPhone },
-              select: { id: true },
-            });
-            if (phoneOwner) {
-              safePhone = null;
-            }
-          }
-
-          let customerRole = await tx.role.findFirst({
-            where: { customerId: customer.id, type: RoleType.CUSTOMER_ADMIN, deletedAt: null },
-          });
-          if (!customerRole) {
-            customerRole = await tx.role.create({
-              data: {
-                customerId: customer.id,
-                name: 'Customer Administrator',
-                type: RoleType.CUSTOMER_ADMIN,
-                description: 'Customer portal access',
-              },
-            });
-          }
-
-          const parts = String(customer.name || 'Customer').trim().split(/\s+/);
-          const firstName = parts[0] || 'Customer';
-          const lastName = parts.slice(1).join(' ');
-
-          const createdUser = await tx.user.create({
-            data: {
-              customerId: customer.id,
-              email: normalizedEmail,
-              phone: safePhone,
-              firstName,
-              lastName,
-              passwordHash,
-              isActive: customer.isActive !== false,
-              isVerified: true,
-              mustChangePassword: false,
-            },
-          });
-
-          await tx.userRole.create({
-            data: {
-              userId: createdUser.id,
-              roleId: customerRole.id,
-            },
-          });
-
-          return createdUser.id;
-        });
-        accountCreated = true;
+        const resolution = await this.prisma.$transaction((tx) =>
+          this.resolveOrCreateCustomerAuthUserInTx(tx, {
+            customer,
+            loginEmail: normalizedEmail,
+            cleanPhone,
+            passwordHash,
+            preserveExistingPassword: false,
+          }),
+        );
+        targetUserId = resolution.userId;
+        accountCreated = resolution.accountCreated;
       }
 
       await this.logCustomerPasswordAudit({
@@ -6798,26 +6745,354 @@ export class CustomerService {
     }
 
     const passwordHash = await hashCustomerPassword(tempPassword);
-    const createdUserId = await this.prisma.$transaction(async (tx) => {
-      const existingEmail = await tx.user.findFirst({
-        where: { email: { equals: loginEmail, mode: 'insensitive' }, deletedAt: null },
-        select: { id: true },
+    const cleanPhone = String(customer.phone || '').trim() || null;
+    const resolution = await this.prisma.$transaction((tx) =>
+      this.resolveOrCreateCustomerAuthUserInTx(tx, {
+        customer,
+        loginEmail,
+        cleanPhone,
+        passwordHash,
+        preserveExistingPassword: true,
+      }),
+    );
+
+    await this.logCustomerPasswordAudit({
+      adminUserId: actor?.id,
+      customerId: customer.id,
+      action: 'CUSTOMER_TEMP_PASSWORD_INITIALIZED',
+      status: 'SUCCESS',
+      details: {
+        targetUserId: resolution.userId,
+        accountCreated: resolution.accountCreated,
+        reusedExisting: resolution.reusedExisting,
+        linkedFromCustomerId: resolution.linkedFromCustomerId ?? null,
+        mustChangePassword: false,
+      },
+    });
+
+    return {
+      success: true,
+      message: resolution.accountCreated
+        ? 'Customer login created with temporary default password.'
+        : resolution.reusedExisting
+          ? 'Existing customer login account verified and linked safely (existing credentials preserved).'
+          : 'Temporary default password initialized.',
+      customerId: customer.id,
+      userId: resolution.userId,
+      accountCreated: resolution.accountCreated,
+      reusedExisting: resolution.reusedExisting,
+      mustChangePassword: false,
+    };
+  }
+
+  private maskLoginIdentifier(val?: string | null): string | null {
+    const s = String(val || '').trim();
+    if (!s) return null;
+    if (s.includes('@')) {
+      const [local, domain] = s.split('@');
+      if (local.length <= 2) return `${local[0] || '*'}***@${domain}`;
+      return `${local[0]}***${local[local.length - 1]}@${domain}`;
+    }
+    const digits = s.replace(/\D/g, '');
+    return digits.length >= 4 ? `***${digits.slice(-4)}` : '***';
+  }
+
+  private sameLast10Digits(a?: string | null, b?: string | null): boolean {
+    const da = String(a || '').replace(/\D/g, '').slice(-10);
+    const db = String(b || '').replace(/\D/g, '').slice(-10);
+    return da.length === 10 && db.length === 10 && da === db;
+  }
+
+  private async resolveOrCreateCustomerAuthUserInTx(
+    tx: any,
+    opts: {
+      customer: any;
+      loginEmail: string;
+      cleanPhone: string | null;
+      passwordHash: string;
+      preserveExistingPassword: boolean;
+    },
+  ): Promise<{
+    userId: number;
+    accountCreated: boolean;
+    reusedExisting: boolean;
+    linkedFromCustomerId?: number | null;
+  }> {
+    const { customer, loginEmail, cleanPhone, passwordHash, preserveExistingPassword } = opts;
+
+    const ensureRole = async () => {
+      let customerRole = await tx.role.findFirst({
+        where: { customerId: customer.id, type: RoleType.CUSTOMER_ADMIN, deletedAt: null },
       });
-      if (existingEmail) {
-        throw new ConflictException(
-          'A login account with this identifier already exists. Duplicate accounts cannot be created.',
-        );
+      if (!customerRole) {
+        customerRole = await tx.role.create({
+          data: {
+            customerId: customer.id,
+            name: 'Customer Administrator',
+            type: RoleType.CUSTOMER_ADMIN,
+            description: 'Customer portal access',
+          },
+        });
+      }
+      return customerRole;
+    };
+
+    const ensureUserRole = async (userId: number, roleId: number) => {
+      const existingRole = await tx.userRole?.findFirst?.({
+        where: { userId, roleId },
+        select: { userId: true },
+      });
+      if (!existingRole) {
+        await tx.userRole.create({ data: { userId, roleId } });
+      }
+    };
+
+    const findConflictingUser = async () => {
+      const byEmail = await tx.user.findFirst({
+        where: { email: { equals: loginEmail, mode: 'insensitive' }, deletedAt: null },
+        select: {
+          id: true,
+          customerId: true,
+          email: true,
+          phone: true,
+          passwordHash: true,
+          isVerified: true,
+          isActive: true,
+        },
+      });
+      if (byEmail) return { user: byEmail, matchedBy: 'EMAIL' as const };
+
+      if (cleanPhone) {
+        const byPhone = await tx.user.findFirst({
+          where: { phone: cleanPhone, deletedAt: null },
+          select: {
+            id: true,
+            customerId: true,
+            email: true,
+            phone: true,
+            passwordHash: true,
+            isVerified: true,
+            isActive: true,
+          },
+        });
+        if (byPhone) return { user: byPhone, matchedBy: 'PHONE' as const };
+      }
+      return null;
+    };
+
+    const existingMatch = await findConflictingUser();
+    if (existingMatch) {
+      const { user: existingUser, matchedBy } = existingMatch;
+      const otherCust = existingUser.customerId
+        ? await tx.customer.findUnique({
+            where: { id: existingUser.customerId },
+            select: { id: true, phone: true, leadId: true, deletedAt: true, isDeleted: true },
+          })
+        : null;
+
+      const sameCustomer = Number(existingUser.customerId) === Number(customer.id);
+      const isOrphanOrDeletedCustomer =
+        existingUser.customerId == null || Boolean(otherCust?.deletedAt || otherCust?.isDeleted);
+      const verifiedSameOwner =
+        Boolean(otherCust) &&
+        this.sameLast10Digits(otherCust?.phone || existingUser.phone, customer.phone) &&
+        (otherCust?.leadId == null ||
+          (customer as any).leadId == null ||
+          Number(otherCust?.leadId) === Number((customer as any).leadId));
+
+      if (!sameCustomer && !isOrphanOrDeletedCustomer && !verifiedSameOwner) {
+        throw new ConflictException({
+          statusCode: 409,
+          code: 'DUPLICATE_LOGIN_IDENTIFIER_CONFLICT',
+          message:
+            'A login account with this identifier already belongs to another active customer. Use Admin Conflict Resolution to verify and link safely.',
+          conflict: {
+            identifierType: matchedBy,
+            maskedIdentifier: this.maskLoginIdentifier(
+              matchedBy === 'EMAIL' ? existingUser.email : existingUser.phone,
+            ),
+            targetCustomerId: customer.id,
+            conflictingCustomerId: existingUser.customerId,
+            conflictingUserId: existingUser.id,
+          },
+        });
       }
 
-      const cleanPhone = String(customer.phone || '').trim() || null;
-      let safePhone: string | null = cleanPhone;
-      if (cleanPhone) {
-        const phoneOwner = await tx.user.findFirst({
-          where: { phone: cleanPhone, deletedAt: null },
-          select: { id: true },
-        });
-        if (phoneOwner) safePhone = null;
+      // Safe reuse / link to canonical customer without creating a duplicate User
+      const hasExistingPassword =
+        typeof existingUser.passwordHash === 'string' && existingUser.passwordHash.trim().length > 0;
+      const updateData: any = {
+        ...(!sameCustomer ? { customerId: customer.id } : {}),
+        ...(customer.isActive !== false ? { isActive: true } : {}),
+      };
+      if (!preserveExistingPassword || !hasExistingPassword || !existingUser.isVerified) {
+        updateData.passwordHash = passwordHash;
+        updateData.isVerified = true;
+        updateData.mustChangePassword = false;
       }
+
+      if (Object.keys(updateData).length > 0) {
+        await tx.user.update({ where: { id: existingUser.id }, data: updateData });
+      }
+      const role = await ensureRole();
+      await ensureUserRole(existingUser.id, role.id);
+
+      return {
+        userId: existingUser.id,
+        accountCreated: false,
+        reusedExisting: true,
+        linkedFromCustomerId: sameCustomer ? null : existingUser.customerId,
+      };
+    }
+
+    let safePhone: string | null = cleanPhone;
+    if (cleanPhone) {
+      const phoneOwner = await tx.user.findFirst({
+        where: { phone: cleanPhone, deletedAt: null },
+        select: { id: true },
+      });
+      if (phoneOwner) safePhone = null;
+    }
+
+    const customerRole = await ensureRole();
+    const parts = String(customer.name || 'Customer').trim().split(/\s+/);
+
+    try {
+      const created = await tx.user.create({
+        data: {
+          customerId: customer.id,
+          email: loginEmail,
+          phone: safePhone,
+          firstName: parts[0] || 'Customer',
+          lastName: parts.slice(1).join(' '),
+          passwordHash,
+          isActive: customer.isActive !== false,
+          isVerified: true,
+          mustChangePassword: false,
+        },
+      });
+      await ensureUserRole(created.id, customerRole.id);
+      return { userId: created.id, accountCreated: true, reusedExisting: false };
+    } catch (err: any) {
+      // Handle concurrent P2002 unique constraint race gracefully
+      if (err?.code === 'P2002') {
+        const raced = await findConflictingUser();
+        if (raced && Number(raced.user.customerId) === Number(customer.id)) {
+          await ensureUserRole(raced.user.id, customerRole.id);
+          return { userId: raced.user.id, accountCreated: false, reusedExisting: true };
+        }
+        throw new ConflictException({
+          statusCode: 409,
+          code: 'DUPLICATE_LOGIN_IDENTIFIER_CONFLICT',
+          message:
+            'A login account with this identifier already exists due to a concurrent request. Refresh and verify the existing account.',
+          conflict: {
+            identifierType: 'EMAIL',
+            maskedIdentifier: this.maskLoginIdentifier(loginEmail),
+            targetCustomerId: customer.id,
+            conflictingCustomerId: raced?.user?.customerId ?? null,
+            conflictingUserId: raced?.user?.id ?? null,
+          },
+        });
+      }
+      throw err;
+    }
+  }
+
+  async inspectCustomerLoginConflict(id: string | number, actor: any) {
+    const customerId = await this.resolveOrMaterializeCustomerId(id);
+    this.assertAdminCustomerPasswordAccess(actor, customerId);
+
+    const { customer, authUser } = await this.findCustomerWithAuthAccount(customerId);
+    const normalizedEmail = String(customer.email || '').trim().toLowerCase();
+    const cleanPhone = String(customer.phone || '').trim() || null;
+
+    const conflicts: any[] = [];
+    if (normalizedEmail) {
+      const emailUsers = await this.prisma.user.findMany({
+        where: {
+          email: { equals: normalizedEmail, mode: 'insensitive' },
+          deletedAt: null,
+          NOT: { customerId: customer.id },
+        },
+        select: { id: true, customerId: true, email: true, phone: true, isVerified: true, isActive: true },
+        take: 10,
+      });
+      for (const u of emailUsers) {
+        conflicts.push({
+          identifierType: 'EMAIL',
+          maskedIdentifier: this.maskLoginIdentifier(u.email),
+          conflictingUserId: u.id,
+          conflictingCustomerId: u.customerId,
+          isVerified: u.isVerified,
+          isActive: u.isActive,
+        });
+      }
+    }
+    if (cleanPhone) {
+      const phoneUsers = await this.prisma.user.findMany({
+        where: {
+          phone: cleanPhone,
+          deletedAt: null,
+          NOT: { customerId: customer.id },
+        },
+        select: { id: true, customerId: true, email: true, phone: true, isVerified: true, isActive: true },
+        take: 10,
+      });
+      for (const u of phoneUsers) {
+        if (!conflicts.some((c) => c.conflictingUserId === u.id)) {
+          conflicts.push({
+            identifierType: 'PHONE',
+            maskedIdentifier: this.maskLoginIdentifier(u.phone),
+            conflictingUserId: u.id,
+            conflictingCustomerId: u.customerId,
+            isVerified: u.isVerified,
+            isActive: u.isActive,
+          });
+        }
+      }
+    }
+
+    return {
+      customerId: customer.id,
+      customerName: customer.companyName || customer.name,
+      hasOwnAuthAccount: Boolean(authUser),
+      ownUserId: authUser?.id ?? null,
+      conflictCount: conflicts.length,
+      conflicts,
+    };
+  }
+
+  async resolveCustomerLoginConflict(
+    id: string | number,
+    actor: any,
+    body: { targetUserId: number; confirm?: boolean; reason?: string },
+  ) {
+    const customerId = await this.resolveOrMaterializeCustomerId(id);
+    this.assertAdminCustomerPasswordAccess(actor, customerId);
+
+    if (body?.confirm !== true) {
+      throw new BadRequestException('Explicit confirmation (confirm: true) is required to link an existing login account.');
+    }
+    const reason = String(body?.reason || '').trim();
+    if (!reason) {
+      throw new BadRequestException('An audit reason is required to resolve a login account conflict.');
+    }
+    const targetUserId = Number(body?.targetUserId);
+    if (!Number.isInteger(targetUserId) || targetUserId <= 0) {
+      throw new BadRequestException('A valid targetUserId is required.');
+    }
+
+    const { customer } = await this.findCustomerWithAuthAccount(customerId);
+    const result = await this.prisma.$transaction(async (tx) => {
+      const targetUser = await tx.user.findUnique({
+        where: { id: targetUserId },
+        select: { id: true, customerId: true, email: true, phone: true, deletedAt: true },
+      });
+      if (!targetUser || targetUser.deletedAt) {
+        throw new NotFoundException(`User #${targetUserId} not found.`);
+      }
+      const previousCustomerId = targetUser.customerId ?? null;
 
       let customerRole = await tx.role.findFirst({
         where: { customerId: customer.id, type: RoleType.CUSTOMER_ADMIN, deletedAt: null },
@@ -6833,45 +7108,46 @@ export class CustomerService {
         });
       }
 
-      const parts = String(customer.name || 'Customer').trim().split(/\s+/);
-      const created = await tx.user.create({
+      await tx.user.update({
+        where: { id: targetUserId },
+        data: { customerId: customer.id, isActive: customer.isActive !== false },
+      });
+      const hasRole = await tx.userRole?.findFirst?.({
+        where: { userId: targetUserId, roleId: customerRole.id },
+        select: { userId: true },
+      });
+      if (!hasRole) {
+        await tx.userRole.create({ data: { userId: targetUserId, roleId: customerRole.id } });
+      }
+
+      await tx.auditLog?.create?.({
         data: {
           customerId: customer.id,
-          email: loginEmail,
-          phone: safePhone,
-          firstName: parts[0] || 'Customer',
-          lastName: parts.slice(1).join(' '),
-          passwordHash,
-          isActive: customer.isActive !== false,
-          isVerified: true,
-          mustChangePassword: false,
+          userId: actor?.id ? Number(actor.id) : undefined,
+          action: 'CUSTOMER_LOGIN_CONFLICT_RESOLVED',
+          module: 'CUSTOMERS',
+          entityType: 'User',
+          entityId: String(targetUserId),
+          description: `Linked existing User #${targetUserId} from Customer #${previousCustomerId ?? 'none'} to Customer #${customer.id}. Reason: ${reason}`,
+          details: {
+            previousCustomerId,
+            canonicalCustomerId: customer.id,
+            targetUserId,
+            maskedEmail: this.maskLoginIdentifier(targetUser.email),
+            reason,
+          },
         },
       });
-      await tx.userRole.create({
-        data: { userId: created.id, roleId: customerRole.id },
-      });
-      return created.id;
-    });
 
-    await this.logCustomerPasswordAudit({
-      adminUserId: actor?.id,
-      customerId: customer.id,
-      action: 'CUSTOMER_TEMP_PASSWORD_INITIALIZED',
-      status: 'SUCCESS',
-      details: {
-        targetUserId: createdUserId,
-        accountCreated: true,
-        mustChangePassword: false,
-      },
+      return { previousCustomerId, targetUserId };
     });
 
     return {
       success: true,
-      message: 'Customer login created with temporary default password. Password change required on first login.',
       customerId: customer.id,
-      userId: createdUserId,
-      accountCreated: true,
-      mustChangePassword: false,
+      userId: result.targetUserId,
+      previousCustomerId: result.previousCustomerId,
+      message: 'Existing login account verified and linked to customer (existing password and history preserved).',
     };
   }
 
