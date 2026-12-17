@@ -489,6 +489,9 @@ export class PosBillingService {
           discount: totalDiscount,
           extraCharges,
           roundOff,
+          // bill-level discount as entered (type/value) so every channel can show the same breakdown
+          discountType: rawDiscountVal > 0 ? discountType : null,
+          discountValue: rawDiscountVal > 0 ? rawDiscountVal : null,
           totalAmount: grandTotal,
           paidAmount,
           balanceAmount,

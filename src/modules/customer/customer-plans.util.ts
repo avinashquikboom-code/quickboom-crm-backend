@@ -1,4 +1,5 @@
 import { buildPosProposalOffer } from '../pos/pos-proposal-offer';
+import { buildInvoicePricing, buildProposalPricing } from './customer-pricing.util';
 
 /**
  * Unified "my plans" read model for the Customer App.
@@ -222,6 +223,8 @@ export function buildSubscriptionEntry(sub: any, now = new Date()) {
     balanceAmount: amounts.balance,
     currency: 'INR',
     paymentStatus,
+    // POS-priced plans: the persisted invoice breakdown (discount / tax / extra charges), never the catalogue price.
+    pricing: posInvoice ? buildInvoicePricing(posInvoice, amounts.paid, amounts.balance) : null,
     subscriptionStatus: status,
     rawStatus: sub.status,
     isActive: status === 'ACTIVE',
@@ -276,6 +279,7 @@ export function buildPosProposalEntry(proposal: any, subscription?: { status?: s
     balanceAmount: closed ? 0 : round2(total),
     currency: offer.currency || 'INR',
     paymentStatus: 'PAYMENT_PENDING' as PlanPaymentStatus,
+    pricing: buildProposalPricing(offer),
     subscriptionStatus: (closed ? (status === 'EXPIRED' ? 'EXPIRED' : 'CANCELLED') : 'PROPOSAL_SENT') as PlanDisplayStatus,
     rawStatus: status,
     isActive: false,

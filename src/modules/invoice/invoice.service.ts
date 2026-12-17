@@ -1271,12 +1271,39 @@ export class InvoiceService {
         doc.text('TOTAL', 471, tableTop + 6, { width: 76, align: 'right' });
 
         // Itemized Table Rows
+        // Persisted POS/backend figures, printed as stored (no recalculation):
+        //   subTotal - discount + GST + extraCharges + roundOff = totalAmount
         const subTotal = Number(invoice.subTotal || 0);
         const taxAmount = Number(invoice.taxAmount || 0);
-        const totalAmount = Number(invoice.totalAmount || subTotal + taxAmount);
+        const discountAmount = Math.max(0, Number(invoice.discount || 0));
+        const extraCharges = Math.max(0, Number(invoice.extraCharges || 0));
+        const roundOffAmount = Number(invoice.roundOff || 0);
+        const totalAmount = Number(invoice.totalAmount || subTotal - discountAmount + taxAmount + extraCharges + roundOffAmount);
+        const paidSoFar = isPaid ? totalAmount : Math.min(totalAmount, Math.max(0, Number(invoice.paidAmount || 0)));
+        const balanceDue = Math.max(0, roundCurrency(totalAmount - paidSoFar));
         const isTaxCharged = taxAmount > 0.005;
         const cgst = taxAmount / 2;
         const sgst = taxAmount / 2;
+        const itemRates = Array.from(
+          new Set(((invoice.items || []) as any[]).filter((i) => Number(i.taxRate || 0) > 0).map((i) => Number(i.taxRate))),
+        );
+        // Uniform POS tax rate when known; invoices without item rows (app purchases) are 18% GST.
+        const gstRate: number | null = itemRates.length === 1 ? itemRates[0] : itemRates.length === 0 ? 18 : null;
+        const gstLabel = gstRate != null ? `GST ${gstRate}%` : 'GST';
+        const money = (n: number) => formatInrCurrency(n);
+        const discountLabel =
+          invoice.discountType && Number(invoice.discountValue || 0) > 0
+            ? `Discount (${String(invoice.discountType).toUpperCase() === 'PERCENTAGE' ? `${Number(invoice.discountValue)}%` : 'Flat'}):`
+            : 'Discount:';
+        const settlementRows: Array<{ label: string; value: string; strong?: boolean }> = [
+          { label: 'Original Price:', value: money(subTotal) },
+          ...(discountAmount > 0.005 ? [{ label: discountLabel, value: `- ${money(discountAmount)}` }] : []),
+          { label: isTaxCharged ? `Total Tax (${gstLabel}):` : 'Total Tax:', value: `+ ${money(taxAmount)}` },
+          ...(extraCharges > 0.005 ? [{ label: 'Extra Charges:', value: `+ ${money(extraCharges)}` }] : []),
+          ...(Math.abs(roundOffAmount) > 0.005 ? [{ label: 'Round Off:', value: `${roundOffAmount > 0 ? '+' : '-'} ${money(Math.abs(roundOffAmount))}` }] : []),
+        ];
+        // rows + divider + grand total + paid + balance
+        const summaryBoxHeight = Math.max(95, 24 + settlementRows.length * 13 + 8 + 3 * 15 + 8);
         const rowTop = tableTop + 28;
         const planName = this.resolveInvoicePlanName(invoice);
         const planNameHeight = doc
@@ -1303,7 +1330,7 @@ export class InvoiceService {
         doc.text('998311', 240, rowTop, { width: 60, align: 'center' });
         doc.text(formatInrCurrency(subTotal), 305, rowTop, { width: 78, align: 'right' });
         doc.text(formatInrCurrency(taxAmount), 388, rowTop, { width: 78, align: 'right' });
-        doc.font(boldFont).text(formatInrCurrency(totalAmount), 471, rowTop, {
+        doc.font(boldFont).text(formatInrCurrency(roundCurrency(subTotal - discountAmount + taxAmount)), 471, rowTop, {
           width: 76,
           align: 'right',
         });
@@ -1319,25 +1346,25 @@ export class InvoiceService {
         const summaryTop = rowBottom + 12;
 
         // Left Box: Tax Breakdown
-        doc.rect(40, summaryTop, 245, 95).fill(lightBg);
-        doc.rect(40, summaryTop, 245, 95).strokeColor(borderCol).stroke();
+        doc.rect(40, summaryTop, 245, summaryBoxHeight).fill(lightBg);
+        doc.rect(40, summaryTop, 245, summaryBoxHeight).strokeColor(borderCol).stroke();
 
         doc
           .fillColor(darkColor)
           .fontSize(8.5)
           .font(boldFont)
-          .text(isTaxCharged ? 'TAX BREAKDOWN (GST 18%)' : 'TAX BREAKDOWN', 50, summaryTop + 10);
+          .text(isTaxCharged ? `TAX BREAKDOWN (${gstLabel})` : 'TAX BREAKDOWN', 50, summaryTop + 10);
         if (isTaxCharged) {
           doc
             .fillColor(grayColor)
             .fontSize(8)
             .font(regularFont)
-            .text('CGST (9.0%):', 50, summaryTop + 26)
+            .text(gstRate != null ? `CGST (${gstRate / 2}%):` : 'CGST:', 50, summaryTop + 26)
             .text(formatInrCurrency(cgst), 160, summaryTop + 26, {
               width: 115,
               align: 'right',
             })
-            .text('SGST (9.0%):', 50, summaryTop + 42)
+            .text(gstRate != null ? `SGST (${gstRate / 2}%):` : 'SGST:', 50, summaryTop + 42)
             .text(formatInrCurrency(sgst), 160, summaryTop + 42, {
               width: 115,
               align: 'right',
@@ -1382,36 +1409,34 @@ export class InvoiceService {
             });
         }
 
-        // Right Box: Total Settlement
-        doc.rect(310, summaryTop, 245, 95).fill(lightBg);
-        doc.rect(310, summaryTop, 245, 95).strokeColor(borderCol).stroke();
+        // Right Box: Total Settlement (original -> discount -> tax -> extra -> round off -> total -> paid -> balance)
+        doc.rect(310, summaryTop, 245, summaryBoxHeight).fill(lightBg);
+        doc.rect(310, summaryTop, 245, summaryBoxHeight).strokeColor(borderCol).stroke();
 
         doc.fillColor(darkColor).fontSize(8.5).font(boldFont).text('PAYMENT SETTLEMENT', 320, summaryTop + 10);
-        doc.fillColor(grayColor).fontSize(8.5).font(regularFont)
-          .text('Taxable Value:', 320, summaryTop + 24)
-          .fillColor(darkColor).text(formatInrCurrency(subTotal), 430, summaryTop + 24, { width: 115, align: 'right' });
-
-        doc.fillColor(grayColor).text(isTaxCharged ? 'Total Tax (GST 18%):' : 'Total Tax:', 320, summaryTop + 38)
-          .fillColor(darkColor).text(formatInrCurrency(taxAmount), 430, summaryTop + 38, { width: 115, align: 'right' });
-
-        doc.moveTo(320, summaryTop + 52).lineTo(545, summaryTop + 52).strokeColor('#CBD5E1').stroke();
-
-        doc.fillColor(primaryColor).fontSize(10).font(boldFont).text('Total Paid Amount:', 320, summaryTop + 58);
-        doc.text(formatInrCurrency(isPaid ? totalAmount : 0), 430, summaryTop + 58, { width: 115, align: 'right' });
-
-        doc.fillColor(grayColor).fontSize(8).font(regularFont).text('Balance Due:', 320, summaryTop + 76);
+        let rowY = summaryTop + 24;
+        doc.fontSize(8.5).font(regularFont);
+        for (const row of settlementRows) {
+          doc.fillColor(grayColor).text(row.label, 320, rowY, { width: 105 })
+            .fillColor(darkColor).text(row.value, 430, rowY, { width: 115, align: 'right' });
+          rowY += 13;
+        }
+        doc.moveTo(320, rowY + 2).lineTo(545, rowY + 2).strokeColor('#CBD5E1').stroke();
+        rowY += 8;
+        doc.fillColor(darkColor).fontSize(9.5).font(boldFont).text('Total Payable:', 320, rowY)
+          .text(money(totalAmount), 430, rowY, { width: 115, align: 'right' });
+        rowY += 15;
+        doc.fillColor(primaryColor).fontSize(9).font(boldFont).text('Amount Paid:', 320, rowY)
+          .text(money(paidSoFar), 430, rowY, { width: 115, align: 'right' });
+        rowY += 15;
+        doc.fillColor(grayColor).fontSize(8.5).font(regularFont).text('Balance Due:', 320, rowY);
         doc
-          .fillColor(isPaid ? '#059669' : '#B45309')
+          .fillColor(balanceDue <= 0.005 ? '#059669' : '#B45309')
           .font(boldFont)
-          .text(
-            isPaid ? `${formatInrCurrency(0)} (PAID)` : formatInrCurrency(totalAmount),
-            430,
-            summaryTop + 76,
-            { width: 115, align: 'right' },
-          );
+          .text(balanceDue <= 0.005 ? `${money(0)} (PAID)` : money(balanceDue), 430, rowY, { width: 115, align: 'right' });
 
         // Official Verification Stamp & Signature Section
-        const signTop = summaryTop + 110;
+        const signTop = summaryTop + summaryBoxHeight + 15;
 
         // Paid / status stamp
         doc

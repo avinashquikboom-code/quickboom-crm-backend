@@ -41,7 +41,8 @@ import {
 } from '../../common/utils/subscription-date.util';
 import * as crypto from 'crypto';
 import { ModuleRef } from '@nestjs/core';
-import { computeAmounts, pickPosInvoice } from '../customer/customer-plans.util';
+import { computeAmounts, confirmedInvoiceReceived, pickPosInvoice } from '../customer/customer-plans.util';
+import { buildInvoicePricing } from '../customer/customer-pricing.util';
 const Razorpay = require('razorpay');
 import { EmailService } from '../email/email.service';
 import { EmailTemplateService, renderEmailTemplate } from '../email/email-template.service';
@@ -2430,7 +2431,7 @@ export class PaymentService {
       where: { id: subscriptionId, customerId, deletedAt: null },
       include: {
         plan: true,
-        invoices: { where: { deletedAt: null }, include: { payments: true } },
+        invoices: { where: { deletedAt: null }, include: { payments: true, items: true } },
         installments: { where: { deletedAt: null }, include: { paymentHistory: { select: { status: true } } } },
         payments: true,
       },
@@ -2491,6 +2492,10 @@ export class PaymentService {
       razorpayKeyId: config.keyId,
       subscriptionId: target.sub.id,
       planName: target.sub.plan?.name,
+      // Same persisted POS breakdown the plan card shows; the charged amount is always `amount` above.
+      pricing: target.invoice
+        ? buildInvoicePricing(target.invoice, confirmedInvoiceReceived(target.invoice.payments || []), target.amountDue)
+        : null,
       customer: {
         id: cid,
         name: customer?.companyName || customer?.name || 'QuikBoom Customer',
