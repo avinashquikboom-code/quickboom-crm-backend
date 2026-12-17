@@ -85,13 +85,14 @@ export class GlobalExceptionFilter implements ExceptionFilter {
         },
       );
     } else if (exception instanceof Prisma.PrismaClientValidationError) {
-      status = HttpStatus.BAD_REQUEST;
-      message = process.env.NODE_ENV === 'production' ? 'Invalid database query parameters' : exception.message;
+      status = HttpStatus.INTERNAL_SERVER_ERROR;
+      code = 'INTERNAL_SERVER_ERROR';
+      message = "We're experiencing a temporary issue. Please try again shortly.";
       appLogger.event(
         'error',
         'Prisma',
         'PRISMA_VALIDATION_ERROR',
-        `Prisma validation error on ${request.method} ${request.url}`,
+        `Prisma validation error on ${request.method} ${request.url}: ${exception.message}`,
         undefined,
         {
           requestId: reqCtx?.requestId,
