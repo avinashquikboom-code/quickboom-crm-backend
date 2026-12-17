@@ -1118,6 +1118,8 @@ model Invoice {
   salespersonName         String?
   extraCharges            Float                     @default(0)
   roundOff                Float                     @default(0)
+  discountType            String?
+  discountValue           Float?
   orderStatus             String?                   @default("COMPLETED")
   leadId                  Int?
   idempotencyKey          String?                   @unique

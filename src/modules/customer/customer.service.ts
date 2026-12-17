@@ -6050,7 +6050,7 @@ export class CustomerService {
       include: {
         plan: true,
         customPlanOrders: { select: { id: true } },
-        invoices: { where: { deletedAt: null }, include: { payments: true } },
+        invoices: { where: { deletedAt: null }, include: { payments: true, items: true } },
         installments: { where: { deletedAt: null }, include: { paymentHistory: { select: { status: true } } } },
         payments: true,
       },
