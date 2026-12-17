@@ -6294,7 +6294,9 @@ export class CustomerService {
       this.validateCustomerPasswordInput(params.dto);
 
       const passwordHash = await bcrypt.hash(params.dto.newPassword, 10);
-      const forcePasswordChange = Boolean(params.dto.forcePasswordChange);
+      // The Customer App no longer forces a password change; the DTO option is accepted for backward
+      // compatibility but ignored (customers change their password voluntarily from Profile).
+      const forcePasswordChange = false;
 
       let targetUserId: number;
       let accountCreated = false;
@@ -6308,7 +6310,7 @@ export class CustomerService {
               isVerified: true,
               ...(customer.isActive !== false ? { isActive: true } : {}),
               ...((authUser as any).customerId == null ? { customerId: customer.id } : {}),
-              mustChangePassword: forcePasswordChange,
+              mustChangePassword: false,
             },
           });
 
@@ -6388,7 +6390,7 @@ export class CustomerService {
               passwordHash,
               isActive: customer.isActive !== false,
               isVerified: true,
-              mustChangePassword: forcePasswordChange,
+              mustChangePassword: false,
             },
           });
 
@@ -6514,7 +6516,7 @@ export class CustomerService {
       provisioningStatus: result.status,
       passwordInitialized: result.passwordInitialized,
       accountCreated: result.userCreated,
-      mustChangePassword: result.success ? true : undefined,
+      mustChangePassword: result.success ? false : undefined,
       error: result.error,
     };
   }
@@ -6631,7 +6633,7 @@ export class CustomerService {
             isVerified: true,
             ...(customer.isActive !== false ? { isActive: true } : {}),
             ...(userRecord?.customerId == null ? { customerId: customer.id } : {}),
-            mustChangePassword: true,
+            mustChangePassword: false,
           },
         });
         await tx.refreshToken.updateMany({
@@ -6651,7 +6653,7 @@ export class CustomerService {
         details: {
           targetUserId: authUser.id,
           accountCreated: false,
-          mustChangePassword: true,
+          mustChangePassword: false,
         },
       });
 
@@ -6661,7 +6663,7 @@ export class CustomerService {
         customerId: customer.id,
         userId: authUser.id,
         accountCreated: false,
-        mustChangePassword: true,
+        mustChangePassword: false,
       };
     }
 
@@ -6725,7 +6727,7 @@ export class CustomerService {
           passwordHash,
           isActive: customer.isActive !== false,
           isVerified: true,
-          mustChangePassword: true,
+          mustChangePassword: false,
         },
       });
       await tx.userRole.create({
@@ -6742,7 +6744,7 @@ export class CustomerService {
       details: {
         targetUserId: createdUserId,
         accountCreated: true,
-        mustChangePassword: true,
+        mustChangePassword: false,
       },
     });
 
@@ -6752,7 +6754,7 @@ export class CustomerService {
       customerId: customer.id,
       userId: createdUserId,
       accountCreated: true,
-      mustChangePassword: true,
+      mustChangePassword: false,
     };
   }
 

@@ -20,7 +20,7 @@ describe('Lead Won Default Temporary Password Provisioning', () => {
     else process.env.CUSTOMER_DEFAULT_PASSWORD = origLegacy;
   });
 
-  it('provisions email Won lead with hashed temp password, isVerified=true, mustChangePassword=true, and no secret leak', async () => {
+  it('provisions email Won lead with hashed temp password, isVerified=true, mustChangePassword=false (no forced change), and no secret leak', async () => {
     let createdUser: any = null;
     const mockPrisma: any = {
       customer: {
@@ -61,7 +61,7 @@ describe('Lead Won Default Temporary Password Provisioning', () => {
     expect(result.loginStatus).toBe('TEMP_PASSWORD_READY');
     expect(createdUser.isActive).toBe(true);
     expect(createdUser.isVerified).toBe(true);
-    expect(createdUser.mustChangePassword).toBe(true);
+    expect(createdUser.mustChangePassword).toBe(false);
     expect(bcrypt.compareSync('QbTemp#2026', createdUser.passwordHash)).toBe(true);
     expect(JSON.stringify(result)).not.toContain('QbTemp#2026');
   });
@@ -107,7 +107,7 @@ describe('Lead Won Default Temporary Password Provisioning', () => {
     expect(result.loginStatus).toBe('TEMP_PASSWORD_READY');
     expect(createdUser.phone).toBe('+919876501234');
     expect(createdUser.email).toBe('mobile-919876501234@customer.quikboom.local');
-    expect(createdUser.mustChangePassword).toBe(true);
+    expect(createdUser.mustChangePassword).toBe(false);
     expect(bcrypt.compareSync('QbTemp#2026', createdUser.passwordHash)).toBe(true);
   });
 
@@ -205,7 +205,7 @@ describe('Lead Won Default Temporary Password Provisioning', () => {
     });
 
     expect(initRes.success).toBe(true);
-    expect(initRes.mustChangePassword).toBe(true);
+    expect(initRes.mustChangePassword).toBe(false);
     expect(state.user.isVerified).toBe(true);
     expect(bcrypt.compareSync('QbTemp#2026', state.user.passwordHash)).toBe(true);
 

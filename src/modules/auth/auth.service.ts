@@ -1615,7 +1615,8 @@ export class AuthService {
       lastName: cleanUserLastName,
       fullName: personFullName || user.firstName,
       avatar: user.avatar || null,
-      mustChangePassword: Boolean((user as any).mustChangePassword),
+      // Customer App never forces a temporary-password change (voluntary: Profile -> Change Password).
+      mustChangePassword: ['CUSTOMER', 'CUSTOMER_ADMIN', 'TENANT_ADMIN'].includes(userRole) ? false : Boolean((user as any).mustChangePassword),
       role: userRole,
       roleId: roleId,
       roleType: userRoleType,

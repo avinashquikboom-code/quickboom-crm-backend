@@ -136,10 +136,11 @@ describe('Admin Customer Password Management', () => {
     expect(res.success).toBe(true);
     expect(res.accountCreated).toBe(true);
     expect(res.hasAuthAccount).toBe(true);
-    expect(res.forcePasswordChange).toBe(true);
+    expect(res.forcePasswordChange).toBe(false);
     expect(prisma.state.users).toHaveLength(1);
     expect(await bcrypt.compare('CustStrong@2026', prisma.state.users[0].passwordHash)).toBe(true);
-    expect(prisma.state.users[0].mustChangePassword).toBe(true);
+    // admin option is ignored for customers: no forced change
+    expect(prisma.state.users[0].mustChangePassword).toBe(false);
 
     const auditPayload = JSON.stringify(auditLogService.create.mock.calls[0][0]);
     expect(auditPayload).toContain('CUSTOMER_PASSWORD_SET');

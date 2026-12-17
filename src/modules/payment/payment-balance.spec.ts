@@ -98,4 +98,50 @@ describe('customer balance payment', () => {
     expect(res.alreadyProcessed).toBe(true);
     expect(invoiceService.recordPayment).not.toHaveBeenCalled();
   });
+
+  describe('Razorpay webhook settles balance orders (app closed before verify)', () => {
+    const hook = (event: string, notes: any = goodOrder.notes, paymentId = 'pay_1') =>
+      JSON.stringify({ event, payload: { payment: { entity: { id: paymentId, order_id: 'order_1', amount: 60000, notes } } } });
+    const send = async (b: ReturnType<typeof build>, event: string, notes?: any) => {
+      (b.service as any).integrationSettingsService.getRazorpayConfig = jest.fn(async () => ({ webhookSecret: 'wh' }));
+      const raw = hook(event, notes);
+      const sig = crypto.createHmac('sha256', 'wh').update(raw).digest('hex');
+      return b.service.handleWebhook(raw, sig);
+    };
+
+    it('records the balance on payment.captured with the same checks as client verify', async () => {
+      const b = build(posSub(), goodOrder);
+      await send(b, 'payment.captured');
+      expect(b.invoiceService.recordPayment).toHaveBeenCalledTimes(1);
+      expect(b.invoiceService.recordPayment).toHaveBeenCalledWith(5, 77, expect.objectContaining({ amount: 600, gatewayPaymentId: 'pay_1' }), null);
+      expect(b.invoicePayment.update).toHaveBeenCalledWith({ where: { id: 900 }, data: { gatewayPaymentId: 'pay_1', gatewayOrderId: 'order_1' } });
+    });
+
+    it('duplicate webhook (captured + order.paid, or a retry) does not record twice', async () => {
+      const b = build(posSub(), goodOrder, { id: 900, invoiceId: 77 }); // already recorded for pay_1
+      await send(b, 'payment.captured');
+      await send(b, 'order.paid');
+      expect(b.invoiceService.recordPayment).not.toHaveBeenCalled();
+    });
+
+    it('never settles when the order does not match (amount not fully paid / wrong owner) and still answers ok', async () => {
+      for (const bad of [{ ...goodOrder, amount_paid: 0 }, { ...goodOrder, amount: 100 }, { ...goodOrder, notes: { ...goodOrder.notes, customerId: '9' } }]) {
+        const b = build(posSub(), bad);
+        await expect(send(b, 'payment.captured')).resolves.toEqual({ status: 'ok' });
+        expect(b.invoiceService.recordPayment).not.toHaveBeenCalled();
+      }
+    });
+
+    it('a failed payment event does nothing', async () => {
+      const b = build(posSub(), goodOrder);
+      await expect(send(b, 'payment.failed')).resolves.toEqual({ status: 'ok' });
+      expect(b.invoiceService.recordPayment).not.toHaveBeenCalled();
+    });
+
+    it('a rejected settlement (e.g. gateway error) is swallowed so Razorpay does not retry-storm', async () => {
+      const b = build(posSub(), goodOrder);
+      b.invoiceService.recordPayment.mockRejectedValueOnce(new Error('db down'));
+      await expect(send(b, 'payment.captured')).resolves.toEqual({ status: 'ok' });
+    });
+  });
 });

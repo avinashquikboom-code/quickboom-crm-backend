@@ -224,6 +224,41 @@ describe('Customer Mobile Login Role Validation', () => {
     expect(response.user.role).toBe('CUSTOMER');
   });
 
+  it('2c. Customer still flagged mustChangePassword (default/admin-reset password) logs in directly: flag is not surfaced, no password leak', async () => {
+    const flagged = (roleType: RoleType, id: number) => ({
+      id,
+      customerId: 11,
+      email: `flagged${id}@test.com`,
+      firstName: 'Flagged',
+      lastName: 'User',
+      passwordHash: mockHashedPassword,
+      mustChangePassword: true,
+      isActive: true,
+      isVerified: true,
+      deletedAt: null,
+      customer: { id: 11, name: 'Test Customer Workspace', isActive: true, leadId: 651, source: 'LEAD_CONVERSION' },
+      userRoles: [{ roleId: 15, role: { id: 15, customerId: 11, name: 'Customer', type: roleType } }],
+    });
+
+    for (const [roleType, id] of [[RoleType.CUSTOM, 31], [RoleType.CUSTOMER_ADMIN, 32]] as const) {
+      prisma.user.findFirst.mockResolvedValue(flagged(roleType, id));
+      const response: any = await mobileAuthController.loginCustomer({
+        email: `flagged${id}@test.com`,
+        password: 'validPassword123',
+      });
+      expect(response.success).toBe(true);
+      expect(response.user.mustChangePassword).toBe(false);
+      expect(JSON.stringify(response)).not.toContain('validPassword123');
+      expect(JSON.stringify(response)).not.toContain(mockHashedPassword);
+    }
+
+    // password verification is unchanged: wrong password on a flagged account is still 401
+    prisma.user.findFirst.mockResolvedValue(flagged(RoleType.CUSTOM, 33));
+    await expect(
+      mobileAuthController.loginCustomer({ email: 'flagged33@test.com', password: 'nope' }),
+    ).rejects.toBeInstanceOf(UnauthorizedException);
+  });
+
   it('2b. Rejects a customer who was not created from a lead or mobile registration', async () => {
     const mockUser = {
       id: 21,

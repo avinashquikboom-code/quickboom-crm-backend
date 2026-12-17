@@ -1072,7 +1072,9 @@ export class PaymentService {
       const planId = Number(notes.planId);
       const billingCycle = notes.billingCycle || 'MONTHLY';
 
-      if (customerId && planId && paymentId && orderId) {
+      if (String(notes.kind) === 'BALANCE') {
+        await this.settleBalanceFromWebhook(notes, orderId, paymentId);
+      } else if (customerId && planId && paymentId && orderId) {
         // Webhook event already passed HMAC verification at entry point.
         // Use the trusted internal activation path that skips client-side signature re-check.
         try {
@@ -2550,6 +2552,17 @@ export class PaymentService {
     }
 
     // 3. Settle exactly once (verify + webhook / double tap serialise on the gateway payment id).
+    return this.settleBalanceTarget(cid, target, orderId, paymentId, user);
+  }
+
+  /**
+   * Records a verified gateway payment against the plan's outstanding balance (POS invoice or
+   * installment). Idempotent per gateway payment id, so the client verify call, a Razorpay webhook
+   * retry and a double tap can never record the same money twice or activate twice. Activation /
+   * calendar generation is decided by InvoiceService.recordPayment -> syncPosInvoicePayment
+   * (partial payments never activate unless the configured partial-payment policy allows it).
+   */
+  private async settleBalanceTarget(cid: number, target: any, orderId: string, paymentId: string, user: any) {
     return this.prisma.$transaction(
       async (tx: any) => {
         await lockPaymentForActivation(tx, paymentId);
@@ -2601,6 +2614,50 @@ export class PaymentService {
       },
       { timeout: 60000, maxWait: 10000 },
     );
+  }
+
+  /**
+   * Webhook path for Customer App balance orders (notes.kind === 'BALANCE'). The webhook HMAC is
+   * already verified; the order is still fetched from Razorpay and must match this customer, plan
+   * and the balance computed now, exactly like the client verify call. Never throws to the gateway.
+   */
+  private async settleBalanceFromWebhook(notes: any, orderId: string, paymentId: string) {
+    const cid = Number(notes?.customerId);
+    const subscriptionId = Number(notes?.subscriptionId);
+    if (!cid || !subscriptionId || !orderId || !paymentId) {
+      this.logger.warn(`[WEBHOOK_BALANCE_SKIP] Insufficient notes: ${JSON.stringify({ cid, subscriptionId, orderId, paymentId })}`);
+      return;
+    }
+    try {
+      const target = await this.resolveBalanceTarget(cid, subscriptionId).catch(async (err) => {
+        const done = await this.prisma.invoicePayment.findFirst({ where: { customerId: cid, gatewayPaymentId: paymentId } });
+        if (done) return null;
+        throw err;
+      });
+      if (!target) {
+        this.logger.log(`[WEBHOOK_BALANCE_IDEMPOTENT] Payment ${paymentId} already recorded.`);
+        return;
+      }
+      const { instance } = await this.getRazorpayClient();
+      const order: any = await instance.orders.fetch(orderId);
+      const n = order?.notes || {};
+      const orderOk =
+        String(n.kind) === 'BALANCE' &&
+        String(n.customerId) === String(cid) &&
+        String(n.subscriptionId) === String(target.sub.id) &&
+        Number(order?.amount) === Math.round(target.amountDue * 100) &&
+        Number(order?.amount_paid ?? 0) >= Number(order?.amount);
+      if (!orderOk) {
+        this.logger.error(
+          `[WEBHOOK_BALANCE_MISMATCH] order=${orderId} payment=${paymentId} customer=${cid} sub=${target.sub.id} orderAmount=${order?.amount} paid=${order?.amount_paid} expected=${Math.round(target.amountDue * 100)} — needs manual review`,
+        );
+        return;
+      }
+      const res: any = await this.settleBalanceTarget(cid, target, orderId, paymentId, null);
+      this.logger.log(`[WEBHOOK_BALANCE_SETTLED] customer=${cid} sub=${target.sub.id} payment=${paymentId} alreadyProcessed=${Boolean(res?.alreadyProcessed)}`);
+    } catch (err: any) {
+      this.logger.error(`[WEBHOOK_BALANCE_FAILED] customer=${cid} sub=${subscriptionId} payment=${paymentId} — ${err?.message}`);
+    }
   }
 
   /** The paid Razorpay order must be this customer's order for this proposal and amount. */
