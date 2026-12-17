@@ -616,8 +616,8 @@ export class SubscriptionService {
       const isPending = p.status === 'PENDING';
       const billingCycle = (p.billingCycle as SubscriptionBillingCycle) || SubscriptionBillingCycle.MONTHLY;
       const baseAmount = Number(p.amount);
-      const taxAmount = Number(p.taxAmount || (baseAmount * 0.18));
-      const totalAmount = Number(p.totalAmount || (baseAmount + taxAmount));
+      const taxAmount = p.taxAmount != null ? Number(p.taxAmount) : (baseAmount * 0.18);
+      const totalAmount = p.totalAmount != null ? Number(p.totalAmount) : (baseAmount + taxAmount);
 
       const sub = p.subscription;
       // Admin-set business purchase date wins; the payment timestamp (p.createdAt) is never altered.
@@ -1005,8 +1005,8 @@ export class SubscriptionService {
 
     if (payment) {
       const baseAmount = Number(payment.amount);
-      const taxAmount = Number(payment.taxAmount || (baseAmount * 0.18));
-      const totalAmount = Number(payment.totalAmount || (baseAmount + taxAmount));
+      const taxAmount = payment.taxAmount != null ? Number(payment.taxAmount) : (baseAmount * 0.18);
+      const totalAmount = payment.totalAmount != null ? Number(payment.totalAmount) : (baseAmount + taxAmount);
       const billingCycle = (payment.billingCycle as SubscriptionBillingCycle) || SubscriptionBillingCycle.MONTHLY;
       const expiryDate = payment.subscription?.endDate || SubscriptionService.calculateExpiryDate(payment.createdAt, billingCycle);
 
@@ -3343,8 +3343,8 @@ export class SubscriptionService {
         planName: p.planName || plan?.name || 'Custom Plan',
         billingCycle: p.billingCycle || sub?.billingCycle || 'MONTHLY',
         baseAmount: p.amount,
-        gst: p.taxAmount || Math.round(p.amount * 0.18),
-        totalAmount: p.totalAmount || (p.amount + (p.taxAmount || Math.round(p.amount * 0.18))),
+        gst: p.taxAmount != null ? Number(p.taxAmount) : Math.round(p.amount * 0.18),
+        totalAmount: p.totalAmount != null ? Number(p.totalAmount) : (p.amount + (p.taxAmount != null ? Number(p.taxAmount) : Math.round(p.amount * 0.18))),
         paymentMethod: 'OFFLINE',
         paymentMethodDetail: p.paymentMethod,
         paymentStatus: p.status, // PENDING, SUCCESS, REJECTED, FAILED
