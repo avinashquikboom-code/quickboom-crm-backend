@@ -5689,6 +5689,7 @@ export class CustomerService {
       include: {
         customer: {
           include: {
+            originLead: true,
             subscriptions: {
               where: { deletedAt: null },
               orderBy: { createdAt: 'desc' },
@@ -5712,6 +5713,7 @@ export class CustomerService {
     const customer = userRecord.customer || (await this.prisma.customer.findUnique({
       where: { id: customerId },
       include: {
+        originLead: true,
         subscriptions: {
           where: { deletedAt: null },
           orderBy: { createdAt: 'desc' },
@@ -5729,10 +5731,19 @@ export class CustomerService {
     const qbCode = this.qbIdGenerator.generateQBUserId('CUSTOMER', customer.id);
     const customerCode = `CUST-${String(customer.id).padStart(4, '0')}`;
 
-    // Cleanly separate person name from business/company name
-    const rawCompany = (customer.companyName || '').trim();
-    const rawCustName = (customer.name || '').trim();
-    const resolvedBusiness = rawCompany || (rawCustName.toLowerCase() !== (userRecord.firstName || '').toLowerCase() ? rawCustName : '') || 'Customer Workspace';
+    // Cleanly separate person name from business/company name, using linked originLead if customer fields are empty or Lead # placeholders
+    const display = resolveCustomerDisplayFields(customer, (customer as any).originLead);
+    const rawCompany = isPlaceholderCustomerName(customer.companyName) ? '' : (customer.companyName || '').trim();
+    const rawCustName = isPlaceholderCustomerName(customer.name) ? '' : (customer.name || '').trim();
+    const resolvedBusiness =
+      firstValidName(
+        rawCompany,
+        display.companyName,
+        rawCustName.toLowerCase() !== (userRecord.firstName || '').toLowerCase() ? rawCustName : '',
+        // Same last-resort the Admin Panel uses (companyName || name): a customer saved with only a
+        // name (even one equal to the login user's first name) still shows it as the organisation.
+        rawCustName,
+      ) || 'Customer Workspace';
 
     let pFirst = (userRecord.firstName || '').trim();
     let pMiddle = ((userRecord as any).middleName || '').trim();
@@ -5775,7 +5786,7 @@ export class CustomerService {
         customerId: customerCode,
         customerCode: customerCode,
         qbCustomerId: qbCode,
-        name: rawCustName,
+        name: display.name,
         firstName: pFirst,
         middleName: pMiddle || null,
         lastName: pLast,
@@ -5792,9 +5803,9 @@ export class CustomerService {
         phone: customer.phone || userRecord.phone,
         alternatePhone: customer.alternatePhone,
         email: customer.email || userRecord.email,
-        address: customer.address,
-        city: customer.city,
-        state: customer.state,
+        address: display.address,
+        city: display.city,
+        state: display.state,
         country: customer.country || 'India',
         pincode: customer.pincode,
         customerType: customer.customerType || 'ENTERPRISE',
