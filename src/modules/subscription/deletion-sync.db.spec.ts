@@ -247,10 +247,8 @@ d('Admin deletion ⇄ Customer App synchronisation (local DB)', () => {
     expect(ordersJson).not.toContain('DS' + tag.slice(-6).toUpperCase());
     expect(ordersJson).toContain(`INV-${tag}-Y`);
 
-    // financial record preserved (soft-retired), subscription of the deleted purchase removed
-    const retired = await prisma.paymentHistory.findUnique({ where: { id: x.ph.id } });
-    expect(retired).not.toBeNull();
-    expect(retired!.deletedAt).not.toBeNull();
+    // payment row permanently gone, subscription of the deleted purchase removed
+    expect(await prisma.paymentHistory.findUnique({ where: { id: x.ph.id } })).toBeNull();
     expect(await prisma.customerSubscription.findUnique({ where: { id: subX.id } })).toBeNull();
 
     // unrelated purchases & customer B fully intact
@@ -281,7 +279,7 @@ d('Admin deletion ⇄ Customer App synchronisation (local DB)', () => {
     expect(list.data.map((i: any) => i.invoiceNo)).not.toContain(`INV-2026-${code}`);
     expect(await prisma.invoice.count({ where: { customerId: A, invoiceNo: `INV-2026-${code}` } })).toBe(0);
     expect(JSON.stringify(await paySvc.getPaymentHistory({ customerId: A }, A))).not.toContain(code);
-    expect((await prisma.paymentHistory.findUnique({ where: { id: r.ph.id } }))!.deletedAt).not.toBeNull();
+    expect(await prisma.paymentHistory.findUnique({ where: { id: r.ph.id } })).toBeNull();
   });
 
   it('9. A customer session cannot read another customer’s records or a deleted invoice (per-request DB read)', async () => {
