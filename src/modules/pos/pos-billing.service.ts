@@ -375,9 +375,7 @@ export class PosBillingService {
         }
       }
       const incomingPayments = rawIncoming.filter((p: any) => Number(p?.amount || 0) > 0);
-      const paymentStatusIntent = body?.paymentStatusIntent
-        ? String(body.paymentStatusIntent).toUpperCase()
-        : null;
+      const isSubscriptionOrder = planLines.length > 0;
 
       let paymentLegs: Array<{
         paymentMethod: string;
@@ -386,7 +384,18 @@ export class PosBillingService {
         remarks: string | null;
       }> = [];
 
-      if (incomingPayments.length > 0) {
+      if (isSubscriptionOrder) {
+        if (
+          incomingPayments.length > 0 ||
+          (body?.paidAmount !== undefined &&
+            body?.paidAmount !== null &&
+            Number(body.paidAmount) > 0)
+        ) {
+          throw new BadRequestException(
+            'Subscription plan payments cannot be collected in POS. Send the plan to the Customer App for payment.',
+          );
+        }
+      } else if (incomingPayments.length > 0) {
         paymentLegs = incomingPayments.map((p: any) => ({
           paymentMethod: String(p.paymentMethod || 'CASH').toUpperCase(),
           amount: round2(p.amount),
@@ -395,7 +404,7 @@ export class PosBillingService {
         }));
       } else {
         const singleMethod = String(body?.paymentMethod || 'CASH').toUpperCase();
-        if (singleMethod !== 'PAY_LATER' && paymentStatusIntent !== 'PAY_LATER') {
+        if (singleMethod !== 'PAY_LATER') {
           if (body?.paidAmount !== undefined && body?.paidAmount !== null && Number(body.paidAmount) < 0) {
             throw new BadRequestException('Paid amount cannot be negative.');
           }
@@ -423,19 +432,6 @@ export class PosBillingService {
         throw new BadRequestException(
           `Paid amount (₹${rawPaidSum}) cannot exceed total payable amount (₹${grandTotal}).`,
         );
-      }
-      if (paymentStatusIntent === 'PARTIALLY_PAID') {
-        if (rawPaidSum <= 0 || rawPaidSum >= grandTotal - 0.01) {
-          throw new BadRequestException(
-            `Partially Paid requires an amount greater than ₹0 and less than ₹${grandTotal}.`,
-          );
-        }
-      } else if (paymentStatusIntent === 'FULL_PAID') {
-        if (Math.abs(rawPaidSum - grandTotal) > 0.01) {
-          throw new BadRequestException(
-            `Full Paid requires the received amount (₹${rawPaidSum}) to match total payable (₹${grandTotal}).`,
-          );
-        }
       }
 
       const paidAmount = Math.min(grandTotal, rawPaidSum);

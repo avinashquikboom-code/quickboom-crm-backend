@@ -66,43 +66,55 @@ describe('POS plan purchase -> subscription + payment history (Customer App sour
     service = new PosBillingService(api, { finalizePosPlanPurchase: finalize } as any);
   });
 
-  it('cash payment for Customer A activates the plan on exactly that customer and records the payment', async () => {
-    const res: any = await bill({ paymentMethod: 'CASH', transactionRef: 'CASH-1' });
+  it('sending a plan from POS creates a PENDING subscription and PENDING invoice with 0 paid and no payment records', async () => {
+    const res: any = await bill({});
     expect(res.invoice.customerId).toBe(10);
+    expect(res.invoice.status).toBe('PENDING');
+    expect(res.invoice.paidAmount).toBe(0);
+    expect(res.invoice.balanceAmount).toBe(1180);
+    expect(res.invoice.paymentMode).toBe('PAY_LATER');
     expect(db.subs).toHaveLength(1);
-    expect(db.subs[0]).toMatchObject({ customerId: 10, planId: 5, status: 'ACTIVE', autoRenew: true });
+    expect(db.subs[0]).toMatchObject({ customerId: 10, planId: 5, status: 'PENDING', paidAmount: 0, autoRenew: true });
     expect(res.invoice.subscriptionId).toBe(db.subs[0].id);
-    expect(db.paymentHistories).toHaveLength(1);
-    expect(db.paymentHistories[0]).toMatchObject({ customerId: 10, subscriptionId: db.subs[0].id, status: 'SUCCESS', paymentMethod: 'CASH', totalAmount: 1180, orderNumber: res.invoice.invoiceNo, transactionId: 'CASH-1' });
-    expect(db.invoicePayments[0].paymentHistoryId).toBe(db.paymentHistories[0].id); // same records, no parallel system
-    expect(finalize).toHaveBeenCalledWith(db.subs[0].id, true, true);
+    expect(db.paymentHistories).toHaveLength(0);
+    expect(db.invoicePayments).toHaveLength(0);
+    expect(finalize).toHaveBeenCalledWith(db.subs[0].id, false, false);
   });
 
-  it('UPI and card (split) payments each become one PaymentHistory with the right method', async () => {
-    await bill({ payments: [{ paymentMethod: 'UPI', amount: 580, transactionRef: 'UPI-REF' }, { paymentMethod: 'CARD', amount: 600, transactionRef: 'CARD-REF' }] });
-    expect(db.paymentHistories.map((p: any) => [p.paymentMethod, p.totalAmount, p.transactionId])).toEqual([['UPI', 580, 'UPI-REF'], ['CREDIT_CARD', 600, 'CARD-REF']]);
-    expect(db.subs[0].status).toBe('ACTIVE');
+  it('rejects collecting cash, UPI, card, or split payments for a subscription plan in POS', async () => {
+    await expect(bill({ paymentMethod: 'CASH', paidAmount: 1180 })).rejects.toThrow(BadRequestException);
+    await expect(
+      bill({ payments: [{ paymentMethod: 'UPI', amount: 580 }, { paymentMethod: 'CARD', amount: 600 }] }),
+    ).rejects.toThrow(BadRequestException);
+    expect(db.subs).toHaveLength(0);
+    expect(db.invoices).toHaveLength(0);
   });
 
-  it('pay later never activates the plan and records no payment', async () => {
+  it('pay later keeps the plan PENDING and records no payment', async () => {
     await bill({ paymentMethod: 'PAY_LATER' });
     expect(db.subs[0].status).toBe('PENDING');
     expect(db.paymentHistories).toHaveLength(0);
     expect(finalize).toHaveBeenCalledWith(db.subs[0].id, false, false);
   });
 
-  it('partial payment keeps the plan PENDING; paying the balance activates it once, without duplicates', async () => {
-    const res: any = await bill({ paymentMethod: 'CASH', paidAmount: 500 });
+  it('partial payment in Customer App keeps the plan PENDING; paying the balance activates it once, without duplicates', async () => {
+    const res: any = await bill({ paymentMethod: 'PAY_LATER' });
+    const invoice = db.invoices[0];
+    const first = { id: 899, invoiceId: invoice.id, customerId: 10, amount: 500, paymentMethod: 'RAZORPAY', status: 'CONFIRMED', transactionRef: 'RZP-1', paymentHistoryId: null };
+    db.invoicePayments.push(first);
+    Object.assign(invoice, { status: 'PARTIALLY_PAID', paidAmount: 500, balanceAmount: 680 });
+    const r0 = await syncPosInvoicePayment(api, invoice.id, first);
+    expect(r0.activated).toBe(false);
     expect(db.subs[0]).toMatchObject({ status: 'PENDING', paidAmount: 500 });
     expect(db.paymentHistories).toHaveLength(1);
 
-    // balance recorded later through the invoice payment flow
-    const invoice = db.invoices[0];
+    // balance recorded later through the Customer App / invoice payment flow
     const second = { id: 900, invoiceId: invoice.id, customerId: 10, amount: 680, paymentMethod: 'UPI', status: 'CONFIRMED', transactionRef: 'UPI-2', paymentHistoryId: null };
     db.invoicePayments.push(second);
     Object.assign(invoice, { status: 'PAID', paidAmount: 1180, balanceAmount: 0 });
     const r1 = await syncPosInvoicePayment(api, invoice.id, second);
     expect(r1.activated).toBe(true);
+    expect(r1.calendarDue).toBe(true);
     expect(db.subs[0].status).toBe('ACTIVE');
     expect(db.paymentHistories).toHaveLength(2);
 
@@ -123,28 +135,33 @@ describe('POS plan purchase -> subscription + payment history (Customer App sour
     expect(db.subs[0].status).toBe('PENDING');
   });
 
-  it('replaying the same idempotency key does not create a second subscription or payment', async () => {
-    await bill({ paymentMethod: 'CASH', idempotencyKey: 'k1' });
-    const again: any = await bill({ paymentMethod: 'CASH', idempotencyKey: 'k1' });
+  it('replaying the same idempotency key does not create a second subscription', async () => {
+    await bill({ idempotencyKey: 'k1' });
+    const again: any = await bill({ idempotencyKey: 'k1' });
     expect(again.deduplicated).toBe(true);
     expect(db.subs).toHaveLength(1);
-    expect(db.paymentHistories).toHaveLength(1);
+    expect(db.paymentHistories).toHaveLength(0);
   });
 
   it('rejects a plan for a walk-in sale and more than one plan per bill; nothing is created', async () => {
-    await expect(service.createBill({ items: [plan()], paymentMethod: 'CASH' }, admin)).rejects.toBeInstanceOf(BadRequestException);
+    await expect(service.createBill({ items: [plan()] }, admin)).rejects.toBeInstanceOf(BadRequestException);
     await expect(bill({ items: [plan(), plan({ planId: 6 })] })).rejects.toBeInstanceOf(BadRequestException);
     expect(db.subs).toHaveLength(0);
     expect(db.invoices).toHaveLength(0);
   });
 
   it('a failure while creating the subscription rolls back nothing half-written (unknown plan)', async () => {
-    await expect(bill({ items: [plan({ planId: 999 })], paymentMethod: 'CASH' })).rejects.toThrow('Plan #999 not found');
+    await expect(bill({ items: [plan({ planId: 999 })] })).rejects.toThrow('Plan #999 not found');
   });
 
   it('full sales return cancels the subscription and marks payments REFUNDED (history rows kept)', async () => {
-    await bill({ paymentMethod: 'CASH' });
+    await bill({});
     const invoice = db.invoices[0];
+    const pay = { id: 902, invoiceId: invoice.id, customerId: 10, amount: 1180, paymentMethod: 'UPI', status: 'CONFIRMED', transactionRef: 'UPI-RET', paymentHistoryId: null };
+    db.invoicePayments.push(pay);
+    Object.assign(invoice, { status: 'PAID', paidAmount: 1180, balanceAmount: 0 });
+    await syncPosInvoicePayment(api, invoice.id, pay);
+
     api.invoice.findFirst = jest.fn(async () => ({ ...invoice, items: [], salesReturns: [] }));
     await service.createReturn({ invoiceId: invoice.id, returnAmount: invoice.totalAmount, refundMethod: 'CASH' }, admin);
     expect(db.subs[0].status).toBe('CANCELED');
@@ -153,8 +170,13 @@ describe('POS plan purchase -> subscription + payment history (Customer App sour
   });
 
   it('a partial return leaves the subscription untouched', async () => {
-    await bill({ paymentMethod: 'CASH' });
+    await bill({});
     const invoice = db.invoices[0];
+    const pay = { id: 903, invoiceId: invoice.id, customerId: 10, amount: 1180, paymentMethod: 'UPI', status: 'CONFIRMED', transactionRef: 'UPI-PART', paymentHistoryId: null };
+    db.invoicePayments.push(pay);
+    Object.assign(invoice, { status: 'PAID', paidAmount: 1180, balanceAmount: 0 });
+    await syncPosInvoicePayment(api, invoice.id, pay);
+
     api.invoice.findFirst = jest.fn(async () => ({ ...invoice, items: [], salesReturns: [] }));
     await service.createReturn({ invoiceId: invoice.id, returnAmount: 100, refundMethod: 'CASH' }, admin);
     expect(db.subs[0].status).toBe('ACTIVE');
@@ -166,8 +188,13 @@ describe('POS plan purchase -> subscription + payment history (Customer App sour
   });
 
   describe('Customer App reads (data isolation)', () => {
-    it('Customer A sees the POS plan and payment with receipt/invoice links; Customer B sees nothing of it', async () => {
-      const res: any = await bill({ paymentMethod: 'UPI', transactionRef: 'UPI-A' });
+    it('Customer A sees the POS plan and Customer App payment with receipt/invoice links; Customer B sees nothing of it', async () => {
+      const res: any = await bill({});
+      const invoice = db.invoices[0];
+      const pay = { id: 904, invoiceId: invoice.id, customerId: 10, amount: 1180, paymentMethod: 'UPI', status: 'CONFIRMED', transactionRef: 'UPI-A', paymentHistoryId: null };
+      db.invoicePayments.push(pay);
+      Object.assign(invoice, { status: 'PAID', paidAmount: 1180, balanceAmount: 0, paymentMode: 'UPI' });
+      await syncPosInvoicePayment(api, invoice.id, pay);
       const subSvc = new SubscriptionService({
         paymentHistory: { findMany: jest.fn(async ({ where }: any) => db.paymentHistories.filter((p: any) => p.customerId === where.customerId).map((p: any) => ({ ...p, subscription: { ...db.subs.find((s: any) => s.id === p.subscriptionId), plan: db.plans[0] } }))) },
         customPlanOrder: { findMany: jest.fn(async () => []) },
