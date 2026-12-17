@@ -2457,11 +2457,21 @@ export class PaymentService {
     return { sub, kind: 'INSTALLMENT' as const, invoice: null, installment: next, amountDue: Number(next.totalAmount) };
   }
 
-  async createBalanceOrder(user: any, dto: { subscriptionId: number | string }, customerId?: number) {
+  private resolveBalanceChargeAmount(target: any, option?: string): { amount: number; option: 'FULL' | 'ADVANCE' } {
+    const normalized = String(option || 'FULL').toUpperCase() === 'ADVANCE' ? 'ADVANCE' : 'FULL';
+    const paidSoFar = Number(target?.invoice?.paidAmount || 0);
+    if (normalized === 'ADVANCE' && target?.kind === 'INVOICE' && paidSoFar <= 0.01) {
+      return { amount: Math.round(target.amountDue * 0.5 * 100) / 100, option: 'ADVANCE' };
+    }
+    return { amount: target.amountDue, option: 'FULL' };
+  }
+
+  async createBalanceOrder(user: any, dto: { subscriptionId: number | string; paymentOption?: string }, customerId?: number) {
     const cid = Number(customerId ?? user?.customerId);
     if (!cid || isNaN(cid)) throw new ForbiddenException('User does not belong to any customer organization');
     const target = await this.resolveBalanceTarget(cid, dto.subscriptionId);
-    const amountInPaise = Math.round(target.amountDue * 100);
+    const { amount: chargeRupees, option: paymentOption } = this.resolveBalanceChargeAmount(target, dto?.paymentOption);
+    const amountInPaise = Math.round(chargeRupees * 100);
     const { instance, config } = await this.getRazorpayClient();
     let order: any;
     try {
@@ -2473,6 +2483,7 @@ export class PaymentService {
           customerId: String(cid),
           kind: 'BALANCE',
           subscriptionId: String(target.sub.id),
+          paymentOption,
           ...(target.invoice ? { invoiceId: String(target.invoice.id) } : {}),
           ...(target.installment ? { installmentId: String(target.installment.id) } : {}),
         },
@@ -2488,7 +2499,8 @@ export class PaymentService {
       success: true,
       orderId: order.id,
       amount: amountInPaise,
-      totalAmountRupees: target.amountDue,
+      totalAmountRupees: chargeRupees,
+      paymentOption,
       currency: 'INR',
       razorpayKeyId: config.keyId,
       subscriptionId: target.sub.id,
@@ -2544,21 +2556,22 @@ export class PaymentService {
       throw new BadRequestException('Payment received, but the order could not be confirmed yet. Please retry shortly.');
     }
     const notes = order?.notes || {};
+    const { amount: expectedRupees } = this.resolveBalanceChargeAmount(target, notes.paymentOption);
     const orderOk =
       String(notes.kind) === 'BALANCE' &&
       String(notes.customerId) === String(cid) &&
       String(notes.subscriptionId) === String(target.sub.id) &&
-      Number(order?.amount) === Math.round(target.amountDue * 100) &&
+      Number(order?.amount) === Math.round(expectedRupees * 100) &&
       Number(order?.amount_paid ?? order?.amount) >= Number(order?.amount);
     if (!orderOk) {
       this.logger.error(
-        `[BALANCE_ORDER_MISMATCH] order=${orderId} customer=${cid} sub=${target.sub.id} orderAmount=${order?.amount} expected=${Math.round(target.amountDue * 100)} notes=${JSON.stringify(notes)}`,
+        `[BALANCE_ORDER_MISMATCH] order=${orderId} customer=${cid} sub=${target.sub.id} orderAmount=${order?.amount} expected=${Math.round(expectedRupees * 100)} notes=${JSON.stringify(notes)}`,
       );
       throw new BadRequestException('The payment does not match this plan balance. Please contact support.');
     }
 
     // 3. Settle exactly once (verify + webhook / double tap serialise on the gateway payment id).
-    return this.settleBalanceTarget(cid, target, orderId, paymentId, user);
+    return this.settleBalanceTarget(cid, target, orderId, paymentId, user, expectedRupees);
   }
 
   /**
@@ -2568,7 +2581,8 @@ export class PaymentService {
    * calendar generation is decided by InvoiceService.recordPayment -> syncPosInvoicePayment
    * (partial payments never activate unless the configured partial-payment policy allows it).
    */
-  private async settleBalanceTarget(cid: number, target: any, orderId: string, paymentId: string, user: any) {
+  private async settleBalanceTarget(cid: number, target: any, orderId: string, paymentId: string, user: any, chargeAmount?: number) {
+    const settleRupees = chargeAmount ?? target.amountDue;
     return this.prisma.$transaction(
       async (tx: any) => {
         await lockPaymentForActivation(tx, paymentId);
@@ -2582,7 +2596,7 @@ export class PaymentService {
             cid,
             target.invoice.id,
             {
-              amount: target.amountDue,
+              amount: settleRupees,
               paymentMode: 'ONLINE',
               paymentMethod: 'RAZORPAY',
               paymentDate: paidAt.toISOString(),
@@ -2647,19 +2661,20 @@ export class PaymentService {
       const { instance } = await this.getRazorpayClient();
       const order: any = await instance.orders.fetch(orderId);
       const n = order?.notes || {};
+      const { amount: expectedRupees } = this.resolveBalanceChargeAmount(target, n.paymentOption);
       const orderOk =
         String(n.kind) === 'BALANCE' &&
         String(n.customerId) === String(cid) &&
         String(n.subscriptionId) === String(target.sub.id) &&
-        Number(order?.amount) === Math.round(target.amountDue * 100) &&
+        Number(order?.amount) === Math.round(expectedRupees * 100) &&
         Number(order?.amount_paid ?? 0) >= Number(order?.amount);
       if (!orderOk) {
         this.logger.error(
-          `[WEBHOOK_BALANCE_MISMATCH] order=${orderId} payment=${paymentId} customer=${cid} sub=${target.sub.id} orderAmount=${order?.amount} paid=${order?.amount_paid} expected=${Math.round(target.amountDue * 100)} — needs manual review`,
+          `[WEBHOOK_BALANCE_MISMATCH] order=${orderId} payment=${paymentId} customer=${cid} sub=${target.sub.id} orderAmount=${order?.amount} paid=${order?.amount_paid} expected=${Math.round(expectedRupees * 100)} — needs manual review`,
         );
         return;
       }
-      const res: any = await this.settleBalanceTarget(cid, target, orderId, paymentId, null);
+      const res: any = await this.settleBalanceTarget(cid, target, orderId, paymentId, null, expectedRupees);
       this.logger.log(`[WEBHOOK_BALANCE_SETTLED] customer=${cid} sub=${target.sub.id} payment=${paymentId} alreadyProcessed=${Boolean(res?.alreadyProcessed)}`);
     } catch (err: any) {
       this.logger.error(`[WEBHOOK_BALANCE_FAILED] customer=${cid} sub=${subscriptionId} payment=${paymentId} — ${err?.message}`);

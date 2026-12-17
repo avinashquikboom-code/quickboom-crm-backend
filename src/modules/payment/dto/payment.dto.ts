@@ -264,6 +264,11 @@ export class CreateBalanceOrderDto {
   @ApiProperty({ example: 101, description: 'CustomerSubscription id owned by the authenticated customer' })
   @IsNotEmpty()
   subscriptionId: number | string;
+
+  @ApiPropertyOptional({ example: 'FULL', enum: ['FULL', 'ADVANCE'] })
+  @IsOptional()
+  @IsString()
+  paymentOption?: string;
 }
 
 export class VerifyBalancePaymentDto extends CreateBalanceOrderDto {
