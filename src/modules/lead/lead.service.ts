@@ -61,6 +61,7 @@ import {
 } from "./lead-stage-automation.util";
 import { LeadStageWhatsappDeliveryService } from "./lead-stage-whatsapp-delivery.service";
 import { LeadStageEmailDeliveryService } from "./lead-stage-email-delivery.service";
+import { isLeadStageWon } from "../../common/utils/customer-account-state.util";
 import { PrismaService } from "../../prisma/prisma.service";
 import { LeadLimitService } from "../lead-limit/lead-limit.service";
 import { EmailService } from "../email/email.service";
@@ -2960,7 +2961,10 @@ export class LeadService {
       );
 
       // Revoke active Customer App sessions if a lead moves out of WON stage.
-      const movedToWon = this.isWonStage(newStageName, updatedLead.stage?.key, updatedLead.status);
+      const movedToWon = isLeadStageWon({
+        status: updatedLead.status,
+        stage: { key: updatedLead.stage?.key || newStageName, isWon: updatedLead.stage?.isWon },
+      });
       if (!movedToWon) {
         try {
           const linkedCustomer = await this.prisma.customer?.findFirst?.({
