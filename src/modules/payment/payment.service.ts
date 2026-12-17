@@ -189,7 +189,8 @@ export class PaymentService {
       ? proposalCtx.agreedPrice
       : resolvePlanPriceForCycle(plan, cycle);
 
-    const fullTaxAmount = Math.round(fullBasePrice * 0.18);
+    // Admin POS proposals are priced by POS (net total is final): no GST is added at checkout.
+    const fullTaxAmount = posCtx ? 0 : Math.round(fullBasePrice * 0.18);
     const fullTotalAmount = fullBasePrice + fullTaxAmount;
 
     // Determine payment option: FULL (100%), ADVANCE (50%), or BALANCE (remaining)
@@ -432,7 +433,7 @@ export class PaymentService {
     const fullBasePrice = proposalCtx
       ? proposalCtx.agreedPrice
       : resolvePlanPriceForCycle(plan, cycle);
-    const fullTaxAmount = Math.round(fullBasePrice * 0.18);
+    const fullTaxAmount = posCtx ? 0 : Math.round(fullBasePrice * 0.18);
     const fullTotalAmount = fullBasePrice + fullTaxAmount;
 
     // Calculate charged amount based on payment option
@@ -1132,7 +1133,7 @@ export class PaymentService {
 
     const cycle = normalizeBillingCycle(posCtx?.billingCycle || billingCycle);
     const basePrice = posCtx ? posCtx.agreedPrice : resolvePlanPriceForCycle(plan, cycle);
-    const tax = Math.round(basePrice * 0.18);
+    const tax = posCtx ? 0 : Math.round(basePrice * 0.18);
     const total = basePrice + tax;
     if (posCtx && params.paidAmountPaise != null && params.paidAmountPaise !== Math.round(total * 100)) {
       throw new BadRequestException(

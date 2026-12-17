@@ -1298,7 +1298,7 @@ export class InvoiceService {
         const settlementRows: Array<{ label: string; value: string; strong?: boolean }> = [
           { label: 'Original Price:', value: money(subTotal) },
           ...(discountAmount > 0.005 ? [{ label: discountLabel, value: `- ${money(discountAmount)}` }] : []),
-          { label: isTaxCharged ? `Total Tax (${gstLabel}):` : 'Total Tax:', value: `+ ${money(taxAmount)}` },
+          ...(isTaxCharged ? [{ label: `Total Tax (${gstLabel}):`, value: `+ ${money(taxAmount)}` }] : []),
           ...(extraCharges > 0.005 ? [{ label: 'Extra Charges:', value: `+ ${money(extraCharges)}` }] : []),
           ...(Math.abs(roundOffAmount) > 0.005 ? [{ label: 'Round Off:', value: `${roundOffAmount > 0 ? '+' : '-'} ${money(Math.abs(roundOffAmount))}` }] : []),
         ];
@@ -1345,7 +1345,8 @@ export class InvoiceService {
         // Summary & Tax Breakdown Box
         const summaryTop = rowBottom + 12;
 
-        // Left Box: Tax Breakdown
+        // Left Box: Tax Breakdown - only when the bill actually carries GST
+        if (isTaxCharged) {
         doc.rect(40, summaryTop, 245, summaryBoxHeight).fill(lightBg);
         doc.rect(40, summaryTop, 245, summaryBoxHeight).strokeColor(borderCol).stroke();
 
@@ -1389,24 +1390,7 @@ export class InvoiceService {
               summaryTop + 78,
               { width: 225 },
             );
-        } else {
-          doc
-            .fillColor(grayColor)
-            .fontSize(8)
-            .font(regularFont)
-            .text('GST:', 50, summaryTop + 31)
-            .fillColor(darkColor)
-            .text(formatInrCurrency(0), 160, summaryTop + 31, {
-              width: 115,
-              align: 'right',
-            });
-          doc
-            .fillColor(primaryColor)
-            .fontSize(8.5)
-            .font(boldFont)
-            .text('GST is not charged or collected', 50, summaryTop + 57, {
-              width: 225,
-            });
+        }
         }
 
         // Right Box: Total Settlement (original -> discount -> tax -> extra -> round off -> total -> paid -> balance)
@@ -1469,7 +1453,7 @@ export class InvoiceService {
         doc.moveTo(40, footerTop).lineTo(555, footerTop).strokeColor(borderCol).stroke();
         const taxTerms = isTaxCharged
           ? 'GST is charged and collected as detailed on this invoice.'
-          : 'GST is not charged or collected on this invoice.';
+          : '';
         const terms =
           `Terms & Conditions: This is a computer-generated invoice. ${taxTerms} ` +
           'Payment once made is non-refundable. Services are provided as per the agreed plan package and validity. ' +

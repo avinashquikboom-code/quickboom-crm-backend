@@ -15,7 +15,8 @@ export const POS_PAYABLE_STATUSES = ['ACCEPTED', 'SENT', 'PENDING'];
 export const POS_CLOSED_STATUSES = ['EXPIRED', 'REJECTED', 'CANCELLED'];
 export const POS_PAID_STATUS = 'PAID';
 /** Same GST rule the existing online plan/proposal checkout applies on top of the agreed price. */
-export const POS_PROPOSAL_TAX_RATE = 0.18;
+/** POS prices the proposal (Net Total is final); no GST is added at customer checkout. */
+export const POS_PROPOSAL_TAX_RATE = 0;
 
 const upper = (value: unknown) => String(value || '').trim().toUpperCase();
 const time = (value: unknown) => (value ? new Date(value as any).getTime() : 0);
