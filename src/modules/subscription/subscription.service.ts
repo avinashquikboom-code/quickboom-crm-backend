@@ -29,7 +29,7 @@ import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-noti
 import { extractDeliverableQuotas } from '../../common/utils/plan-deliverable.util';
 import { cancelUnstartedWorkForSubscriptions } from '../../common/utils/subscription-work-lifecycle.util';
 import { removeSubscriptionDependents } from './subscription-purge.util';
-import { computeAmounts, pickPosInvoice, resolveSource } from '../customer/customer-plans.util';
+import { computeAmounts, isCustomBuilderSubscription, pickPosInvoice, resolveSource } from '../customer/customer-plans.util';
 import {
   billingCycleDurationMonths,
   normalizeBillingCycle,
@@ -37,6 +37,7 @@ import {
 } from './billing-cycle.util';
 import {
   calculateDefaultNextPaymentDate,
+  calculateSecondInstallmentDate,
   calculatePlanExpiry,
   calculateSubscriptionStartDate,
   calculateSubscriptionDates,
@@ -354,11 +355,8 @@ export class SubscriptionService {
 
     const effectiveFeatures = sub.customFeatures || (latestCustomOrder?.selectedFeatures as any) || sub.plan?.features || [];
 
-    const isCustomPlan = Boolean(
-      latestCustomOrder ||
-      sub.plan?.code === 'CUSTOM' ||
-      (!posInvoice && !sub.proposalId && (sub.customFeatures || sub.customPrice !== null)),
-    );
+    // Price/feature overrides (POS proposal, negotiated price) do not make a plan "custom".
+    const isCustomPlan = Boolean(latestCustomOrder) || isCustomBuilderSubscription(sub);
 
     const planType = isCustomPlan ? 'CUSTOM' : 'DEFAULT';
     const planName = isCustomPlan
@@ -427,10 +425,12 @@ export class SubscriptionService {
     const nextScheduledPaymentDate =
       pendingAmount > 0.01 && !hasRefundedOnly
         ? canonicalAmounts.nextDueDate ||
-          calculateDefaultNextPaymentDate(
-            sub.startDate,
-            sub.duration || billingCycleDurationMonths(sub.billingCycle),
-          ).toISOString()
+          calculateSecondInstallmentDate({
+            purchaseDate: sub.purchaseDate ?? sub.createdAt ?? sub.startDate,
+            startDate: sub.startDate,
+            endDate: sub.endDate,
+            durationMonths: sub.duration || billingCycleDurationMonths(sub.billingCycle),
+          }).toISOString()
         : null;
 
     const unpaidInstallments = Array.isArray(sub.installments)
@@ -2227,12 +2227,7 @@ export class SubscriptionService {
       }
 
       const customOrder = sub.customPlanOrders?.[0];
-      const isCustomPlan = Boolean(
-        customOrder ||
-        sub.plan?.code === 'CUSTOM' ||
-        sub.customFeatures ||
-        sub.customPrice !== null,
-      );
+      const isCustomPlan = Boolean(customOrder) || isCustomBuilderSubscription(sub);
 
       const planType = isCustomPlan ? 'CUSTOM' : 'STANDARD';
       const planName = sub.plan?.name || (isCustomPlan ? 'Custom Plan' : (sub.planId ? `Plan #${sub.planId}` : 'Not Purchased'));
@@ -3534,7 +3529,7 @@ export class SubscriptionService {
       const remainingBal = Math.max(0, Math.round((fullTotalAmount - clampedPaid) * 100) / 100);
       const invoiceStatus = isFullyPaid ? InvoiceStatus.PAID : InvoiceStatus.PARTIALLY_PAID;
       const secondDue = !isFullyPaid
-        ? calculateDefaultNextPaymentDate(startDate, durationMonths)
+        ? calculateSecondInstallmentDate({ purchaseDate: (sub as any).purchaseDate ?? purchaseDate, startDate, endDate, durationMonths })
         : null;
       const nextBillingAmt = sub.autoRenew ? fullTotalAmount : null;
 

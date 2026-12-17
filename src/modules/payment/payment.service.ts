@@ -35,6 +35,7 @@ import {
 import { extractDeliverableQuotas } from '../../common/utils/plan-deliverable.util';
 import {
   calculateDefaultNextPaymentDate,
+  calculateSecondInstallmentDate,
   calculatePlanExpiry,
   resolvePlanSubscriptionDates,
   resolveSubscriptionActivationDate,
@@ -629,7 +630,7 @@ export class PaymentService {
         const secondBase = Math.round((secondTotal / 1.18) * 100) / 100;
         const secondTax = Math.round((secondTotal - secondBase) * 100) / 100;
         const firstPaidAt = payment.createdAt ? new Date(payment.createdAt) : new Date();
-        const secondDueDate = calculateDefaultNextPaymentDate(firstPaidAt, durationMonths);
+        const secondDueDate = calculateSecondInstallmentDate({ purchaseDate: firstPaidAt, startDate, endDate: expiryDate, durationMonths });
 
         await tx.subscriptionInstallment.create({
           data: {
@@ -708,7 +709,7 @@ export class PaymentService {
 
       const firstPaidAtForDue = payment.createdAt ? new Date(payment.createdAt) : new Date();
       const secondInstallmentDue = !isFullyPaid
-        ? calculateDefaultNextPaymentDate(firstPaidAtForDue, durationMonths)
+        ? calculateSecondInstallmentDate({ purchaseDate: firstPaidAtForDue, startDate, endDate: expiryDate, durationMonths })
         : null;
 
       const invoiceStatus = isFullyPaid ? InvoiceStatus.PAID : InvoiceStatus.PARTIALLY_PAID;

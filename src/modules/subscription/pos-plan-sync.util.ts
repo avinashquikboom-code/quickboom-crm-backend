@@ -2,7 +2,7 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { InvoiceStatus, PaymentMethod, SubscriptionStatus } from '@prisma/client';
 import { decideLifecycle, loadPartialPaymentPolicy } from './partial-payment-policy.util';
 import { billingCycleDurationMonths, normalizeBillingCycle } from './billing-cycle.util';
-import { calculateDefaultNextPaymentDate, calculatePlanExpiry, parseCalendarDateInput, resolvePlanSubscriptionDates } from '../../common/utils/subscription-date.util';
+import { calculateSecondInstallmentDate, calculatePlanExpiry, parseCalendarDateInput, resolvePlanSubscriptionDates } from '../../common/utils/subscription-date.util';
 
 /**
  * Single place where a POS bill becomes a CustomerSubscription + PaymentHistory.
@@ -145,7 +145,7 @@ export async function syncPosPlanPurchase(
   const hasBalance = !fullyPaid && balanceAmt > 0.01;
   const nextInstDate = hasBalance
     ? (item.nextInstallmentDate ? parseCalendarDateInput(item.nextInstallmentDate) : null) ||
-      calculateDefaultNextPaymentDate(startDate, months)
+      calculateSecondInstallmentDate({ purchaseDate: new Date(), startDate, endDate, durationMonths: months })
     : null;
   const nextInstAmount = hasBalance ? balanceAmt : null;
   const nextBillingDate = autoRenew ? endDate : null;

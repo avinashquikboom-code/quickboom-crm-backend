@@ -7,10 +7,11 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { WorkService } from '../work/work.service';
 import { WorkStatus } from '@prisma/client';
 import { validatePlanDateEdit, PlanDateEditInput } from './plan-date-edit.util';
+import { isCustomBuilderSubscription } from '../customer/customer-plans.util';
 import { effectivePurchaseDate, validatePurchaseDateEdit } from './purchase-date-edit.util';
 import { normalizePolicy, resolvePartialPaymentPolicy } from '../subscription/partial-payment-policy.util';
 import { billingCycleDurationMonths } from '../subscription/billing-cycle.util';
-import { calculateDefaultNextPaymentDate, calculatePlanExpiry } from '../../common/utils/subscription-date.util';
+import { calculateSecondInstallmentDate, calculatePlanExpiry } from '../../common/utils/subscription-date.util';
 
 @Injectable()
 export class CalendarAutomationService {
@@ -718,7 +719,7 @@ export class CalendarAutomationService {
   private subscriptionSource(sub: any): string {
     if ((sub.invoices || []).some((i: any) => String(i.source).toUpperCase() === 'POS')) return 'POS';
     if (sub.proposalId) return 'PROPOSAL';
-    if ((sub.customPlanOrders || []).length > 0 || sub.customPrice != null) return 'CUSTOM';
+    if (isCustomBuilderSubscription(sub)) return 'CUSTOM';
     return 'CUSTOMER_APP';
   }
 
@@ -821,7 +822,12 @@ export class CalendarAutomationService {
 
     if (edit.startChanged) {
       const cycleMonths = billingCycleDurationMonths(sub.billingCycle);
-      const recalculatedNextDate = calculateDefaultNextPaymentDate(edit.startDate, cycleMonths);
+      const recalculatedNextDate = calculateSecondInstallmentDate({
+        purchaseDate: effectivePurchaseDate(sub) ?? edit.startDate,
+        startDate: edit.startDate,
+        endDate: edit.endDate,
+        durationMonths: cycleMonths,
+      });
       await this.prisma.invoice
         ?.updateMany?.({
           where: {
