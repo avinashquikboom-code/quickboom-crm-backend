@@ -203,6 +203,17 @@ export async function syncPosInvoicePayment(db: any, invoiceId: number, payment:
   if (decision.activate) data.status = SubscriptionStatus.ACTIVE;
   await db.customerSubscription.update({ where: { id: sub.id }, data });
   if (decision.activate && sub.startDate <= new Date()) await expireOtherActive(db, sub.customerId, sub.id);
+  if (fullyPaid && typeof db.posProposal?.updateMany === 'function') {
+    await db.posProposal.updateMany({
+      where: {
+        linkedCustomerId: sub.customerId,
+        deletedAt: null,
+        status: { in: ['DRAFT', 'SENT', 'PENDING', 'ACCEPTED'] },
+        items: { some: { planId: sub.planId } },
+      },
+      data: { status: 'PAID' },
+    });
+  }
   return { activated: decision.activate, calendarDue: decision.calendarDue, subscriptionId: sub.id, customerId: sub.customerId, planName: sub.plan?.name };
 }
 
