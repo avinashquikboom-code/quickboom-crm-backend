@@ -117,7 +117,17 @@ export class PosBillingService {
         orderBy: { monthlyPrice: 'asc' },
       }),
       this.prisma.customer.findMany({
-        where: { deletedAt: null, isDeleted: false },
+        where: {
+          deletedAt: null,
+          isDeleted: false,
+          isActive: true,
+          OR: [
+            { leadId: null },
+            { originLead: { deletedAt: null } },
+            { invoices: { some: { deletedAt: null } } },
+            { subscriptions: { some: { deletedAt: null } } },
+          ],
+        },
         select: {
           id: true,
           name: true,
@@ -179,10 +189,12 @@ export class PosBillingService {
       });
 
       if (!customer) {
+        const fullLeadName = [lead.firstName, lead.lastName].filter(Boolean).join(' ').trim();
+        const leadCompany = String(lead.companyName || '').trim() || null;
         customer = await tx.customer.create({
           data: {
-            name: lead.name || lead.company || `Lead #${lead.id}`,
-            companyName: lead.company || null,
+            name: leadCompany || fullLeadName || `Lead #${lead.id}`,
+            companyName: leadCompany,
             email: lead.email || null,
             phone: lead.phone || null,
             address: lead.address || null,
@@ -764,6 +776,15 @@ export class PosBillingService {
               phone: true,
               email: true,
               address: true,
+              leadId: true,
+              originLead: {
+                select: {
+                  id: true,
+                  firstName: true,
+                  lastName: true,
+                  companyName: true,
+                },
+              },
             },
           },
           items: { include: { product: { select: { id: true, name: true, sku: true } } } },
@@ -782,8 +803,13 @@ export class PosBillingService {
       }),
     ]);
 
+    const enrichedItems = items.map((inv: any) => ({
+      ...inv,
+      customerDisplayName: this.resolveOrderCustomerDisplayName(inv),
+    }));
+
     return {
-      items,
+      items: enrichedItems,
       total,
       page,
       limit,
@@ -797,12 +823,44 @@ export class PosBillingService {
     };
   }
 
+  private resolveOrderCustomerDisplayName(inv: any): string {
+    if (inv?.isWalkIn) {
+      return String(inv.walkInName || '').trim() || 'Walk-In Customer';
+    }
+    const c = inv?.customer;
+    const ol = c?.originLead;
+    const leadFullName = ol
+      ? [ol.firstName, ol.lastName].filter(Boolean).join(' ').trim()
+      : '';
+    const custName = String(c?.name || '').trim();
+    const isGenericLeadName = /^Lead #\d+$/i.test(custName);
+    return (
+      String(c?.companyName || '').trim() ||
+      String(ol?.companyName || '').trim() ||
+      (!isGenericLeadName ? custName : '') ||
+      leadFullName ||
+      custName ||
+      'Customer'
+    );
+  }
+
   async getOrderById(id: number, user: any) {
     this.assertAdminOrStaff(user);
     const invoice = await this.prisma.invoice.findFirst({
       where: { id, deletedAt: null },
       include: {
-        customer: true,
+        customer: {
+          include: {
+            originLead: {
+              select: {
+                id: true,
+                firstName: true,
+                lastName: true,
+                companyName: true,
+              },
+            },
+          },
+        },
         contact: true,
         items: { include: { product: true } },
         payments: { orderBy: { paymentDate: 'desc' } },
@@ -812,7 +870,10 @@ export class PosBillingService {
     if (!invoice) {
       throw new NotFoundException(`POS Order / Invoice #${id} not found.`);
     }
-    return invoice;
+    return {
+      ...invoice,
+      customerDisplayName: this.resolveOrderCustomerDisplayName(invoice),
+    };
   }
 
   async createHoldBill(body: any, user: any) {
@@ -983,8 +1044,13 @@ export class PosBillingService {
       }),
     ]);
 
+    const enrichedItems = items.map((inv: any) => ({
+      ...inv,
+      customerDisplayName: this.resolveOrderCustomerDisplayName(inv),
+    }));
+
     return {
-      items,
+      items: enrichedItems,
       total,
       page,
       limit,
