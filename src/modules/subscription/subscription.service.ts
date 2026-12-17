@@ -28,6 +28,7 @@ import { CommissionService } from '../commission/commission.service';
 import { PlanPurchaseNotificationsService } from '../schedule/plan-purchase-notifications.service';
 import { extractDeliverableQuotas } from '../../common/utils/plan-deliverable.util';
 import { cancelUnstartedWorkForSubscriptions } from '../../common/utils/subscription-work-lifecycle.util';
+import { removeSubscriptionDependents } from './subscription-purge.util';
 import { computeAmounts, pickPosInvoice, resolveSource } from '../customer/customer-plans.util';
 import {
   billingCycleDurationMonths,
@@ -1110,7 +1111,7 @@ export class SubscriptionService {
     const result = await this.prisma.$transaction(async (tx) => {
       // 1. Create or update customer subscription
       const existingSub = await tx.customerSubscription.findFirst({
-        where: { customerId: numCustomerId },
+        where: { customerId: numCustomerId, deletedAt: null },
         orderBy: { createdAt: 'desc' },
       });
 
@@ -1414,7 +1415,7 @@ export class SubscriptionService {
   async renewSubscription(customerId: number | string, dto: RenewSubscriptionDto) {
     const numCustomerId = Number(customerId);
     const sub = await this.prisma.customerSubscription.findFirst({
-      where: { customerId: numCustomerId },
+      where: { customerId: numCustomerId, deletedAt: null },
       orderBy: { createdAt: 'desc' },
       include: { plan: true },
     });
@@ -3091,77 +3092,66 @@ export class SubscriptionService {
     }
 
     const now = new Date();
-    const deletedWorkCount = await this.prisma.$transaction(async (tx: any) => {
-      let removedWorks = 0;
-      if (tx.work?.findMany) {
-        const unstarted = await tx.work.findMany({
-          where: {
-            subscriptionId: numSubId,
-            status: { in: [WorkStatus.SCHEDULED, WorkStatus.ASSIGNED] },
-          },
-          select: { id: true },
-        });
-        const workIds = unstarted.map((w: { id: number }) => w.id);
-        if (workIds.length > 0) {
-          await tx.workTask?.deleteMany?.({ where: { workId: { in: workIds } } });
-          const wRes = await tx.work.deleteMany({ where: { id: { in: workIds } } });
-          removedWorks = Number(wRes?.count ?? workIds.length);
-        }
-      }
+    let deletedWorkCount = 0;
+    let deletedScheduleCount = 0;
+    try {
+      ({ deletedWorkCount, deletedScheduleCount } = await this.prisma.$transaction(async (tx: any) => {
+        const removed = await removeSubscriptionDependents(tx, [numSubId]);
 
-      await tx.customerCalendarScheduleLog?.deleteMany?.({
-        where: { subscriptionId: numSubId },
-      });
-      await tx.subscriptionInstallment?.deleteMany?.({
-        where: { subscriptionId: numSubId },
-      });
-
-      // Preserve immutable audit log before deleting the subscription row.
-      // Invoices, InvoicePayments, PaymentHistory, and Plan master records are preserved.
-      try {
-        await tx.auditLog?.create?.({
-          data: {
-            action: 'DELETE_SUBSCRIPTION_PERMANENT',
-            module: 'SUBSCRIPTIONS',
-            userId: adminUserId ?? null,
-            userName: adminName,
-            customerId: sub.customerId,
-            entityType: 'CustomerSubscription',
-            entityId: String(sub.id),
-            details: {
-              subscriptionId: sub.id,
-              planId: sub.planId,
-              planName: sub.plan?.name,
-              billingCycle: sub.billingCycle,
-              startDate: sub.startDate,
-              endDate: sub.endDate,
-              linkedInvoices: (sub.invoices || []).map((i: any) => i.invoiceNo),
-              deletedWorkCount: removedWorks,
-              deletedBy: adminName,
-              deletedAt: now.toISOString(),
+        // Preserve immutable audit log before deleting the subscription row.
+        // Invoices, InvoicePayments, PaymentHistory, and Plan master records are preserved.
+        try {
+          await tx.auditLog?.create?.({
+            data: {
+              action: 'DELETE_SUBSCRIPTION_PERMANENT',
+              module: 'SUBSCRIPTIONS',
+              userId: adminUserId ?? null,
+              userName: adminName,
+              customerId: sub.customerId,
+              entityType: 'CustomerSubscription',
+              entityId: String(sub.id),
+              details: {
+                subscriptionId: sub.id,
+                planId: sub.planId,
+                planName: sub.plan?.name,
+                billingCycle: sub.billingCycle,
+                startDate: sub.startDate,
+                endDate: sub.endDate,
+                linkedInvoices: (sub.invoices || []).map((i: any) => i.invoiceNo),
+                deletedWorkCount: removed.deletedWorkCount,
+                deletedScheduleCount: removed.deletedScheduleCount,
+                deletedBy: adminName,
+                deletedAt: now.toISOString(),
+              },
             },
-          },
-        });
-      } catch (_) {}
+          });
+        } catch (_) {}
 
-      await tx.customerSubscription.delete({
-        where: { id: numSubId },
-      });
-
-      return removedWorks;
-    });
+        await tx.customerSubscription.delete({ where: { id: numSubId } });
+        return removed;
+      }));
+    } catch (err: any) {
+      this.logger.error(
+        `[SUBSCRIPTION_DELETE] outcome=FAILED actor=${adminName}(${adminUserId ?? 'n/a'}) subscriptionId=${numSubId} at=${now.toISOString()} error=${err?.message || err}`,
+      );
+      throw err;
+    }
+    this.logger.log(
+      `[SUBSCRIPTION_DELETE] outcome=SUCCESS actor=${adminName}(${adminUserId ?? 'n/a'}) subscriptionId=${numSubId} customerId=${sub.customerId} works=${deletedWorkCount} schedules=${deletedScheduleCount} at=${now.toISOString()}`,
+    );
 
     return {
       success: true,
       deleted: true,
       subscriptionId: numSubId,
       deletedWorkCount,
+      deletedScheduleCount,
       message: `Subscription #${subscriptionId} permanently deleted`,
     };
   }
 
   /**
-   * Admin: Bulk soft-delete multiple customer subscriptions
+   * Admin: Bulk permanently delete customer subscriptions (same semantics as the single delete)
    */
   async bulkDeleteCustomerSubscriptions(rawIds: (number | string)[], user: any) {
     if (!Array.isArray(rawIds) || rawIds.length === 0) {
@@ -3190,14 +3180,14 @@ export class SubscriptionService {
       throw new ForbiddenException('Admin or Super Admin permissions required to delete customer subscriptions');
     }
 
-    // Find all matching active subscriptions
+    // Same semantics as the single delete: permanent, so the Customer App can never see them again.
+    // (Rows soft-deleted by older versions are included so they can be purged too.)
     const subscriptions = await this.prisma.customerSubscription.findMany({
-      where: {
-        id: { in: numericIds },
-        deletedAt: null,
-      },
+      where: { id: { in: numericIds } },
       include: {
         plan: true,
+        payments: { select: { id: true } },
+        invoices: { select: { invoiceNo: true } },
       },
     });
 
@@ -3214,43 +3204,67 @@ export class SubscriptionService {
       }
     }
 
+    // Financial safeguard: statutory App Store receipts block permanent deletion.
+    const paymentIds = subscriptions.flatMap((s: any) => (s.payments || []).map((p: any) => p.id));
+    if (paymentIds.length > 0 && (this.prisma as any).appStoreTransaction?.findFirst) {
+      const iapTx = await (this.prisma as any).appStoreTransaction.findFirst({
+        where: { paymentHistoryId: { in: paymentIds } },
+        select: { transactionId: true },
+      });
+      if (iapTx) {
+        throw new BadRequestException(
+          `Cannot permanently delete subscription linked to App Store transaction ${iapTx.transactionId}.`,
+        );
+      }
+    }
+
     const foundIds = subscriptions.map((s) => s.id);
     const now = new Date();
+    const actorId = user.id ? Number(user.id) : undefined;
+    const actorName = String(user.name || user.email || '').trim() || (actorId ? `Admin #${actorId}` : 'Admin');
 
-    // Atomic database transaction
-    await this.prisma.$transaction(async (tx) => {
-      // 1. Soft delete all matching subscriptions
-      await tx.customerSubscription.updateMany({
-        where: { id: { in: foundIds } },
-        data: {
-          deletedAt: now,
-          status: SubscriptionStatus.CANCELED,
-          updatedAt: now,
-        },
-      });
+    // One atomic transaction: either every selected subscription is gone or none is.
+    let removed: { deletedWorkCount: number; deletedScheduleCount: number };
+    try {
+      removed = await this.prisma.$transaction(async (tx: any) => {
+        const result = await removeSubscriptionDependents(tx, foundIds);
 
-      // 1b. Remove these plans' not-yet-started schedules from active calendars
-      await cancelUnstartedWorkForSubscriptions(tx, foundIds);
-
-      // 2. Write Audit Logs for deleted items
-      for (const s of subscriptions) {
-        try {
-          await tx.auditLog.create({
-            data: {
-              action: 'BULK_DELETE_SUBSCRIPTION',
-              module: 'SUBSCRIPTIONS',
-              userId: user.id ? Number(user.id) : undefined,
-              customerId: s.customerId,
-              details: {
-                subscriptionId: s.id,
-                planName: s.plan?.name,
-                deletedAt: now.toISOString(),
+        for (const s of subscriptions) {
+          try {
+            await tx.auditLog?.create?.({
+              data: {
+                action: 'BULK_DELETE_SUBSCRIPTION',
+                module: 'SUBSCRIPTIONS',
+                userId: actorId ?? null,
+                userName: actorName,
+                customerId: s.customerId,
+                entityType: 'CustomerSubscription',
+                entityId: String(s.id),
+                details: {
+                  subscriptionId: s.id,
+                  planId: s.planId,
+                  planName: s.plan?.name,
+                  linkedInvoices: (s.invoices || []).map((i: any) => i.invoiceNo),
+                  deletedBy: actorName,
+                  deletedAt: now.toISOString(),
+                },
               },
-            },
-          });
-        } catch (_) {}
-      }
-    });
+            });
+          } catch (_) {}
+        }
+
+        await tx.customerSubscription.deleteMany({ where: { id: { in: foundIds } } });
+        return result;
+      });
+    } catch (err: any) {
+      this.logger.error(
+        `[SUBSCRIPTION_DELETE] outcome=FAILED actor=${actorName}(${actorId ?? 'n/a'}) subscriptionIds=[${foundIds.join(',')}] at=${now.toISOString()} error=${err?.message || err}`,
+      );
+      throw err;
+    }
+    this.logger.log(
+      `[SUBSCRIPTION_DELETE] outcome=SUCCESS actor=${actorName}(${actorId ?? 'n/a'}) subscriptionIds=[${foundIds.join(',')}] works=${removed.deletedWorkCount} schedules=${removed.deletedScheduleCount} at=${now.toISOString()}`,
+    );
 
     return {
       success: true,
