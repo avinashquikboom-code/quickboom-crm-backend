@@ -8,7 +8,7 @@ import {
   Logger,
   Optional,
 } from '@nestjs/common';
-import { PaymentMethod, InvoiceStatus } from '@prisma/client';
+import { PaymentMethod, InvoiceStatus, WorkStatus } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { isUserSuperAdmin, isUserAdmin } from '../../common/utils/role.util';
 import {
@@ -3035,7 +3035,8 @@ export class SubscriptionService {
   }
 
   /**
-   * Admin: Safely soft-delete a customer subscription
+   * Admin: Permanently delete a customer subscription and its unstarted calendar schedules,
+   * while preserving Plan master records, invoices, and payment audit records.
    */
   async deleteCustomerSubscription(subscriptionId: number | string, userOrAdminId?: any) {
     const numSubId = Number(subscriptionId);
@@ -3045,6 +3046,7 @@ export class SubscriptionService {
 
     const user = typeof userOrAdminId === 'object' && userOrAdminId !== null ? userOrAdminId : null;
     const adminUserId = user?.id ? Number(user.id) : (typeof userOrAdminId === 'number' ? userOrAdminId : undefined);
+    const adminName = String(user?.name || user?.email || '').trim() || (adminUserId ? `Admin #${adminUserId}` : 'Admin');
 
     if (user) {
       const isSuperAdmin = isUserSuperAdmin(user);
@@ -3055,8 +3057,12 @@ export class SubscriptionService {
     }
 
     const sub = await this.prisma.customerSubscription.findFirst({
-      where: { id: numSubId, deletedAt: null },
-      include: { plan: true },
+      where: { id: numSubId },
+      include: {
+        plan: true,
+        payments: { select: { id: true, status: true, totalAmount: true } },
+        invoices: { select: { id: true, invoiceNo: true, status: true, source: true } },
+      },
     });
 
     if (!sub) {
@@ -3070,40 +3076,87 @@ export class SubscriptionService {
       }
     }
 
-    const cancelledWorkCount = await this.prisma.$transaction(async (tx) => {
-      await tx.customerSubscription.update({
-        where: { id: numSubId },
-        data: {
-          deletedAt: new Date(),
-          status: SubscriptionStatus.CANCELED,
-        },
+    // Financial safeguard: block permanent deletion if linked to an App Store IAP receipt.
+    const paymentIds = (sub.payments || []).map((p: any) => p.id).filter((n: number) => n > 0);
+    if (paymentIds.length > 0 && (this.prisma as any).appStoreTransaction?.findFirst) {
+      const iapTx = await (this.prisma as any).appStoreTransaction.findFirst({
+        where: { paymentHistoryId: { in: paymentIds } },
+        select: { transactionId: true },
       });
-      // Remove this plan's not-yet-started schedules from employee & customer calendars.
-      // Started / completed work is kept as history.
-      return cancelUnstartedWorkForSubscriptions(tx, [numSubId]);
-    });
+      if (iapTx) {
+        throw new BadRequestException(
+          `Cannot permanently delete subscription linked to App Store transaction ${iapTx.transactionId}.`,
+        );
+      }
+    }
 
-    // Write audit log
-    try {
-      await this.prisma.auditLog.create({
-        data: {
-          action: 'DELETE_SUBSCRIPTION',
-          module: 'SUBSCRIPTIONS',
-          userId: adminUserId,
-          customerId: sub.customerId,
-          details: {
-            subscriptionId: sub.id,
-            planName: sub.plan?.name,
-            cancelledWorkCount,
-            deletedAt: new Date().toISOString(),
+    const now = new Date();
+    const deletedWorkCount = await this.prisma.$transaction(async (tx: any) => {
+      let removedWorks = 0;
+      if (tx.work?.findMany) {
+        const unstarted = await tx.work.findMany({
+          where: {
+            subscriptionId: numSubId,
+            status: { in: [WorkStatus.SCHEDULED, WorkStatus.ASSIGNED] },
           },
-        },
+          select: { id: true },
+        });
+        const workIds = unstarted.map((w: { id: number }) => w.id);
+        if (workIds.length > 0) {
+          await tx.workTask?.deleteMany?.({ where: { workId: { in: workIds } } });
+          const wRes = await tx.work.deleteMany({ where: { id: { in: workIds } } });
+          removedWorks = Number(wRes?.count ?? workIds.length);
+        }
+      }
+
+      await tx.customerCalendarScheduleLog?.deleteMany?.({
+        where: { subscriptionId: numSubId },
       });
-    } catch (_) {}
+      await tx.subscriptionInstallment?.deleteMany?.({
+        where: { subscriptionId: numSubId },
+      });
+
+      // Preserve immutable audit log before deleting the subscription row.
+      // Invoices, InvoicePayments, PaymentHistory, and Plan master records are preserved.
+      try {
+        await tx.auditLog?.create?.({
+          data: {
+            action: 'DELETE_SUBSCRIPTION_PERMANENT',
+            module: 'SUBSCRIPTIONS',
+            userId: adminUserId ?? null,
+            userName: adminName,
+            customerId: sub.customerId,
+            entityType: 'CustomerSubscription',
+            entityId: String(sub.id),
+            details: {
+              subscriptionId: sub.id,
+              planId: sub.planId,
+              planName: sub.plan?.name,
+              billingCycle: sub.billingCycle,
+              startDate: sub.startDate,
+              endDate: sub.endDate,
+              linkedInvoices: (sub.invoices || []).map((i: any) => i.invoiceNo),
+              deletedWorkCount: removedWorks,
+              deletedBy: adminName,
+              deletedAt: now.toISOString(),
+            },
+          },
+        });
+      } catch (_) {}
+
+      await tx.customerSubscription.delete({
+        where: { id: numSubId },
+      });
+
+      return removedWorks;
+    });
 
     return {
       success: true,
-      message: `Subscription #${subscriptionId} deleted successfully`,
+      deleted: true,
+      subscriptionId: numSubId,
+      deletedWorkCount,
+      message: `Subscription #${subscriptionId} permanently deleted`,
     };
   }
 
