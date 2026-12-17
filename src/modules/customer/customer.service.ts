@@ -1,6 +1,6 @@
 import { actorFromUser, markCapturesLeadDeleted } from '../data-capture/lead-deletion-sync.util';
 import { buildPosProposalOffer, findCustomerPosProposal, pickPosProposal } from '../pos/pos-proposal-offer';
-import { buildLeadProposalEntry, buildPosProposalEntry, buildSubscriptionEntry, sortEntries } from './customer-plans.util';
+import { buildLeadProposalEntry, buildPosProposalEntry, buildSubscriptionEntry, selectCanonicalPlanEntries } from './customer-plans.util';
 import {
   Injectable,
   NotFoundException,
@@ -6084,7 +6084,7 @@ export class CustomerService {
       if (e) entries.push(e);
     }
 
-    const plans = sortEntries(entries);
+    const plans = selectCanonicalPlanEntries(entries);
     return {
       success: true,
       data: {
