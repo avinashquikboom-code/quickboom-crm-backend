@@ -1548,6 +1548,21 @@ export class BulkDeleteLeadsDto {
   })
   leadIds?: number[];
 
+  @ApiPropertyOptional({ description: "Explicit confirmation for permanent hard deletion" })
+  @IsBoolean()
+  @IsOptional()
+  confirm?: boolean;
+
+  @ApiPropertyOptional({ description: "Confirmation phrase (e.g., HARD DELETE)" })
+  @IsString()
+  @IsOptional()
+  confirmation?: string;
+
+  @ApiPropertyOptional({ description: "Reason for permanent deletion" })
+  @IsString()
+  @IsOptional()
+  reason?: string;
+
   get resolvedIds(): number[] {
     const list = this.ids || this.leadIds || [];
     return Array.from(

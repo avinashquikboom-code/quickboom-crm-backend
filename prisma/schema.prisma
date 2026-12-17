@@ -340,7 +340,7 @@ model CouponRedemption {
 
 model PaymentHistory {
   id               Int                       @id @default(autoincrement())
-  customerId       Int
+  customerId       Int?
   subscriptionId   Int?
   amount           Float
   currency         String                    @default("INR")
@@ -363,7 +363,7 @@ model PaymentHistory {
   createdAt        DateTime                  @default(now())
   updatedAt        DateTime                  @updatedAt
   deletedAt        DateTime?
-  customer         Customer                  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customer         Customer?                 @relation(fields: [customerId], references: [id], onDelete: SetNull)
   subscription     CustomerSubscription?     @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
   coupon           Coupon?                   @relation(fields: [couponId], references: [id], onDelete: SetNull)
   couponRedemption CouponRedemption?
@@ -1060,7 +1060,7 @@ model Quotation {
   contact     Contact?        @relation(fields: [contactId], references: [id])
   customer    Customer        @relation(fields: [customerId], references: [id], onDelete: Cascade)
   deal        Deal?           @relation(fields: [dealId], references: [id])
-  lead        Lead?           @relation(fields: [leadId], references: [id])
+  lead        Lead?           @relation(fields: [leadId], references: [id], onDelete: SetNull)
   items       QuotationItem[]
 
   @@index([customerId])
@@ -1082,8 +1082,8 @@ model QuotationItem {
 
 model Invoice {
   id                      Int                       @id @default(autoincrement())
-  customerId              Int
-  contactId               Int
+  customerId              Int?
+  contactId               Int?
   quotationId             Int?
   subscriptionId          Int?
   invoiceNo               String
@@ -1129,8 +1129,8 @@ model Invoice {
   createdAt               DateTime                  @default(now())
   updatedAt               DateTime                  @updatedAt
   deletedAt               DateTime?
-  contact                 Contact                   @relation(fields: [contactId], references: [id])
-  customer                Customer                  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  contact                 Contact?                  @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  customer                Customer?                 @relation(fields: [customerId], references: [id], onDelete: SetNull)
   quotation               Quotation?                @relation(fields: [quotationId], references: [id])
   subscription            CustomerSubscription?     @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
   items                   InvoiceItem[]
@@ -2240,7 +2240,7 @@ model Visit {
   contact          Contact?     @relation(fields: [contactId], references: [id])
   deal             Deal?        @relation(fields: [dealId], references: [id])
   employee         Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  lead             Lead?        @relation(fields: [leadId], references: [id])
+  lead             Lead?        @relation(fields: [leadId], references: [id], onDelete: SetNull)
   photos           VisitPhoto[]
 
   @@index([customerId])
@@ -2826,8 +2826,8 @@ enum InstallmentStatus {
 
 model SubscriptionInstallment {
   id                Int                  @id @default(autoincrement())
-  customerId        Int
-  subscriptionId    Int
+  customerId        Int?
+  subscriptionId    Int?
   installmentNumber Int                  @default(1)
   totalInstallments Int                  @default(2)
   title             String               @default("Installment")
@@ -2846,8 +2846,8 @@ model SubscriptionInstallment {
   createdAt         DateTime             @default(now())
   updatedAt         DateTime             @updatedAt
   deletedAt         DateTime?
-  customer          Customer             @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  subscription      CustomerSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  customer          Customer?            @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  subscription      CustomerSubscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
   paymentHistory    PaymentHistory?      @relation(fields: [paymentHistoryId], references: [id], onDelete: SetNull)
   invoice           Invoice?             @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
 
@@ -4469,7 +4469,7 @@ model CommissionConfig {
 model Commission {
   calculationSnapshot Json?
   id                  Int              @id @default(autoincrement())
-  customerId          Int
+  customerId          Int?
   employeeId          Int
   leadId              Int?
   planId              Int?
@@ -4487,7 +4487,7 @@ model Commission {
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
 
-  customer Customer        @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customer Customer?       @relation(fields: [customerId], references: [id], onDelete: SetNull)
   employee Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   lead     Lead?           @relation(fields: [leadId], references: [id], onDelete: SetNull)
   plan     Plan?           @relation(fields: [planId], references: [id], onDelete: SetNull)
@@ -8124,4 +8124,22 @@ model PosSalesReturn {
   @@index([invoiceId])
   @@index([customerId])
   @@map("pos_sales_returns")
+}
+
+model DeletionAuditLog {
+  id              Int      @id @default(autoincrement())
+  deletedRecordId Int      @map("deleted_record_id")
+  recordType      String   @map("record_type") // "LEAD" | "CUSTOMER"
+  previousName    String   @map("previous_name")
+  referenceId     String?  @map("reference_id")
+  deletedById     Int?     @map("deleted_by_id")
+  deletedByName   String?  @map("deleted_by_name")
+  deletedAt       DateTime @default(now()) @map("deleted_at")
+  reason          String   @db.Text
+  relatedCounts   Json?    @map("related_counts")
+
+  @@index([recordType, deletedRecordId])
+  @@index([deletedById])
+  @@index([deletedAt])
+  @@map("deletion_audit_logs")
 }

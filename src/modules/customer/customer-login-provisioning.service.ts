@@ -24,6 +24,7 @@ export interface ProvisionCustomerLoginResult {
   status: LoginProvisioningStatus;
   success: boolean;
   userId?: number;
+  canonicalCustomerId?: number;
   userCreated: boolean;
   userExisted: boolean;
   /** True only when THIS call wrote the temporary default password. */
@@ -31,6 +32,14 @@ export interface ProvisionCustomerLoginResult {
   loginPhoneAvailable: boolean;
   /** Safe, human-readable reason. Never contains the password. */
   error?: string;
+  errorCode?: string;
+  duplicateConflict?: {
+    leadId: number | null;
+    newCustomerId: number;
+    existingCustomerId: number | null;
+    existingUserId: number;
+    maskedEmail: string;
+  };
 }
 
 type Outcome = Omit<ProvisionCustomerLoginResult, 'status' | 'success'> & {
@@ -55,23 +64,91 @@ export class CustomerLoginProvisioningService {
 
   constructor(private readonly prisma: PrismaService) {}
 
+  private maskEmail(email?: string | null): string {
+    const raw = String(email || '').trim();
+    const at = raw.indexOf('@');
+    if (at <= 1) return raw ? '***' : '';
+    return `${raw[0]}***${raw.slice(at - 1)}`;
+  }
+
+  private maskPhone(phone?: string | null): string {
+    const digits = String(phone || '').replace(/\D/g, '');
+    if (digits.length < 4) return digits ? '***' : '';
+    return `***${digits.slice(-4)}`;
+  }
+
+  private last10Digits(phone?: string | null): string {
+    const digits = String(phone || '').replace(/\D/g, '');
+    return digits.length >= 10 ? digits.slice(-10) : digits;
+  }
+
+  private logWonLink(
+    step: string,
+    ctx: {
+      correlationId?: string;
+      leadId?: number | null;
+      customerId?: number;
+      existingAccountId?: number | null;
+      outcome?: string;
+      errorCode?: string;
+      reason?: string;
+      durationMs?: number;
+      extra?: Record<string, any>;
+    },
+  ) {
+    this.logger.log(
+      `[WON_CUSTOMER_LINK] ${step} ${JSON.stringify({
+        operation: 'WON_CUSTOMER_LINK',
+        ...ctx,
+      })}`,
+    );
+  }
+
   async provision(
     params: ProvisionCustomerLoginParams,
   ): Promise<ProvisionCustomerLoginResult> {
+    const startedAt = Date.now();
     const customerId = Number(params.customerId);
+    const correlationId = `won_${customerId}_${startedAt.toString(36)}`;
     const syntheticEmail = this.syntheticEmail(params.phone);
     const effectiveEmail = params.loginEmail || syntheticEmail;
+
+    this.logWonLink('START', {
+      correlationId,
+      leadId: params.leadId ?? null,
+      customerId,
+      outcome: 'STARTED',
+      extra: { source: params.source },
+    });
+    this.logWonLink('EMAIL_NORMALIZED', {
+      correlationId,
+      leadId: params.leadId ?? null,
+      customerId,
+      extra: {
+        maskedEmail: this.maskEmail(effectiveEmail),
+        maskedPhone: this.maskPhone(params.phone),
+      },
+    });
 
     if (!effectiveEmail) {
       const error =
         'A valid email address or 10-digit mobile number is required to provision the customer login account.';
       await this.recordStatus(customerId, 'PENDING', error);
-      return this.result('PENDING', { error });
+      this.logWonLink('FAILED', {
+        correlationId,
+        leadId: params.leadId ?? null,
+        customerId,
+        outcome: 'PENDING',
+        errorCode: 'MISSING_LOGIN_IDENTIFIER',
+        reason: error,
+        durationMs: Date.now() - startedAt,
+      });
+      return this.result('PENDING', { error, errorCode: 'MISSING_LOGIN_IDENTIFIER' });
     }
 
     let outcome: Outcome;
     try {
-      const run = (tx: any) => this.provisionInTransaction(tx, params, effectiveEmail);
+      const run = (tx: any) => this.provisionInTransaction(tx, params, effectiveEmail, correlationId);
       // Real PrismaClient always has $transaction; lightweight test doubles may not.
       outcome =
         typeof (this.prisma as any).$transaction === 'function'
@@ -79,23 +156,48 @@ export class CustomerLoginProvisioningService {
           : await run(this.prisma);
     } catch (err: any) {
       const error = this.safeError(err);
-      this.logger.error(
-        `[LOGIN_PROVISIONING] Customer #${customerId} (${params.source}) failed: ${error}`,
-      );
+      this.logWonLink('FAILED', {
+        correlationId,
+        leadId: params.leadId ?? null,
+        customerId,
+        outcome: 'FAILED',
+        errorCode: 'PROVISION_TX_ERROR',
+        reason: error,
+        durationMs: Date.now() - startedAt,
+      });
       await this.recordStatus(customerId, 'FAILED', error);
-      return this.result('FAILED', { error });
+      return this.result('FAILED', { error, errorCode: 'PROVISION_TX_ERROR' });
     }
 
     if (outcome.error) {
       await this.recordStatus(customerId, 'FAILED', outcome.error);
+      this.logWonLink('FAILED', {
+        correlationId,
+        leadId: params.leadId ?? null,
+        customerId,
+        existingAccountId: outcome.duplicateConflict?.existingUserId ?? null,
+        outcome: 'FAILED',
+        errorCode: outcome.errorCode || 'PROVISION_FAILED',
+        reason: outcome.error,
+        durationMs: Date.now() - startedAt,
+      });
       return this.result('FAILED', outcome);
     }
-    await this.recordStatus(customerId, 'PROVISIONED', null);
+    const targetCustomerId = outcome.canonicalCustomerId || customerId;
+    await this.recordStatus(targetCustomerId, 'PROVISIONED', null);
+    this.logWonLink('SUCCESS', {
+      correlationId,
+      leadId: params.leadId ?? null,
+      customerId: targetCustomerId,
+      existingAccountId: outcome.userId ?? null,
+      outcome: 'PROVISIONED',
+      durationMs: Date.now() - startedAt,
+    });
     if (outcome.passwordInitialized) {
       this.logger.log(
-        `[LOGIN_PROVISIONING] Customer #${customerId} user #${outcome.userId}: temporary default password initialized (${params.source}; no forced change).`,
+        `[LOGIN_PROVISIONING] Customer #${targetCustomerId} user #${outcome.userId}: temporary default password initialized (${params.source}; no forced change).`,
       );
-      await this.audit(customerId, outcome.userId, params, outcome);
+      await this.audit(targetCustomerId, outcome.userId, params, outcome);
     }
     return this.result('PROVISIONED', outcome);
   }
@@ -104,6 +206,7 @@ export class CustomerLoginProvisioningService {
     tx: any,
     params: ProvisionCustomerLoginParams,
     effectiveEmail: string,
+    correlationId?: string,
   ): Promise<Outcome> {
     const customerId = Number(params.customerId);
     if (typeof tx.$executeRaw === 'function') {
@@ -171,11 +274,129 @@ export class CustomerLoginProvisioningService {
         (linkedEmployee && Number(linkedEmployee.customerId) !== customerId) ||
         (user.customerId && Number(user.customerId) !== customerId)
       ) {
+        this.logWonLink('DUPLICATE_EMAIL_FOUND', {
+          correlationId,
+          leadId: params.leadId ?? null,
+          customerId,
+          existingAccountId: user.id,
+          extra: { existingCustomerId: user.customerId ?? null },
+        });
+
+        const existingCustomer =
+          !linkedEmployee && user.customerId && typeof tx.customer?.findUnique === 'function'
+            ? await tx.customer.findUnique({
+                where: { id: Number(user.customerId) },
+                select: {
+                  id: true,
+                  phone: true,
+                  email: true,
+                  leadId: true,
+                  deletedAt: true,
+                  isDeleted: true,
+                },
+              })
+            : null;
+
+        const incomingPhone10 = this.last10Digits(params.phone);
+        const existingPhone10 = this.last10Digits(existingCustomer?.phone || user.phone);
+        const phoneMatches =
+          Boolean(incomingPhone10) && Boolean(existingPhone10) && incomingPhone10 === existingPhone10;
+        const existingDeleted = Boolean(
+          existingCustomer && (existingCustomer.deletedAt || existingCustomer.isDeleted),
+        );
+        const sameLeadOrUnlinked =
+          !existingCustomer?.leadId ||
+          (params.leadId != null && Number(existingCustomer.leadId) === Number(params.leadId));
+
+        if (!linkedEmployee && existingCustomer && !existingDeleted && phoneMatches && sameLeadOrUnlinked) {
+          this.logWonLink('ACCOUNT_OWNERSHIP_VALIDATION', {
+            correlationId,
+            leadId: params.leadId ?? null,
+            customerId,
+            existingAccountId: user.id,
+            outcome: 'VERIFIED_SAME_CUSTOMER',
+          });
+          this.logWonLink('CANONICAL_CUSTOMER_SELECTED', {
+            correlationId,
+            leadId: params.leadId ?? null,
+            customerId: existingCustomer.id,
+            existingAccountId: user.id,
+            outcome: 'REUSED_CANONICAL_CUSTOMER',
+          });
+          if (params.leadId && !existingCustomer.leadId && typeof tx.customer?.update === 'function') {
+            await tx.customer.update({
+              where: { id: existingCustomer.id },
+              data: { leadId: Number(params.leadId) },
+            });
+            this.logWonLink('LEAD_LINKED', {
+              correlationId,
+              leadId: params.leadId,
+              customerId: existingCustomer.id,
+              outcome: 'LINKED',
+            });
+          }
+          await tx.user.update({
+            where: { id: user.id },
+            data: { isActive: true, isVerified: true },
+          });
+          this.logWonLink('LOGIN_ACTIVATION', {
+            correlationId,
+            leadId: params.leadId ?? null,
+            customerId: existingCustomer.id,
+            existingAccountId: user.id,
+            outcome: 'ACTIVATED_EXISTING_CREDENTIALS',
+          });
+          return {
+            ...base,
+            userId: user.id,
+            canonicalCustomerId: existingCustomer.id,
+            userExisted: true,
+            loginPhoneAvailable: Boolean(user.phone),
+          };
+        }
+
+        if (!linkedEmployee && (!user.customerId || existingDeleted)) {
+          this.logWonLink('ACCOUNT_OWNERSHIP_VALIDATION', {
+            correlationId,
+            leadId: params.leadId ?? null,
+            customerId,
+            existingAccountId: user.id,
+            outcome: 'REATTACHED_ORPHAN_OR_DELETED_CUSTOMER_USER',
+          });
+          await tx.user.update({
+            where: { id: user.id },
+            data: { customerId, isActive: true, isVerified: true },
+          });
+          return {
+            ...base,
+            userId: user.id,
+            canonicalCustomerId: customerId,
+            userExisted: true,
+            loginPhoneAvailable: Boolean(user.phone),
+          };
+        }
+
+        this.logWonLink('ACCOUNT_OWNERSHIP_VALIDATION', {
+          correlationId,
+          leadId: params.leadId ?? null,
+          customerId,
+          existingAccountId: user.id,
+          outcome: 'OWNERSHIP_MISMATCH',
+          errorCode: 'DUPLICATE_EMAIL_OWNERSHIP_MISMATCH',
+        });
         return {
           ...base,
           userExisted: true,
           error:
             'This email already belongs to another customer account. Contact support to link it safely.',
+          errorCode: 'DUPLICATE_EMAIL_OWNERSHIP_MISMATCH',
+          duplicateConflict: {
+            leadId: params.leadId ?? null,
+            newCustomerId: customerId,
+            existingCustomerId: user.customerId ? Number(user.customerId) : null,
+            existingUserId: user.id,
+            maskedEmail: this.maskEmail(effectiveEmail),
+          },
         };
       }
       if (!user.isActive) {
@@ -316,11 +537,14 @@ export class CustomerLoginProvisioningService {
       status,
       success: status === 'PROVISIONED',
       userId: o.userId,
+      canonicalCustomerId: o.canonicalCustomerId,
       userCreated: Boolean(o.userCreated),
       userExisted: Boolean(o.userExisted),
       passwordInitialized: Boolean(o.passwordInitialized),
       loginPhoneAvailable: Boolean(o.loginPhoneAvailable),
+      errorCode: o.errorCode,
       error: o.error,
+      duplicateConflict: o.duplicateConflict,
     };
   }
 

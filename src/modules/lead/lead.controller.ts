@@ -65,6 +65,7 @@ import { RequirePermissions } from "../../common/decorators/permissions.decorato
 import { CurrentCustomer } from "../../common/decorators/current-customer.decorator";
 import { CurrentUser } from "../../common/decorators/current-user.decorator";
 import { isUserAdmin } from "../../common/utils/role.util";
+import { DataDependencyAuditService } from "../customer/data-dependency-audit.service";
 
 @ApiTags("Leads")
 @ApiBearerAuth()
@@ -79,7 +80,10 @@ import { isUserAdmin } from "../../common/utils/role.util";
 export class LeadController {
   private readonly logger = new Logger(LeadController.name);
 
-  constructor(private readonly leadService: LeadService) {}
+  constructor(
+    private readonly leadService: LeadService,
+    private readonly dataAuditService: DataDependencyAuditService,
+  ) {}
 
   @Post()
   @CrmCategory("SALES")
@@ -384,7 +388,7 @@ export class LeadController {
   @Delete("bulk")
   @CrmCategory("SALES")
   @RequirePermissions({ module: "LEADS", action: "DELETE" })
-  @ApiOperation({ summary: "Bulk soft delete leads via DELETE /leads/bulk" })
+  @ApiOperation({ summary: "Bulk permanently hard-delete leads via DELETE /leads/bulk" })
   async bulkRemove(
     @CurrentCustomer() customerId: string,
     @CurrentUser() user: any,
@@ -396,14 +400,18 @@ export class LeadController {
     this.logger.log(
       `[BULK_LEAD_DELETE] handler=bulk method=DELETE path=/leads/bulk ids=${JSON.stringify(ids)} count=${ids.length} customerId=${customerId} userId=${user?.id}`,
     );
-    return this.leadService.bulkDeleteLeads(customerId, user, ids);
+    return this.leadService.bulkDeleteLeads(customerId, user, ids, {
+      confirm: dto?.confirm,
+      confirmation: dto?.confirmation,
+      reason: dto?.reason,
+    });
   }
 
   @Post("bulk-delete")
   @CrmCategory("SALES")
   @RequirePermissions({ module: "LEADS", action: "DELETE" })
   @ApiOperation({
-    summary: "Bulk soft delete leads via POST /leads/bulk-delete",
+    summary: "Bulk permanently hard-delete leads via POST /leads/bulk-delete",
   })
   async bulkRemovePost(
     @CurrentCustomer() customerId: string,
@@ -416,13 +424,17 @@ export class LeadController {
     this.logger.log(
       `[BULK_LEAD_DELETE] handler=bulk method=POST path=/leads/bulk-delete ids=${JSON.stringify(ids)} count=${ids.length} customerId=${customerId} userId=${user?.id}`,
     );
-    return this.leadService.bulkDeleteLeads(customerId, user, ids);
+    return this.leadService.bulkDeleteLeads(customerId, user, ids, {
+      confirm: dto?.confirm,
+      confirmation: dto?.confirmation,
+      reason: dto?.reason,
+    });
   }
 
   @Post("bulk")
   @CrmCategory("SALES")
   @RequirePermissions({ module: "LEADS", action: "DELETE" })
-  @ApiOperation({ summary: "Bulk soft delete leads via POST /leads/bulk" })
+  @ApiOperation({ summary: "Bulk permanently hard-delete leads via POST /leads/bulk" })
   async bulkRemovePostBulk(
     @CurrentCustomer() customerId: string,
     @CurrentUser() user: any,
@@ -434,14 +446,18 @@ export class LeadController {
     this.logger.log(
       `[BULK_LEAD_DELETE] handler=bulk method=POST path=/leads/bulk ids=${JSON.stringify(ids)} count=${ids.length} customerId=${customerId} userId=${user?.id}`,
     );
-    return this.leadService.bulkDeleteLeads(customerId, user, ids);
+    return this.leadService.bulkDeleteLeads(customerId, user, ids, {
+      confirm: dto?.confirm,
+      confirmation: dto?.confirmation,
+      reason: dto?.reason,
+    });
   }
 
   @Delete("bulk-delete")
   @CrmCategory("SALES")
   @RequirePermissions({ module: "LEADS", action: "DELETE" })
   @ApiOperation({
-    summary: "Bulk soft delete leads via DELETE /leads/bulk-delete",
+    summary: "Bulk permanently hard-delete leads via DELETE /leads/bulk-delete",
   })
   async bulkRemoveDeleteBulk(
     @CurrentCustomer() customerId: string,
@@ -454,7 +470,11 @@ export class LeadController {
     this.logger.log(
       `[BULK_LEAD_DELETE] handler=bulk method=DELETE path=/leads/bulk-delete ids=${JSON.stringify(ids)} count=${ids.length} customerId=${customerId} userId=${user?.id}`,
     );
-    return this.leadService.bulkDeleteLeads(customerId, user, ids);
+    return this.leadService.bulkDeleteLeads(customerId, user, ids, {
+      confirm: dto?.confirm,
+      confirmation: dto?.confirmation,
+      reason: dto?.reason,
+    });
   }
 
   @Post(":id/convert")
@@ -644,7 +664,7 @@ export class LeadController {
   @Delete(":id")
   @CrmCategory("SALES")
   @RequirePermissions({ module: "LEADS", action: "DELETE" })
-  @ApiOperation({ summary: "Soft delete lead" })
+  @ApiOperation({ summary: "Permanently hard-delete lead (Super Admin only)" })
   async remove(
     @CurrentCustomer() customerId: string,
     @CurrentUser() user: any,
@@ -652,6 +672,8 @@ export class LeadController {
     @Body() dto?: BulkDeleteLeadsDto,
     @Query("ids") queryIds?: string | string[],
     @Query("leadIds") queryLeadIds?: string | string[],
+    @Query("confirm") queryConfirm?: string,
+    @Query("reason") queryReason?: string,
   ) {
     if (rawId === "bulk" || rawId === "bulk-delete") {
       this.logger.warn(
@@ -666,7 +688,21 @@ export class LeadController {
     this.logger.log(
       `[SINGLE_LEAD_DELETE] handler=single method=DELETE path=/leads/:id id=${id} customerId=${customerId} userId=${user?.id}`,
     );
-    return this.leadService.deleteLead(customerId, id, user);
+    return this.leadService.deleteLead(customerId, id, user, {
+      confirm: dto?.confirm ?? (queryConfirm === 'true'),
+      confirmation: dto?.confirmation,
+      reason: dto?.reason ?? queryReason,
+    });
+  }
+
+  @Get(":id/data-audit")
+  @RequirePermissions({ module: "LEADS", action: "VIEW" })
+  @ApiOperation({ summary: "Read-only database-wide dependency audit and hard-delete preview for a lead" })
+  async getDataAudit(
+    @Param("id") rawId: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.dataAuditService.auditLead(rawId, user);
   }
 
   @Get(":id/notes")

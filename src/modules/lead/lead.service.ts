@@ -80,6 +80,7 @@ import {
   WHATSAPP_ERROR_CODES,
 } from "../whatsapp/whatsapp.service";
 import { isUserSuperAdmin, isUserAdmin } from "../../common/utils/role.util";
+import { markCapturesLeadDeleted } from "../data-capture/lead-deletion-sync.util";
 import { ContactExtractor } from "../../common/utils/contact-extractor.util";
 import { S3Service } from "../s3/s3.service";
 import { SendDetailsService } from "../send-details/send-details.service";
@@ -4030,6 +4031,21 @@ export class LeadService {
         tempPasswordProvisioned = provisioned.passwordInitialized;
         provisioningError = provisioned.error;
         provisioningStatus = provisioned.status;
+        if (
+          provisioned.canonicalCustomerId &&
+          provisioned.canonicalCustomerId !== customer.id
+        ) {
+          this.logger.log(
+            `[WON_CUSTOMER_LINK] Lead #${leadId} resolved canonical customer #${provisioned.canonicalCustomerId} (replacing #${customer.id})`,
+          );
+          const canonical = await this.prisma.customer.findUnique({
+            where: { id: provisioned.canonicalCustomerId },
+            include: { originLead: true },
+          });
+          if (canonical) {
+            customer = canonical;
+          }
+        }
         if (!provisioned.success) {
           this.logger.warn(
             `[LEAD_WON_CONVERSION] Lead #${leadId} converted but login provisioning ${provisioned.status}: ${provisioned.error} (retry: POST /customers/${customer.id}/retry-login-provisioning)`,
@@ -5604,11 +5620,183 @@ export class LeadService {
     }
   }
 
+  private assertSuperAdminHardDelete(
+    user: any,
+    options?: { confirm?: boolean; confirmation?: string; reason?: string },
+  ): string {
+    if (!isUserSuperAdmin(user)) {
+      throw new ForbiddenException(
+        "Only Super Admin can permanently delete leads.",
+      );
+    }
+    const isConfirmed =
+      options?.confirm === true ||
+      String(options?.confirmation || "").trim().toUpperCase() === "HARD DELETE";
+    if (!isConfirmed) {
+      throw new BadRequestException(
+        "Explicit confirmation (confirm: true) is required for permanent deletion.",
+      );
+    }
+    return String(options?.reason || "").trim() || "Permanent deletion by Super Admin";
+  }
+
+  private async hardDeleteLeadsTransaction(
+    leadRows: any[],
+    user: any,
+    deletionReason: string,
+  ) {
+    const leadIds = leadRows.map((l) => Number(l.id)).filter((n) => n > 0);
+    if (!leadIds.length) return { deletedCount: 0 };
+
+    const now = new Date();
+    const actor = actorFromUser(user);
+    const actorId = Number(user?.id) || null;
+    const actorName =
+      [user?.firstName, user?.lastName].filter(Boolean).join(" ") ||
+      user?.name ||
+      user?.email ||
+      "Super Admin";
+
+    return this.prisma.$transaction(async (tx: any) => {
+      // 1. Mark Data Capture records as LEAD_DELETED before removing the lead rows
+      const affectedCaptures = await markCapturesLeadDeleted(
+        tx,
+        leadIds,
+        actor,
+        now,
+        "LEAD_HARD_DELETE",
+      );
+
+      // 2. Detach references that should not be destroyed (or would block FK deletion)
+      await tx.customer?.updateMany?.({
+        where: { leadId: { in: leadIds } },
+        data: { leadId: null },
+      });
+      const quotationRes = await tx.quotation?.updateMany?.({
+        where: { leadId: { in: leadIds } },
+        data: { leadId: null },
+      });
+      await tx.commission?.updateMany?.({
+        where: { leadId: { in: leadIds } },
+        data: { leadId: null },
+      });
+      await tx.invoice?.updateMany?.({
+        where: { leadId: { in: leadIds } },
+        data: { leadId: null },
+      });
+      await tx.whatsAppConversation?.updateMany?.({
+        where: { linkedLeadId: { in: leadIds } },
+        data: { linkedLeadId: null },
+      });
+      await tx.emailLog?.updateMany?.({
+        where: { leadId: { in: leadIds } },
+        data: { leadId: null },
+      });
+
+      // 3. Remove lead-owned POS proposals, visits, notes, reminders, timelines, and attachments
+      const posProposalRes = await tx.posProposal?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.visitPhoto?.deleteMany?.({ where: { leadId: { in: leadIds } } });
+      const visitRes = await tx.visit?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadNote?.deleteMany?.({ where: { leadId: { in: leadIds } } });
+      await tx.leadActivityTimeline?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadReminder?.deleteMany?.({ where: { leadId: { in: leadIds } } });
+      await tx.leadStatusHistory?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadSocialProfile?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadImage?.deleteMany?.({ where: { leadId: { in: leadIds } } });
+      await tx.employeeLeadFavourite?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadPlanProposal?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.sendDetailsDelivery?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadStageWhatsAppDelivery?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadStageEmailDelivery?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+
+      // 4. Permanently delete the Lead rows from the database
+      const deleted = await tx.lead.deleteMany({
+        where: { id: { in: leadIds } },
+      });
+
+      // 5. Record independent deletion audit logs
+      for (const lead of leadRows) {
+        const previousName =
+          lead.companyName ||
+          [lead.firstName, lead.lastName].filter(Boolean).join(" ").trim() ||
+          lead.title ||
+          `Lead #${lead.id}`;
+        await tx.deletionAuditLog?.create?.({
+          data: {
+            deletedRecordId: Number(lead.id),
+            recordType: "LEAD",
+            previousName,
+            referenceId: lead.phone || lead.email || null,
+            deletedById: actorId,
+            deletedByName: actorName,
+            deletedAt: now,
+            reason: deletionReason,
+            relatedCounts: {
+              posProposalsDeleted: posProposalRes?.count ?? 0,
+              visitsDeleted: visitRes?.count ?? 0,
+              quotationsUnlinked: quotationRes?.count ?? 0,
+              capturesMarkedDeleted: affectedCaptures.length,
+            },
+          },
+        });
+      }
+
+      await tx.auditLog?.create?.({
+        data: {
+          userId: actorId,
+          userName: actorName,
+          userRole: "SUPER_ADMIN",
+          source: "ADMIN_PANEL",
+          action: leadIds.length === 1 ? "PERMANENT_DELETE" : "BULK_PERMANENT_DELETE",
+          module: "CRM",
+          entityType: "Lead",
+          entityId: leadIds.length === 1 ? String(leadIds[0]) : undefined,
+          description: `Permanently hard-deleted ${deleted.count} lead(s). Reason: ${deletionReason}`,
+          method: "DELETE",
+          status: "SUCCESS",
+          details: {
+            leadIds,
+            reason: deletionReason,
+            deletedCount: deleted.count,
+            posProposalsDeleted: posProposalRes?.count ?? 0,
+            visitsDeleted: visitRes?.count ?? 0,
+            capturesMarkedDeleted: affectedCaptures.length,
+            timestamp: now.toISOString(),
+          },
+        },
+      });
+
+      return { deletedCount: deleted.count };
+    });
+  }
+
   async deleteLead(
     customerId: number | string | undefined,
     id: number | string,
     user?: any,
+    options?: { confirm?: boolean; confirmation?: string; reason?: string },
   ) {
+    const deletionReason = this.assertSuperAdminHardDelete(user, options);
     const numId = Number(id);
     if (isNaN(numId) || numId <= 0) {
       throw new BadRequestException(
@@ -5616,63 +5804,31 @@ export class LeadService {
       );
     }
     this.logger.log(
-      `[SINGLE_LEAD_DELETE] service deleting leadId=${numId} customerId=${customerId} userId=${user?.id}`,
+      `[SINGLE_LEAD_DELETE] permanent hard delete leadId=${numId} customerId=${customerId} userId=${user?.id}`,
     );
-    const lead = await this.getLeadById(customerId, numId, user);
+    const lead = await this.prisma.lead.findUnique({ where: { id: numId } });
     if (!lead) {
       throw new NotFoundException(`Lead with ID ${id} not found`);
     }
 
-    const numCustomerId =
-      customerId !== undefined && customerId !== null
-        ? Number(customerId)
-        : undefined;
-    const isSuperAdmin = isUserSuperAdmin(user);
-    const isAdmin = isUserAdmin(user) || isSuperAdmin;
-
-    if (!isSuperAdmin && numCustomerId && lead.customerId !== numCustomerId) {
-      throw new ForbiddenException(
-        "Lead does not belong to your company/tenant.",
-      );
-    }
-
-    if (user && !isAdmin) {
-      const isAssigned =
-        lead.assignedToId === user?.id ||
-        (user?.employee?.id && (lead as any).employeeId === user.employee.id) ||
-        lead.createdById === user?.id;
-
-      if (!isAssigned) {
-        throw new ForbiddenException(
-          "You do not have permission to delete this lead as it is not assigned to you.",
-        );
-      }
-    }
-
-    const res = await this.leadRepository.softDelete(customerId, id, actorFromUser(user));
-    await this.leadRepository
-      .logTimeline(
-        lead.id,
-        "DELETED",
-        `Lead deleted by ${user?.firstName || user?.email || "User"}`,
-        {
-          deletedBy: user?.id,
-          employeeId: user?.employee?.id,
-          timestamp: new Date(),
-        },
-      )
-      .catch(() => {});
-
-    return res;
+    const res = await this.hardDeleteLeadsTransaction([lead], user, deletionReason);
+    return {
+      success: true,
+      deletionStatus: "PERMANENTLY_DELETED",
+      deletedCount: res.deletedCount,
+      id: numId,
+    };
   }
 
   async bulkDeleteLeads(
     customerId: number | string | undefined,
     user: any,
     ids: number[],
+    options?: { confirm?: boolean; confirmation?: string; reason?: string },
   ) {
+    const deletionReason = this.assertSuperAdminHardDelete(user, options);
     this.logger.log(
-      `[BULK_LEAD_DELETE] service bulk deleting ids=${JSON.stringify(ids)} count=${ids?.length} customerId=${customerId} userId=${user?.id}`,
+      `[BULK_LEAD_DELETE] permanent hard deleting ids=${JSON.stringify(ids)} count=${ids?.length} customerId=${customerId} userId=${user?.id}`,
     );
     if (!Array.isArray(ids) || ids.length === 0) {
       throw new BadRequestException("Lead IDs array must not be empty.");
@@ -5685,155 +5841,52 @@ export class LeadService {
       throw new BadRequestException("No valid lead IDs provided.");
     }
 
-    const numCustomerId =
-      customerId !== undefined && customerId !== null
-        ? Number(customerId)
-        : undefined;
-    const isSuperAdmin = isUserSuperAdmin(user);
-    const isAdmin = isUserAdmin(user) || isSuperAdmin;
-
-    const where: any = {
-      id: { in: uniqueIds },
-      deletedAt: null,
-    };
-    if (
-      !isSuperAdmin &&
-      numCustomerId !== undefined &&
-      !isNaN(numCustomerId) &&
-      numCustomerId > 0
-    ) {
-      where.customerId = numCustomerId;
-    }
-
     const existingLeads = await this.prisma.lead.findMany({
-      where,
-      include: {
-        convertedCustomer: { select: { id: true } },
-      },
+      where: { id: { in: uniqueIds } },
     });
 
     const leadMap = new Map<number, any>();
     existingLeads.forEach((l) => leadMap.set(l.id, l));
 
-    const results: Array<{ id: number; success: boolean; message?: string }> =
-      [];
-    const eligibleIdsToDelete: number[] = [];
+    const results: Array<{ id: number; success: boolean; message?: string }> = [];
+    const eligibleLeads: any[] = [];
 
     for (const id of uniqueIds) {
       const lead = leadMap.get(id);
-
       if (!lead) {
         results.push({
           id,
           success: false,
-          message: "Lead not found or does not belong to your company/tenant.",
+          message: "Lead not found.",
         });
         continue;
       }
-
-      if (!isSuperAdmin && numCustomerId && lead.customerId !== numCustomerId) {
-        results.push({
-          id,
-          success: false,
-          message: "Lead does not belong to your company/tenant.",
-        });
-        continue;
-      }
-
-      if (!isAdmin) {
-        const isAssigned =
-          lead.assignedToId === user?.id ||
-          (user?.employee?.id && lead.employeeId === user.employee.id) ||
-          lead.createdById === user?.id;
-
-        if (!isAssigned) {
-          results.push({
-            id,
-            success: false,
-            message:
-              "You do not have permission to delete this lead as it is not assigned to you.",
-          });
-          continue;
-        }
-      }
-
-      eligibleIdsToDelete.push(id);
+      eligibleLeads.push(lead);
     }
 
-    if (eligibleIdsToDelete.length > 0) {
-      await this.leadRepository.bulkSoftDelete(
-        eligibleIdsToDelete,
-        isSuperAdmin ? undefined : numCustomerId,
-        actorFromUser(user),
+    let deletedCount = 0;
+    if (eligibleLeads.length > 0) {
+      const res = await this.hardDeleteLeadsTransaction(
+        eligibleLeads,
+        user,
+        deletionReason,
       );
-
-      const deleteTimestamp = new Date();
-      for (const id of eligibleIdsToDelete) {
-        results.push({
-          id,
-          success: true,
-        });
-        await this.leadRepository
-          .logTimeline(
-            id,
-            "BULK_DELETE",
-            `Lead deleted by ${user?.firstName || user?.email || "User"}`,
-            {
-              deletedBy: user?.id,
-              employeeId: user?.employee?.id,
-              timestamp: deleteTimestamp,
-            },
-          )
-          .catch(() => {});
-      }
-
-      if (this.prisma && this.prisma.auditLog) {
-        await this.prisma.auditLog
-          .create({
-            data: {
-              customerId:
-                !isSuperAdmin && numCustomerId
-                  ? numCustomerId
-                  : user?.customerId || null,
-              userId: user?.id ? Number(user.id) : null,
-              userName:
-                [user?.firstName, user?.lastName].filter(Boolean).join(" ") ||
-                user?.email ||
-                "User",
-              userRole: user?.role || "USER",
-              source: user?.employee ? "MOBILE_APP" : "ADMIN_PANEL",
-              action: "BULK_DELETE",
-              module: "CRM",
-              entityType: "Lead",
-              description: `Bulk soft-deleted ${eligibleIdsToDelete.length} leads`,
-              endpoint: "/api/v1/leads/bulk",
-              method: "DELETE",
-              status: "SUCCESS",
-              details: {
-                requestedCount: uniqueIds.length,
-                deletedCount: eligibleIdsToDelete.length,
-                failedCount: uniqueIds.length - eligibleIdsToDelete.length,
-                leadIds: eligibleIdsToDelete,
-                deletedBy: user?.id,
-                employeeId: user?.employee?.id,
-                timestamp: deleteTimestamp.toISOString(),
-              },
-            },
-          })
-          .catch(() => {});
+      deletedCount = res.deletedCount;
+      for (const lead of eligibleLeads) {
+        results.push({ id: lead.id, success: true });
       }
     }
 
-    const deletedCount = eligibleIdsToDelete.length;
     const failedCount = results.filter((r) => !r.success).length;
 
     return {
       success: deletedCount > 0,
+      deletionStatus: "PERMANENTLY_DELETED",
       requested: uniqueIds.length,
       deleted: deletedCount,
-      deletedCount: deletedCount,
+      deletedCount,
       failed: failedCount,
-      ids: eligibleIdsToDelete,
+      ids: eligibleLeads.map((l) => l.id),
       results,
     };
   }

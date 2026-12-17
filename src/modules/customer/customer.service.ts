@@ -570,7 +570,7 @@ function isPlatformAdmin(user: any): boolean {
   });
 }
 function canDeleteCustomers(user: any): boolean {
-  return isUserSuperAdmin(user) || isPlatformAdmin(user);
+  return isUserSuperAdmin(user);
 }
 
 @Injectable()
@@ -4519,10 +4519,16 @@ export class CustomerService {
     id: number | string,
     user?: any,
     reason?: string,
-    options?: { requireSoftDeleted?: boolean },
+    options?: { requireSoftDeleted?: boolean; confirm?: boolean; confirmation?: string },
   ) {
     if (!canDeleteCustomers(user)) {
-      throw new ForbiddenException('Only Admin or Super Admin can permanently delete customers.');
+      throw new ForbiddenException('Only Super Admin can permanently delete customers.');
+    }
+    const isConfirmed =
+      options?.confirm === true ||
+      String(options?.confirmation || '').trim().toUpperCase() === 'HARD DELETE';
+    if (!isConfirmed) {
+      throw new BadRequestException('Explicit confirmation (confirm: true) is required for permanent deletion.');
     }
     const deletionReason = String(reason || '').trim();
     if (!deletionReason) {
@@ -4534,7 +4540,7 @@ export class CustomerService {
       where: { id: numericId },
     });
 
-    if (!existing || existing.permanentlyDeletedAt) {
+    if (!existing) {
       throw new NotFoundException(`Customer #${id} not found.`);
     }
 
@@ -4566,29 +4572,43 @@ export class CustomerService {
       Number(commissionCount) > 0;
 
     let linkedLeadsDeleted = 0;
-    let linkedLeadsRetained = 0;
+    let posProposalsDeleted = 0;
+    let subscriptionsDeleted = 0;
+    let schedulesDeleted = 0;
+    let paidInstallmentsRetained = 0;
+
     await this.prisma.$transaction(async (tx) => {
-      // 0. Hard-delete the CRM lead explicitly linked via Customer.leadId (never by name/email/phone).
-      // Its timeline/reminders/contacts cascade with it. A lead that owns POS proposals is only
-      // soft-deleted so quote/billing history is not cascade-deleted.
+      // 0. Permanently hard-delete the CRM lead explicitly linked via Customer.leadId.
       if (existing.leadId) {
         // Data Capture record that produced this lead keeps its data but becomes LEAD_DELETED.
         await markCapturesLeadDeleted(tx, [existing.leadId], actorFromUser(user), now, 'CUSTOMER_DELETE');
-        const proposalCount = tx.posProposal?.count
-          ? await tx.posProposal.count({ where: { leadId: existing.leadId } })
-          : 0;
-        if (Number(proposalCount) > 0) {
-          const r = await tx.lead.updateMany({
-            where: { id: existing.leadId, deletedAt: null },
-            data: { deletedAt: now },
-          });
-          linkedLeadsRetained = r.count;
-        } else {
-          // Unlink first so the FK never blocks, then remove the lead row.
-          await tx.customer.update({ where: { id: numericId }, data: { leadId: null } });
-          const r = await tx.lead.deleteMany({ where: { id: existing.leadId } });
-          linkedLeadsDeleted = r.count;
-        }
+        const leadProposalRes = await tx.posProposal?.deleteMany?.({
+          where: { leadId: existing.leadId },
+        });
+        posProposalsDeleted += Number(leadProposalRes?.count ?? 0);
+        await tx.quotation?.updateMany?.({ where: { leadId: existing.leadId }, data: { leadId: null } });
+        await tx.commission?.updateMany?.({ where: { leadId: existing.leadId }, data: { leadId: null } });
+        await tx.invoice?.updateMany?.({ where: { leadId: existing.leadId }, data: { leadId: null } });
+        await tx.whatsAppConversation?.updateMany?.({ where: { linkedLeadId: existing.leadId }, data: { linkedLeadId: null } });
+        await tx.emailLog?.updateMany?.({ where: { leadId: existing.leadId }, data: { leadId: null } });
+        await tx.visitPhoto?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.visit?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.leadNote?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.leadActivityTimeline?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.leadReminder?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.leadStatusHistory?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.leadSocialProfile?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.leadImage?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.employeeLeadFavourite?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.leadPlanProposal?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.sendDetailsDelivery?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.leadStageWhatsAppDelivery?.deleteMany?.({ where: { leadId: existing.leadId } });
+        await tx.leadStageEmailDelivery?.deleteMany?.({ where: { leadId: existing.leadId } });
+
+        // Unlink first so the FK never blocks, then permanently remove the lead row.
+        await tx.customer.update({ where: { id: numericId }, data: { leadId: null } });
+        const r = await tx.lead.deleteMany({ where: { id: existing.leadId } });
+        linkedLeadsDeleted = r.count;
       }
 
       // 1. Revoke & delete auth credentials, sessions, and tokens
@@ -4598,8 +4618,33 @@ export class CustomerService {
       await tx.session?.deleteMany?.({ where: { user: { customerId: numericId } } });
       await tx.user?.deleteMany?.({ where: { customerId: numericId } });
 
-      // 2. Clean up non-financial operational & personal records
-      await tx.monthlySchedule?.deleteMany?.({ where: { customerId: numericId } });
+      // 2. Clean up non-financial operational, schedule, proposal & subscription records
+      const custProposalRes = await tx.posProposal?.deleteMany?.({
+        where: { linkedCustomerId: numericId },
+      });
+      posProposalsDeleted += Number(custProposalRes?.count ?? 0);
+
+      const schedRes = await tx.monthlySchedule?.deleteMany?.({ where: { customerId: numericId } });
+      schedulesDeleted = Number(schedRes?.count ?? 0);
+
+      await tx.customPlanOrder?.deleteMany?.({ where: { customerId: numericId } });
+
+      // Remove pending/unpaid/cancelled installments; preserve PAID installments detached from customer/subscription
+      await tx.subscriptionInstallment?.deleteMany?.({
+        where: {
+          customerId: numericId,
+          status: { in: ['PENDING', 'OVERDUE', 'CANCELLED'] },
+        },
+      });
+      const paidInstRes = await tx.subscriptionInstallment?.updateMany?.({
+        where: { customerId: numericId },
+        data: { customerId: null, subscriptionId: null },
+      });
+      paidInstallmentsRetained = Number(paidInstRes?.count ?? 0);
+
+      const subRes = await tx.customerSubscription?.deleteMany?.({ where: { customerId: numericId } });
+      subscriptionsDeleted = Number(subRes?.count ?? 0);
+
       await tx.workTask?.deleteMany?.({ where: { work: { customerId: numericId } } });
       await tx.work?.deleteMany?.({ where: { customerId: numericId } });
       await tx.taskReview?.deleteMany?.({ where: { task: { customerId: numericId } } });
@@ -4613,68 +4658,73 @@ export class CustomerService {
         data: { linkedCustomerId: null },
       });
 
-      if (hasFinancialRecords) {
-        // Preserve financial & audit records intact; anonymize customer PII and mark tombstone
-        await tx.customer.update({
-          where: { id: numericId },
-          data: {
-            name: `Deleted Customer #${numericId}`,
-            companyName: null,
-            email: null,
-            phone: null,
-            alternatePhone: null,
-            address: null,
-            city: null,
-            state: null,
-            country: null,
-            pincode: null,
-            notes: null,
-            logo: null,
-            domain: null,
-            leadId: null,
-            assignedEmployeeId: null,
-            assignedEmployee: null,
-            assignedTeamId: null,
-            isActive: false,
-            isDeleted: true,
-            deletedAt: existing.deletedAt || now,
-            permanentlyDeletedAt: now,
-            permanentlyDeletedById: actorId,
-            permanentlyDeletedByName: actorName,
-            deletionReason,
-          },
-        });
-      } else {
-        // No financial records: detach audit logs first so audit history is never cascade-deleted
-        await tx.auditLog?.updateMany?.({
-          where: { customerId: numericId },
-          data: { customerId: null },
-        });
-        await tx.customerSubscription?.deleteMany?.({ where: { customerId: numericId } });
-        await tx.customer.delete({ where: { id: numericId } });
-      }
+      // 3. Detach retained financial & audit records before permanently deleting the Customer row
+      await tx.invoice?.updateMany?.({
+        where: { customerId: numericId },
+        data: { customerId: null, contactId: null, leadId: null },
+      });
+      await tx.paymentHistory?.updateMany?.({
+        where: { customerId: numericId },
+        data: { customerId: null, subscriptionId: null },
+      });
+      await tx.commission?.updateMany?.({
+        where: { customerId: numericId },
+        data: { customerId: null, leadId: null },
+      });
+      await tx.auditLog?.updateMany?.({
+        where: { customerId: numericId },
+        data: { customerId: null },
+      });
 
-      // 3. Always record permanent deletion in AuditLog
+      // 4. Permanently delete the Customer row from the database (no tombstone / soft-delete substitute)
+      await tx.customer.delete({ where: { id: numericId } });
+
+      // 5. Record independent deletion audit log + general AuditLog
+      await tx.deletionAuditLog?.create?.({
+        data: {
+          deletedRecordId: numericId,
+          recordType: 'CUSTOMER',
+          previousName: existing.companyName || existing.name,
+          referenceId: existing.email || existing.phone || (existing.leadId ? `Lead #${existing.leadId}` : null),
+          deletedById: actorId,
+          deletedByName: actorName,
+          deletedAt: now,
+          reason: deletionReason,
+          relatedCounts: {
+            linkedLeadsDeleted,
+            posProposalsDeleted,
+            subscriptionsDeleted,
+            schedulesDeleted,
+            invoicesRetained: invoiceCount,
+            paymentsRetained: paymentCount,
+            commissionsRetained: commissionCount,
+            paidInstallmentsRetained,
+          },
+        },
+      });
+
       await tx.auditLog?.create?.({
         data: {
-          customerId: hasFinancialRecords ? numericId : undefined,
           userId: actorId || undefined,
           userName: actorName,
           userRole: 'SUPER_ADMIN',
           source: 'ADMIN_PANEL',
           action: 'PERMANENT_DELETE',
           module: 'CUSTOMERS',
-          description: `Customer ${numericId} (${existing.name}) permanently deleted by ${actorName}. Linked leads deleted: ${linkedLeadsDeleted}. Reason: ${deletionReason}`,
+          description: `Customer ${numericId} (${existing.companyName || existing.name}) permanently deleted by ${actorName}. Linked leads deleted: ${linkedLeadsDeleted}. Reason: ${deletionReason}`,
           entityType: 'Customer',
           entityId: String(numericId),
           method: 'DELETE',
           details: {
             reason: deletionReason,
             customerName: existing.name,
+            companyName: existing.companyName ?? null,
             preservedFinancialRecords: hasFinancialRecords,
             leadId: existing.leadId ?? null,
             linkedLeadsDeleted,
-            linkedLeadsRetained,
+            posProposalsDeleted,
+            subscriptionsDeleted,
+            schedulesDeleted,
             paymentCount,
             invoiceCount,
             installmentCount,
@@ -4685,37 +4735,53 @@ export class CustomerService {
     });
 
     this.logger.log(
-      `[CUSTOMER_PERMANENT_DELETE] Customer #${numericId} permanently deleted (preservedFinancialRecords=${hasFinancialRecords}).`,
+      `[CUSTOMER_PERMANENT_DELETE] Customer #${numericId} permanently deleted from database (preservedFinancialRecords=${hasFinancialRecords}).`,
     );
     return {
       success: true,
       deletionStatus: 'PERMANENTLY_DELETED',
       preservedFinancialRecords: hasFinancialRecords,
       linkedLeadsDeleted,
-      linkedLeadsRetained,
+      posProposalsDeleted,
+      subscriptionsDeleted,
+      schedulesDeleted,
       deletionReason,
     };
   }
 
   /**
-   * Admin "Delete Customer": permanent delete of the customer (financial/audit records retained)
-   * together with its explicitly linked CRM lead. Admin / Super Admin only; no Recycle Bin step.
+   * Admin "Delete Customer": permanent hard delete of the customer (financial/audit records retained)
+   * together with its explicitly linked CRM lead. Super Admin only.
    */
-  async deleteCustomerPermanently(id: number | string, user?: any, reason?: string) {
-    return this.permanentDeleteCustomer(id, user, reason, { requireSoftDeleted: false });
+  async deleteCustomerPermanently(
+    id: number | string,
+    user?: any,
+    reason?: string,
+    options?: { confirm?: boolean; confirmation?: string },
+  ) {
+    return this.permanentDeleteCustomer(id, user, reason, {
+      requireSoftDeleted: false,
+      confirm: options?.confirm,
+      confirmation: options?.confirmation,
+    });
   }
 
-  async bulkDeleteCustomersPermanently(ids: Array<number | string>, user?: any, reason?: string) {
+  async bulkDeleteCustomersPermanently(
+    ids: Array<number | string>,
+    user?: any,
+    reason?: string,
+    options?: { confirm?: boolean; confirmation?: string },
+  ) {
     if (!Array.isArray(ids) || ids.length === 0) {
       throw new BadRequestException('At least one customer ID is required.');
     }
     if (!canDeleteCustomers(user)) {
-      throw new ForbiddenException('Only Admin or Super Admin can delete customers.');
+      throw new ForbiddenException('Only Super Admin can permanently delete customers.');
     }
     const numericIds = Array.from(new Set(ids.map((i) => this.parseCustomerId(i))));
     const results: any[] = [];
     for (const cid of numericIds) {
-      results.push({ id: cid, ...(await this.deleteCustomerPermanently(cid, user, reason)) });
+      results.push({ id: cid, ...(await this.deleteCustomerPermanently(cid, user, reason, options)) });
     }
     return { success: true, archivedCount: results.length, deletedCount: results.length, results };
   }
@@ -4730,9 +4796,17 @@ export class CustomerService {
     ids: Array<number | string>,
     user?: any,
     reason?: string,
+    options?: { confirm?: boolean; confirmation?: string },
   ) {
     if (!isUserSuperAdmin(user)) {
       throw new ForbiddenException('Only Super Admin can permanently delete customers.');
+    }
+
+    const isConfirmed =
+      options?.confirm === true ||
+      String(options?.confirmation || '').trim().toUpperCase() === 'HARD DELETE';
+    if (!isConfirmed) {
+      throw new BadRequestException('Explicit confirmation (confirm: true) is required for permanent deletion.');
     }
 
     if (!Array.isArray(ids) || ids.length === 0) {
@@ -4774,6 +4848,8 @@ export class CustomerService {
       try {
         const res = await this.permanentDeleteCustomer(numericId, user, deletionReason, {
           requireSoftDeleted: true,
+          confirm: options?.confirm,
+          confirmation: options?.confirmation,
         });
         deletedIds.push(numericId);
         results.push({
