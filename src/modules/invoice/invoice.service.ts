@@ -25,6 +25,7 @@ import { formatInrCurrency } from '../receipt/receipt.service';
 import { EmailService } from '../email/email.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { FinancialMetricsService } from './financial-metrics.service';
+import { softDeletePurchasesGlobal } from './purchase-deletion.util';
 import { getBusinessDayRange } from '../../common/utils/timezone.util';
 import {
   roundCurrency,
@@ -943,37 +944,17 @@ export class InvoiceService {
       }
     }
 
-    const now = new Date();
-
-    await this.prisma.$transaction(async (tx) => {
-      await tx.invoice.update({
-        where: { id: numId },
-        data: { deletedAt: now, status: InvoiceStatus.CANCELLED },
-      });
-
-      try {
-        await tx.auditLog.create({
-          data: {
-            action: 'DELETE_INVOICE',
-            module: 'INVOICES',
-            userId: user.id ? Number(user.id) : undefined,
-            customerId: invoice.customerId,
-            details: {
-              invoiceId: invoice.id,
-              invoiceNo: invoice.invoiceNo,
-              totalAmount: invoice.totalAmount,
-              deletedAt: now.toISOString(),
-              deletedBy: user.email || user.name || user.id,
-            },
-          },
-        });
-      } catch (_) {}
+    const result = await softDeletePurchasesGlobal(this.prisma, [numId], user, {
+      module: 'INVOICES',
+      reason: 'Invoice deleted by admin',
     });
 
     return {
       success: true,
       message: 'Invoice deleted successfully',
       deletedId: numId,
+      cancelledSubscriptionIds: result.cancelledSubscriptionIds,
+      cancelledWorkCount: result.cancelledWorkCount,
     };
   }
 
@@ -1029,44 +1010,18 @@ export class InvoiceService {
     }
 
     const foundIds = invoices.map((inv) => inv.id);
-    const now = new Date();
-
-    await this.prisma.$transaction(async (tx) => {
-      await tx.invoice.updateMany({
-        where: { id: { in: foundIds } },
-        data: {
-          deletedAt: now,
-          status: InvoiceStatus.CANCELLED,
-        },
-      });
-
-      for (const inv of invoices) {
-        try {
-          await tx.auditLog.create({
-            data: {
-              action: 'BULK_DELETE_INVOICE',
-              module: 'INVOICES',
-              userId: user.id ? Number(user.id) : undefined,
-              customerId: inv.customerId,
-              details: {
-                invoiceId: inv.id,
-                invoiceNo: inv.invoiceNo,
-                totalAmount: inv.totalAmount,
-                deletedAt: now.toISOString(),
-                deletedBy: user.email || user.name || user.id,
-                bulkBatchSize: foundIds.length,
-              },
-            },
-          });
-        } catch (_) {}
-      }
+    const result = await softDeletePurchasesGlobal(this.prisma, foundIds, user, {
+      module: 'INVOICES',
+      reason: `Bulk delete (${foundIds.length} invoices) by admin`,
     });
 
     return {
       success: true,
-      message: `${foundIds.length} ${foundIds.length === 1 ? 'invoice' : 'invoices'} deleted successfully.`,
-      deletedCount: foundIds.length,
-      deletedIds: foundIds,
+      message: `${result.deletedCount} ${result.deletedCount === 1 ? 'invoice' : 'invoices'} deleted successfully.`,
+      deletedCount: result.deletedCount,
+      deletedIds: result.deletedIds,
+      cancelledSubscriptionIds: result.cancelledSubscriptionIds,
+      cancelledWorkCount: result.cancelledWorkCount,
     };
   }
 

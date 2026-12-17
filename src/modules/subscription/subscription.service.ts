@@ -2536,6 +2536,18 @@ export class SubscriptionService {
    * Post-commit side effects for a plan sold through POS: schedules/work generation and the
    * customer's plan-activated notification. Safe to call repeatedly; never throws to the caller.
    */
+  /**
+   * Admin edits that leave a subscription ACTIVE must still produce its calendar.
+   * Idempotent and policy-aware (see WorkService.ensureCalendarForSubscription);
+   * failures are recorded on the subscription instead of being lost.
+   */
+  async ensureCalendarAfterAdminChange(subscriptionId: number) {
+    if (!this.workService) return null;
+    const sub = await this.prisma.customerSubscription.findUnique({ where: { id: subscriptionId } });
+    if (!sub || sub.status !== 'ACTIVE') return null;
+    return this.workService.ensureCalendarForSubscription(sub.customerId, sub);
+  }
+
   async finalizePosPlanPurchase(subscriptionId: number, activated: boolean, calendarDue: boolean = activated) {
     const sub = await this.prisma.customerSubscription.findUnique({ where: { id: Number(subscriptionId) }, include: { plan: true } });
     if (!sub) return;

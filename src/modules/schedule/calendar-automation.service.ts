@@ -18,6 +18,72 @@ export class CalendarAutomationService {
     private readonly workService: WorkService,
   ) {}
 
+  /**
+   * Finds ACTIVE subscriptions with zero calendar entries and (unless dryRun) generates
+   * them through the existing generator. Idempotent: subscriptions that already have any
+   * non-cancelled schedule are never touched, so completed / manually edited work is safe.
+   * Optional customerId / subscriptionId narrow the scope (used for "retry" from the admin).
+   */
+  async backfillMissingCalendars(
+    opts: { dryRun?: boolean; customerId?: number; subscriptionId?: number; limit?: number },
+    actorUserId?: number,
+  ) {
+    const dryRun = opts.dryRun !== false;
+    const limit = Math.min(Math.max(opts.limit ?? 200, 1), 500);
+    const subs = await this.prisma.customerSubscription.findMany({
+      where: {
+        deletedAt: null,
+        status: 'ACTIVE',
+        customer: { deletedAt: null, isDeleted: false, isActive: true },
+        ...(opts.customerId ? { customerId: opts.customerId } : {}),
+        ...(opts.subscriptionId ? { id: opts.subscriptionId } : {}),
+        works: { none: { status: { not: 'CANCELLED' } } },
+      },
+      include: {
+        plan: true,
+        invoices: { include: { payments: true } },
+        installments: { include: { paymentHistory: true } },
+        payments: true,
+      },
+      orderBy: { id: 'asc' },
+      take: limit,
+    } as any);
+
+    const results: any[] = [];
+    for (const sub of subs as any[]) {
+      if (dryRun) {
+        results.push({ subscriptionId: sub.id, customerId: sub.customerId, status: sub.calendarGenerationStatus, action: 'WOULD_GENERATE' });
+        continue;
+      }
+      // A FAILED subscription is retried; make sure a stale status never blocks the generator.
+      const r = await this.workService.ensureCalendarForSubscription(sub.customerId, sub);
+      results.push({ customerId: sub.customerId, ...r });
+    }
+    if (!dryRun) {
+      await this.prisma.auditLog
+        .create({
+          data: {
+            action: 'CALENDAR_BACKFILL',
+            module: 'Calendar',
+            entityType: 'CustomerSubscription',
+            entityId: String(opts.subscriptionId ?? opts.customerId ?? 'ALL'),
+            userId: actorUserId ?? null,
+            customerId: opts.customerId ?? null,
+            description: `Calendar backfill: ${results.filter((r) => r.action === 'GENERATED').length} generated of ${results.length} scanned`,
+          } as any,
+        })
+        .catch(() => undefined);
+    }
+    return {
+      dryRun,
+      scanned: results.length,
+      generated: results.filter((r) => r.action === 'GENERATED').length,
+      failed: results.filter((r) => r.action === 'FAILED').length,
+      skipped: results.filter((r) => r.action === 'SKIPPED').length,
+      results,
+    };
+  }
+
   async getSettings() {
     const [globalSetting, plans, customerOverrides] = await Promise.all([
       this.prisma.generalSetting.findFirst({
