@@ -42,7 +42,7 @@ import { WHATSAPP_EVENT_KEYS } from '../../common/constants/whatsapp-events';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { NotificationService } from '../notification/notification.service';
 import { PlanScheduleGateway } from '../work/plan-schedule.gateway';
-import { assertCustomerAccountActive, isUserOfDeletedCustomer } from '../../common/utils/customer-account-state.util';
+import { assertCustomerAccountActive, assertCustomerLeadWon, isUserOfDeletedCustomer } from '../../common/utils/customer-account-state.util';
 import {
   ALL_STANDARD_MODULES,
   ROLE_PERMISSION_DEFAULTS,
@@ -1041,6 +1041,7 @@ export class AuthService {
         (!hasHash || (!user.isVerified && user.customer?.leadId))
       ) {
         await assertCustomerAccountActive(this.prisma, user);
+        await assertCustomerLeadWon(this.prisma, user);
         throw new UnauthorizedException({
           statusCode: 401,
           message: 'Your password has not been set up yet. Use Forgot Password to create it.',
@@ -1060,6 +1061,7 @@ export class AuthService {
 
     // Never issue tokens for a deleted / mid-deletion workspace, whatever the User row says.
     await assertCustomerAccountActive(this.prisma, user);
+    await assertCustomerLeadWon(this.prisma, user);
 
     if (!user.isActive) {
       // Never auto-reactivate a credential during login. In particular, removed
@@ -1837,6 +1839,22 @@ export class AuthService {
       throw new UnauthorizedException('Account is inactive, suspended, or does not exist.');
     }
 
+    try {
+      await assertCustomerLeadWon(this.prisma, user);
+    } catch (err) {
+      if (existingToken) {
+        await this.prisma.refreshToken.update({
+          where: { id: existingToken.id },
+          data: { isRevoked: true },
+        }).catch(() => null);
+      }
+      await this.prisma.refreshToken?.updateMany?.({
+        where: { userId: user.id, isRevoked: false },
+        data: { isRevoked: true },
+      }).catch(() => null);
+      throw err;
+    }
+
     const isSuperAdminRole = (user as any).userRoles?.some((ur: any) => {
       const type = ur.role?.type ? String(ur.role.type).toUpperCase() : '';
       const name = ur.role?.name ? String(ur.role.name).toUpperCase().replace(/[\s_]+/g, '') : '';
@@ -2540,6 +2558,7 @@ export class AuthService {
     if (user.employee && (user.employee.userId !== user.id || user.employee.status !== 'ACTIVE' || !user.employee.mobileLoginEnabled)) {
       throw new ForbiddenException('Your employee account is inactive or has been deleted. Please contact your administrator.');
     }
+    await assertCustomerLeadWon(this.prisma, user);
 
     // Resend cooldown check (60 seconds)
     if (user.otpLastSentAt) {
@@ -2661,6 +2680,7 @@ export class AuthService {
     if (user.employee && (user.employee.userId !== user.id || user.employee.status !== 'ACTIVE' || !user.employee.mobileLoginEnabled)) {
       throw new ForbiddenException('Your employee account is inactive or has been deleted. Please contact your administrator.');
     }
+    await assertCustomerLeadWon(this.prisma, user);
 
     // Check if OTP was generated
     if (!user.otpCode || !user.otpExpiresAt) {
@@ -2871,6 +2891,7 @@ export class AuthService {
     if (user.employee && (user.employee.userId !== user.id || user.employee.status !== 'ACTIVE' || !user.employee.mobileLoginEnabled)) {
       throw new ForbiddenException('Your employee account is inactive or has been deleted. Please contact your administrator.');
     }
+    await assertCustomerLeadWon(this.prisma, user);
 
     // Enforce 60 seconds cooldown
     if (user.otpLastSentAt) {
@@ -3009,6 +3030,7 @@ export class AuthService {
     if (user.employee && (user.employee.userId !== user.id || user.employee.status !== 'ACTIVE' || !user.employee.mobileLoginEnabled)) {
       throw new ForbiddenException('Your employee account is inactive or has been deleted. Please contact your administrator.');
     }
+    await assertCustomerLeadWon(this.prisma, user);
 
     // Check if OTP was generated
     if (!user.otpCode || !user.otpExpiresAt) {

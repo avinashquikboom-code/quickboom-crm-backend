@@ -2959,6 +2959,26 @@ export class LeadService {
           ),
       );
 
+      // Revoke active Customer App sessions if a lead moves out of WON stage.
+      const movedToWon = this.isWonStage(newStageName, updatedLead.stage?.key, updatedLead.status);
+      if (!movedToWon) {
+        try {
+          const linkedCustomer = await this.prisma.customer?.findFirst?.({
+            where: { leadId: updatedLead.id, deletedAt: null },
+            select: { id: true },
+          });
+          if (linkedCustomer) {
+            await this.prisma.refreshToken?.updateMany?.({
+              where: {
+                isRevoked: false,
+                user: { customerId: linkedCustomer.id, employee: { is: null } },
+              },
+              data: { isRevoked: true },
+            });
+          }
+        } catch (_) {}
+      }
+
       const notifService = this.getNotificationService();
       let pushPromise = Promise.resolve();
       if (notifService) {
