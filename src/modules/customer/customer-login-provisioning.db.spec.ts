@@ -71,7 +71,7 @@ d('CustomerLoginProvisioningService (local DB)', () => {
     expect(JSON.stringify(r)).not.toContain(DEFAULT_PW);
     const u = await userOf(c.email!);
     expect(await bcrypt.compare(DEFAULT_PW, u!.passwordHash)).toBe(true);
-    expect(u).toMatchObject({ isVerified: true, isActive: true, mustChangePassword: true, customerId: c.id });
+    expect(u).toMatchObject({ isVerified: true, isActive: true, mustChangePassword: false, customerId: c.id });
     const fresh = await prisma.customer.findUnique({ where: { id: c.id } });
     expect(fresh).toMatchObject({ loginProvisioningStatus: 'PROVISIONED', loginProvisioningError: null });
   });
@@ -99,7 +99,7 @@ d('CustomerLoginProvisioningService (local DB)', () => {
     expect(r.passwordInitialized).toBe(true);
     const u = await prisma.user.findUnique({ where: { id: u0.id } });
     expect(await bcrypt.compare(DEFAULT_PW, u!.passwordHash)).toBe(true);
-    expect(u).toMatchObject({ isVerified: true, mustChangePassword: true });
+    expect(u).toMatchObject({ isVerified: true, mustChangePassword: false });
   });
 
   it('4: repeated / concurrent provisioning creates one user and never resets the password', async () => {

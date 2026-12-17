@@ -43,7 +43,7 @@ type Outcome = Omit<ProvisionCustomerLoginResult, 'status' | 'success'> & {
  *
  * Rules (match the Admin set/reset flow in CustomerService):
  *  - hash: hashCustomerPassword (bcrypt) → User.passwordHash, the field login compares
- *  - isVerified=true, isActive=true (if customer active), mustChangePassword=true
+ *  - isVerified=true, isActive=true (if customer active); mustChangePassword stays false (no forced change)
  *  - an existing password is NEVER overwritten: only a missing/blank hash, or a lead-converted
  *    account that was never set up (isVerified=false — exactly what login reports as
  *    PASSWORD_NOT_SET) is initialized.
@@ -93,7 +93,7 @@ export class CustomerLoginProvisioningService {
     await this.recordStatus(customerId, 'PROVISIONED', null);
     if (outcome.passwordInitialized) {
       this.logger.log(
-        `[LOGIN_PROVISIONING] Customer #${customerId} user #${outcome.userId}: temporary default password initialized (${params.source}, mustChangePassword=true).`,
+        `[LOGIN_PROVISIONING] Customer #${customerId} user #${outcome.userId}: temporary default password initialized (${params.source}; no forced change).`,
       );
       await this.audit(customerId, outcome.userId, params, outcome);
     }
@@ -211,7 +211,7 @@ export class CustomerLoginProvisioningService {
       if (needsPassword) {
         data.passwordHash = await hashCustomerPassword(resolveCustomerDefaultTempPassword());
         data.isVerified = true;
-        data.mustChangePassword = true;
+        data.mustChangePassword = false;
         if (params.customerActive !== false) data.isActive = true;
       }
       if (Object.keys(data).length) {
@@ -253,7 +253,7 @@ export class CustomerLoginProvisioningService {
         passwordHash: await hashCustomerPassword(resolveCustomerDefaultTempPassword()),
         isActive: params.customerActive !== false,
         isVerified: true,
-        mustChangePassword: true,
+        mustChangePassword: false,
       },
     });
     await this.ensureUserRole(tx, { id: created.id, userRoles: [] }, customerRole.id);
@@ -368,7 +368,7 @@ export class CustomerLoginProvisioningService {
             userId,
             source: params.source,
             accountCreated: outcome.userCreated,
-            mustChangePassword: true,
+            mustChangePassword: false,
           },
         },
       })
