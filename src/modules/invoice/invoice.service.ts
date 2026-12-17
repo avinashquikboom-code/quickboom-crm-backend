@@ -25,7 +25,7 @@ import { formatInrCurrency } from '../receipt/receipt.service';
 import { EmailService } from '../email/email.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { FinancialMetricsService } from './financial-metrics.service';
-import { softDeletePurchasesGlobal } from './purchase-deletion.util';
+import { resolveExpectedInvoiceNo, softDeletePurchasesGlobal } from './purchase-deletion.util';
 import { getBusinessDayRange } from '../../common/utils/timezone.util';
 import {
   roundCurrency,
@@ -200,13 +200,7 @@ export class InvoiceService {
         const latestPay = paymentsGroup[paymentsGroup.length - 1];
         const sub = firstPay.subscription;
 
-        const expectedInvoiceNo = firstPay.orderNumber?.startsWith('INV-')
-          ? firstPay.orderNumber
-          : firstPay.invoiceUrl?.startsWith('INV-')
-            ? firstPay.invoiceUrl
-            : firstPay.orderNumber && firstPay.orderNumber.startsWith('#QB-')
-              ? firstPay.orderNumber.replace('#QB-', 'INV-2026-')
-              : `INV-${firstPay.createdAt.getFullYear()}-${String(firstPay.id).padStart(6, '0')}`;
+        const expectedInvoiceNo = resolveExpectedInvoiceNo(firstPay);
 
         const matchingInvoices = allInvoices.filter(
           (inv) =>
@@ -221,7 +215,8 @@ export class InvoiceService {
             ),
         );
 
-        // If an admin intentionally deleted this invoice, do NOT recreate it
+        // A soft-deleted invoice is never recreated. Permanently deleted invoices have no row left, so
+        // their PaymentHistory rows are retired (deletedAt) by hardDeletePurchasesGlobal and excluded above.
         if (matchingInvoices.some((inv) => inv.deletedAt !== null)) {
           continue;
         }

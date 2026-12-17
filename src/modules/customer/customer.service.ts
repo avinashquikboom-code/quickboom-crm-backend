@@ -5493,7 +5493,7 @@ export class CustomerService {
   async getCustomerPlanHistory(id: number | string) {
     const numericId = this.parseCustomerId(id);
     const subscriptions = await this.prisma.customerSubscription.findMany({
-      where: { customerId: numericId },
+      where: { customerId: numericId, deletedAt: null },
       include: { plan: true },
       orderBy: { createdAt: 'desc' },
     });
@@ -5562,6 +5562,7 @@ export class CustomerService {
     const existingActiveSubs = await this.prisma.customerSubscription.findMany({
       where: {
         customerId: numericId,
+        deletedAt: null,
         status: 'ACTIVE',
       },
     });
