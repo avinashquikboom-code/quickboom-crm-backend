@@ -16,6 +16,12 @@ import * as bcrypt from 'bcrypt';
 import { resolveCustomerDefaultTempPassword, hashCustomerPassword } from '../../common/utils/customer-default-password.util';
 import { ContactExtractor } from '../../common/utils/contact-extractor.util';
 import { CustomerLoginProvisioningService } from './customer-login-provisioning.service';
+import {
+  cleanLocationValue,
+  firstValidName,
+  isPlaceholderCustomerName,
+  resolveCustomerDisplayFields,
+} from './customer-display.util';
 import { PrismaService } from '../../prisma/prisma.service';
 import { Prisma, RoleType, CommissionStatus, ScheduleStatus, SubscriptionStatus, TaskStatus, WorkStatus } from '@prisma/client';
 import {
@@ -613,9 +619,9 @@ export class CustomerService {
   public mapLeadToCustomerItem(l: any, upcomingCall: UpcomingCallInfo | null): any {
     const contactName = `${l.firstName || ''} ${l.lastName || ''}`.trim();
     const companyName = (l.companyName || '').trim();
-    const businessName = companyName.length > 0 ? companyName : (contactName.length > 0 ? contactName : `Lead #${l.id}`);
-    const resolvedCustomerName = contactName.length > 0 ? contactName : (l.title || businessName);
-    const resolvedCompanyName = companyName.length > 0 ? companyName : businessName;
+    const businessName = firstValidName(companyName, l.title, contactName) || `Lead #${l.id}`;
+    const resolvedCustomerName = firstValidName(contactName, l.title, businessName) || businessName;
+    const resolvedCompanyName = firstValidName(companyName, l.title) || businessName;
 
     const stageName = l.stage?.name || (l.status === 'NEW' ? 'New' : l.status);
     const stageColor = l.stage?.color || (l.status === 'WON' ? '#10B981' : '#6366F1');
@@ -682,9 +688,9 @@ export class CustomerService {
       email: l.email || 'N/A',
       phone: l.phone || 'N/A',
       alternatePhone: null,
-      address: l.address,
-      city: l.city || 'N/A',
-      state: l.state || 'N/A',
+      address: cleanLocationValue(l.address),
+      city: cleanLocationValue(l.city),
+      state: cleanLocationValue(l.state),
       country: l.country || 'India',
       pincode: null,
       customerType: 'LEAD',
@@ -960,14 +966,18 @@ export class CustomerService {
       const leadStageColor = linkedLead?.stage?.color || (leadStatus === 'WON' ? '#10B981' : '#6366F1');
       const rawLeadId = linkedLead?.id ? String(linkedLead.id) : null;
       const contactPerson = linkedLead ? `${linkedLead.firstName || ''} ${linkedLead.lastName || ''}`.trim() : (c.name || '');
+      const display = resolveCustomerDisplayFields(c, linkedLead);
 
       return {
         id: c.id,
         customerId: `CUST-${c.id}`,
-        name: c.name || c.companyName || `Customer #${c.id}`,
-        companyName: c.companyName || c.name || '',
-        customerName: contactPerson || c.name || 'Primary Contact',
-        contactPerson: contactPerson || c.name || 'Primary Contact',
+        name: display.name,
+        companyName: display.companyName,
+        city: display.city,
+        state: display.state,
+        address: display.address,
+        customerName: contactPerson || display.name,
+        contactPerson: contactPerson || display.name,
         domain: c.domain || (c.email ? c.email.split('@')[1] : '') || 'N/A',
         email: c.email || linkedLead?.email || '',
         phone: c.phone || linkedLead?.phone || '',
@@ -2092,12 +2102,13 @@ export class CustomerService {
         ? `${primaryUser.firstName || ''} ${primaryUser.lastName || ''}`.trim()
         : (linkedLead ? `${linkedLead.firstName || ''} ${linkedLead.lastName || ''}`.trim() : '');
 
-      const resolvedCompanyName = (c.companyName || linkedLead?.companyName || '').trim();
+      const display = resolveCustomerDisplayFields(c, linkedLead);
+      const resolvedCompanyName = display.companyName;
       const resolvedCustomerName = (contactPerson && contactPerson !== 'Primary Contact' && contactPerson.toLowerCase() !== resolvedCompanyName.toLowerCase())
         ? contactPerson
-        : (c.name || linkedLead?.title || 'Customer');
+        : display.name;
 
-      const primaryDisplayName = resolvedCompanyName.length > 0 ? resolvedCompanyName : (c.name || resolvedCustomerName);
+      const primaryDisplayName = display.companyName;
       const rawCustomerImage =
         [
           c.logo,
@@ -2159,11 +2170,11 @@ export class CustomerService {
       return {
         id: c.id,
         customerId: `CUST-${String(c.id).padStart(4, '0')}`,
-        name: c.name,
+        name: display.name,
         customerName: resolvedCustomerName,
-        companyName: resolvedCompanyName.length > 0 ? resolvedCompanyName : c.name,
-        company: resolvedCompanyName.length > 0 ? resolvedCompanyName : c.name,
-        workspaceName: resolvedCompanyName.length > 0 ? resolvedCompanyName : c.name,
+        companyName: display.companyName,
+        company: display.companyName,
+        workspaceName: display.companyName,
         contactFirstName: primaryUser?.firstName || linkedLead?.firstName || '',
         contactLastName: primaryUser?.lastName || linkedLead?.lastName || '',
         contactFullName: contactPerson || resolvedCustomerName,
@@ -2176,9 +2187,9 @@ export class CustomerService {
         email: c.email || primaryUser?.email || linkedLead?.email || 'N/A',
         phone: c.phone || primaryUser?.phone || linkedLead?.phone || 'N/A',
         alternatePhone: c.alternatePhone,
-        address: c.address || linkedLead?.address,
-        city: c.city || linkedLead?.city || 'N/A',
-        state: c.state || linkedLead?.state || 'N/A',
+        address: display.address,
+        city: display.city,
+        state: display.state,
         country: c.country || 'India',
         pincode: c.pincode,
         customerType: c.customerType || 'ENTERPRISE',
@@ -2727,11 +2738,18 @@ export class CustomerService {
       try {
       if (matches.length === 1) {
         const target = matches[0];
-        // Link only: fill empty fields, never overwrite an existing assignment.
+        const fullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ').trim();
+        const validBusiness = firstValidName(lead.companyName, lead.title, fullName);
+        // Link only: fill empty or placeholder fields, never overwrite valid customer data.
         await this.prisma.customer.update({
           where: { id: target.id },
           data: {
             leadId: lead.id,
+            ...(isPlaceholderCustomerName(target.name) && validBusiness ? { name: validBusiness } : {}),
+            ...(isPlaceholderCustomerName(target.companyName) && validBusiness ? { companyName: validBusiness } : {}),
+            ...(!cleanLocationValue(target.address) && cleanLocationValue(lead.address) ? { address: cleanLocationValue(lead.address) } : {}),
+            ...(!cleanLocationValue(target.city) && cleanLocationValue(lead.city) ? { city: cleanLocationValue(lead.city) } : {}),
+            ...(!cleanLocationValue(target.state) && cleanLocationValue(lead.state) ? { state: cleanLocationValue(lead.state) } : {}),
             ...(!target.email && lead.email ? { email: lead.email.trim() } : {}),
             ...(!target.phone && lead.phone ? { phone: lead.phone.trim() } : {}),
             ...(!target.assignedEmployeeId && ownerEmpId ? { assignedEmployeeId: ownerEmpId, assignedEmployee: ownerEmpName } : {}),
@@ -2743,18 +2761,19 @@ export class CustomerService {
         await this.provisionBackfilledLogin(target.id);
       } else {
         const fullName = [lead.firstName, lead.lastName].filter(Boolean).join(' ').trim();
-        const customerName = (lead.companyName || lead.title || fullName || `Customer #${lead.id}`).trim();
+        const validBusiness = firstValidName(lead.companyName, lead.title, fullName);
+        const customerName = validBusiness || `Customer #${lead.id}`;
         const createData: any = {
             name: customerName,
-            companyName: lead.companyName || customerName,
+            companyName: validBusiness || null,
             domain: lead.website ? lead.website.replace(/^https?:\/\//, '') : undefined,
             industry: lead.category || null,
             email: lead.email?.trim() || null,
             phone: lead.phone?.trim() || null,
             alternatePhone: (lead as any).alternatePhone || null,
-            address: lead.address || null,
-            city: lead.city || null,
-            state: lead.state || null,
+            address: cleanLocationValue(lead.address),
+            city: cleanLocationValue(lead.city),
+            state: cleanLocationValue(lead.state),
             country: lead.country || 'India',
             pincode: lead.pincode || null,
             customerType: 'ENTERPRISE',
@@ -3148,10 +3167,17 @@ export class CustomerService {
     const upcomingCall = extractUpcomingCall(customer, now);
     const hasUpcomingCall = upcomingCall !== null;
 
+    const display = resolveCustomerDisplayFields(customer, linkedLead);
+
     return {
       ...safeCustomer,
+      name: display.name,
+      companyName: display.companyName,
+      city: display.city,
+      state: display.state,
+      address: display.address,
       customerId: `CUST-${String(customer.id).padStart(4, '0')}`,
-      company: customer.companyName || customer.name,
+      company: display.companyName,
       status: customerStatus,
       customerStatus,
       upcomingCall: upcomingCall || null,

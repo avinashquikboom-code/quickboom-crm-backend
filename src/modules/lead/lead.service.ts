@@ -12,6 +12,11 @@ import { ModuleRef } from "@nestjs/core";
 import { LeadStatus } from "@prisma/client";
 import * as crypto from "crypto";
 import { CustomerLoginProvisioningService } from "../customer/customer-login-provisioning.service";
+import {
+  cleanLocationValue,
+  firstValidName,
+  isPlaceholderCustomerName,
+} from "../customer/customer-display.util";
 import { resolveCreatedFrom } from "../../common/utils/platform.util";
 import { LeadRepository } from "./lead.repository";
 import { NotificationService } from "../notification/notification.service";
@@ -3840,6 +3845,30 @@ export class LeadService {
         if (!customer.createdByEmployeeId && createdByEmpId) {
           updateData.createdByEmployeeId = createdByEmpId;
         }
+        const leadFullName = [updatedLead.firstName, updatedLead.lastName]
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        const validLeadBusiness = firstValidName(
+          updatedLead.companyName,
+          updatedLead.title,
+          leadFullName,
+        );
+        if (isPlaceholderCustomerName(customer.name) && validLeadBusiness) {
+          updateData.name = validLeadBusiness;
+        }
+        if (isPlaceholderCustomerName(customer.companyName) && validLeadBusiness) {
+          updateData.companyName = validLeadBusiness;
+        }
+        if (!cleanLocationValue(customer.city) && cleanLocationValue(updatedLead.city)) {
+          updateData.city = cleanLocationValue(updatedLead.city);
+        }
+        if (!cleanLocationValue(customer.state) && cleanLocationValue(updatedLead.state)) {
+          updateData.state = cleanLocationValue(updatedLead.state);
+        }
+        if (!cleanLocationValue(customer.address) && cleanLocationValue(updatedLead.address)) {
+          updateData.address = cleanLocationValue(updatedLead.address);
+        }
         if (Object.keys(updateData).length > 0) {
           const saveCustomer = (data: any) =>
             this.prisma.customer.update({
@@ -3867,16 +3896,16 @@ export class LeadService {
           .filter(Boolean)
           .join(" ")
           .trim();
-        const customerName = (
-          updatedLead.companyName ||
-          updatedLead.title ||
-          leadFullName ||
-          "Customer"
-        ).trim();
+        const resolvedBusinessName = firstValidName(
+          updatedLead.companyName,
+          updatedLead.title,
+          leadFullName,
+        );
+        const customerName = resolvedBusinessName || "Customer";
 
         const createData: any = {
           name: customerName,
-          companyName: updatedLead.companyName || customerName,
+          companyName: resolvedBusinessName || null,
           domain: updatedLead.website
             ? updatedLead.website.replace(/^https?:\/\//, "")
             : undefined,
@@ -3885,9 +3914,9 @@ export class LeadService {
           email: validLoginEmail,
           phone: normalizedPhone,
           alternatePhone: updatedLead.alternatePhone || null,
-          address: updatedLead.address || null,
-          city: updatedLead.city || null,
-          state: updatedLead.state || null,
+          address: cleanLocationValue(updatedLead.address),
+          city: cleanLocationValue(updatedLead.city),
+          state: cleanLocationValue(updatedLead.state),
           country: updatedLead.country || "India",
           pincode: updatedLead.pincode || null,
           customerType: "ENTERPRISE",
