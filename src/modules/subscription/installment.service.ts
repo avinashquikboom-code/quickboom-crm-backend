@@ -18,7 +18,7 @@ import {
   PaymentMethod,
   InvoiceStatus,
 } from '@prisma/client';
-import { calculateDefaultNextPaymentDate, calculateSubscriptionDates } from '../../common/utils/subscription-date.util';
+import { calculateSecondInstallmentDate, calculateSubscriptionDates } from '../../common/utils/subscription-date.util';
 import { cancelUnstartedWorkForSubscriptions } from '../../common/utils/subscription-work-lifecycle.util';
 import {
   billingCycleDurationMonths,
@@ -842,7 +842,7 @@ export class InstallmentService {
 
     const durationMonths = billingCycleDurationMonths(cycle);
     const { startDate, endDate: newEndDate } = calculateSubscriptionDates(now, durationMonths);
-    const secondDueDate = calculateDefaultNextPaymentDate(startDate, durationMonths);
+    const secondDueDate = calculateSecondInstallmentDate({ purchaseDate: now, startDate, endDate: newEndDate, durationMonths });
 
     const newSubResult = await this.prisma.$transaction(async (tx) => {
       // 1. Create NEW Subscription Record

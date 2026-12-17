@@ -153,7 +153,13 @@ describe('customer my-plans read model', () => {
 
   it('proposal-linked and custom subscriptions are labelled by source', () => {
     expect(buildSubscriptionEntry(posSub({ proposalId: 9 }, { source: 'SUBSCRIPTION' }), NOW).source).toBe('PROPOSAL');
-    expect(buildSubscriptionEntry(posSub({ customPrice: 900 }, { source: 'SUBSCRIPTION' }), NOW).source).toBe('CUSTOM');
+    expect(buildSubscriptionEntry(posSub({ customPlanOrders: [{ id: 1 }] }, { source: 'SUBSCRIPTION' }), NOW).source).toBe('CUSTOM');
+  });
+
+  it('a negotiated price on a regular plan (e.g. POS proposal for Basic) is not a Custom Plan and keeps its name', () => {
+    const e: any = buildSubscriptionEntry(posSub({ customPrice: 900, plan: { name: 'Basic', code: 'BASIC' } }, { source: 'SUBSCRIPTION' }), NOW);
+    expect(e.source).toBe('CUSTOMER_APP');
+    expect(e.planName).toBe('Basic');
   });
 
   describe('proposals', () => {

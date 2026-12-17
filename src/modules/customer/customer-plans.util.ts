@@ -85,8 +85,18 @@ export function buildPaymentList(sub: any, posInvoice: any | null) {
 export function resolveSource(sub: any, posInvoice: any | null): PlanSource {
   if (posInvoice) return 'POS';
   if (sub.proposalId) return 'PROPOSAL';
-  if ((sub.customPlanOrders || []).length > 0 || sub.customPrice != null) return 'CUSTOM';
+  if (isCustomBuilderSubscription(sub)) return 'CUSTOM';
   return 'CUSTOMER_APP';
+}
+
+/**
+ * A genuine Custom Plan is one built in the Custom Plan Builder (it has a CustomPlanOrder) or one on the
+ * CUSTOM placeholder plan. A negotiated price/feature override on a regular plan (e.g. a POS proposal
+ * for Basic) is NOT a custom plan: the real plan name must keep showing.
+ */
+export function isCustomBuilderSubscription(sub: any): boolean {
+  const code = String(sub?.plan?.code || '').toUpperCase();
+  return (sub?.customPlanOrders || []).length > 0 || code === 'CUSTOM' || code.startsWith('CUSTOM_');
 }
 
 /** Which invoice is the plan's billing record: the POS invoice if any. */
