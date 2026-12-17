@@ -297,7 +297,7 @@ export class SubscriptionService {
       },
       invoices: {
         where: { deletedAt: null },
-        include: { payments: true },
+        include: { payments: true, items: true },
       },
       installments: {
         where: { deletedAt: null },
