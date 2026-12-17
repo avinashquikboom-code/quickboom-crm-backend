@@ -20,11 +20,11 @@ describe('Customer App Login – WON Lead Gate', () => {
   };
 
   it.each([
-    ['NEW', { id: 100, status: 'NEW', stage: { key: 'NEW', isWon: false } }],
-    ['QUALIFIED', { id: 100, status: 'QUALIFIED', stage: { key: 'QUALIFIED', isWon: false } }],
-    ['PROPOSAL_SENT', { id: 100, status: 'PROPOSAL_SENT', stage: { key: 'PROPOSAL_SENT', isWon: false } }],
-    ['NEGOTIATION', { id: 100, status: 'NEGOTIATION', stage: { key: 'NEGOTIATION', isWon: false } }],
-    ['LOST', { id: 100, status: 'LOST', stage: { key: 'LOST', isWon: false } }],
+    ['NEW', { id: 100, status: 'NEW', stage: { key: 'NEW', name: 'New' } }],
+    ['QUALIFIED', { id: 100, status: 'QUALIFIED', stage: { key: 'QUALIFIED', name: 'Qualified' } }],
+    ['PROPOSAL_SENT', { id: 100, status: 'PROPOSAL_SENT', stage: { key: 'PROPOSAL_SENT', name: 'Proposal Sent' } }],
+    ['NEGOTIATION', { id: 100, status: 'NEGOTIATION', stage: { key: 'NEGOTIATION', name: 'Negotiation' } }],
+    ['LOST', { id: 100, status: 'LOST', stage: { key: 'LOST', name: 'Lost' } }],
     ['DELETED/MISSING', null],
   ])('denies login/access when lead stage is %s', async (_label, lead) => {
     const prisma = makePrisma(lead);
@@ -38,18 +38,18 @@ describe('Customer App Login – WON Lead Gate', () => {
     });
   });
 
-  it('allows login/access when lead stage is WON (including via stage.isWon or status=WON)', async () => {
+  it('allows login/access when lead stage is WON (including via stage.key or status=WON)', async () => {
     await expect(
-      assertCustomerLeadWon(makePrisma({ id: 100, status: 'WON', stage: { key: 'WON', isWon: true } }), customerUser),
+      assertCustomerLeadWon(makePrisma({ id: 100, status: 'WON', stage: { key: 'WON', name: 'Won' } }), customerUser),
     ).resolves.toBeUndefined();
 
     await expect(
-      assertCustomerLeadWon(makePrisma({ id: 100, status: 'ACTIVE', stage: { key: 'CLOSED_WON', isWon: true } }), customerUser),
+      assertCustomerLeadWon(makePrisma({ id: 100, status: 'ACTIVE', stage: { key: 'CLOSED_WON', name: 'Closed Won' } }), customerUser),
     ).resolves.toBeUndefined();
   });
 
   it('skips lead check for employee and platform admin accounts', async () => {
-    const prisma = makePrisma({ id: 100, status: 'LOST', stage: { key: 'LOST', isWon: false } });
+    const prisma = makePrisma({ id: 100, status: 'LOST', stage: { key: 'LOST', name: 'Lost' } });
     await expect(
       assertCustomerLeadWon(prisma, { ...customerUser, employee: { id: 5, customerId: 10 } }),
     ).resolves.toBeUndefined();

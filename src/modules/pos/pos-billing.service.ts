@@ -4,7 +4,8 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
-import { InvoiceStatus } from '@prisma/client';
+import { InvoiceStatus, LeadStatus } from '@prisma/client';
+import { decideProposalSentTransition } from './pos.service';
 import { Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubscriptionService } from '../subscription/subscription.service';
@@ -636,6 +637,72 @@ export class PosBillingService {
             },
             include: { items: true },
           });
+
+          const targetLeadId = Number(leadId || customer.leadId || 0);
+          if (targetLeadId > 0 && typeof (tx as any).lead?.findFirst === 'function') {
+            const crmLead = await (tx as any).lead.findFirst({
+              where: { id: targetLeadId, deletedAt: null },
+              select: { id: true, customerId: true, status: true, stageId: true, stage: true },
+            });
+            if (crmLead) {
+              const stages = (await (tx as any).leadStage?.findMany?.({
+                where: {
+                  deletedAt: null,
+                  OR: [{ customerId: crmLead.customerId }, { customerId: null }],
+                },
+                orderBy: [{ sortOrder: 'asc' }, { id: 'asc' }],
+              })) || [];
+              const norm = (v: unknown) => String(v ?? '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+              const isPropStage = (st: any) =>
+                ['PROPOSAL_SENT', 'PROPOSAL_SEND', 'PROPOSAL'].includes(norm(st?.key)) ||
+                ['PROPOSAL_SENT', 'PROPOSAL_SEND', 'PROPOSAL'].includes(norm(st?.name));
+              const activePropStages = stages.filter((st: any) => st.isActive && isPropStage(st));
+              const targetStage =
+                activePropStages.find((st: any) => st.customerId === crmLead.customerId && norm(st.key) === 'PROPOSAL_SENT') ||
+                activePropStages.find((st: any) => norm(st.key) === 'PROPOSAL_SENT') ||
+                activePropStages[0] ||
+                null;
+              const currentStage =
+                crmLead.stage ||
+                stages.find((st: any) => norm(st.key) === norm(crmLead.status)) ||
+                null;
+
+              let stageOutcome = 'NO_PROPOSAL_SENT_STAGE';
+              if (targetStage) {
+                const decision = decideProposalSentTransition(crmLead, currentStage, targetStage);
+                stageOutcome = decision;
+                if (decision === 'MOVE') {
+                  await (tx as any).lead.update({
+                    where: { id: crmLead.id },
+                    data: { status: LeadStatus.PROPOSAL_SENT, stageId: targetStage.id },
+                  });
+                  stageOutcome = 'MOVED';
+                }
+              } else if (!['WON', 'CLOSED_WON', 'LOST', 'CLOSED_LOST', 'PROPOSAL_SENT'].includes(norm(crmLead.status))) {
+                await (tx as any).lead.update({
+                  where: { id: crmLead.id },
+                  data: { status: LeadStatus.PROPOSAL_SENT },
+                });
+                stageOutcome = 'MOVED';
+              }
+
+              await (tx as any).leadActivityTimeline?.create?.({
+                data: {
+                  leadId: crmLead.id,
+                  action: 'POS_PROPOSAL_SENT',
+                  description: `Proposal sent from POS (${propNumber}) for INR ${grandTotal}`,
+                  metadata: {
+                    proposalId: planProposal.id,
+                    proposalNumber: propNumber,
+                    source: 'POS',
+                    netTotal: grandTotal,
+                    stageOutcome,
+                    createdById: salespersonId,
+                  },
+                },
+              });
+            }
+          }
         }
       }
 

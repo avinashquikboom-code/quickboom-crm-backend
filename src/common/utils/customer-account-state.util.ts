@@ -87,10 +87,16 @@ export const CUSTOMER_LEAD_NOT_WON_MESSAGE =
 
 export function isLeadStageWon(lead: any): boolean {
   if (!lead) return false;
-  if (lead.stage?.isWon === true) return true;
   const stageKey = String(lead.stage?.key || '').trim().toUpperCase();
+  const stageName = String(lead.stage?.name || '').trim().toUpperCase();
   const status = String(lead.status || '').trim().toUpperCase();
-  return stageKey === 'WON' || stageKey === 'CLOSED_WON' || status === 'WON';
+  return (
+    stageKey === 'WON' ||
+    stageKey === 'CLOSED_WON' ||
+    stageName === 'WON' ||
+    stageName === 'CLOSED WON' ||
+    status === 'WON'
+  );
 }
 
 /**
@@ -119,7 +125,7 @@ export async function assertCustomerLeadWon(prisma: any, user: any): Promise<voi
     select: {
       id: true,
       status: true,
-      stage: { select: { key: true, isWon: true } },
+      stage: { select: { key: true, name: true } },
     },
   });
 

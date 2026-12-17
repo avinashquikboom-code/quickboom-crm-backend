@@ -2963,7 +2963,7 @@ export class LeadService {
       // Revoke active Customer App sessions if a lead moves out of WON stage.
       const movedToWon = isLeadStageWon({
         status: updatedLead.status,
-        stage: { key: updatedLead.stage?.key || newStageName, isWon: updatedLead.stage?.isWon },
+        stage: { key: updatedLead.stage?.key || newStageName, name: updatedLead.stage?.name || newStageName },
       });
       if (!movedToWon) {
         try {
