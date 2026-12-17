@@ -92,3 +92,36 @@ describe('buildProposalPricing', () => {
     expect(p).toMatchObject({ originalPrice: 1000, discountAmount: 100, taxRate: 18, taxAmount: 162, finalPayable: 1062, amountPaid: 0 });
   });
 });
+
+describe('POS plan 9,999 with 20% discount (fully paid) – checkout never re-prices', () => {
+  const inv = {
+    subTotal: 9999,
+    discount: 1999.8,
+    discountType: 'PERCENTAGE',
+    discountValue: 20,
+    taxAmount: 0,
+    extraCharges: 0,
+    roundOff: -0.2,
+    totalAmount: 7999,
+    items: [{ planId: 1, quantity: 1, unitPrice: 9999, taxRate: 0, taxAmount: 0, billingCycle: 'YEARLY' }],
+  };
+  it('exposes the saved breakdown, paid and zero outstanding', () => {
+    const p = buildInvoicePricing(inv, 7999, 0);
+    expect(p).toMatchObject({
+      originalPrice: 9999,
+      discountAmount: 1999.8,
+      discountValue: 20,
+      taxAmount: 0,
+      roundOff: -0.2,
+      finalPayable: 7999,
+      amountPaid: 7999,
+      outstanding: 0,
+    });
+    expect(sumRows(p)).toBe(7999);
+  });
+  it('partial payment: outstanding is only the remainder', () => {
+    const p = buildInvoicePricing(inv, 3000, 4999);
+    expect(p.outstanding).toBe(4999);
+    expect(p.amountPaid + p.outstanding).toBe(p.finalPayable);
+  });
+});
