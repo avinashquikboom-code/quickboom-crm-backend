@@ -34,6 +34,8 @@ import {
   pickTeamMemberForType,
 } from './work-permission.service';
 import { NotificationService } from '../notification/notification.service';
+import { pickPrimarySubscription, computePaymentGate, PaymentGate } from './calendar-visibility.util';
+import { loadPartialPaymentPolicy } from '../subscription/partial-payment-policy.util';
 
 /** Advisory-lock namespace that serializes plan schedule generation per subscription. */
 const PLAN_SCHEDULE_LOCK_NAMESPACE = 72_410;
@@ -1379,8 +1381,10 @@ export class WorkService {
     }
 
     let activeSubForCustomer: any = null;
+    let activeSubIds: number[] = [];
+    let activeSubs: any[] = [];
     if (numCustomerId) {
-      activeSubForCustomer = await this.prisma.customerSubscription.findFirst({
+      activeSubs = await this.prisma.customerSubscription.findMany({
         where: {
           customerId: numCustomerId,
           deletedAt: null,
@@ -1388,8 +1392,16 @@ export class WorkService {
           customer: { deletedAt: null, isDeleted: false, isActive: true },
         },
         orderBy: { createdAt: 'desc' },
-        include: { plan: true },
+        include: {
+          plan: true,
+          invoices: { include: { payments: true } },
+          installments: { include: { paymentHistory: true } },
+          payments: true,
+        },
       });
+      // The "current" plan is chosen by its date window, not by creation order.
+      activeSubForCustomer = pickPrimarySubscription(activeSubs);
+      activeSubIds = activeSubs.map((x: any) => x.id);
 
       // Strict Active Plan Rule:
       // If customer has no active subscription, return 0 schedules
@@ -1408,24 +1420,12 @@ returnedSchedules: 0`);
 
       // Filter exclusively by this customer's active subscription ID
       where.customerId = numCustomerId;
-      where.subscriptionId = activeSubForCustomer.id;
+      where.subscriptionId = activeSubIds.length === 1 ? activeSubIds[0] : { in: activeSubIds };
 
-      const subWorkCount = await this.prisma.work.count({
-        where: {
-          customerId: numCustomerId,
-          subscriptionId: activeSubForCustomer.id,
-          status: { not: WorkStatus.CANCELLED },
-        },
-      });
-      if (
-        subWorkCount === 0 &&
-        activeSubForCustomer.calendarGenerationStatus !== 'CANCELLED'
-      ) {
-        try {
-          await this.generatePlanSchedules(numCustomerId, activeSubForCustomer.id);
-        } catch (e: any) {
-          this.logger.warn(`Schedule generation on calendar query: ${e?.message}`);
-        }
+      // Self-heal: any ACTIVE subscription with no calendar entries gets one generated
+      // (idempotent; failures are recorded on the subscription so they can be retried).
+      for (const sub of activeSubs) {
+        await this.ensureCalendarForSubscription(numCustomerId, sub);
       }
     }
 
@@ -1538,29 +1538,13 @@ returnedSchedules: 0`);
         })
       : items;
 
-    let totalPaidForSub = 0;
-    let isFullyPaid = true;
-    let isFirstInstallmentPaid = true;
-    let unlockThresholdDate: Date | null = null;
-
+    let gate: PaymentGate | null = null;
     if (numCustomerId && activeSubForCustomer) {
-      const payments = this.prisma.paymentHistory?.findMany
-        ? await this.prisma.paymentHistory.findMany({
-            where: { customerId: numCustomerId, status: 'SUCCESS' },
-          })
-        : [];
-      totalPaidForSub = Array.isArray(payments)
-        ? payments.reduce((sum, p) => sum + Number(p.totalAmount || 0), 0)
-        : 0;
-      const planBasePrice = Number(activeSubForCustomer.plan?.monthlyPrice || 0);
-      const planTotalWithTax = Math.round(planBasePrice * 1.18);
-
-      isFullyPaid = totalPaidForSub >= planTotalWithTax;
-      isFirstInstallmentPaid = activeSubForCustomer.status === SubscriptionStatus.ACTIVE || totalPaidForSub > 0;
-
-      const subStartDate = new Date(activeSubForCustomer.startDate);
-      unlockThresholdDate = new Date(subStartDate.getTime() + 15 * 24 * 60 * 60 * 1000);
+      const policy = await loadPartialPaymentPolicy(this.prisma, activeSubForCustomer.planId);
+      gate = computePaymentGate(activeSubForCustomer, policy.calendarOnPartial);
     }
+    const isFullyPaid = gate ? gate.fullyPaid : true;
+    const unlockThresholdDate: Date | null = gate?.lockAfter ?? null;
 
     const result = filteredItems.map((w) => {
       const purchaseRef = w.subscriptionId
@@ -1576,10 +1560,7 @@ returnedSchedules: 0`);
       let lockMessage: string | undefined;
 
       if (numCustomerId && activeSubForCustomer) {
-        if (!isFirstInstallmentPaid) {
-          isLocked = true;
-          lockMessage = 'Your schedule will be available after the 50% advance payment is received.';
-        } else if (!isFullyPaid && unlockThresholdDate && schedDate > unlockThresholdDate) {
+        if (!isFullyPaid && unlockThresholdDate && schedDate > unlockThresholdDate) {
           isLocked = true;
           lockMessage = 'The second installation schedule will be available after the remaining 50% second installment is completed.';
         }
@@ -2731,7 +2712,81 @@ assignedEmployee: ${item.assignedEmployee}`);
    * 4. Idempotency: Does NOT create duplicate schedules if already processed.
    * 5. Expiry guard: Bounded within subscription.endDate.
    */
+  /**
+   * Public entry point for calendar generation. Wraps the generator so that a failure
+   * is never silent: the subscription is marked FAILED (retryable by the self-heal on
+   * calendar read, the admin retry/backfill endpoint) and the error is logged.
+   */
   async generatePlanSchedules(customerId: number | string, subscriptionId?: number | string) {
+    const subIdNum = subscriptionId != null && !isNaN(Number(subscriptionId)) ? Number(subscriptionId) : null;
+    try {
+      const res: any = await this.generatePlanSchedulesInner(customerId, subscriptionId);
+      if (res && res.success && res.createdCount === 0 && /No deliverable quotas/i.test(res.message || '') && subIdNum) {
+        this.logger.warn(`[CALENDAR_GEN] sub=${subIdNum} purchased plan has no deliverable quotas; marking NO_DELIVERABLES`);
+        await this.markCalendarStatus(subIdNum, 'NO_DELIVERABLES');
+      } else if (res && res.success && res.createdCount > 0) {
+        this.logger.log(`[CALENDAR_GEN] sub=${subIdNum ?? 'auto'} generated ${res.createdCount} schedule(s)`);
+      }
+      return res;
+    } catch (e: any) {
+      this.logger.error(`[CALENDAR_GEN_FAILED] customer=${customerId} sub=${subIdNum ?? 'auto'}: ${e?.message}`);
+      if (subIdNum) await this.markCalendarStatus(subIdNum, 'FAILED');
+      throw e;
+    }
+  }
+
+  private async markCalendarStatus(subscriptionId: number, status: string) {
+    try {
+      await this.prisma.customerSubscription.updateMany({
+        where: { id: subscriptionId, calendarGenerationStatus: { not: 'CANCELLED' } },
+        data: { calendarGenerationStatus: status },
+      });
+    } catch (e: any) {
+      this.logger.warn(`[CALENDAR_GEN] could not record status ${status} for sub ${subscriptionId}: ${e?.message}`);
+    }
+  }
+
+  /**
+   * Idempotent "make sure this ACTIVE subscription has its calendar" used by the
+   * calendar read path, the retry endpoint and the backfill. Never touches an existing
+   * schedule: it only generates when the subscription has zero non-cancelled works,
+   * and honours the partial-payment calendar policy.
+   */
+  async ensureCalendarForSubscription(
+    customerId: number,
+    sub: any,
+  ): Promise<{ subscriptionId: number; action: 'EXISTS' | 'GENERATED' | 'SKIPPED' | 'FAILED'; reason?: string; created?: number }> {
+    const subscriptionId = sub.id;
+    if (sub.status !== SubscriptionStatus.ACTIVE) return { subscriptionId, action: 'SKIPPED', reason: 'NOT_ACTIVE' };
+    if (sub.calendarGenerationStatus === 'CANCELLED') return { subscriptionId, action: 'SKIPPED', reason: 'CANCELLED' };
+    if (sub.calendarGenerationStatus === 'NO_DELIVERABLES') return { subscriptionId, action: 'SKIPPED', reason: 'NO_DELIVERABLES' };
+
+    const existing = await this.prisma.work.count({
+      where: { customerId, subscriptionId, status: { not: WorkStatus.CANCELLED } },
+    });
+    if (existing > 0) return { subscriptionId, action: 'EXISTS' };
+
+    try {
+      const full = sub.invoices && sub.installments && sub.payments
+        ? sub
+        : await this.prisma.customerSubscription.findUnique({
+            where: { id: subscriptionId },
+            include: { invoices: { include: { payments: true } }, installments: { include: { paymentHistory: true } }, payments: true },
+          });
+      const policy = await loadPartialPaymentPolicy(this.prisma, sub.planId);
+      const gate = computePaymentGate(full || sub, policy.calendarOnPartial);
+      if (!gate.fullyPaid && !policy.calendarOnPartial && gate.basis !== 'INSTALLMENTS') {
+        return { subscriptionId, action: 'SKIPPED', reason: 'AWAITING_PAYMENT_PER_POLICY' };
+      }
+      const res: any = await this.generatePlanSchedules(customerId, subscriptionId);
+      if (res?.success && res.createdCount > 0) return { subscriptionId, action: 'GENERATED', created: res.createdCount };
+      return { subscriptionId, action: 'SKIPPED', reason: res?.message || 'NOTHING_GENERATED' };
+    } catch (e: any) {
+      return { subscriptionId, action: 'FAILED', reason: e?.message };
+    }
+  }
+
+  private async generatePlanSchedulesInner(customerId: number | string, subscriptionId?: number | string) {
     const numCustomerId = Number(customerId);
     if (!numCustomerId || isNaN(numCustomerId)) {
       throw new BadRequestException('Valid customer context required');

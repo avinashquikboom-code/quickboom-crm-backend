@@ -720,6 +720,9 @@ export class SubscriptionController {
       });
     }
 
+    // An ACTIVE subscription created/activated by an admin must get its calendar too.
+    await this.subscriptionService.ensureCalendarAfterAdminChange(sub.id).catch(() => undefined);
+
     return this.planAccessService.getEffectivePlan(numCustomerId);
   }
 

@@ -5921,11 +5921,11 @@ export class CustomerService {
         orderBy: { createdAt: 'desc' },
       }),
       this.prisma.paymentHistory.findMany({
-        where: { customerId, status: 'SUCCESS' },
+        where: { customerId, status: 'SUCCESS', deletedAt: null },
         select: { id: true, planId: true, totalAmount: true, createdAt: true },
       }),
       this.prisma.customerSubscription.findMany?.({
-        where: { customerId, proposalId: { not: null }, OR: [{ paidAmount: { gt: 0 } }, { status: SubscriptionStatus.ACTIVE }] },
+        where: { customerId, deletedAt: null, proposalId: { not: null }, OR: [{ paidAmount: { gt: 0 } }, { status: SubscriptionStatus.ACTIVE }] },
         select: { proposalId: true },
       }) ?? [],
     ]);

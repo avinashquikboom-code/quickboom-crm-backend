@@ -96,6 +96,7 @@ describe('WorkService calendar reconciliation & duplicate prevention', () => {
       $transaction: jest.fn().mockImplementation(async (fn) => fn(tx)),
       customerSubscription: {
         findFirst: jest.fn().mockResolvedValue(subscription),
+        findMany: jest.fn().mockResolvedValue([subscription]),
       },
       work: {
         count: jest.fn().mockImplementation(async ({ where }) =>

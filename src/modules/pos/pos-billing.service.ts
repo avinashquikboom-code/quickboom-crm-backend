@@ -9,6 +9,7 @@ import { Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubscriptionService } from '../subscription/subscription.service';
 import { syncPosInvoiceRefund, syncPosPlanPurchase } from '../subscription/pos-plan-sync.util';
+import { softDeletePurchasesGlobal } from '../invoice/purchase-deletion.util';
 import { billingCycleDurationMonths, normalizeBillingCycle } from '../subscription/billing-cycle.util';
 import { calculateDefaultNextPaymentDate, calculatePlanExpiry } from '../../common/utils/subscription-date.util';
 import {
@@ -1049,6 +1050,7 @@ export class PosBillingService {
 
     const where: any = {
       ...(isSuper ? {} : { tenantId }),
+      invoice: { deletedAt: null },
     };
 
     if (query?.search && String(query.search).trim()) {
@@ -1094,22 +1096,16 @@ export class PosBillingService {
     if (!existing) {
       throw new NotFoundException(`POS Order #${id} not found.`);
     }
-    await this.prisma.invoice.update({
-      where: { id },
-      data: { deletedAt: new Date() },
+    const result = await softDeletePurchasesGlobal(this.prisma, [id], user, {
+      module: 'POS',
+      reason: 'POS order deleted by admin',
     });
-    await this.prisma.auditLog.create({
-      data: {
-        customerId: existing.customerId,
-        userId: Number(user?.id) || null,
-        action: 'POS_ORDER_DELETED',
-        module: 'POS',
-        entityType: 'Invoice',
-        entityId: String(id),
-        details: { invoiceNo: existing.invoiceNo },
-      },
-    });
-    return { deleted: true, id };
+    return {
+      deleted: result.deletedCount > 0,
+      id,
+      cancelledSubscriptionIds: result.cancelledSubscriptionIds,
+      cancelledWorkCount: result.cancelledWorkCount,
+    };
   }
 
   async bulkDeleteOrders(ids: number[], user: any) {
@@ -1124,11 +1120,16 @@ export class PosBillingService {
     if (validIds.length === 0) {
       throw new BadRequestException('At least one valid order ID is required.');
     }
-    const res = await this.prisma.invoice.updateMany({
-      where: { id: { in: validIds }, deletedAt: null },
-      data: { deletedAt: new Date() },
+    const result = await softDeletePurchasesGlobal(this.prisma, validIds, user, {
+      module: 'POS',
+      reason: 'POS orders bulk deleted by admin',
     });
-    return { deletedCount: res.count, ids: validIds };
+    return {
+      deletedCount: result.deletedCount,
+      ids: result.deletedIds,
+      cancelledSubscriptionIds: result.cancelledSubscriptionIds,
+      cancelledWorkCount: result.cancelledWorkCount,
+    };
   }
 
   async deleteReturn(id: number, user: any) {
@@ -1260,6 +1261,7 @@ export class PosBillingService {
           where: {
             ...(isSuper ? {} : { tenantId }),
             refundStatus: { not: 'CANCELLED' },
+            invoice: { deletedAt: null },
             ...(start || end
               ? {
                   createdAt: {

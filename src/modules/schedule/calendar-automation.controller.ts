@@ -126,6 +126,16 @@ export class CalendarAutomationController {
     return this.service.rescheduleCustomerCalendar(customerId, body, user?.id);
   }
 
+  @Post('calendar/backfill')
+  @ApiOperation({ summary: 'Find ACTIVE subscriptions with no calendar and generate it (dryRun defaults to true)' })
+  backfill(
+    @CurrentUser() user: any,
+    @Body() body: { dryRun?: boolean; customerId?: number; subscriptionId?: number; limit?: number },
+  ) {
+    this.assertAdmin(user);
+    return this.service.backfillMissingCalendars(body || {}, user?.id);
+  }
+
   @Get('customers/:customerId/plan-dates')
   @ApiOperation({ summary: 'List a customer\'s subscriptions with editable plan + calendar dates' })
   listPlanDates(@CurrentUser() user: any, @Param('customerId', ParseIntPipe) customerId: number) {
