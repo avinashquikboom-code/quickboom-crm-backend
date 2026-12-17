@@ -326,22 +326,33 @@ export function generateMonthlyScheduleIntervals(
 
 /**
  * Default next scheduled payment date for a subscription with an outstanding balance.
- * - 1-month subscription: 15 calendar days after the plan activation/start date
- *   (e.g., 18 Dec 2026 -> 02 Jan 2027).
- * - Multi-month billing cycles: 30 calendar days after the plan start date.
+ * Calculates the midpoint of the selected subscription duration from the base date
+ * (first successful payment date or start date) using actual calendar days:
+ *   - Monthly (1 month): ~15 days
+ *   - Quarterly (3 months): ~45 days
+ *   - Half-Yearly (6 months): ~90 days
+ *   - Yearly (12 months): ~182 days
  */
 export function calculateDefaultNextPaymentDate(
-  startDate: Date | string,
+  baseDate: Date | string,
   durationMonths = 1,
 ): Date {
-  const start = new Date(startDate);
-  const months = Number(durationMonths) || 1;
-  const offsetDays = months <= 1 ? 15 : 30;
+  const d = new Date(baseDate);
+  const startUtc = new Date(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0),
+  );
+  const months = Math.max(1, Number(durationMonths) || 1);
+  const periodEnd = calculatePlanExpiry(startUtc, months);
+  const durationDays = Math.max(
+    2,
+    Math.floor((periodEnd.getTime() - startUtc.getTime()) / 86400000),
+  );
+  const offsetDays = Math.max(1, Math.floor(durationDays / 2));
   return new Date(
     Date.UTC(
-      start.getUTCFullYear(),
-      start.getUTCMonth(),
-      start.getUTCDate() + offsetDays,
+      startUtc.getUTCFullYear(),
+      startUtc.getUTCMonth(),
+      startUtc.getUTCDate() + offsetDays,
       0,
       0,
       0,

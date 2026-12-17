@@ -26,6 +26,8 @@ import { EmailService } from '../email/email.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { FinancialMetricsService } from './financial-metrics.service';
 import { resolveExpectedInvoiceNo, softDeletePurchasesGlobal } from './purchase-deletion.util';
+import { billingCycleDurationMonths } from '../subscription/billing-cycle.util';
+import { calculateDefaultNextPaymentDate } from '../../common/utils/subscription-date.util';
 import { getBusinessDayRange } from '../../common/utils/timezone.util';
 import {
   roundCurrency,
@@ -1651,7 +1653,16 @@ export class InvoiceService {
         status: updatedCalc.status,
         paymentMode: updatedCalc.paymentMode,
         lastPaymentDate: paymentDate,
-        nextInstallmentDate: dto.nextInstallmentDate ? new Date(dto.nextInstallmentDate) : updatedCalc.balanceAmount <= 0.01 ? null : invoice.nextInstallmentDate,
+        nextInstallmentDate: dto.nextInstallmentDate
+          ? new Date(dto.nextInstallmentDate)
+          : updatedCalc.balanceAmount <= 0.01
+            ? null
+            : Number(invoice.paidAmount || 0) <= 0.01
+              ? calculateDefaultNextPaymentDate(
+                  paymentDate,
+                  billingCycleDurationMonths(invoice.billingCycle),
+                )
+              : invoice.nextInstallmentDate,
         nextInstallmentAmount: dto.nextInstallmentAmount != null ? Number(dto.nextInstallmentAmount) : updatedCalc.balanceAmount <= 0.01 ? null : updatedCalc.balanceAmount,
       },
     });

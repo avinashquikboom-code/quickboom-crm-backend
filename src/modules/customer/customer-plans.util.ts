@@ -119,7 +119,10 @@ export function computeAmounts(sub: any, posInvoice: any | null): PlanAmounts {
       paid,
       balance,
       nextDueDate: balance > EPS ? iso(posInvoice.nextInstallmentDate || posInvoice.dueDate) : null,
-      nextDueAmount: balance > EPS ? round2(posInvoice.nextInstallmentAmount ?? balance) : null,
+      nextDueAmount:
+        balance > EPS
+          ? Math.min(balance, round2(posInvoice.nextInstallmentAmount ?? balance))
+          : null,
       basis: 'POS_INVOICE',
     };
   }
@@ -145,13 +148,19 @@ export function computeAmounts(sub: any, posInvoice: any | null): PlanAmounts {
 
   const payments = (sub.payments || []).filter((p: any) => upper(p.status) === 'SUCCESS');
   const paid = round2(payments.reduce((s: number, p: any) => s + Number(p.totalAmount || 0), 0));
-  const quoted = sub.customPrice != null ? Number(sub.customPrice) : Number(sub.originalAmount || 0) - Number(sub.discountAmount || 0);
-  // Without invoice/installments the amount actually charged is the plan total; never show a balance we cannot collect.
-  const total = paid > 0 ? paid : round2(Math.max(0, quoted));
+  const activeInvoice = (sub.invoices || []).find((i: any) => !i.deletedAt && upper(i.status) !== 'CANCELLED');
+  const quoted = activeInvoice?.totalAmount != null
+    ? Number(activeInvoice.totalAmount)
+    : sub.customPrice != null
+    ? Number(sub.customPrice)
+    : Number(sub.originalAmount || 0) - Number(sub.discountAmount || 0);
+  const quotedTotal = round2(Math.max(0, quoted));
+  const total = quotedTotal > EPS ? Math.max(quotedTotal, paid) : paid;
+  const balance = Math.max(0, round2(total - paid));
   return {
     total,
     paid,
-    balance: paid > 0 ? 0 : total,
+    balance,
     nextDueDate: null,
     nextDueAmount: null,
     basis: 'PAYMENTS',

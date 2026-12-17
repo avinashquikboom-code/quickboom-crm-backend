@@ -64,6 +64,63 @@ describe('customer my-plans read model', () => {
     expect(expired).toMatchObject({ subscriptionStatus: 'EXPIRED', isActive: false });
   });
 
+  it('canonical financial cases: multiple payments, failed/pending excluded, nextDue clamped to balance', () => {
+    const partial = buildSubscriptionEntry(
+      posSub(
+        { status: 'PENDING' },
+        {
+          status: 'PARTIALLY_PAID',
+          totalAmount: 23598,
+          nextInstallmentAmount: 23598,
+          nextInstallmentDate: day(15),
+          payments: [
+            { status: 'CONFIRMED', amount: 5000, refundedAmount: 0 },
+            { status: 'CONFIRMED', amount: 3000, refundedAmount: 0 },
+            { status: 'FAILED', amount: 15598, refundedAmount: 0 },
+            { status: 'PENDING_VERIFICATION', amount: 15598, refundedAmount: 0 },
+          ],
+        },
+      ),
+      NOW,
+    );
+    expect(partial).toMatchObject({
+      totalAmount: 23598,
+      paidAmount: 8000,
+      balanceAmount: 15598,
+      nextDueAmount: 15598,
+      paymentStatus: 'PARTIALLY_PAID',
+    });
+
+    const appPartial = buildSubscriptionEntry(
+      {
+        id: 25,
+        planId: 1,
+        plan,
+        status: 'ACTIVE',
+        billingCycle: 'MONTHLY',
+        startDate: day(-1),
+        endDate: day(29),
+        createdAt: day(-1),
+        originalAmount: 23598,
+        discountAmount: 0,
+        invoices: [],
+        installments: [],
+        customPlanOrders: [],
+        payments: [
+          { id: 10, status: 'SUCCESS', totalAmount: 11799, createdAt: day(-1) },
+          { id: 11, status: 'FAILED', totalAmount: 11799, createdAt: day(0) },
+        ],
+      },
+      NOW,
+    );
+    expect(appPartial).toMatchObject({
+      totalAmount: 23598,
+      paidAmount: 11799,
+      balanceAmount: 11799,
+      paymentStatus: 'PARTIALLY_PAID',
+    });
+  });
+
   it('future-dated active plan is UPCOMING, not ACTIVE', () => {
     expect(buildSubscriptionEntry(posSub({ startDate: day(3) }), NOW).subscriptionStatus).toBe('UPCOMING');
   });

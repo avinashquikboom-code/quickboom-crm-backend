@@ -625,7 +625,11 @@ export class PaymentService {
         const halfTotal = Math.round(fullTotalAmount * 0.5 * 100) / 100;
         const halfBase = Math.round((halfTotal / 1.18) * 100) / 100;
         const halfTax = Math.round((halfTotal - halfBase) * 100) / 100;
-        const secondDueDate = calculateDefaultNextPaymentDate(startDate, durationMonths);
+        const secondTotal = Math.round((fullTotalAmount - halfTotal) * 100) / 100;
+        const secondBase = Math.round((secondTotal / 1.18) * 100) / 100;
+        const secondTax = Math.round((secondTotal - secondBase) * 100) / 100;
+        const firstPaidAt = payment.createdAt ? new Date(payment.createdAt) : new Date();
+        const secondDueDate = calculateDefaultNextPaymentDate(firstPaidAt, durationMonths);
 
         await tx.subscriptionInstallment.create({
           data: {
@@ -638,11 +642,11 @@ export class PaymentService {
             taxAmount: halfTax,
             totalAmount: halfTotal,
             status: InstallmentStatus.PAID,
-            dueDate: startDate,
+            dueDate: firstPaidAt,
             expiryDate: secondDueDate,
             bufferDays: 0,
             bufferEndDate: secondDueDate,
-            paidAt: startDate,
+            paidAt: firstPaidAt,
             paymentHistoryId: payment.id,
             notes: '50% advance payment',
           },
@@ -655,9 +659,9 @@ export class PaymentService {
             installmentNumber: 2,
             totalInstallments: 2,
             title: 'Second Installment (50%)',
-            amount: halfBase,
-            taxAmount: halfTax,
-            totalAmount: halfTotal,
+            amount: secondBase,
+            taxAmount: secondTax,
+            totalAmount: secondTotal,
             status: InstallmentStatus.DUE,
             dueDate: secondDueDate,
             expiryDate: expiryDate,
@@ -702,8 +706,9 @@ export class PaymentService {
         include: { payments: true },
       });
 
+      const firstPaidAtForDue = payment.createdAt ? new Date(payment.createdAt) : new Date();
       const secondInstallmentDue = !isFullyPaid
-        ? calculateDefaultNextPaymentDate(startDate, durationMonths)
+        ? calculateDefaultNextPaymentDate(firstPaidAtForDue, durationMonths)
         : null;
 
       const invoiceStatus = isFullyPaid ? InvoiceStatus.PAID : InvoiceStatus.PARTIALLY_PAID;
