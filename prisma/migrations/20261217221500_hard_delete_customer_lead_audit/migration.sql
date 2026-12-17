@@ -21,25 +21,25 @@ CREATE INDEX IF NOT EXISTS "deletion_audit_logs_deleted_at_idx" ON "deletion_aud
 -- Allow financial retention records to outlive hard-deleted Customers without orphaned references
 ALTER TABLE "PaymentHistory" ALTER COLUMN "customerId" DROP NOT NULL;
 ALTER TABLE "PaymentHistory" DROP CONSTRAINT IF EXISTS "PaymentHistory_customerId_fkey";
-ALTER TABLE "PaymentHistory" ADD CONSTRAINT "PaymentHistory_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "Customer"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+ALTER TABLE "PaymentHistory" ADD CONSTRAINT "PaymentHistory_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "customers"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 
 ALTER TABLE "Invoice" ALTER COLUMN "customerId" DROP NOT NULL;
 ALTER TABLE "Invoice" ALTER COLUMN "contactId" DROP NOT NULL;
 ALTER TABLE "Invoice" DROP CONSTRAINT IF EXISTS "Invoice_customerId_fkey";
-ALTER TABLE "Invoice" ADD CONSTRAINT "Invoice_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "Customer"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+ALTER TABLE "Invoice" ADD CONSTRAINT "Invoice_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "customers"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 ALTER TABLE "Invoice" DROP CONSTRAINT IF EXISTS "Invoice_contactId_fkey";
 ALTER TABLE "Invoice" ADD CONSTRAINT "Invoice_contactId_fkey" FOREIGN KEY ("contactId") REFERENCES "Contact"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 
 ALTER TABLE "subscription_installments" ALTER COLUMN "customerId" DROP NOT NULL;
 ALTER TABLE "subscription_installments" ALTER COLUMN "subscriptionId" DROP NOT NULL;
 ALTER TABLE "subscription_installments" DROP CONSTRAINT IF EXISTS "subscription_installments_customerId_fkey";
-ALTER TABLE "subscription_installments" ADD CONSTRAINT "subscription_installments_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "Customer"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+ALTER TABLE "subscription_installments" ADD CONSTRAINT "subscription_installments_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "customers"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 ALTER TABLE "subscription_installments" DROP CONSTRAINT IF EXISTS "subscription_installments_subscriptionId_fkey";
-ALTER TABLE "subscription_installments" ADD CONSTRAINT "subscription_installments_subscriptionId_fkey" FOREIGN KEY ("subscriptionId") REFERENCES "CustomerSubscription"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+ALTER TABLE "subscription_installments" ADD CONSTRAINT "subscription_installments_subscriptionId_fkey" FOREIGN KEY ("subscriptionId") REFERENCES "customer_subscriptions"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 
 ALTER TABLE "commissions" ALTER COLUMN "customerId" DROP NOT NULL;
 ALTER TABLE "commissions" DROP CONSTRAINT IF EXISTS "commissions_customerId_fkey";
-ALTER TABLE "commissions" ADD CONSTRAINT "commissions_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "Customer"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+ALTER TABLE "commissions" ADD CONSTRAINT "commissions_customerId_fkey" FOREIGN KEY ("customerId") REFERENCES "customers"("id") ON DELETE SET NULL ON UPDATE CASCADE;
 
 -- Ensure Quotation and Visit do not block Lead hard deletion
 ALTER TABLE "Quotation" DROP CONSTRAINT IF EXISTS "Quotation_leadId_fkey";

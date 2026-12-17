@@ -696,6 +696,25 @@ export class CustomerController {
     return this.customerService.initializeCustomerTempPassword(id, user);
   }
 
+  @Get([`${NUMERIC_CUSTOMER_ID}/login-conflict`, `admin/customers/${NUMERIC_CUSTOMER_ID}/login-conflict`])
+  @ApiOperation({ summary: 'Inspect conflicting login accounts sharing email or mobile with this customer' })
+  async inspectLoginConflict(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.inspectCustomerLoginConflict(id, user);
+  }
+
+  @Post([`${NUMERIC_CUSTOMER_ID}/resolve-login-conflict`, `admin/customers/${NUMERIC_CUSTOMER_ID}/resolve-login-conflict`])
+  @ApiOperation({ summary: 'Verify and safely link an existing login account to this customer with audit logging' })
+  async resolveLoginConflict(
+    @Param('id') id: string,
+    @Body() body: { targetUserId: number; confirm?: boolean; reason?: string },
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.resolveCustomerLoginConflict(id, user, body);
+  }
+
   @Post([`${NUMERIC_CUSTOMER_ID}/retry-login-provisioning`, `admin/customers/${NUMERIC_CUSTOMER_ID}/retry-login-provisioning`])
   @ApiOperation({ summary: 'Retry login (default password) provisioning for a lead-converted customer whose provisioning FAILED/PENDING' })
   async retryLoginProvisioning(
