@@ -121,7 +121,24 @@ export class InvoiceService {
     customerId: number;
     issueDate: Date;
     notes?: string | null;
+    subscription?: any;
   }): Promise<{ purchaseDate: Date; activationDate: Date; expiryDate: Date }> {
+    if (inv.subscription) {
+      const sub = inv.subscription;
+      const purchaseDate = new Date(sub.purchaseDate ?? sub.startDate ?? inv.issueDate);
+      const activationDate = new Date(sub.startDate ?? purchaseDate);
+      const durationMonths =
+        sub.billingCycle === 'YEARLY'
+          ? 12
+          : sub.billingCycle === 'HALF_YEARLY'
+            ? 6
+            : sub.billingCycle === 'QUARTERLY'
+              ? 3
+              : 1;
+      const expiryDate = resolveSubscriptionExpiryDate(activationDate, durationMonths, sub.endDate);
+      return { purchaseDate, activationDate, expiryDate };
+    }
+
     const purchaseDate = new Date(inv.issueDate);
     let activationDate = this.parsePlanActivationFromNotes(inv.notes);
     let expiryDate: Date | null = null;

@@ -193,19 +193,21 @@ export class FinancialMetricsService {
 
     const nextInstallmentRow = Array.isArray(sub?.installments)
       ? sub.installments.find((inst: any) =>
-          ['PENDING', 'PARTIAL', 'OVERDUE'].includes(String(inst.status || '').toUpperCase()),
+          ['PENDING', 'OVERDUE'].includes(String(inst.status || '').toUpperCase()),
         )
       : null;
 
     const nextInstallmentDate =
-      balanceAmount > 0.01 ? inv.nextInstallmentDate || nextInstallmentRow?.dueDate || null : null;
+      balanceAmount > 0.01 ? nextInstallmentRow?.dueDate || inv.nextInstallmentDate || null : null;
     const nextInstallmentAmount =
       balanceAmount > 0.01
-        ? inv.nextInstallmentAmount != null
-          ? Number(inv.nextInstallmentAmount)
+        ? nextInstallmentRow?.totalAmount != null
+          ? Number(nextInstallmentRow.totalAmount)
           : nextInstallmentRow?.amount != null
             ? Number(nextInstallmentRow.amount)
-            : balanceAmount
+            : inv.nextInstallmentAmount != null
+              ? Number(inv.nextInstallmentAmount)
+              : balanceAmount
         : null;
 
     const billingCycle = inv.billingCycle || sub?.billingCycle || null;
@@ -224,13 +226,15 @@ export class FinancialMetricsService {
     const nextBillingDate =
       isCancelledOrOneTime || subInactive
         ? null
-        : inv.nextBillingDate || computedNextBilling.nextBillingDate;
+        : computedNextBilling.nextBillingDate || inv.nextBillingDate || null;
     const nextBillingAmount =
       isCancelledOrOneTime || subInactive
         ? null
-        : inv.nextBillingAmount != null
-          ? Number(inv.nextBillingAmount)
-          : computedNextBilling.nextBillingAmount;
+        : computedNextBilling.nextBillingAmount != null
+          ? Number(computedNextBilling.nextBillingAmount)
+          : inv.nextBillingAmount != null
+            ? Number(inv.nextBillingAmount)
+            : null;
 
     return {
       subTotal,
