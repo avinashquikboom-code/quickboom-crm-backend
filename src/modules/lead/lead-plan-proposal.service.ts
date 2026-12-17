@@ -149,41 +149,181 @@ export class LeadPlanProposalService {
     return this.listForLead(customerId, leadId);
   }
 
-  async listForTenant(customerId: number, query: { page?: string; limit?: string; search?: string; type?: string; status?: string; startDate?: string; endDate?: string; createdById?: number }) {
+  async listForTenant(customerId: number, query: { page?: string; limit?: string; search?: string; type?: string; source?: string; status?: string; startDate?: string; endDate?: string; createdById?: number }) {
     const page = Math.max(1, Math.floor(Number(query.page) || 1));
     const limit = Math.max(1, Math.min(50, Math.floor(Number(query.limit) || 20)));
     if (!Number.isSafeInteger(page)) throw new BadRequestException('Invalid page.');
-    const where: Prisma.LeadPlanProposalWhereInput = { customerId };
-    if (query.createdById) where.createdById = query.createdById;
-    if (query.type) where.proposalType = query.type;
+
+    let start: Date | undefined;
+    let end: Date | undefined;
+    if (query.startDate || query.endDate) {
+      start = query.startDate ? new Date(query.startDate) : undefined;
+      end = query.endDate ? new Date(query.endDate) : undefined;
+      if ((start && !Number.isFinite(+start)) || (end && !Number.isFinite(+end))) throw new BadRequestException('Invalid date range.');
+      if (end) end.setUTCHours(23, 59, 59, 999);
+      if (start && end && start > end) throw new BadRequestException('Invalid date range.');
+    }
+
+    const sourceFilter = String(query.source || '').trim().toUpperCase();
+    const typeFilter = String(query.type || '').trim().toUpperCase();
+    const includeLead =
+      sourceFilter !== 'POS' && typeFilter !== 'POS';
+    const includePos =
+      sourceFilter !== 'ADMIN_PANEL' &&
+      typeFilter !== 'DEFAULT' &&
+      typeFilter !== 'CUSTOM' &&
+      typeof (this.prisma as any).posProposal?.findMany === 'function';
+
+    const leadWhere: Prisma.LeadPlanProposalWhereInput = { customerId };
+    if (query.createdById) leadWhere.createdById = query.createdById;
+    if (typeFilter === 'DEFAULT' || typeFilter === 'CUSTOM') leadWhere.proposalType = typeFilter;
     if (query.status) {
-      where.status =
+      leadWhere.status =
         String(query.status).toUpperCase() === 'SENT'
           ? { in: ['SENT', 'PARTIAL'] }
           : query.status;
     }
     if (query.search?.trim()) {
       const search = query.search.trim();
-      where.OR = [
+      leadWhere.OR = [
         { planName: { contains: search, mode: 'insensitive' } },
         { lead: { companyName: { contains: search, mode: 'insensitive' } } },
         { lead: { firstName: { contains: search, mode: 'insensitive' } } },
         { lead: { lastName: { contains: search, mode: 'insensitive' } } },
       ];
     }
-    if (query.startDate || query.endDate) {
-      const start = query.startDate ? new Date(query.startDate) : undefined;
-      const end = query.endDate ? new Date(query.endDate) : undefined;
-      if ((start && !Number.isFinite(+start)) || (end && !Number.isFinite(+end))) throw new BadRequestException('Invalid date range.');
-      if (end) end.setUTCHours(23, 59, 59, 999);
-      if (start && end && start > end) throw new BadRequestException('Invalid date range.');
-      where.createdAt = { gte: start, lte: end };
+    if (start || end) {
+      leadWhere.createdAt = { gte: start, lte: end };
     }
-    const [data, total] = await Promise.all([
-      this.prisma.leadPlanProposal.findMany({ where, skip: (page - 1) * limit, take: limit, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], include: { lead: { select: { id: true, companyName: true, firstName: true, lastName: true, email: true, phone: true } }, createdBy: { select: { id: true, firstName: true, lastName: true } } } }),
-      this.prisma.leadPlanProposal.count({ where }),
+
+    const posWhere: any = { deletedAt: null };
+    if (customerId > 1) posWhere.tenantId = customerId;
+    if (query.createdById) posWhere.createdById = query.createdById;
+    if (query.status) {
+      const st = String(query.status).trim().toUpperCase();
+      posWhere.status = st === 'SENT' ? { in: ['SENT', 'PENDING'] } : st;
+    }
+    if (query.search?.trim()) {
+      const search = query.search.trim();
+      posWhere.OR = [
+        { proposalNumber: { contains: search, mode: 'insensitive' } },
+        { customerName: { contains: search, mode: 'insensitive' } },
+        { customerPhone: { contains: search, mode: 'insensitive' } },
+        { customerEmail: { contains: search, mode: 'insensitive' } },
+        { items: { some: { planName: { contains: search, mode: 'insensitive' } } } },
+      ];
+    }
+    if (start || end) {
+      posWhere.createdAt = { gte: start, lte: end };
+    }
+
+    const fetchTake = page * limit;
+    const [leadRows, leadTotal, posRows, posTotal] = await Promise.all([
+      includeLead
+        ? this.prisma.leadPlanProposal.findMany({
+            where: leadWhere,
+            take: includePos ? fetchTake : limit,
+            skip: includePos ? 0 : (page - 1) * limit,
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            include: {
+              lead: { select: { id: true, companyName: true, firstName: true, lastName: true, email: true, phone: true } },
+              createdBy: { select: { id: true, firstName: true, lastName: true } },
+            },
+          })
+        : Promise.resolve([]),
+      includeLead ? this.prisma.leadPlanProposal.count({ where: leadWhere }) : Promise.resolve(0),
+      includePos
+        ? (this.prisma as any).posProposal.findMany({
+            where: posWhere,
+            take: includeLead ? fetchTake : limit,
+            skip: includeLead ? 0 : (page - 1) * limit,
+            orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+            include: {
+              items: true,
+              lead: { select: { id: true, companyName: true, firstName: true, lastName: true, email: true, phone: true } },
+              linkedCustomer: { select: { id: true, name: true, companyName: true, phone: true, email: true } },
+              createdBy: { select: { id: true, firstName: true, lastName: true } },
+            },
+          })
+        : Promise.resolve([]),
+      includePos ? (this.prisma as any).posProposal.count({ where: posWhere }) : Promise.resolve(0),
     ]);
-    return { data, meta: { page, limit, total } };
+
+    const normalizedLeads = leadRows.map((r: any) => ({
+      ...r,
+      source: 'ADMIN_PANEL',
+      proposalNumber: `PROP-${r.leadId}-v${r.version || 1}`,
+      billingCycle: r.customConfig?.billingCycle || null,
+      originalAmount: r.planPrice ?? 0,
+      discountAmount: r.discount ?? 0,
+      taxAmount: 0,
+      finalAmount: Math.max(0, Number(r.planPrice || 0) - Number(r.discount || 0)),
+      customerName:
+        r.lead?.companyName ||
+        [r.lead?.firstName, r.lead?.lastName].filter(Boolean).join(' ') ||
+        `Lead #${r.leadId}`,
+      customerPhone: r.lead?.phone || null,
+      customerEmail: r.lead?.email || null,
+    }));
+
+    const normalizedPos = posRows.map((p: any) => {
+      const firstItem = Array.isArray(p.items) ? p.items[0] : null;
+      const snap = firstItem?.planSnapshot && typeof firstItem.planSnapshot === 'object' ? firstItem.planSnapshot : {};
+      return {
+        id: `pos-${p.id}`,
+        posProposalId: p.id,
+        source: 'POS',
+        proposalType: 'POS',
+        proposalNumber: p.proposalNumber,
+        version: 1,
+        leadId: p.leadId || null,
+        linkedCustomerId: p.linkedCustomerId || null,
+        planId: firstItem?.planId || null,
+        planName:
+          Array.isArray(p.items) && p.items.length > 0
+            ? p.items.map((it: any) => it.planName).join(', ')
+            : 'POS Plan Proposal',
+        billingCycle: firstItem?.planType || snap.billingCycle || null,
+        planPrice: p.netTotal,
+        originalAmount: p.subtotal ?? p.netTotal ?? 0,
+        discount: p.discountAmount ?? 0,
+        discountAmount: p.discountAmount ?? 0,
+        discountType: p.discountType || 'PERCENTAGE',
+        taxAmount: Number(snap.taxAmount || 0),
+        taxPct: Number(snap.taxPct || 0),
+        finalAmount: p.netTotal ?? 0,
+        invoiceId: snap.invoiceId || null,
+        invoiceNo: snap.invoiceNo || null,
+        subscriptionId: snap.subscriptionId || null,
+        customerName:
+          p.linkedCustomer?.companyName ||
+          p.linkedCustomer?.name ||
+          p.customerName ||
+          'Customer',
+        customerPhone: p.customerPhone || p.linkedCustomer?.phone || null,
+        customerEmail: p.customerEmail || p.linkedCustomer?.email || null,
+        status: p.status || 'SENT',
+        emailStatus: 'PENDING',
+        whatsappStatus: 'PENDING',
+        createdAt: p.createdAt,
+        createdBy: p.createdBy || null,
+        lead: p.lead || null,
+        linkedCustomer: p.linkedCustomer || null,
+        items: p.items || [],
+        notes: p.notes || null,
+      };
+    });
+
+    let data: any[];
+    if (includeLead && includePos) {
+      data = [...normalizedLeads, ...normalizedPos]
+        .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+        .slice((page - 1) * limit, page * limit);
+    } else {
+      data = includePos ? normalizedPos : normalizedLeads;
+    }
+
+    return { data, meta: { page, limit, total: leadTotal + posTotal } };
   }
 
   async availablePlans(customerId: number, leadId: number) {

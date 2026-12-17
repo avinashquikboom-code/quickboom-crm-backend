@@ -6071,8 +6071,12 @@ export class CustomerService {
     const latestSub = subs[0];
     const posProposal = await findCustomerPosProposal(this.prisma, customerId);
     if (posProposal) {
-      const e = buildPosProposalEntry(posProposal, latestSub ? { status: latestSub.status } : null);
-      if (e) entries.push(e);
+      const linkedSubId = Number((posProposal as any)?.items?.[0]?.planSnapshot?.subscriptionId || 0);
+      const alreadyInSubs = linkedSubId > 0 && subs.some((s) => Number(s.id) === linkedSubId);
+      if (!alreadyInSubs) {
+        const e = buildPosProposalEntry(posProposal, latestSub ? { status: latestSub.status } : null);
+        if (e) entries.push(e);
+      }
     }
     const leadProposals = await this.getCustomerProposals(customerId);
     for (const p of leadProposals) {

@@ -548,8 +548,9 @@ export class PosBillingService {
         createdPayments.push(payRow);
       }
 
-      // Subscription plan purchase: create/activate the subscription and PaymentHistory from this bill.
+      // Subscription plan proposal: create pending subscription & persistent PosProposal (no payment in POS).
       let planSync: any = null;
+      let planProposal: any = null;
       if (planLines.length === 1) {
         if (isWalkIn) throw new BadRequestException('Select an existing customer to sell a subscription plan.');
         const planRaw = planLines[0];
@@ -569,6 +570,61 @@ export class PosBillingService {
           itemDiscount: planRow?.discount || 0,
           actorId: salespersonId,
         });
+
+        if (typeof (tx as any).posProposal?.create === 'function') {
+          const propNumber = `POS-PROP-${now.getFullYear()}-${String(Date.now()).slice(-6)}${Math.floor(10 + Math.random() * 89)}`;
+          const propCycle = String(planRaw.cycle || planRaw.billingCycle || 'MONTHLY').toUpperCase();
+          const propCustomerName = String(customer.companyName || customer.name || 'Customer').trim();
+          planProposal = await (tx as any).posProposal.create({
+            data: {
+              proposalNumber: propNumber,
+              tenantId: this.resolveTenantId(user),
+              leadId: leadId || customer.leadId || null,
+              linkedCustomerId: customer.id,
+              customerName: propCustomerName,
+              customerPhone: customer.phone || null,
+              customerEmail: customer.email || null,
+              posDate: now,
+              packageStartDate: planSync?.subscription?.startDate || null,
+              packageEndDate: planSync?.subscription?.endDate || null,
+              subtotal: subTotal,
+              discountType,
+              discountValue: rawDiscountVal,
+              discountAmount: totalDiscount,
+              netTotal: grandTotal,
+              currency: 'INR',
+              notes: body?.notes ? String(body.notes) : null,
+              status: 'SENT',
+              idempotencyKey: idempotencyKey ? `pos-prop-${idempotencyKey}` : null,
+              createdById: salespersonId,
+              items: {
+                create: [
+                  {
+                    planId: Number(planRaw.planId),
+                    planName: planRow?.itemName || planSync?.subscription?.plan?.name || 'Subscription Plan',
+                    planType: propCycle,
+                    quantity: planRow?.quantity || 1,
+                    unitPrice: planRow?.unitPrice || 0,
+                    lineTotal: planRow?.total || grandTotal,
+                    planSnapshot: {
+                      taxPct: planRow?.taxRate || 0,
+                      taxAmount: taxTotal,
+                      roundOff,
+                      extraCharges,
+                      invoiceId: createdInvoice.id,
+                      invoiceNo: createdInvoice.invoiceNo,
+                      subscriptionId: planSync?.subscription?.id ?? null,
+                      billingCycle: propCycle,
+                      features: planSync?.subscription?.plan?.features ?? null,
+                      source: 'POS',
+                    },
+                  },
+                ],
+              },
+            },
+            include: { items: true },
+          });
+        }
       }
 
       if (
@@ -603,10 +659,10 @@ export class PosBillingService {
         },
       });
 
-      return { ...createdInvoice, subscriptionId: planSync?.subscription?.id ?? null, payments: createdPayments, _planSync: planSync };
+      return { ...createdInvoice, subscriptionId: planSync?.subscription?.id ?? null, proposalId: planProposal?.id ?? null, payments: createdPayments, _planSync: planSync, _planProposal: planProposal };
     });
 
-    const { _planSync: planSync, ...invoiceOut } = invoice as any;
+    const { _planSync: planSync, _planProposal: planProposal, ...invoiceOut } = invoice as any;
     if (planSync?.subscription) {
       try {
         await this.subscriptionService?.finalizePosPlanPurchase?.(planSync.subscription.id, planSync.activated, planSync.calendarDue);
@@ -614,7 +670,7 @@ export class PosBillingService {
         // schedule generation / notification failures must never undo a completed payment
       }
     }
-    return { invoice: invoiceOut, subscription: planSync?.subscription ?? null, deduplicated: false };
+    return { invoice: invoiceOut, subscription: planSync?.subscription ?? null, proposal: planProposal ?? null, deduplicated: false };
   }
 
   async listOrders(query: any, user: any) {

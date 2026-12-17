@@ -5844,7 +5844,7 @@ model PosProposal {
   id               Int                   @id @default(autoincrement())
   proposalNumber   String                @unique
   tenantId         Int
-  leadId           Int
+  leadId           Int?
   linkedCustomerId Int?
   customerName     String
   customerPhone    String?
@@ -5870,7 +5870,7 @@ model PosProposal {
   items            PosProposalItem[]
   deliveries       PosProposalDelivery[]
   tenant           Customer              @relation("PosProposalTenant", fields: [tenantId], references: [id], onDelete: Cascade)
-  lead             Lead                  @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  lead             Lead?                 @relation(fields: [leadId], references: [id], onDelete: Cascade)
   linkedCustomer   Customer?             @relation("PosProposalLinkedCustomer", fields: [linkedCustomerId], references: [id], onDelete: SetNull)
   createdBy        User?                 @relation("PosProposalCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
 

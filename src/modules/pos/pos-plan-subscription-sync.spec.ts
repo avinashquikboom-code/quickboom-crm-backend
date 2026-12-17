@@ -13,7 +13,7 @@ function makeDb() {
       { id: 20, name: 'Customer B', deletedAt: null, isActive: true, email: 'same@x.com', phone: '9000000001', leadId: null },
     ],
     plans: [{ id: 5, name: 'Growth', deletedAt: null, monthlyPrice: 1000, yearlyPrice: 10000 }],
-    invoices: [] as any[], invoicePayments: [] as any[], paymentHistories: [] as any[], subs: [] as any[], audits: [] as any[],
+    invoices: [] as any[], invoicePayments: [] as any[], paymentHistories: [] as any[], subs: [] as any[], audits: [] as any[], posProposals: [] as any[],
   };
   let seq = 100;
   const id = () => ++seq;
@@ -49,6 +49,19 @@ function makeDb() {
     },
     posSalesReturn: { create: jest.fn(async ({ data }: any) => ({ id: id(), ...data })) },
     posHoldBill: { updateMany: jest.fn() },
+    posProposal: {
+      create: jest.fn(async ({ data }: any) => {
+        const { items, ...rest } = data;
+        const prop = { id: id(), ...rest, items: items?.create || [] };
+        db.posProposals.push(prop);
+        return prop;
+      }),
+      updateMany: jest.fn(async ({ where, data }: any) => {
+        const rows = db.posProposals.filter((p: any) => p.linkedCustomerId === where.linkedCustomerId && where.status.in.includes(p.status));
+        rows.forEach((r: any) => Object.assign(r, data));
+        return { count: rows.length };
+      }),
+    },
     auditLog: { create: jest.fn(async ({ data }: any) => { db.audits.push(data); return data; }) },
   };
   api.$transaction = jest.fn(async (cb: any) => cb(api));
@@ -76,6 +89,9 @@ describe('POS plan purchase -> subscription + payment history (Customer App sour
     expect(db.subs).toHaveLength(1);
     expect(db.subs[0]).toMatchObject({ customerId: 10, planId: 5, status: 'PENDING', paidAmount: 0, autoRenew: true });
     expect(res.invoice.subscriptionId).toBe(db.subs[0].id);
+    expect(db.posProposals).toHaveLength(1);
+    expect(db.posProposals[0]).toMatchObject({ linkedCustomerId: 10, status: 'SENT', netTotal: 1180 });
+    expect(res.proposal.id).toBe(db.posProposals[0].id);
     expect(db.paymentHistories).toHaveLength(0);
     expect(db.invoicePayments).toHaveLength(0);
     expect(finalize).toHaveBeenCalledWith(db.subs[0].id, false, false);
@@ -116,6 +132,7 @@ describe('POS plan purchase -> subscription + payment history (Customer App sour
     expect(r1.activated).toBe(true);
     expect(r1.calendarDue).toBe(true);
     expect(db.subs[0].status).toBe('ACTIVE');
+    expect(db.posProposals[0].status).toBe('PAID');
     expect(db.paymentHistories).toHaveLength(2);
 
     await syncPosInvoicePayment(api, invoice.id, db.invoicePayments.find((p: any) => p.id === 900)); // replay
