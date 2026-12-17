@@ -7,6 +7,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { WorkService } from '../work/work.service';
 import { WorkStatus } from '@prisma/client';
 import { validatePlanDateEdit, PlanDateEditInput } from './plan-date-edit.util';
+import { effectivePurchaseDate, validatePurchaseDateEdit } from './purchase-date-edit.util';
 import { normalizePolicy, resolvePartialPaymentPolicy } from '../subscription/partial-payment-policy.util';
 import { billingCycleDurationMonths } from '../subscription/billing-cycle.util';
 import { calculateDefaultNextPaymentDate, calculatePlanExpiry } from '../../common/utils/subscription-date.util';
@@ -463,7 +464,7 @@ export class CalendarAutomationService {
       globalSetting?.calendarDefaultDelayDays ??
       2;
 
-    const activationBase = sub?.startDate ?? sub?.createdAt ?? null;
+    const activationBase = sub?.startDate ?? (sub ? effectivePurchaseDate(sub) : null);
     const calculatedScheduledStartDate = (() => {
       if (customer.calendarCustomStartDate) {
         return customer.calendarCustomStartDate;
@@ -522,7 +523,7 @@ export class CalendarAutomationService {
       customer,
       subscriptionId: sub?.id ?? null,
       planName: sub?.plan?.name ?? null,
-      planPurchaseDate: sub?.createdAt ?? null,
+      planPurchaseDate: sub ? effectivePurchaseDate(sub) : null,
       planActivationDate: activationBase,
       calculatedScheduledStartDate,
       calendarScheduledDate: sub?.calendarScheduledStartDate ?? null,
@@ -622,7 +623,7 @@ export class CalendarAutomationService {
       if (dto.delayDays < 0 || dto.delayDays > 365) {
         throw new BadRequestException('delayDays must be between 0 and 365.');
       }
-      const base = sub.startDate ? new Date(sub.startDate) : new Date(sub.createdAt);
+      const base = sub.startDate ? new Date(sub.startDate) : new Date(effectivePurchaseDate(sub) ?? sub.createdAt);
       targetDate = new Date(
         Date.UTC(
           base.getUTCFullYear(),
@@ -743,6 +744,8 @@ export class CalendarAutomationService {
       source: this.subscriptionSource(s),
       startDate: s.startDate,
       endDate: s.endDate,
+      purchaseDate: effectivePurchaseDate(s),
+      purchaseDateOverridden: s.purchaseDate != null,
       suggestedEndDate: calculatePlanExpiry(s.startDate, billingCycleDurationMonths(s.billingCycle)),
       calendarScheduledStartDate: s.calendarScheduledStartDate,
       calendarDelayDays: s.calendarDelayDaysSnapshot,
@@ -888,6 +891,89 @@ export class CalendarAutomationService {
       calendarUnchanged: true,
       message: 'Plan dates updated. Calendar schedules were not changed; reschedule the calendar separately if needed.',
     };
+  }
+
+  /**
+   * Sets the business purchase date of ONE subscription. Touches only
+   * customer_subscriptions.purchaseDate (+ history/audit): never createdAt, payments, invoices,
+   * amounts, plan period or existing calendar entries. An already-generated calendar is left as is
+   * (the admin reschedules it explicitly); an ungenerated one uses the new date when it is generated.
+   */
+  async updatePurchaseDate(
+    customerId: number,
+    subscriptionId: number,
+    dto: { purchaseDate?: string | null; reason?: string | null },
+    actorUserId?: number,
+    actorName?: string,
+  ) {
+    const sub = await this.prisma.customerSubscription.findFirst({
+      where: { id: subscriptionId, customerId, deletedAt: null },
+    });
+    if (!sub) throw new NotFoundException('Subscription not found for this customer.');
+
+    const edit = validatePurchaseDateEdit(sub as any, dto);
+    const calendarGenerated =
+      String(sub.calendarGenerationStatus || '').toUpperCase() === 'GENERATED' || sub.calendarScheduledStartDate != null;
+    const calendarNote = calendarGenerated
+      ? 'Calendar already generated: existing entries were not changed. Reschedule the calendar separately if needed.'
+      : 'Calendar is not generated yet: it will use the new purchase date when generated.';
+
+    if (!edit.changed) {
+      return { success: true, changed: false, purchaseDate: edit.previousDate, calendarGenerated, message: 'Purchase date is already set to this date.' };
+    }
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const u = await tx.customerSubscription.update({
+        where: { id: sub.id },
+        data: { purchaseDate: edit.newDate },
+        select: { id: true, purchaseDate: true, createdAt: true },
+      });
+      await tx.subscriptionPurchaseDateHistory.create({
+        data: {
+          subscriptionId: sub.id,
+          customerId,
+          previousDate: edit.previousDate,
+          newDate: edit.newDate,
+          reason: edit.reason,
+          updatedById: actorUserId ?? null,
+          updatedByName: actorName ?? null,
+        },
+      });
+      return u;
+    });
+
+    await this.prisma.auditLog
+      .create({
+        data: {
+          customerId,
+          userId: actorUserId ?? null,
+          userName: actorName ?? null,
+          action: 'UPDATE',
+          module: 'Subscriptions',
+          description: `Purchase date changed for subscription #${sub.id}`,
+          entityType: 'CustomerSubscription',
+          entityId: String(sub.id),
+          details: { subscriptionId: sub.id, oldPurchaseDate: edit.previousDate, newPurchaseDate: edit.newDate, reason: edit.reason } as any,
+        },
+      })
+      .catch(() => null); // the history table above is the durable record
+
+    return {
+      success: true,
+      changed: true,
+      purchaseDate: updated.purchaseDate,
+      calendarGenerated,
+      calendarUnchanged: calendarGenerated,
+      message: `Purchase date updated. ${calendarNote}`,
+    };
+  }
+
+  async getPurchaseDateHistory(customerId: number, subscriptionId: number) {
+    return this.prisma.subscriptionPurchaseDateHistory.findMany({
+      where: { customerId, subscriptionId },
+      orderBy: { updatedAt: 'desc' },
+      take: 50,
+    });
   }
 
   async cancelPendingSchedule(customerId: number, actorUserId?: number) {

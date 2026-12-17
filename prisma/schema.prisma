@@ -258,6 +258,9 @@ model CustomerSubscription {
   calendarConfigSource       String?
   calendarGenerationStatus   String?                   @default("PENDING")
   calendarLastGeneratedAt    DateTime?
+  // Business purchase date set by an admin. NULL = use createdAt (the real payment/creation time).
+  // createdAt itself is never modified.
+  purchaseDate               DateTime?
   payments           PaymentHistory[]
   monthlySchedules   MonthlySchedule[]
   customPlanOrders   CustomPlanOrder[]
@@ -275,6 +278,23 @@ model CustomerSubscription {
   @@index([status])
   @@index([deletedAt])
   @@map("customer_subscriptions")
+}
+
+// Audit trail for admin edits of CustomerSubscription.purchaseDate. No FK: history must outlive a deleted plan.
+model SubscriptionPurchaseDateHistory {
+  id             Int       @id @default(autoincrement())
+  subscriptionId Int
+  customerId     Int
+  previousDate   DateTime?
+  newDate        DateTime
+  reason         String?
+  updatedById    Int?
+  updatedByName  String?
+  updatedAt      DateTime  @default(now())
+
+  @@index([subscriptionId])
+  @@index([customerId])
+  @@map("subscription_purchase_date_history")
 }
 
 model Coupon {

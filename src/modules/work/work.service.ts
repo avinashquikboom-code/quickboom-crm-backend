@@ -2965,8 +2965,8 @@ assignedEmployee: ${item.assignedEmployee}`);
     }
 
     // 2. Get the actual purchase/subscription start date from backend/database
-    const rawPurchaseDate = targetSub.createdAt
-      ? new Date(targetSub.createdAt)
+    const rawPurchaseDate = (targetSub.purchaseDate ?? targetSub.createdAt)
+      ? new Date(targetSub.purchaseDate ?? targetSub.createdAt)
       : (targetSub.startDate ? new Date(targetSub.startDate) : new Date());
 
     const pYear = rawPurchaseDate.getUTCFullYear();

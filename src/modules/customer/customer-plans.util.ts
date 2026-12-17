@@ -226,7 +226,7 @@ export function buildSubscriptionEntry(sub: any, now = new Date()) {
     proposalId: sub.proposalId ?? null,
     invoiceId: posInvoice?.id ?? null,
     invoiceNo: posInvoice?.invoiceNo ?? latest?.orderNumber ?? null,
-    purchaseDate: iso(sub.createdAt),
+    purchaseDate: iso(sub.purchaseDate ?? sub.createdAt),
     totalAmount: amounts.total,
     paidAmount: amounts.paid,
     balanceAmount: amounts.balance,
