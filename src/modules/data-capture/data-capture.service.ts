@@ -3727,6 +3727,9 @@ export class DataCaptureService implements OnModuleInit {
       if (normalizedEmail) {
         leadOrConditions.push({ email: { equals: normalizedEmail, mode: 'insensitive' } });
       }
+      if (businessName && isValidCapturedName(businessName)) {
+        leadOrConditions.push({ companyName: { equals: businessName.trim(), mode: 'insensitive' } });
+      }
 
       let matchedLead: any = null;
       let duplicateMatchReason: string | null = null;
@@ -3828,6 +3831,17 @@ export class DataCaptureService implements OnModuleInit {
           if (normalizedEmail && cl.email && cl.email.toLowerCase() === normalizedEmail.toLowerCase()) {
             matchedLead = cl;
             duplicateMatchReason = `Email match (${cl.email})`;
+            break;
+          }
+          if (
+            businessName &&
+            isValidCapturedName(businessName) &&
+            cl.companyName &&
+            cl.companyName.trim().toLowerCase() === businessName.trim().toLowerCase() &&
+            (!resolvedAddress || !cl.address || cl.address.trim().toLowerCase() === resolvedAddress.trim().toLowerCase())
+          ) {
+            matchedLead = cl;
+            duplicateMatchReason = `Business name match (${cl.companyName})`;
             break;
           }
         }
