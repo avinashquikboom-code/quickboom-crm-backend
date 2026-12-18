@@ -421,12 +421,19 @@ export class SubscriptionController {
     @CurrentCustomer() customerIdStr: string,
     @CurrentUser() user: any,
     @Req() req: any,
+    @Query() query: any = {},
   ) {
+    // Identity always comes from the authenticated session, never from client-supplied params.
     const customerId = customerIdStr || req?.customerId || user?.customerId;
     if (!customerId) {
       return { success: true, data: [] };
     }
-    return this.subscriptionService.getCustomerOrders(customerId);
+    return this.subscriptionService.getCustomerOrders(customerId, {
+      page: query?.page,
+      limit: query?.limit,
+      search: query?.search,
+      status: query?.status,
+    });
   }
 
   // ==========================================
@@ -712,6 +719,9 @@ export class SubscriptionController {
         },
       });
     }
+
+    // An ACTIVE subscription created/activated by an admin must get its calendar too.
+    await this.subscriptionService.ensureCalendarAfterAdminChange(sub.id).catch(() => undefined);
 
     return this.planAccessService.getEffectivePlan(numCustomerId);
   }

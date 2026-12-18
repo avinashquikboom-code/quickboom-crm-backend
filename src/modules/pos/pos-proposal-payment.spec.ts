@@ -125,7 +125,7 @@ describe('Admin POS proposal -> customer subscription flow', () => {
   const halfYearlyPrice = 54000;
   const discountAmount = 5400; // 10%
   const netTotal = 48600;
-  const tax = Math.round(netTotal * 0.18);
+  const tax = 0; // POS net total is final: no GST at checkout
 
   const seedScenario = (overrides: Row = {}) => {
     db.seed('plan', { id: 5, name: 'Premium Growth Plan', code: 'PREMIUM_GROWTH', isActive: true, monthlyPrice: 10000, halfYearlyPrice: 99999, yearlyPrice: 100000, features: {}, userLimit: 10, leadLimit: 500, storageLimit: null });

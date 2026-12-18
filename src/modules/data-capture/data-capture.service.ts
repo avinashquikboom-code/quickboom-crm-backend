@@ -1,3 +1,4 @@
+import { LEAD_DELETED_STATUS, actorFromUser } from './lead-deletion-sync.util';
 import { S3Service } from '../s3/s3.service';
 import { Injectable, Logger, BadRequestException, ForbiddenException, NotFoundException, UnauthorizedException, HttpException, HttpStatus, Inject, Optional, forwardRef, OnModuleInit } from '@nestjs/common';
 import PDFDocument = require('pdfkit');
@@ -1025,6 +1026,7 @@ export class DataCaptureService implements OnModuleInit {
             status: p.status || 'CAPTURED',
             isImported: p.isImported,
             importedLeadId: p.importedLeadId ?? undefined,
+            leadDeletedAt: p.leadDeletedAt || undefined,
             capturedAt: p.createdAt,
             updatedAt: p.updatedAt,
             customerId: String(p.customerId),
@@ -1496,6 +1498,7 @@ export class DataCaptureService implements OnModuleInit {
           sourceRecordId: p.sourceRecordId || undefined,
           isImported: Boolean(p.isImported),
           importedLeadId: p.importedLeadId || undefined,
+          leadDeletedAt: p.leadDeletedAt || undefined,
       rawData: {
         socialMediaEnrichmentStatus: (p.rawData as any)?.socialMediaEnrichmentStatus || 'NOT_AVAILABLE',
         city: allPlaces.find((live) => live.googlePlaceId === p.googlePlaceId)?.rawData?.city || null,
@@ -2297,6 +2300,7 @@ export class DataCaptureService implements OnModuleInit {
             : (p.rawData || undefined),
           isImported: p.isImported,
           importedLeadId: p.importedLeadId || undefined,
+          leadDeletedAt: p.leadDeletedAt || undefined,
           capturedAt: this.captureTimestamp(p),
           updatedAt: p.updatedAt,
           customerId: String(p.customerId),
@@ -2478,6 +2482,7 @@ export class DataCaptureService implements OnModuleInit {
       rawData: mergedRawData,
       isImported: place.isImported,
       importedLeadId: place.importedLeadId || undefined,
+      leadDeletedAt: place.leadDeletedAt || undefined,
       linkedCustomerId: linkedCustomer?.id || undefined,
       capturedAt: this.captureTimestamp(place),
       updatedAt: place.updatedAt,
@@ -2723,6 +2728,7 @@ export class DataCaptureService implements OnModuleInit {
       rawData: place.rawData || undefined,
       isImported: place.isImported,
       importedLeadId: place.importedLeadId || undefined,
+      leadDeletedAt: place.leadDeletedAt || undefined,
       capturedAt: this.captureTimestamp(place),
       updatedAt: place.updatedAt,
       customerId: String(place.customerId),
@@ -2900,6 +2906,7 @@ export class DataCaptureService implements OnModuleInit {
       rawData: updated.rawData || undefined,
       isImported: updated.isImported,
       importedLeadId: updated.importedLeadId || undefined,
+      leadDeletedAt: updated.leadDeletedAt || undefined,
       capturedAt: this.captureTimestamp(updated),
       updatedAt: updated.updatedAt,
       customerId: String(updated.customerId),
@@ -3563,6 +3570,20 @@ export class DataCaptureService implements OnModuleInit {
           imported: false, duplicate: false, failed: true, error: 'Captured record not found in this tenant/session.' });
         continue;
       }
+      if (dbPlace.status === LEAD_DELETED_STATUS) {
+        if (!dto.reimport) {
+          perRecordResults.push({ captureId: dbPlace.id, googlePlaceId: dbPlace.googlePlaceId, sourceRecordId: String(dbPlace.id),
+            imported: false, duplicate: false, failed: true, leadDeleted: true,
+            error: 'The CRM lead created from this record was deleted. Use "Import Again" to create a new lead.' });
+          continue;
+        }
+        if (!isActorAdmin) throw new ForbiddenException('Only an Admin can import a deleted-lead record again.');
+      } else if (dto.reimport) {
+        perRecordResults.push({ captureId: dbPlace.id, googlePlaceId: dbPlace.googlePlaceId, sourceRecordId: String(dbPlace.id),
+          imported: false, duplicate: false, failed: true,
+          error: 'Import Again is only available for records whose CRM lead was deleted.' });
+        continue;
+      }
       const googlePlaceReference = this.isGoogleReference(dbPlace);
       const isValidCapturedName = (value: any) => typeof value === 'string' &&
         value.trim().length > 0 &&
@@ -3706,6 +3727,9 @@ export class DataCaptureService implements OnModuleInit {
       if (normalizedEmail) {
         leadOrConditions.push({ email: { equals: normalizedEmail, mode: 'insensitive' } });
       }
+      if (businessName && isValidCapturedName(businessName)) {
+        leadOrConditions.push({ companyName: { equals: businessName.trim(), mode: 'insensitive' } });
+      }
 
       let matchedLead: any = null;
       let duplicateMatchReason: string | null = null;
@@ -3732,6 +3756,13 @@ export class DataCaptureService implements OnModuleInit {
           }
           const currentPlace = await tx.dataCapturePlace.findFirst({ where: { id: dbPlace.id, customerId: numCustomerId, deletedAt: null, ...captureOwnerWhere } });
           if (!currentPlace) throw new BadRequestException('Capture record was deleted before import.');
+          // Re-check under the lock: only a LEAD_DELETED record may be re-imported, and only explicitly.
+          if (currentPlace.status === LEAD_DELETED_STATUS && !dto.reimport) {
+            throw new BadRequestException('The CRM lead for this record was deleted. Use "Import Again" to create a new lead.');
+          }
+          if (dto.reimport && currentPlace.status !== LEAD_DELETED_STATUS) {
+            throw new BadRequestException('Import Again is only available for records whose CRM lead was deleted.');
+          }
           if (currentPlace.importedLeadId) {
             matchedLead = await tx.lead.findFirst({
               where: { id: currentPlace.importedLeadId, customerId: numCustomerId, deletedAt: null },
@@ -3800,6 +3831,17 @@ export class DataCaptureService implements OnModuleInit {
           if (normalizedEmail && cl.email && cl.email.toLowerCase() === normalizedEmail.toLowerCase()) {
             matchedLead = cl;
             duplicateMatchReason = `Email match (${cl.email})`;
+            break;
+          }
+          if (
+            businessName &&
+            isValidCapturedName(businessName) &&
+            cl.companyName &&
+            cl.companyName.trim().toLowerCase() === businessName.trim().toLowerCase() &&
+            (!resolvedAddress || !cl.address || cl.address.trim().toLowerCase() === resolvedAddress.trim().toLowerCase())
+          ) {
+            matchedLead = cl;
+            duplicateMatchReason = `Business name match (${cl.companyName})`;
             break;
           }
         }
@@ -3952,6 +3994,15 @@ export class DataCaptureService implements OnModuleInit {
                 isImported: true,
                 importedLeadId: created.id,
                 status: 'LEAD_CREATED',
+                // Keep import/deletion history when a deleted-lead record is imported again.
+                ...(currentPlace.status === LEAD_DELETED_STATUS && currentPlace.importedLeadId
+                  ? {
+                      previousLeadIds: [
+                        ...(Array.isArray(currentPlace.previousLeadIds) ? currentPlace.previousLeadIds : []),
+                        { leadId: currentPlace.importedLeadId, deletedAt: currentPlace.leadDeletedAt, deletedById: currentPlace.leadDeletedById, reimportedAt: new Date(), reimportedById: numUserId },
+                      ],
+                    }
+                  : {}),
                 captureRequestId: placeCaptureRequestId,
                 sourceRecordId,
               },
@@ -4195,6 +4246,7 @@ export class DataCaptureService implements OnModuleInit {
           status: p.status || 'CAPTURED',
           isImported: p.isImported,
           importedLeadId: p.importedLeadId || undefined,
+          leadDeletedAt: p.leadDeletedAt || undefined,
           capturedAt: this.captureTimestamp(p),
           updatedAt: p.updatedAt,
           customerId: String(p.customerId),
@@ -4270,6 +4322,7 @@ export class DataCaptureService implements OnModuleInit {
           status: p.status || 'CAPTURED',
           isImported: p.isImported,
           importedLeadId: p.importedLeadId || undefined,
+          leadDeletedAt: p.leadDeletedAt || undefined,
           capturedAt: this.captureTimestamp(p),
           updatedAt: p.updatedAt,
           customerId: String(p.customerId),
@@ -4933,6 +4986,69 @@ export class DataCaptureService implements OnModuleInit {
       throw new ForbiddenException('A tenant is required to view capture history.');
     }
     return id;
+  }
+
+  /**
+   * Repairs Data Capture records still marked imported although their CRM lead was deleted.
+   * Strictly by link: DataCapturePlace.importedLeadId -> Lead.id in the same tenant, where the
+   * lead is soft-deleted or no longer exists. Never matches by name/phone/email.
+   * Dry run by default; pass dryRun=false to apply. Admin only.
+   */
+  async reconcileDeletedLeadStatuses(customerId: string | number, user: any, options: { dryRun?: boolean } = {}) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Only an Admin can reconcile Data Capture statuses.');
+    const tenantId = this.requireTenant(customerId || user?.customerId);
+    const dryRun = options.dryRun !== false;
+    const places = await this.prisma.dataCapturePlace.findMany({
+      where: {
+        customerId: tenantId,
+        deletedAt: null,
+        importedLeadId: { not: null },
+        NOT: { status: LEAD_DELETED_STATUS },
+      },
+      select: { id: true, importedLeadId: true, status: true, businessName: true },
+    });
+    const leadIds = Array.from(new Set(places.map((p: any) => Number(p.importedLeadId))));
+    const leads = leadIds.length
+      ? await this.prisma.lead.findMany({ where: { id: { in: leadIds }, customerId: tenantId }, select: { id: true, deletedAt: true } })
+      : [];
+    const leadById = new Map<number, any>(leads.map((l: any) => [l.id, l]));
+    const candidates = places.filter((p: any) => {
+      const lead = leadById.get(Number(p.importedLeadId));
+      // Hard-deleted (row gone) or soft-deleted lead. A lead living in another tenant is not touched.
+      if (lead) return Boolean(lead.deletedAt);
+      return true;
+    });
+    const result = candidates.map((p: any) => ({
+      captureId: p.id, businessName: p.businessName, leadId: p.importedLeadId, previousStatus: p.status,
+      leadState: leadById.get(Number(p.importedLeadId)) ? 'SOFT_DELETED' : 'MISSING',
+    }));
+    if (dryRun || !candidates.length) {
+      return { dryRun: true, scanned: places.length, wouldUpdate: result.length, records: result };
+    }
+    const actor = actorFromUser(user);
+    await this.prisma.$transaction(async (tx: any) => {
+      for (const p of candidates) {
+        const lead = leadById.get(Number(p.importedLeadId));
+        await tx.dataCapturePlace.update({
+          where: { id: p.id },
+          data: {
+            status: LEAD_DELETED_STATUS,
+            isImported: false,
+            leadDeletedAt: lead?.deletedAt || new Date(),
+            leadDeletedById: actor.id,
+          },
+        });
+        await tx.auditLog?.create?.({
+          data: {
+            customerId: tenantId, userId: actor.id || undefined, userName: actor.name || 'Admin', userRole: actor.role || 'ADMIN',
+            source: 'ADMIN_PANEL', action: 'LEAD_DELETED_SYNC', module: 'DATA_CAPTURE', entityType: 'DataCapturePlace', entityId: String(p.id),
+            description: `Data Capture record #${p.id} marked LEAD_DELETED by reconciliation (CRM lead #${p.importedLeadId} is deleted).`,
+            details: { leadId: p.importedLeadId, previousStatus: p.status, trigger: 'RECONCILE' },
+          },
+        });
+      }
+    });
+    return { dryRun: false, scanned: places.length, updated: result.length, records: result };
   }
 
   private placeOutcome(place: { isImported?: boolean; status?: string | null }) {

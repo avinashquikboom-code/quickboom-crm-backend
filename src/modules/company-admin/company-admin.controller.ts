@@ -39,6 +39,12 @@ export class CompanyAdminController {
     return this.service.getDashboard(this.ctx(req));
   }
 
+  @Get('analytics')
+  @ApiOperation({ summary: 'Company admin visual analytics and KPI aggregations' })
+  getAnalytics(@Req() req: any, @Query() query: any) {
+    return this.service.getAnalytics(this.ctx(req), query);
+  }
+
   @Get('departments')
   @ApiOperation({ summary: 'List departments' })
   listDepartments(@Req() req: any) {
@@ -112,5 +118,22 @@ export class CompanyAdminController {
   @ApiOperation({ summary: 'Get workspace reports' })
   getReports(@Req() req: any, @Query() query: any) {
     return this.service.getReports(this.ctx(req), query);
+  }
+
+  @Get('requests')
+  @ApiOperation({ summary: 'List actionable approval requests across Leaves, Overtime, and Projects' })
+  listRequests(@Req() req: any, @Query() query: any) {
+    return this.service.listRequests(this.ctx(req), query);
+  }
+
+  @Post('requests/:type/:id/decision')
+  @ApiOperation({ summary: 'Approve, reject, or request additional info on a company request' })
+  decideRequest(
+    @Req() req: any,
+    @Param('type') type: string,
+    @Param('id', ParseIntPipe) id: number,
+    @Body() body: any,
+  ) {
+    return this.service.decideRequest(this.ctx(req), type, id, body);
   }
 }

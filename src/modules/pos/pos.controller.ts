@@ -16,13 +16,17 @@ import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { PosService } from './pos.service';
+import { PosBillingService } from './pos-billing.service';
 
 @ApiTags('Point of Sale (POS)')
 @ApiBearerAuth()
 @UseGuards(JwtAuthGuard)
 @Controller(['admin/pos', 'pos'])
 export class PosController {
-  constructor(private readonly posService: PosService) {}
+  constructor(
+    private readonly posService: PosService,
+    private readonly posBillingService: PosBillingService,
+  ) {}
 
   @Get('plans')
   @ApiOperation({ summary: 'Fetch all active subscription plans for POS' })
@@ -164,5 +168,133 @@ export class PosController {
     @CurrentUser() user: any,
   ) {
     return this.posService.deleteProposal(id, user);
+  }
+
+  // ── POS Billing, Orders, Hold Bills, Payments, Returns & Reports ─────────
+
+  @Get('catalog')
+  @ApiOperation({ summary: 'Get POS catalog (products, plans, and customers)' })
+  async getCatalog(@CurrentUser() user: any) {
+    return this.posBillingService.getCatalog(user);
+  }
+
+  @Post('bills')
+  @ApiOperation({ summary: 'Create a POS bill / sales invoice with payment & stock update' })
+  async createBill(@Body() body: any, @CurrentUser() user: any) {
+    return this.posBillingService.createBill(body, user);
+  }
+
+  @Get('orders')
+  @ApiOperation({ summary: 'List POS orders & invoices with filters, sorting, pagination' })
+  async listOrders(@Query() query: any, @CurrentUser() user: any) {
+    return this.posBillingService.listOrders(query, user);
+  }
+
+  @Get('orders/:id')
+  @ApiOperation({ summary: 'Get POS order / invoice details' })
+  async getOrderById(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.getOrderById(id, user);
+  }
+
+  @Delete('orders/:id')
+  @ApiOperation({ summary: 'Soft-delete a single POS order / invoice' })
+  async deleteOrder(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.deleteOrder(id, user);
+  }
+
+  @Post('orders/bulk-delete')
+  @ApiOperation({ summary: 'Bulk soft-delete POS orders / invoices' })
+  async bulkDeleteOrders(@Body() body: any, @CurrentUser() user: any) {
+    return this.posBillingService.bulkDeleteOrders(body?.ids, user);
+  }
+
+  @Post('hold-bills')
+  @ApiOperation({ summary: 'Save a POS bill on hold without creating an invoice' })
+  async createHoldBill(@Body() body: any, @CurrentUser() user: any) {
+    return this.posBillingService.createHoldBill(body, user);
+  }
+
+  @Get('hold-bills')
+  @ApiOperation({ summary: 'List held POS bills' })
+  async listHoldBills(@Query() query: any, @CurrentUser() user: any) {
+    return this.posBillingService.listHoldBills(query, user);
+  }
+
+  @Get('hold-bills/:id')
+  @ApiOperation({ summary: 'Get held POS bill by ID' })
+  async getHoldBillById(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.getHoldBillById(id, user);
+  }
+
+  @Patch('hold-bills/:id/resume')
+  @ApiOperation({ summary: 'Resume a held POS bill into cart' })
+  async resumeHoldBill(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.resumeHoldBill(id, user);
+  }
+
+  @Delete('hold-bills/:id')
+  @ApiOperation({ summary: 'Cancel a held POS bill' })
+  async cancelHoldBill(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.cancelHoldBill(id, user);
+  }
+
+  @Get('payments')
+  @ApiOperation({ summary: 'List POS payment transactions' })
+  async listPayments(@Query() query: any, @CurrentUser() user: any) {
+    return this.posBillingService.listPayments(query, user);
+  }
+
+  @Post('returns')
+  @ApiOperation({ summary: 'Initiate a POS sales return and restore stock' })
+  async createReturn(@Body() body: any, @CurrentUser() user: any) {
+    return this.posBillingService.createReturn(body, user);
+  }
+
+  @Get('returns')
+  @ApiOperation({ summary: 'List POS sales returns' })
+  async listReturns(@Query() query: any, @CurrentUser() user: any) {
+    return this.posBillingService.listReturns(query, user);
+  }
+
+  @Delete('returns/:id')
+  @ApiOperation({ summary: 'Delete a single POS sales return' })
+  async deleteReturn(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.deleteReturn(id, user);
+  }
+
+  @Post('returns/bulk-delete')
+  @ApiOperation({ summary: 'Bulk delete POS sales returns' })
+  async bulkDeleteReturns(@Body() body: any, @CurrentUser() user: any) {
+    return this.posBillingService.bulkDeleteReturns(body?.ids, user);
+  }
+
+  @Get('reports')
+  @ApiOperation({ summary: 'Get POS sales & collection reports' })
+  async getReports(@Query() query: any, @CurrentUser() user: any) {
+    return this.posBillingService.getReports(query, user);
+  }
+
+  @Post('reconcile-billing')
+  @ApiOperation({ summary: 'Backfill missing next billing/installment dates on existing POS subscription invoices' })
+  async reconcileBilling(@CurrentUser() user: any) {
+    return this.posBillingService.reconcilePosSubscriptionInvoices(user);
   }
 }

@@ -4,6 +4,7 @@ describe('AiProviderService - QB Nexus providers', () => {
   const integrationSettings = {
     getOpenAiConfig: jest.fn(),
     getGeminiConfig: jest.fn(),
+    getAnthropicConfig: jest.fn(),
   };
   let provider: AiProviderService;
   let fetchSpy: jest.SpyInstance;
@@ -12,6 +13,7 @@ describe('AiProviderService - QB Nexus providers', () => {
     jest.clearAllMocks();
     integrationSettings.getOpenAiConfig.mockResolvedValue({ apiKey: 'openai-secret', isEnabled: true });
     integrationSettings.getGeminiConfig.mockResolvedValue({ apiKey: 'gemini-secret', isEnabled: true });
+    integrationSettings.getAnthropicConfig.mockResolvedValue({ apiKey: '', isEnabled: true });
     provider = new AiProviderService({} as any, integrationSettings as any);
     fetchSpy = jest.spyOn(global, 'fetch');
   });
@@ -49,6 +51,7 @@ describe('AiProviderService - QB Nexus providers', () => {
     const status = await provider.getAssistantProviderStatus();
     expect(status.OPENAI).toEqual({ configured: true, enabled: true, model: 'gpt-4o-mini' });
     expect(status.GEMINI).toEqual({ configured: true, enabled: true, model: 'gemini-2.5-flash' });
+    expect(status.ANTHROPIC).toEqual({ configured: false, enabled: false, model: 'claude-sonnet-5-5' });
     expect(JSON.stringify(status)).not.toContain('secret');
   });
 

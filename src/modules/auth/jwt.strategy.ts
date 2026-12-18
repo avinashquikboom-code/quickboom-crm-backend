@@ -7,7 +7,7 @@ import { RoleType } from '@prisma/client';
 import * as jwt from 'jsonwebtoken';
 import * as crypto from 'crypto';
 import { STANDARD_PERMISSIONS, ROLE_PERMISSION_DEFAULTS, fromPermissionKey } from '../../common/constants/rbac.constants';
-import { isUserOfDeletedCustomer } from '../../common/utils/customer-account-state.util';
+import { assertCustomerLeadWon, isUserOfDeletedCustomer } from '../../common/utils/customer-account-state.util';
 import { isAuthorizedSalesTelecaller, isSalesDepartmentEmployee } from '../../common/crm/crm-employee-category';
 import {
   applyPermissionItems,
@@ -198,6 +198,8 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
         code: 'ACCOUNT_DISABLED',
       });
     }
+
+    await assertCustomerLeadWon(this.prisma, user);
 
     const payloadRole = payload.role ? String(payload.role).toUpperCase() : '';
     const isCustomerAccount =

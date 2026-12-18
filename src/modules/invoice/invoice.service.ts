@@ -1,3 +1,5 @@
+import { ModuleRef } from '@nestjs/core';
+import { syncPosInvoicePayment } from '../subscription/pos-plan-sync.util';
 import { Injectable, NotFoundException, UnauthorizedException, ForbiddenException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
@@ -23,6 +25,9 @@ import { formatInrCurrency } from '../receipt/receipt.service';
 import { EmailService } from '../email/email.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { FinancialMetricsService } from './financial-metrics.service';
+import { resolveExpectedInvoiceNo, softDeletePurchasesGlobal } from './purchase-deletion.util';
+import { billingCycleDurationMonths } from '../subscription/billing-cycle.util';
+import { calculateDefaultNextPaymentDate } from '../../common/utils/subscription-date.util';
 import { getBusinessDayRange } from '../../common/utils/timezone.util';
 import {
   roundCurrency,
@@ -58,6 +63,7 @@ export class InvoiceService {
     @Optional() private readonly emailService?: EmailService,
     @Optional() private readonly whatsappService?: WhatsappService,
     @Optional() private readonly financialMetrics?: FinancialMetricsService,
+    @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
 
   private parsePlanActivationFromNotes(notes?: string | null): Date | null {
@@ -115,7 +121,24 @@ export class InvoiceService {
     customerId: number;
     issueDate: Date;
     notes?: string | null;
+    subscription?: any;
   }): Promise<{ purchaseDate: Date; activationDate: Date; expiryDate: Date }> {
+    if (inv.subscription) {
+      const sub = inv.subscription;
+      const purchaseDate = new Date(sub.purchaseDate ?? sub.startDate ?? inv.issueDate);
+      const activationDate = new Date(sub.startDate ?? purchaseDate);
+      const durationMonths =
+        sub.billingCycle === 'YEARLY'
+          ? 12
+          : sub.billingCycle === 'HALF_YEARLY'
+            ? 6
+            : sub.billingCycle === 'QUARTERLY'
+              ? 3
+              : 1;
+      const expiryDate = resolveSubscriptionExpiryDate(activationDate, durationMonths, sub.endDate);
+      return { purchaseDate, activationDate, expiryDate };
+    }
+
     const purchaseDate = new Date(inv.issueDate);
     let activationDate = this.parsePlanActivationFromNotes(inv.notes);
     let expiryDate: Date | null = null;
@@ -196,13 +219,7 @@ export class InvoiceService {
         const latestPay = paymentsGroup[paymentsGroup.length - 1];
         const sub = firstPay.subscription;
 
-        const expectedInvoiceNo = firstPay.orderNumber?.startsWith('INV-')
-          ? firstPay.orderNumber
-          : firstPay.invoiceUrl?.startsWith('INV-')
-            ? firstPay.invoiceUrl
-            : firstPay.orderNumber && firstPay.orderNumber.startsWith('#QB-')
-              ? firstPay.orderNumber.replace('#QB-', 'INV-2026-')
-              : `INV-${firstPay.createdAt.getFullYear()}-${String(firstPay.id).padStart(6, '0')}`;
+        const expectedInvoiceNo = resolveExpectedInvoiceNo(firstPay);
 
         const matchingInvoices = allInvoices.filter(
           (inv) =>
@@ -217,8 +234,15 @@ export class InvoiceService {
             ),
         );
 
-        // If an admin intentionally deleted this invoice, do NOT recreate it
+        // A soft-deleted invoice is never recreated. Permanently deleted invoices have no row left, so
+        // their PaymentHistory rows are retired (deletedAt) by hardDeletePurchasesGlobal and excluded above.
         if (matchingInvoices.some((inv) => inv.deletedAt !== null)) {
+          continue;
+        }
+
+        // POS invoices are the source of truth (their PaymentHistory/InvoicePayment links are created
+        // at sale time) and must never be recomputed from plan list prices.
+        if (matchingInvoices.some((inv) => (inv as any).source === 'POS')) {
           continue;
         }
 
@@ -230,7 +254,7 @@ export class InvoiceService {
         let fullTax = Number(firstPay.taxAmount) || 0;
         let fullTotal = roundCurrency(fullBase + fullTax);
 
-        if (sub) {
+        if (sub && sub.proposalId == null && firstPay.taxAmount == null) {
           const cycle = String(sub.billingCycle || firstPay.billingCycle || 'MONTHLY').toUpperCase();
           const planBase =
             sub.customPrice != null && Number(sub.customPrice) > 0
@@ -255,8 +279,13 @@ export class InvoiceService {
           fullTotal = roundCurrency(
             paymentsGroup.reduce((sum, p) => sum + Number(p.totalAmount || p.amount || 0), 0),
           );
-          fullBase = roundCurrency(fullTotal / 1.18);
-          fullTax = roundCurrency(fullTotal - fullBase);
+          if (firstPay.taxAmount != null || sub?.proposalId != null) {
+            fullTax = Number(firstPay.taxAmount ?? 0);
+            fullBase = roundCurrency(Math.max(0, fullTotal - fullTax));
+          } else {
+            fullBase = roundCurrency(fullTotal / 1.18);
+            fullTax = roundCurrency(fullTotal - fullBase);
+          }
         }
 
         const effectivePaid = Math.min(totalPaid, fullTotal);
@@ -852,8 +881,16 @@ export class InvoiceService {
     }
 
     const totalAmount = Number(dto.totalAmount) || 0;
-    const subTotal = Number(dto.subTotal) || Math.round((totalAmount / 1.18) * 100) / 100;
-    const taxAmount = Number(dto.taxAmount) || Math.round((totalAmount - subTotal) * 100) / 100;
+    const subTotal =
+      dto.subTotal !== undefined && dto.subTotal !== null
+        ? Number(dto.subTotal)
+        : dto.taxAmount !== undefined && dto.taxAmount !== null
+          ? Math.round((totalAmount - Number(dto.taxAmount)) * 100) / 100
+          : Math.round((totalAmount / 1.18) * 100) / 100;
+    const taxAmount =
+      dto.taxAmount !== undefined && dto.taxAmount !== null
+        ? Number(dto.taxAmount)
+        : Math.round((totalAmount - subTotal) * 100) / 100;
     const now = new Date();
     const issueDate = dto.issueDate ? new Date(dto.issueDate) : now;
     const dueDate = dto.dueDate ? new Date(dto.dueDate) : new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
@@ -934,37 +971,17 @@ export class InvoiceService {
       }
     }
 
-    const now = new Date();
-
-    await this.prisma.$transaction(async (tx) => {
-      await tx.invoice.update({
-        where: { id: numId },
-        data: { deletedAt: now, status: InvoiceStatus.CANCELLED },
-      });
-
-      try {
-        await tx.auditLog.create({
-          data: {
-            action: 'DELETE_INVOICE',
-            module: 'INVOICES',
-            userId: user.id ? Number(user.id) : undefined,
-            customerId: invoice.customerId,
-            details: {
-              invoiceId: invoice.id,
-              invoiceNo: invoice.invoiceNo,
-              totalAmount: invoice.totalAmount,
-              deletedAt: now.toISOString(),
-              deletedBy: user.email || user.name || user.id,
-            },
-          },
-        });
-      } catch (_) {}
+    const result = await softDeletePurchasesGlobal(this.prisma, [numId], user, {
+      module: 'INVOICES',
+      reason: 'Invoice deleted by admin',
     });
 
     return {
       success: true,
-      message: 'Invoice deleted successfully',
+      message: 'Invoice deleted permanently',
       deletedId: numId,
+      deletedSubscriptionIds: result.deletedSubscriptionIds,
+      deletedWorkCount: result.deletedWorkCount,
     };
   }
 
@@ -1020,44 +1037,18 @@ export class InvoiceService {
     }
 
     const foundIds = invoices.map((inv) => inv.id);
-    const now = new Date();
-
-    await this.prisma.$transaction(async (tx) => {
-      await tx.invoice.updateMany({
-        where: { id: { in: foundIds } },
-        data: {
-          deletedAt: now,
-          status: InvoiceStatus.CANCELLED,
-        },
-      });
-
-      for (const inv of invoices) {
-        try {
-          await tx.auditLog.create({
-            data: {
-              action: 'BULK_DELETE_INVOICE',
-              module: 'INVOICES',
-              userId: user.id ? Number(user.id) : undefined,
-              customerId: inv.customerId,
-              details: {
-                invoiceId: inv.id,
-                invoiceNo: inv.invoiceNo,
-                totalAmount: inv.totalAmount,
-                deletedAt: now.toISOString(),
-                deletedBy: user.email || user.name || user.id,
-                bulkBatchSize: foundIds.length,
-              },
-            },
-          });
-        } catch (_) {}
-      }
+    const result = await softDeletePurchasesGlobal(this.prisma, foundIds, user, {
+      module: 'INVOICES',
+      reason: `Bulk delete (${foundIds.length} invoices) by admin`,
     });
 
     return {
       success: true,
-      message: `${foundIds.length} ${foundIds.length === 1 ? 'invoice' : 'invoices'} deleted successfully.`,
-      deletedCount: foundIds.length,
-      deletedIds: foundIds,
+      message: `${result.deletedCount} ${result.deletedCount === 1 ? 'invoice' : 'invoices'} deleted permanently.`,
+      deletedCount: result.deletedCount,
+      deletedIds: result.deletedIds,
+      deletedSubscriptionIds: result.deletedSubscriptionIds,
+      deletedWorkCount: result.deletedWorkCount,
     };
   }
 
@@ -1312,12 +1303,39 @@ export class InvoiceService {
         doc.text('TOTAL', 471, tableTop + 6, { width: 76, align: 'right' });
 
         // Itemized Table Rows
+        // Persisted POS/backend figures, printed as stored (no recalculation):
+        //   subTotal - discount + GST + extraCharges + roundOff = totalAmount
         const subTotal = Number(invoice.subTotal || 0);
         const taxAmount = Number(invoice.taxAmount || 0);
-        const totalAmount = Number(invoice.totalAmount || subTotal + taxAmount);
+        const discountAmount = Math.max(0, Number(invoice.discount || 0));
+        const extraCharges = Math.max(0, Number(invoice.extraCharges || 0));
+        const roundOffAmount = Number(invoice.roundOff || 0);
+        const totalAmount = Number(invoice.totalAmount || subTotal - discountAmount + taxAmount + extraCharges + roundOffAmount);
+        const paidSoFar = isPaid ? totalAmount : Math.min(totalAmount, Math.max(0, Number(invoice.paidAmount || 0)));
+        const balanceDue = Math.max(0, roundCurrency(totalAmount - paidSoFar));
         const isTaxCharged = taxAmount > 0.005;
         const cgst = taxAmount / 2;
         const sgst = taxAmount / 2;
+        const itemRates = Array.from(
+          new Set(((invoice.items || []) as any[]).filter((i) => Number(i.taxRate || 0) > 0).map((i) => Number(i.taxRate))),
+        );
+        // Uniform POS tax rate when known; invoices without item rows (app purchases) are 18% GST.
+        const gstRate: number | null = itemRates.length === 1 ? itemRates[0] : itemRates.length === 0 ? 18 : null;
+        const gstLabel = gstRate != null ? `GST ${gstRate}%` : 'GST';
+        const money = (n: number) => formatInrCurrency(n);
+        const discountLabel =
+          invoice.discountType && Number(invoice.discountValue || 0) > 0
+            ? `Discount (${String(invoice.discountType).toUpperCase() === 'PERCENTAGE' ? `${Number(invoice.discountValue)}%` : 'Flat'}):`
+            : 'Discount:';
+        const settlementRows: Array<{ label: string; value: string; strong?: boolean }> = [
+          { label: 'Original Price:', value: money(subTotal) },
+          ...(discountAmount > 0.005 ? [{ label: discountLabel, value: `- ${money(discountAmount)}` }] : []),
+          ...(isTaxCharged ? [{ label: `Total Tax (${gstLabel}):`, value: `+ ${money(taxAmount)}` }] : []),
+          ...(extraCharges > 0.005 ? [{ label: 'Extra Charges:', value: `+ ${money(extraCharges)}` }] : []),
+          ...(Math.abs(roundOffAmount) > 0.005 ? [{ label: 'Round Off:', value: `${roundOffAmount > 0 ? '+' : '-'} ${money(Math.abs(roundOffAmount))}` }] : []),
+        ];
+        // rows + divider + grand total + paid + balance
+        const summaryBoxHeight = Math.max(95, 24 + settlementRows.length * 13 + 8 + 3 * 15 + 8);
         const rowTop = tableTop + 28;
         const planName = this.resolveInvoicePlanName(invoice);
         const planNameHeight = doc
@@ -1344,7 +1362,7 @@ export class InvoiceService {
         doc.text('998311', 240, rowTop, { width: 60, align: 'center' });
         doc.text(formatInrCurrency(subTotal), 305, rowTop, { width: 78, align: 'right' });
         doc.text(formatInrCurrency(taxAmount), 388, rowTop, { width: 78, align: 'right' });
-        doc.font(boldFont).text(formatInrCurrency(totalAmount), 471, rowTop, {
+        doc.font(boldFont).text(formatInrCurrency(roundCurrency(subTotal - discountAmount + taxAmount)), 471, rowTop, {
           width: 76,
           align: 'right',
         });
@@ -1359,26 +1377,27 @@ export class InvoiceService {
         // Summary & Tax Breakdown Box
         const summaryTop = rowBottom + 12;
 
-        // Left Box: Tax Breakdown
-        doc.rect(40, summaryTop, 245, 95).fill(lightBg);
-        doc.rect(40, summaryTop, 245, 95).strokeColor(borderCol).stroke();
+        // Left Box: Tax Breakdown - only when the bill actually carries GST
+        if (isTaxCharged) {
+        doc.rect(40, summaryTop, 245, summaryBoxHeight).fill(lightBg);
+        doc.rect(40, summaryTop, 245, summaryBoxHeight).strokeColor(borderCol).stroke();
 
         doc
           .fillColor(darkColor)
           .fontSize(8.5)
           .font(boldFont)
-          .text(isTaxCharged ? 'TAX BREAKDOWN (GST 18%)' : 'TAX BREAKDOWN', 50, summaryTop + 10);
+          .text(isTaxCharged ? `TAX BREAKDOWN (${gstLabel})` : 'TAX BREAKDOWN', 50, summaryTop + 10);
         if (isTaxCharged) {
           doc
             .fillColor(grayColor)
             .fontSize(8)
             .font(regularFont)
-            .text('CGST (9.0%):', 50, summaryTop + 26)
+            .text(gstRate != null ? `CGST (${gstRate / 2}%):` : 'CGST:', 50, summaryTop + 26)
             .text(formatInrCurrency(cgst), 160, summaryTop + 26, {
               width: 115,
               align: 'right',
             })
-            .text('SGST (9.0%):', 50, summaryTop + 42)
+            .text(gstRate != null ? `SGST (${gstRate / 2}%):` : 'SGST:', 50, summaryTop + 42)
             .text(formatInrCurrency(sgst), 160, summaryTop + 42, {
               width: 115,
               align: 'right',
@@ -1403,56 +1422,37 @@ export class InvoiceService {
               summaryTop + 78,
               { width: 225 },
             );
-        } else {
-          doc
-            .fillColor(grayColor)
-            .fontSize(8)
-            .font(regularFont)
-            .text('GST:', 50, summaryTop + 31)
-            .fillColor(darkColor)
-            .text(formatInrCurrency(0), 160, summaryTop + 31, {
-              width: 115,
-              align: 'right',
-            });
-          doc
-            .fillColor(primaryColor)
-            .fontSize(8.5)
-            .font(boldFont)
-            .text('GST is not charged or collected', 50, summaryTop + 57, {
-              width: 225,
-            });
+        }
         }
 
-        // Right Box: Total Settlement
-        doc.rect(310, summaryTop, 245, 95).fill(lightBg);
-        doc.rect(310, summaryTop, 245, 95).strokeColor(borderCol).stroke();
+        // Right Box: Total Settlement (original -> discount -> tax -> extra -> round off -> total -> paid -> balance)
+        doc.rect(310, summaryTop, 245, summaryBoxHeight).fill(lightBg);
+        doc.rect(310, summaryTop, 245, summaryBoxHeight).strokeColor(borderCol).stroke();
 
         doc.fillColor(darkColor).fontSize(8.5).font(boldFont).text('PAYMENT SETTLEMENT', 320, summaryTop + 10);
-        doc.fillColor(grayColor).fontSize(8.5).font(regularFont)
-          .text('Taxable Value:', 320, summaryTop + 24)
-          .fillColor(darkColor).text(formatInrCurrency(subTotal), 430, summaryTop + 24, { width: 115, align: 'right' });
-
-        doc.fillColor(grayColor).text(isTaxCharged ? 'Total Tax (GST 18%):' : 'Total Tax:', 320, summaryTop + 38)
-          .fillColor(darkColor).text(formatInrCurrency(taxAmount), 430, summaryTop + 38, { width: 115, align: 'right' });
-
-        doc.moveTo(320, summaryTop + 52).lineTo(545, summaryTop + 52).strokeColor('#CBD5E1').stroke();
-
-        doc.fillColor(primaryColor).fontSize(10).font(boldFont).text('Total Paid Amount:', 320, summaryTop + 58);
-        doc.text(formatInrCurrency(isPaid ? totalAmount : 0), 430, summaryTop + 58, { width: 115, align: 'right' });
-
-        doc.fillColor(grayColor).fontSize(8).font(regularFont).text('Balance Due:', 320, summaryTop + 76);
+        let rowY = summaryTop + 24;
+        doc.fontSize(8.5).font(regularFont);
+        for (const row of settlementRows) {
+          doc.fillColor(grayColor).text(row.label, 320, rowY, { width: 105 })
+            .fillColor(darkColor).text(row.value, 430, rowY, { width: 115, align: 'right' });
+          rowY += 13;
+        }
+        doc.moveTo(320, rowY + 2).lineTo(545, rowY + 2).strokeColor('#CBD5E1').stroke();
+        rowY += 8;
+        doc.fillColor(darkColor).fontSize(9.5).font(boldFont).text('Total Payable:', 320, rowY)
+          .text(money(totalAmount), 430, rowY, { width: 115, align: 'right' });
+        rowY += 15;
+        doc.fillColor(primaryColor).fontSize(9).font(boldFont).text('Amount Paid:', 320, rowY)
+          .text(money(paidSoFar), 430, rowY, { width: 115, align: 'right' });
+        rowY += 15;
+        doc.fillColor(grayColor).fontSize(8.5).font(regularFont).text('Balance Due:', 320, rowY);
         doc
-          .fillColor(isPaid ? '#059669' : '#B45309')
+          .fillColor(balanceDue <= 0.005 ? '#059669' : '#B45309')
           .font(boldFont)
-          .text(
-            isPaid ? `${formatInrCurrency(0)} (PAID)` : formatInrCurrency(totalAmount),
-            430,
-            summaryTop + 76,
-            { width: 115, align: 'right' },
-          );
+          .text(balanceDue <= 0.005 ? `${money(0)} (PAID)` : money(balanceDue), 430, rowY, { width: 115, align: 'right' });
 
         // Official Verification Stamp & Signature Section
-        const signTop = summaryTop + 110;
+        const signTop = summaryTop + summaryBoxHeight + 15;
 
         // Paid / status stamp
         doc
@@ -1485,7 +1485,7 @@ export class InvoiceService {
         doc.moveTo(40, footerTop).lineTo(555, footerTop).strokeColor(borderCol).stroke();
         const taxTerms = isTaxCharged
           ? 'GST is charged and collected as detailed on this invoice.'
-          : 'GST is not charged or collected on this invoice.';
+          : '';
         const terms =
           `Terms & Conditions: This is a computer-generated invoice. ${taxTerms} ` +
           'Payment once made is non-refundable. Services are provided as per the agreed plan package and validity. ' +
@@ -1623,6 +1623,12 @@ export class InvoiceService {
       throw new BadRequestException(`Payment amount (₹${amount}) exceeds remaining balance (₹${calc.balanceAmount}).`);
     }
 
+    // The same reference on the same invoice is a duplicate submission, not a new payment.
+    const ref = String(dto.transactionRef || '').trim();
+    if (ref && existingPayments.some((p: any) => String(p.transactionRef || '').trim().toLowerCase() === ref.toLowerCase() && !['FAILED', 'REVERSED'].includes(String(p.status).toUpperCase()))) {
+      throw new BadRequestException(`A payment with reference "${ref}" is already recorded on this invoice.`);
+    }
+
     const paymentMode = dto.paymentMode || (isOnlinePaymentMethod(dto.paymentMethod) ? 'ONLINE' : 'OFFLINE');
     const receiptNo = `QUIKBOOM-RECEIPT-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
     const paymentDate = dto.paymentDate ? new Date(dto.paymentDate) : new Date();
@@ -1644,6 +1650,20 @@ export class InvoiceService {
       },
     });
 
+    await this.prisma.auditLog
+      .create({
+        data: {
+          customerId: invoice.customerId,
+          userId: user?.id ? Number(user.id) : null,
+          action: 'INVOICE_PAYMENT_RECORDED',
+          module: 'Invoices',
+          entityType: 'Invoice',
+          entityId: String(invoice.id),
+          details: { paymentId: created.id, amount, paymentMethod: created.paymentMethod, transactionRef: created.transactionRef, receiptNo, balanceBefore: calc.balanceAmount },
+        },
+      })
+      .catch(() => null);
+
     const allPayments = [created, ...existingPayments];
     const updatedCalc = this.financialMetrics
       ? this.financialMetrics.computeAuthoritativeInvoice({ ...invoice, payments: allPayments })
@@ -1663,10 +1683,34 @@ export class InvoiceService {
         status: updatedCalc.status,
         paymentMode: updatedCalc.paymentMode,
         lastPaymentDate: paymentDate,
-        nextInstallmentDate: dto.nextInstallmentDate ? new Date(dto.nextInstallmentDate) : updatedCalc.balanceAmount <= 0.01 ? null : invoice.nextInstallmentDate,
+        nextInstallmentDate: dto.nextInstallmentDate
+          ? new Date(dto.nextInstallmentDate)
+          : updatedCalc.balanceAmount <= 0.01
+            ? null
+            : Number(invoice.paidAmount || 0) <= 0.01
+              ? calculateDefaultNextPaymentDate(
+                  paymentDate,
+                  billingCycleDurationMonths(invoice.billingCycle),
+                )
+              : invoice.nextInstallmentDate,
         nextInstallmentAmount: dto.nextInstallmentAmount != null ? Number(dto.nextInstallmentAmount) : updatedCalc.balanceAmount <= 0.01 ? null : updatedCalc.balanceAmount,
       },
     });
+
+    // POS plan sale: mirror the payment into PaymentHistory and activate the plan once fully paid.
+    if ((invoice as any).source === 'POS' && String(created.status).toUpperCase() === 'CONFIRMED') {
+      const sync = await syncPosInvoicePayment(this.prisma, invoice.id, created);
+      if ((sync.activated || sync.calendarDue) && sync.subscriptionId) {
+        try {
+          // Resolved lazily: SubscriptionModule already imports InvoiceModule (avoids a module cycle).
+          const { SubscriptionService } = require('../subscription/subscription.service');
+          const subs = this.moduleRef?.get(SubscriptionService, { strict: false });
+          await subs?.finalizePosPlanPurchase?.(sync.subscriptionId, Boolean(sync.activated), Boolean(sync.calendarDue));
+        } catch (_) {
+          // side effects must never fail a recorded payment
+        }
+      }
+    }
 
     return { payment: created, invoiceStatus: updatedCalc.status, paidAmount: updatedCalc.paidAmount, balanceAmount: updatedCalc.balanceAmount };
   }

@@ -140,6 +140,10 @@ export class ImportToLeadsDto {
   dataCapturePlaceId?: any;
 
   @IsOptional()
+  @IsBoolean()
+  reimport?: boolean; // Import Again for a LEAD_DELETED record (Admin only)
+
+  @IsOptional()
   placeId?: any;
 
   @IsOptional()
@@ -529,6 +533,10 @@ export class BulkActionDto {
 }
 
 export class CreateLeadFromPlaceDto {
+  @IsOptional()
+  @IsBoolean()
+  reimport?: boolean; // Import Again for a LEAD_DELETED record (Admin only)
+
   @IsOptional()
   @IsObject()
   independentFields?: Record<string, string>;

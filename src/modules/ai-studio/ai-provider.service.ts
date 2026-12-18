@@ -70,9 +70,10 @@ export class AiProviderService implements IAiProvider {
   }
 
   async getAssistantProviderStatus() {
-    const [openai, gemini] = await Promise.all([
+    const [openai, gemini, anthropic] = await Promise.all([
       this.integrationSettingsService?.getOpenAiConfig().catch(() => null),
       this.integrationSettingsService?.getGeminiConfig().catch(() => null),
+      this.integrationSettingsService?.getAnthropicConfig().catch(() => null),
     ]);
     return {
       OPENAI: {
@@ -84,6 +85,11 @@ export class AiProviderService implements IAiProvider {
         configured: Boolean(gemini?.apiKey),
         enabled: Boolean(gemini?.apiKey && gemini?.isEnabled !== false),
         model: this.resolveGeminiModel(gemini?.model),
+      },
+      ANTHROPIC: {
+        configured: Boolean(anthropic?.apiKey),
+        enabled: Boolean(anthropic?.apiKey && anthropic?.isEnabled !== false),
+        model: anthropic?.model || "claude-sonnet-5-5",
       },
     };
   }
@@ -494,7 +500,7 @@ Special Instructions: ${instructions || "None"}`;
     const anthropic = await this.getAnthropicConfig();
     if (anthropic) {
       try {
-        const model = anthropic.model || "claude-sonnet-5";
+        const model = anthropic.model || "claude-sonnet-5-5";
         const request: Record<string, any> = {
           model,
           max_tokens: anthropic.maxTokens || 1024,

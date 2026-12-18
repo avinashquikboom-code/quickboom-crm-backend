@@ -46,6 +46,9 @@ model Customer {
   leadId                      Int?                           @unique
   department                  String?
   notes                       String?
+  calendarAutoScheduleEnabled Boolean?
+  calendarDelayDays           Int?
+  calendarCustomStartDate     DateTime?
   attendancePolicies          AttendancePolicy[]
   auditLogs                   AuditLog[]
   branchGeofences             BranchGeofence[]
@@ -179,6 +182,15 @@ model Customer {
   @@index([createdByEmployeeId])
   @@index([assignedTeamId])
   @@index([mobileRoleId])
+  // Portal-login provisioning state for customers created from a WON lead.
+  // PENDING (needs contact data) | PROVISIONED | FAILED (retryable). Never stores the password.
+  loginProvisioningStatus     String?
+  loginProvisioningError      String?
+  loginProvisioningAttempts   Int                            @default(0)
+  loginProvisionedAt          DateTime?
+  loginProvisioningUpdatedAt  DateTime?
+
+  @@index([loginProvisioningStatus])
   @@map("customers")
 }
 
@@ -194,9 +206,14 @@ model Plan {
   userLimit         Int?
   leadLimit         Int?
   storageLimit      BigInt?
-  features          Json
-  isActive          Boolean                @default(true)
-  createdAt         DateTime               @default(now())
+  features                    Json
+  isActive                    Boolean                @default(true)
+  calendarAutoScheduleEnabled Boolean?
+  calendarDelayDays           Int?
+  /// null = inherit the global GeneralSetting policy
+  partialPaymentActivationPolicy String?
+  partialPaymentCalendarPolicy   String?
+  createdAt                   DateTime               @default(now())
   updatedAt         DateTime               @updatedAt
   deletedAt         DateTime?
   subscriptions     CustomerSubscription[]
@@ -234,8 +251,16 @@ model CustomerSubscription {
   customFeatures     Json?
   customLeadLimit    Int?
   customPrice        Float?
-  customStorageLimit BigInt?
-  customUserLimit    Int?
+  customStorageLimit         BigInt?
+  customUserLimit            Int?
+  calendarScheduledStartDate DateTime?
+  calendarDelayDaysSnapshot  Int?
+  calendarConfigSource       String?
+  calendarGenerationStatus   String?                   @default("PENDING")
+  calendarLastGeneratedAt    DateTime?
+  // Business purchase date set by an admin. NULL = use createdAt (the real payment/creation time).
+  // createdAt itself is never modified.
+  purchaseDate               DateTime?
   payments           PaymentHistory[]
   monthlySchedules   MonthlySchedule[]
   customPlanOrders   CustomPlanOrder[]
@@ -253,6 +278,23 @@ model CustomerSubscription {
   @@index([status])
   @@index([deletedAt])
   @@map("customer_subscriptions")
+}
+
+// Audit trail for admin edits of CustomerSubscription.purchaseDate. No FK: history must outlive a deleted plan.
+model SubscriptionPurchaseDateHistory {
+  id             Int       @id @default(autoincrement())
+  subscriptionId Int
+  customerId     Int
+  previousDate   DateTime?
+  newDate        DateTime
+  reason         String?
+  updatedById    Int?
+  updatedByName  String?
+  updatedAt      DateTime  @default(now())
+
+  @@index([subscriptionId])
+  @@index([customerId])
+  @@map("subscription_purchase_date_history")
 }
 
 model Coupon {
@@ -318,7 +360,7 @@ model CouponRedemption {
 
 model PaymentHistory {
   id               Int                       @id @default(autoincrement())
-  customerId       Int
+  customerId       Int?
   subscriptionId   Int?
   amount           Float
   currency         String                    @default("INR")
@@ -341,7 +383,7 @@ model PaymentHistory {
   createdAt        DateTime                  @default(now())
   updatedAt        DateTime                  @updatedAt
   deletedAt        DateTime?
-  customer         Customer                  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customer         Customer?                 @relation(fields: [customerId], references: [id], onDelete: SetNull)
   subscription     CustomerSubscription?     @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
   coupon           Coupon?                   @relation(fields: [couponId], references: [id], onDelete: SetNull)
   couponRedemption CouponRedemption?
@@ -1038,7 +1080,7 @@ model Quotation {
   contact     Contact?        @relation(fields: [contactId], references: [id])
   customer    Customer        @relation(fields: [customerId], references: [id], onDelete: Cascade)
   deal        Deal?           @relation(fields: [dealId], references: [id])
-  lead        Lead?           @relation(fields: [leadId], references: [id])
+  lead        Lead?           @relation(fields: [leadId], references: [id], onDelete: SetNull)
   items       QuotationItem[]
 
   @@index([customerId])
@@ -1060,8 +1102,8 @@ model QuotationItem {
 
 model Invoice {
   id                      Int                       @id @default(autoincrement())
-  customerId              Int
-  contactId               Int
+  customerId              Int?
+  contactId               Int?
   quotationId             Int?
   subscriptionId          Int?
   invoiceNo               String
@@ -1089,22 +1131,40 @@ model Invoice {
   paymentLinkExpiresAt    DateTime?
   paymentLinkAllowPartial Boolean                   @default(true)
   notes                   String?
+  source                  String?                   @default("SUBSCRIPTION")
+  storeName               String?
+  branchName              String?
+  salespersonId           Int?
+  salespersonName         String?
+  extraCharges            Float                     @default(0)
+  roundOff                Float                     @default(0)
+  discountType            String?
+  discountValue           Float?
+  orderStatus             String?                   @default("COMPLETED")
+  leadId                  Int?
+  idempotencyKey          String?                   @unique
+  isWalkIn                Boolean                   @default(false)
+  walkInName              String?
+  walkInPhone             String?
   createdAt               DateTime                  @default(now())
   updatedAt               DateTime                  @updatedAt
   deletedAt               DateTime?
-  contact                 Contact                   @relation(fields: [contactId], references: [id])
-  customer                Customer                  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  contact                 Contact?                  @relation(fields: [contactId], references: [id], onDelete: SetNull)
+  customer                Customer?                 @relation(fields: [customerId], references: [id], onDelete: SetNull)
   quotation               Quotation?                @relation(fields: [quotationId], references: [id])
   subscription            CustomerSubscription?     @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
   items                   InvoiceItem[]
   installments            SubscriptionInstallment[]
   payments                InvoicePayment[]
   communicationLogs       InvoiceCommunicationLog[]
+  salesReturns            PosSalesReturn[]
 
   @@index([customerId])
   @@index([contactId])
   @@index([subscriptionId])
   @@index([status])
+  @@index([source])
+  @@index([issueDate])
   @@index([deletedAt])
 }
 
@@ -1166,14 +1226,22 @@ model InvoiceCommunicationLog {
 }
 
 model InvoiceItem {
-  id        Int     @id @default(autoincrement())
-  invoiceId Int
-  productId Int
-  quantity  Int
-  unitPrice Float
-  total     Float
-  invoice   Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
-  product   Product @relation(fields: [productId], references: [id])
+  id           Int      @id @default(autoincrement())
+  invoiceId    Int
+  productId    Int?
+  planId       Int?
+  itemName     String?
+  itemCode     String?
+  mrp          Float?
+  quantity     Int
+  unitPrice    Float
+  discount     Float    @default(0)
+  taxRate      Float    @default(0)
+  taxAmount    Float    @default(0)
+  billingCycle String?
+  total        Float
+  invoice      Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+  product      Product? @relation(fields: [productId], references: [id])
 }
 
 model SupportTicket {
@@ -2192,7 +2260,7 @@ model Visit {
   contact          Contact?     @relation(fields: [contactId], references: [id])
   deal             Deal?        @relation(fields: [dealId], references: [id])
   employee         Employee     @relation(fields: [employeeId], references: [id], onDelete: Cascade)
-  lead             Lead?        @relation(fields: [leadId], references: [id])
+  lead             Lead?        @relation(fields: [leadId], references: [id], onDelete: SetNull)
   photos           VisitPhoto[]
 
   @@index([customerId])
@@ -2666,6 +2734,9 @@ model DataCapturePlace {
   notes            String?
   isImported       Boolean            @default(false)
   importedLeadId   Int?
+  leadDeletedAt    DateTime? // set when the linked CRM lead is deleted (status LEAD_DELETED)
+  leadDeletedById  Int?
+  previousLeadIds  Json? // history of earlier CRM leads this capture was imported into
   captureRequestId String?
   sourceRecordId   String?
   createdFrom      RecordCreatedFrom?
@@ -2678,6 +2749,7 @@ model DataCapturePlace {
   @@index([jobId])
   @@index([customerId])
   @@index([googlePlaceId])
+  @@index([importedLeadId])
   @@index([status])
   @@index([captureRequestId])
   @@index([createdFrom])
@@ -2774,8 +2846,8 @@ enum InstallmentStatus {
 
 model SubscriptionInstallment {
   id                Int                  @id @default(autoincrement())
-  customerId        Int
-  subscriptionId    Int
+  customerId        Int?
+  subscriptionId    Int?
   installmentNumber Int                  @default(1)
   totalInstallments Int                  @default(2)
   title             String               @default("Installment")
@@ -2794,8 +2866,8 @@ model SubscriptionInstallment {
   createdAt         DateTime             @default(now())
   updatedAt         DateTime             @updatedAt
   deletedAt         DateTime?
-  customer          Customer             @relation(fields: [customerId], references: [id], onDelete: Cascade)
-  subscription      CustomerSubscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+  customer          Customer?            @relation(fields: [customerId], references: [id], onDelete: SetNull)
+  subscription      CustomerSubscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
   paymentHistory    PaymentHistory?      @relation(fields: [paymentHistoryId], references: [id], onDelete: SetNull)
   invoice           Invoice?             @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
 
@@ -2936,6 +3008,9 @@ enum PaymentMethod {
   CASH
   CREDIT_CARD
   OTHER
+  UPI
+  NET_BANKING
+  CHEQUE
 }
 
 enum TrackingType {
@@ -3327,6 +3402,48 @@ model PaymentSetting {
   @@map("payment_settings")
 }
 
+// Singleton: server-side verification of in-app purchases (App Store / Google Play).
+// Secret values (.p8 private key, Google service account JSON) are stored AES-GCM encrypted.
+model PaymentVerificationSetting {
+  id                                Int      @id @default(autoincrement())
+  singletonKey                      String   @unique @default("DEFAULT")
+  restrictInvalidPayments           Boolean  @default(false)
+  appStoreBundleId                  String?
+  appStoreEnvironment               String   @default("PRODUCTION") // "SANDBOX" | "PRODUCTION"
+  appStoreIssuerId                  String?
+  appStoreKeyId                     String?
+  appStorePrivateKeyEncrypted       String?
+  updatedByUserId                   Int?
+  createdAt                         DateTime @default(now())
+  updatedAt                         DateTime @updatedAt
+
+  @@map("payment_verification_settings")
+}
+
+// One row per App Store transaction the backend accepted. VERIFIED = confirmed by the App Store Server API.
+// UNVERIFIED = accepted from the store-reported purchase while "Restrict invalid payments" was OFF.
+model AppStoreTransaction {
+  id                    Int       @id @default(autoincrement())
+  transactionId         String    @unique
+  originalTransactionId String?
+  productId             String
+  bundleId              String
+  environment           String
+  purchaseType          String // SUBSCRIPTION | AI_CREDITS
+  verificationStatus    String // VERIFIED | UNVERIFIED
+  verificationMode      String // STRICT | LENIENT (switch state when accepted)
+  customerId            Int
+  paymentHistoryId      Int?
+  purchaseDate          DateTime?
+  expiresDate           DateTime?
+  signedTransactionInfo String?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@index([customerId])
+  @@map("app_store_transactions")
+}
+
 model GeneralSetting {
   id                    Int       @id @default(autoincrement())
   singletonKey          String    @unique @default("DEFAULT")
@@ -3350,9 +3467,15 @@ model GeneralSetting {
   primaryColor          String?   @default("#163A2E")
   secondaryColor        String?   @default("#204C3D")
   paleColor             String?   @default("#E8F1EC")
-  configVersion         String    @default("1.0.0")
-  lastSyncedAt          DateTime?
-  updatedByUserId       Int?
+  configVersion                 String    @default("1.0.0")
+  lastSyncedAt                  DateTime?
+  updatedByUserId               Int?
+  calendarAutoScheduleEnabled   Boolean   @default(true)
+  calendarDefaultDelayDays      Int       @default(2)
+  /// FULL_PAYMENT (default) | PARTIAL_PAYMENT: when a partly paid plan may activate / start its calendar. Plan columns override.
+  partialPaymentActivationPolicy String   @default("FULL_PAYMENT")
+  partialPaymentCalendarPolicy   String   @default("FULL_PAYMENT")
+  calendarApplyToNewCustomers   Boolean   @default(true)
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
@@ -4366,7 +4489,7 @@ model CommissionConfig {
 model Commission {
   calculationSnapshot Json?
   id                  Int              @id @default(autoincrement())
-  customerId          Int
+  customerId          Int?
   employeeId          Int
   leadId              Int?
   planId              Int?
@@ -4384,7 +4507,7 @@ model Commission {
   createdAt           DateTime         @default(now())
   updatedAt           DateTime         @updatedAt
 
-  customer Customer        @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  customer Customer?       @relation(fields: [customerId], references: [id], onDelete: SetNull)
   employee Employee        @relation(fields: [employeeId], references: [id], onDelete: Cascade)
   lead     Lead?           @relation(fields: [leadId], references: [id], onDelete: SetNull)
   plan     Plan?           @relation(fields: [planId], references: [id], onDelete: SetNull)
@@ -5741,7 +5864,7 @@ model PosProposal {
   id               Int                   @id @default(autoincrement())
   proposalNumber   String                @unique
   tenantId         Int
-  leadId           Int
+  leadId           Int?
   linkedCustomerId Int?
   customerName     String
   customerPhone    String?
@@ -5767,7 +5890,7 @@ model PosProposal {
   items            PosProposalItem[]
   deliveries       PosProposalDelivery[]
   tenant           Customer              @relation("PosProposalTenant", fields: [tenantId], references: [id], onDelete: Cascade)
-  lead             Lead                  @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  lead             Lead?                 @relation(fields: [leadId], references: [id], onDelete: Cascade)
   linkedCustomer   Customer?             @relation("PosProposalLinkedCustomer", fields: [linkedCustomerId], references: [id], onDelete: SetNull)
   createdBy        User?                 @relation("PosProposalCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
 
@@ -7951,4 +8074,92 @@ model DynamicFormTemplate {
   @@index([customerId, category])
   @@index([isSystem])
   @@map("dynamic_form_templates")
+}
+
+model CustomerCalendarScheduleLog {
+  id                Int       @id @default(autoincrement())
+  customerId        Int
+  subscriptionId    Int?
+  action            String
+  previousStartDate DateTime?
+  newStartDate      DateTime?
+  delayDays         Int?
+  configSource      String?
+  status            String    @default("SUCCESS")
+  notes             String?   @db.Text
+  actorUserId       Int?
+  createdAt         DateTime  @default(now())
+
+  @@index([customerId, createdAt])
+  @@index([subscriptionId, createdAt])
+  @@map("customer_calendar_schedule_logs")
+}
+
+model PosHoldBill {
+  id               Int       @id @default(autoincrement())
+  tenantId         Int
+  holdNo           String    @unique
+  customerId       Int?
+  leadId           Int?
+  customerSnapshot Json?
+  storeName        String?
+  branchName       String?
+  salespersonId    Int?
+  salespersonName  String?
+  items            Json
+  discountType     String    @default("PERCENTAGE")
+  discountValue    Float     @default(0)
+  extraCharges     Float     @default(0)
+  estimatedTotal   Float     @default(0)
+  status           String    @default("HELD") // HELD | RESUMED | CONVERTED | CANCELLED
+  notes            String?   @db.Text
+  convertedInvoiceId Int?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  @@index([tenantId, status])
+  @@index([createdAt])
+  @@map("pos_hold_bills")
+}
+
+model PosSalesReturn {
+  id              Int      @id @default(autoincrement())
+  tenantId        Int
+  returnNo        String   @unique
+  invoiceId       Int
+  customerId      Int
+  items           Json
+  returnAmount    Float
+  refundMethod    String   @default("CASH")
+  refundStatus    String   @default("REFUNDED") // REFUNDED | PENDING | CANCELLED
+  reason          String?  @db.Text
+  processedById   Int?
+  processedByName String?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  invoice Invoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, createdAt])
+  @@index([invoiceId])
+  @@index([customerId])
+  @@map("pos_sales_returns")
+}
+
+model DeletionAuditLog {
+  id              Int      @id @default(autoincrement())
+  deletedRecordId Int      @map("deleted_record_id")
+  recordType      String   @map("record_type") // "LEAD" | "CUSTOMER"
+  previousName    String   @map("previous_name")
+  referenceId     String?  @map("reference_id")
+  deletedById     Int?     @map("deleted_by_id")
+  deletedByName   String?  @map("deleted_by_name")
+  deletedAt       DateTime @default(now()) @map("deleted_at")
+  reason          String   @db.Text
+  relatedCounts   Json?    @map("related_counts")
+
+  @@index([recordType, deletedRecordId])
+  @@index([deletedById])
+  @@index([deletedAt])
+  @@map("deletion_audit_logs")
 }

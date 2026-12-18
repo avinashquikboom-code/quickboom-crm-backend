@@ -48,6 +48,7 @@ describe('Invoice Deletion (Single & Bulk) — Unit Tests', () => {
         count: jest.fn(),
         update: jest.fn(),
         updateMany: jest.fn(),
+        deleteMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       auditLog: {
         create: jest.fn().mockResolvedValue({ id: 1 }),
@@ -59,7 +60,7 @@ describe('Invoice Deletion (Single & Bulk) — Unit Tests', () => {
   });
 
   describe('1. Single Invoice Delete', () => {
-    it('successfully soft-deletes a single invoice (deletedAt set and status marked CANCELLED)', async () => {
+    it('permanently deletes a single invoice and keeps an immutable audit snapshot', async () => {
       const mockInvoice = {
         id: 100,
         customerId: 101,
@@ -67,33 +68,26 @@ describe('Invoice Deletion (Single & Bulk) — Unit Tests', () => {
         totalAmount: 15000,
         status: InvoiceStatus.PENDING,
         deletedAt: null,
+        subscriptionId: null,
+        payments: [],
+        salesReturns: [],
       };
 
       mockPrisma.invoice.findFirst.mockResolvedValue(mockInvoice);
-      mockPrisma.invoice.update.mockResolvedValue({
-        ...mockInvoice,
-        deletedAt: new Date(),
-        status: InvoiceStatus.CANCELLED,
-      });
+      mockPrisma.invoice.findMany.mockResolvedValue([mockInvoice]);
 
       const result = await service.remove(101, 100, mockSuperAdminUser);
 
       expect(result.success).toBe(true);
-      expect(mockPrisma.invoice.update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { id: 100 },
-          data: expect.objectContaining({
-            deletedAt: expect.any(Date),
-            status: InvoiceStatus.CANCELLED,
-          }),
-        }),
-      );
+      expect(result.deletedId).toBe(100);
+      expect(mockPrisma.invoice.deleteMany).toHaveBeenCalledWith({ where: { id: { in: [100] } } });
       expect(mockPrisma.auditLog.create).toHaveBeenCalledWith(
         expect.objectContaining({
           data: expect.objectContaining({
-            action: 'DELETE_INVOICE',
+            action: 'PURCHASE_HARD_DELETED',
             module: 'INVOICES',
             customerId: 101,
+            entityId: '100',
           }),
         }),
       );
@@ -110,11 +104,7 @@ describe('Invoice Deletion (Single & Bulk) — Unit Tests', () => {
       };
 
       mockPrisma.invoice.findFirst.mockResolvedValue(mockInvoice);
-      mockPrisma.invoice.update.mockResolvedValue({
-        ...mockInvoice,
-        deletedAt: new Date(),
-        status: InvoiceStatus.CANCELLED,
-      });
+      mockPrisma.invoice.findMany.mockResolvedValue([mockInvoice]);
 
       const result = await service.remove(101, 100, mockTenantAdminUserA);
       expect(result.success).toBe(true);
@@ -131,20 +121,20 @@ describe('Invoice Deletion (Single & Bulk) — Unit Tests', () => {
       mockPrisma.invoice.findFirst.mockResolvedValue(mockInvoice);
 
       await expect(service.remove(101, 100, mockTenantAdminUserB)).rejects.toThrow(ForbiddenException);
-      expect(mockPrisma.invoice.update).not.toHaveBeenCalled();
+      expect(mockPrisma.invoice.deleteMany).not.toHaveBeenCalled();
     });
 
     it('rejects deletion with 403 Forbidden when an Employee or Client attempts to delete', async () => {
       await expect(service.remove(101, 100, mockEmployeeUser)).rejects.toThrow(ForbiddenException);
       await expect(service.remove(101, 100, mockCustomerUser)).rejects.toThrow(ForbiddenException);
-      expect(mockPrisma.invoice.update).not.toHaveBeenCalled();
+      expect(mockPrisma.invoice.deleteMany).not.toHaveBeenCalled();
     });
 
     it('throws NotFoundException when invoice does not exist or was already deleted', async () => {
       mockPrisma.invoice.findFirst.mockResolvedValue(null);
 
       await expect(service.remove(101, 999, mockSuperAdminUser)).rejects.toThrow(NotFoundException);
-      expect(mockPrisma.invoice.update).not.toHaveBeenCalled();
+      expect(mockPrisma.invoice.deleteMany).not.toHaveBeenCalled();
     });
 
     it('throws BadRequestException for invalid invoice ID', async () => {
@@ -154,28 +144,20 @@ describe('Invoice Deletion (Single & Bulk) — Unit Tests', () => {
   });
 
   describe('2. Bulk Invoice Delete', () => {
-    it('successfully bulk soft-deletes selected invoices in an atomic transaction', async () => {
+    it('permanently bulk-deletes selected invoices in one atomic transaction', async () => {
       const mockInvoices = [
         { id: 101, customerId: 101, invoiceNo: 'INV-1', totalAmount: 5000, deletedAt: null },
         { id: 102, customerId: 101, invoiceNo: 'INV-2', totalAmount: 7500, deletedAt: null },
       ];
 
       mockPrisma.invoice.findMany.mockResolvedValue(mockInvoices);
-      mockPrisma.invoice.updateMany.mockResolvedValue({ count: 2 });
 
       const result = await service.bulkRemove([101, 102], mockSuperAdminUser);
 
       expect(result.success).toBe(true);
       expect(result.deletedCount).toBe(2);
-      expect(mockPrisma.invoice.updateMany).toHaveBeenCalledWith(
-        expect.objectContaining({
-          where: { id: { in: [101, 102] } },
-          data: expect.objectContaining({
-            deletedAt: expect.any(Date),
-            status: InvoiceStatus.CANCELLED,
-          }),
-        }),
-      );
+      expect(mockPrisma.$transaction).toHaveBeenCalledTimes(1);
+      expect(mockPrisma.invoice.deleteMany).toHaveBeenCalledWith({ where: { id: { in: [101, 102] } } });
       expect(mockPrisma.auditLog.create).toHaveBeenCalledTimes(2);
     });
 
@@ -186,7 +168,6 @@ describe('Invoice Deletion (Single & Bulk) — Unit Tests', () => {
       ];
 
       mockPrisma.invoice.findMany.mockResolvedValue(mockInvoices);
-      mockPrisma.invoice.updateMany.mockResolvedValue({ count: 2 });
 
       const result = await service.bulkRemove([101, 102], mockTenantAdminUserA);
       expect(result.success).toBe(true);
@@ -202,7 +183,7 @@ describe('Invoice Deletion (Single & Bulk) — Unit Tests', () => {
       mockPrisma.invoice.findMany.mockResolvedValue(crossTenantInvoices);
 
       await expect(service.bulkRemove([101, 201], mockTenantAdminUserA)).rejects.toThrow(ForbiddenException);
-      expect(mockPrisma.invoice.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.invoice.deleteMany).not.toHaveBeenCalled();
     });
 
     it('allows Super Admin to bulk delete invoices across different tenants', async () => {
@@ -212,7 +193,6 @@ describe('Invoice Deletion (Single & Bulk) — Unit Tests', () => {
       ];
 
       mockPrisma.invoice.findMany.mockResolvedValue(crossTenantInvoices);
-      mockPrisma.invoice.updateMany.mockResolvedValue({ count: 2 });
 
       const result = await service.bulkRemove([101, 201], mockSuperAdminUser);
       expect(result.success).toBe(true);
@@ -236,7 +216,7 @@ describe('Invoice Deletion (Single & Bulk) — Unit Tests', () => {
       mockPrisma.invoice.findMany.mockResolvedValue([]);
 
       await expect(service.bulkRemove([998, 999], mockSuperAdminUser)).rejects.toThrow(NotFoundException);
-      expect(mockPrisma.invoice.updateMany).not.toHaveBeenCalled();
+      expect(mockPrisma.invoice.deleteMany).not.toHaveBeenCalled();
     });
   });
 });

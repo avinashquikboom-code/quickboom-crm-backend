@@ -74,7 +74,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
       expect(result.requested).toBe(2);
       expect(result.deleted).toBe(2);
       expect(result.failed).toBe(0);
-      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith([101, 102], 10);
+      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith([101, 102], 10, expect.anything());
       expect(mockLeadRepository.logTimeline).toHaveBeenCalledTimes(2);
       expect(mockPrisma.auditLog.create).toHaveBeenCalled();
     });
@@ -94,7 +94,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
       const foreignResult = result.results.find((r) => r.id === 102);
       expect(foreignResult?.success).toBe(false);
       expect(foreignResult?.message).toContain('Lead does not belong to your company/tenant.');
-      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith([101], 10);
+      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith([101], 10, expect.anything());
     });
 
     it('should prevent deletion of converted leads and return clear reason', async () => {
@@ -127,7 +127,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
       const unassignedResult = result.results.find((r) => r.id === 102);
       expect(unassignedResult?.success).toBe(false);
       expect(unassignedResult?.message).toContain('You do not have permission to delete this lead as it is not assigned to you.');
-      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith([101], 10);
+      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith([101], 10, expect.anything());
     });
 
     it('should safely soft-delete only requested leads [101, 102] leaving lead 103 untouched', async () => {
@@ -143,7 +143,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
       expect(result.success).toBe(true);
       expect(result.requested).toBe(2);
       expect(result.deleted).toBe(2);
-      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith([101, 102], 10);
+      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith([101, 102], 10, expect.anything());
       // Verify lead 103 is completely excluded from bulkSoftDelete
       const deletedIds = mockLeadRepository.bulkSoftDelete.mock.calls[0][0];
       expect(deletedIds).toContain(101);
@@ -164,7 +164,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
       expect(result.requested).toBe(2);
       expect(result.deleted).toBe(2);
       expect(result.failed).toBe(0);
-      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith([651, 650], 10);
+      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith([651, 650], 10, expect.anything());
     });
 
     it('should successfully bulk-delete 5 leads: [651, 650, 649, 648, 647]', async () => {
@@ -183,7 +183,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
       expect(result.requested).toBe(5);
       expect(result.deleted).toBe(5);
       expect(result.failed).toBe(0);
-      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith(fiveIds, 10);
+      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith(fiveIds, 10, expect.anything());
     });
 
     it('should successfully bulk-delete "Select All current page" leads', async () => {
@@ -202,7 +202,7 @@ describe('LeadService - Bulk Delete & Safe Delete', () => {
       expect(result.success).toBe(true);
       expect(result.requested).toBe(10);
       expect(result.deleted).toBe(10);
-      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith(pageLeadIds, 10);
+      expect(mockLeadRepository.bulkSoftDelete).toHaveBeenCalledWith(pageLeadIds, 10, expect.anything());
     });
   });
 

@@ -7,11 +7,12 @@ import { S3Module } from '../s3/s3.module';
 import { LeadModule } from '../lead/lead.module';
 import { PosController } from './pos.controller';
 import { PosService } from './pos.service';
+import { PosBillingService } from './pos-billing.service';
 
 @Module({
   imports: [PrismaModule, SubscriptionModule, EmailModule, WhatsappModule, S3Module, LeadModule],
   controllers: [PosController],
-  providers: [PosService],
-  exports: [PosService],
+  providers: [PosService, PosBillingService],
+  exports: [PosService, PosBillingService],
 })
 export class PosModule {}

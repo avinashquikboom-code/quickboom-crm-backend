@@ -18,7 +18,7 @@ import {
   PaymentMethod,
   InvoiceStatus,
 } from '@prisma/client';
-import { calculateSubscriptionDates } from '../../common/utils/subscription-date.util';
+import { calculateSecondInstallmentDate, calculateSubscriptionDates } from '../../common/utils/subscription-date.util';
 import { cancelUnstartedWorkForSubscriptions } from '../../common/utils/subscription-work-lifecycle.util';
 import {
   billingCycleDurationMonths,
@@ -210,21 +210,27 @@ export class InstallmentService {
     const numCustomerId = Number(customerId);
     const now = new Date();
 
-    let sub = await this.prisma.customerSubscription.findFirst({
+    const subInclude = {
+      plan: true,
+      invoices: {
+        where: { deletedAt: null },
+        include: { payments: true },
+      },
+      installments: {
+        orderBy: { installmentNumber: 'asc' as const },
+        where: { deletedAt: null },
+        include: { paymentHistory: { select: { status: true } } },
+      },
+      payments: {
+        where: { status: 'SUCCESS' },
+        orderBy: { createdAt: 'desc' as const },
+      },
+    };
+
+    let sub: any = await this.prisma.customerSubscription.findFirst({
       where: { customerId: numCustomerId, status: SubscriptionStatus.ACTIVE, deletedAt: null, plan: { deletedAt: null } },
       orderBy: { createdAt: 'desc' },
-      include: {
-        plan: true,
-        installments: {
-          orderBy: { installmentNumber: 'asc' },
-          where: { deletedAt: null },
-          include: { paymentHistory: { select: { status: true } } },
-        },
-        payments: {
-          where: { status: 'SUCCESS' },
-          orderBy: { createdAt: 'desc' },
-        },
-      },
+      include: subInclude,
     });
 
     if (!sub) {
@@ -236,15 +242,7 @@ export class InstallmentService {
           plan: { deletedAt: null },
         },
         orderBy: { createdAt: 'desc' },
-        include: {
-          plan: true,
-          installments: {
-            orderBy: { installmentNumber: 'asc' },
-            where: { deletedAt: null },
-            include: { paymentHistory: { select: { status: true } } },
-          },
-          payments: { where: { status: 'SUCCESS' }, orderBy: { createdAt: 'desc' } },
-        },
+        include: subInclude,
       });
     }
 
@@ -257,18 +255,7 @@ export class InstallmentService {
           plan: { deletedAt: null },
         },
         orderBy: { createdAt: 'desc' },
-        include: {
-          plan: true,
-          installments: {
-            orderBy: { installmentNumber: 'asc' },
-            where: { deletedAt: null },
-            include: { paymentHistory: { select: { status: true } } },
-          },
-          payments: {
-            where: { status: 'SUCCESS' },
-            orderBy: { createdAt: 'desc' },
-          },
-        },
+        include: subInclude,
       });
     }
 
@@ -285,6 +272,43 @@ export class InstallmentService {
     }
 
     let installments: any[] = sub.installments || [];
+    const posInvoice = Array.isArray(sub.invoices)
+      ? sub.invoices.find((i: any) => !i.deletedAt && String(i.source || '').toUpperCase() === 'POS' && String(i.status || '').toUpperCase() !== 'CANCELLED')
+      : null;
+
+    if (posInvoice && installments.length === 0) {
+      const invTotal = Math.round(Number(posInvoice.totalAmount || 0) * 100) / 100;
+      const confirmedPaid = Math.round(
+        (Array.isArray(posInvoice.payments) ? posInvoice.payments : [])
+          .filter((p: any) => String(p.status || 'CONFIRMED').toUpperCase() === 'CONFIRMED')
+          .reduce((s: number, p: any) => s + Math.max(0, Number(p.amount || 0) - Number(p.refundedAmount || 0)), 0) * 100,
+      ) / 100;
+      const outstanding = Math.max(0, Math.round((invTotal - confirmedPaid) * 100) / 100);
+      const isFullyPaid = invTotal > 0 && outstanding <= 0.01;
+      return {
+        subscriptionId: sub.id,
+        planId: sub.planId,
+        planName: sub.plan?.name || 'Subscription Plan',
+        planStatus: sub.status,
+        billingCycle: sub.billingCycle,
+        startDate: sub.startDate,
+        endDate: sub.endDate,
+        originalPlanValue: invTotal,
+        totalPlanAmount: invTotal,
+        totalPaidAmount: confirmedPaid,
+        outstandingAmount: outstanding,
+        isFullyPaid,
+        isAccessAllowed: sub.status === SubscriptionStatus.ACTIVE,
+        canRenewCurrentPlan: isFullyPaid && sub.status === SubscriptionStatus.ACTIVE,
+        isRenewalFailed: false,
+        nextDueDate: outstanding > 0.01 ? (posInvoice.nextInstallmentDate || posInvoice.dueDate || null) : null,
+        installments: [],
+        bufferStartDate: null,
+        bufferEndDate: null,
+        bufferRemainingDays: 0,
+        statusMessage: isFullyPaid ? 'Fully paid.' : 'Payment pending.',
+      } as any;
+    }
 
     // If no installment records exist in DB yet, generate them dynamically from plan value
     if (installments.length === 0) {
@@ -818,8 +842,7 @@ export class InstallmentService {
 
     const durationMonths = billingCycleDurationMonths(cycle);
     const { startDate, endDate: newEndDate } = calculateSubscriptionDates(now, durationMonths);
-    const secondDueDate = new Date(startDate);
-    secondDueDate.setDate(secondDueDate.getDate() + 30);
+    const secondDueDate = calculateSecondInstallmentDate({ purchaseDate: now, startDate, endDate: newEndDate, durationMonths });
 
     const newSubResult = await this.prisma.$transaction(async (tx) => {
       // 1. Create NEW Subscription Record

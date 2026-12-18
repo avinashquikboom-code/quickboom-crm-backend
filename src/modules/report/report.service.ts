@@ -104,11 +104,13 @@ export class ReportService {
         _count: true,
       }),
       this.financialMetrics
-        ? this.financialMetrics.getFinancialSummary({
-            customerId: hasCustomer ? parsedId : null,
-            fromDate: fromStr,
-            toDate: toStr,
-          })
+        ? this.financialMetrics
+            .getFinancialSummary({
+              customerId: hasCustomer ? parsedId : null,
+              fromDate: fromStr,
+              toDate: toStr,
+            })
+            .catch(() => null)
         : Promise.resolve(null),
     ]);
 

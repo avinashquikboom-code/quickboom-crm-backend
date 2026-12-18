@@ -34,6 +34,8 @@ import {
   pickTeamMemberForType,
 } from './work-permission.service';
 import { NotificationService } from '../notification/notification.service';
+import { pickPrimarySubscription, computePaymentGate, PaymentGate } from './calendar-visibility.util';
+import { loadPartialPaymentPolicy } from '../subscription/partial-payment-policy.util';
 
 /** Advisory-lock namespace that serializes plan schedule generation per subscription. */
 const PLAN_SCHEDULE_LOCK_NAMESPACE = 72_410;
@@ -231,7 +233,11 @@ export class WorkService {
       where.customerId = resolvedCustId;
     }
 
-    if (query.status) where.status = query.status;
+    if (query.status) {
+      where.status = query.status;
+    } else {
+      where.status = { not: WorkStatus.CANCELLED };
+    }
     if (query.workType) where.workType = query.workType;
 
     if (query.employeeId && !isNaN(Number(query.employeeId))) {
@@ -1375,8 +1381,10 @@ export class WorkService {
     }
 
     let activeSubForCustomer: any = null;
+    let activeSubIds: number[] = [];
+    let activeSubs: any[] = [];
     if (numCustomerId) {
-      activeSubForCustomer = await this.prisma.customerSubscription.findFirst({
+      activeSubs = await this.prisma.customerSubscription.findMany({
         where: {
           customerId: numCustomerId,
           deletedAt: null,
@@ -1384,8 +1392,16 @@ export class WorkService {
           customer: { deletedAt: null, isDeleted: false, isActive: true },
         },
         orderBy: { createdAt: 'desc' },
-        include: { plan: true },
+        include: {
+          plan: true,
+          invoices: { include: { payments: true } },
+          installments: { include: { paymentHistory: true } },
+          payments: true,
+        },
       });
+      // The "current" plan is chosen by its date window, not by creation order.
+      activeSubForCustomer = pickPrimarySubscription(activeSubs);
+      activeSubIds = activeSubs.map((x: any) => x.id);
 
       // Strict Active Plan Rule:
       // If customer has no active subscription, return 0 schedules
@@ -1404,21 +1420,12 @@ returnedSchedules: 0`);
 
       // Filter exclusively by this customer's active subscription ID
       where.customerId = numCustomerId;
-      where.subscriptionId = activeSubForCustomer.id;
+      where.subscriptionId = activeSubIds.length === 1 ? activeSubIds[0] : { in: activeSubIds };
 
-      const subWorkCount = await this.prisma.work.count({
-        where: {
-          customerId: numCustomerId,
-          subscriptionId: activeSubForCustomer.id,
-          status: { not: WorkStatus.CANCELLED },
-        },
-      });
-      if (subWorkCount === 0) {
-        try {
-          await this.generatePlanSchedules(numCustomerId, activeSubForCustomer.id);
-        } catch (e: any) {
-          this.logger.warn(`Schedule generation on calendar query: ${e?.message}`);
-        }
+      // Self-heal: any ACTIVE subscription with no calendar entries gets one generated
+      // (idempotent; failures are recorded on the subscription so they can be retried).
+      for (const sub of activeSubs) {
+        await this.ensureCalendarForSubscription(numCustomerId, sub);
       }
     }
 
@@ -1429,7 +1436,11 @@ returnedSchedules: 0`);
       ];
     }
 
-    if (query.status) where.status = query.status;
+    if (query.status) {
+      where.status = query.status;
+    } else {
+      where.status = { not: WorkStatus.CANCELLED };
+    }
 
     let targetDateStr: string | undefined;
     let targetYear: number | undefined;
@@ -1527,29 +1538,13 @@ returnedSchedules: 0`);
         })
       : items;
 
-    let totalPaidForSub = 0;
-    let isFullyPaid = true;
-    let isFirstInstallmentPaid = true;
-    let unlockThresholdDate: Date | null = null;
-
+    let gate: PaymentGate | null = null;
     if (numCustomerId && activeSubForCustomer) {
-      const payments = this.prisma.paymentHistory?.findMany
-        ? await this.prisma.paymentHistory.findMany({
-            where: { customerId: numCustomerId, status: 'SUCCESS' },
-          })
-        : [];
-      totalPaidForSub = Array.isArray(payments)
-        ? payments.reduce((sum, p) => sum + Number(p.totalAmount || 0), 0)
-        : 0;
-      const planBasePrice = Number(activeSubForCustomer.plan?.monthlyPrice || 0);
-      const planTotalWithTax = Math.round(planBasePrice * 1.18);
-
-      isFullyPaid = totalPaidForSub >= planTotalWithTax;
-      isFirstInstallmentPaid = activeSubForCustomer.status === SubscriptionStatus.ACTIVE || totalPaidForSub > 0;
-
-      const subStartDate = new Date(activeSubForCustomer.startDate);
-      unlockThresholdDate = new Date(subStartDate.getTime() + 15 * 24 * 60 * 60 * 1000);
+      const policy = await loadPartialPaymentPolicy(this.prisma, activeSubForCustomer.planId);
+      gate = computePaymentGate(activeSubForCustomer, policy.calendarOnPartial);
     }
+    const isFullyPaid = gate ? gate.fullyPaid : true;
+    const unlockThresholdDate: Date | null = gate?.lockAfter ?? null;
 
     const result = filteredItems.map((w) => {
       const purchaseRef = w.subscriptionId
@@ -1565,10 +1560,7 @@ returnedSchedules: 0`);
       let lockMessage: string | undefined;
 
       if (numCustomerId && activeSubForCustomer) {
-        if (!isFirstInstallmentPaid) {
-          isLocked = true;
-          lockMessage = 'Your schedule will be available after the 50% advance payment is received.';
-        } else if (!isFullyPaid && unlockThresholdDate && schedDate > unlockThresholdDate) {
+        if (!isFullyPaid && unlockThresholdDate && schedDate > unlockThresholdDate) {
           isLocked = true;
           lockMessage = 'The second installation schedule will be available after the remaining 50% second installment is completed.';
         }
@@ -2720,7 +2712,81 @@ assignedEmployee: ${item.assignedEmployee}`);
    * 4. Idempotency: Does NOT create duplicate schedules if already processed.
    * 5. Expiry guard: Bounded within subscription.endDate.
    */
+  /**
+   * Public entry point for calendar generation. Wraps the generator so that a failure
+   * is never silent: the subscription is marked FAILED (retryable by the self-heal on
+   * calendar read, the admin retry/backfill endpoint) and the error is logged.
+   */
   async generatePlanSchedules(customerId: number | string, subscriptionId?: number | string) {
+    const subIdNum = subscriptionId != null && !isNaN(Number(subscriptionId)) ? Number(subscriptionId) : null;
+    try {
+      const res: any = await this.generatePlanSchedulesInner(customerId, subscriptionId);
+      if (res && res.success && res.createdCount === 0 && /No deliverable quotas/i.test(res.message || '') && subIdNum) {
+        this.logger.warn(`[CALENDAR_GEN] sub=${subIdNum} purchased plan has no deliverable quotas; marking NO_DELIVERABLES`);
+        await this.markCalendarStatus(subIdNum, 'NO_DELIVERABLES');
+      } else if (res && res.success && res.createdCount > 0) {
+        this.logger.log(`[CALENDAR_GEN] sub=${subIdNum ?? 'auto'} generated ${res.createdCount} schedule(s)`);
+      }
+      return res;
+    } catch (e: any) {
+      this.logger.error(`[CALENDAR_GEN_FAILED] customer=${customerId} sub=${subIdNum ?? 'auto'}: ${e?.message}`);
+      if (subIdNum) await this.markCalendarStatus(subIdNum, 'FAILED');
+      throw e;
+    }
+  }
+
+  private async markCalendarStatus(subscriptionId: number, status: string) {
+    try {
+      await this.prisma.customerSubscription.updateMany({
+        where: { id: subscriptionId, calendarGenerationStatus: { not: 'CANCELLED' } },
+        data: { calendarGenerationStatus: status },
+      });
+    } catch (e: any) {
+      this.logger.warn(`[CALENDAR_GEN] could not record status ${status} for sub ${subscriptionId}: ${e?.message}`);
+    }
+  }
+
+  /**
+   * Idempotent "make sure this ACTIVE subscription has its calendar" used by the
+   * calendar read path, the retry endpoint and the backfill. Never touches an existing
+   * schedule: it only generates when the subscription has zero non-cancelled works,
+   * and honours the partial-payment calendar policy.
+   */
+  async ensureCalendarForSubscription(
+    customerId: number,
+    sub: any,
+  ): Promise<{ subscriptionId: number; action: 'EXISTS' | 'GENERATED' | 'SKIPPED' | 'FAILED'; reason?: string; created?: number }> {
+    const subscriptionId = sub.id;
+    if (sub.status !== SubscriptionStatus.ACTIVE) return { subscriptionId, action: 'SKIPPED', reason: 'NOT_ACTIVE' };
+    if (sub.calendarGenerationStatus === 'CANCELLED') return { subscriptionId, action: 'SKIPPED', reason: 'CANCELLED' };
+    if (sub.calendarGenerationStatus === 'NO_DELIVERABLES') return { subscriptionId, action: 'SKIPPED', reason: 'NO_DELIVERABLES' };
+
+    const existing = await this.prisma.work.count({
+      where: { customerId, subscriptionId, status: { not: WorkStatus.CANCELLED } },
+    });
+    if (existing > 0) return { subscriptionId, action: 'EXISTS' };
+
+    try {
+      const full = sub.invoices && sub.installments && sub.payments
+        ? sub
+        : await this.prisma.customerSubscription.findUnique({
+            where: { id: subscriptionId },
+            include: { invoices: { include: { payments: true } }, installments: { include: { paymentHistory: true } }, payments: true },
+          });
+      const policy = await loadPartialPaymentPolicy(this.prisma, sub.planId);
+      const gate = computePaymentGate(full || sub, policy.calendarOnPartial);
+      if (!gate.fullyPaid && !policy.calendarOnPartial && gate.basis !== 'INSTALLMENTS') {
+        return { subscriptionId, action: 'SKIPPED', reason: 'AWAITING_PAYMENT_PER_POLICY' };
+      }
+      const res: any = await this.generatePlanSchedules(customerId, subscriptionId);
+      if (res?.success && res.createdCount > 0) return { subscriptionId, action: 'GENERATED', created: res.createdCount };
+      return { subscriptionId, action: 'SKIPPED', reason: res?.message || 'NOTHING_GENERATED' };
+    } catch (e: any) {
+      return { subscriptionId, action: 'FAILED', reason: e?.message };
+    }
+  }
+
+  private async generatePlanSchedulesInner(customerId: number | string, subscriptionId?: number | string) {
     const numCustomerId = Number(customerId);
     if (!numCustomerId || isNaN(numCustomerId)) {
       throw new BadRequestException('Valid customer context required');
@@ -2762,6 +2828,18 @@ assignedEmployee: ${item.assignedEmployee}`);
       return {
         success: false,
         message: 'Cannot generate schedules for a deleted customer or inactive subscription.',
+        createdCount: 0,
+        schedules: [],
+      };
+    }
+
+    if (
+      targetSub.calendarGenerationStatus === 'CANCELLED'
+    ) {
+      this.logger.log(`[PLAN_SCHEDULE] skipped subscriptionId=${targetSub.id} reason=cancelled_by_admin`);
+      return {
+        success: false,
+        message: 'Calendar scheduling was cancelled for this subscription.',
         createdCount: 0,
         schedules: [],
       };
@@ -2815,9 +2893,80 @@ assignedEmployee: ${item.assignedEmployee}`);
       };
     }
 
-    // 1. Get the actual purchase/subscription start date from backend/database
-    const rawPurchaseDate = targetSub.createdAt
-      ? new Date(targetSub.createdAt)
+    // 1. Resolve calendar scheduling configuration (Priority: Customer > Plan > Global Default 2 days)
+    const globalSetting = this.prisma.generalSetting?.findFirst
+      ? await this.prisma.generalSetting.findFirst({ where: { singletonKey: 'DEFAULT' } }).catch(() => null)
+      : null;
+
+    const resolvedConfig = (() => {
+      const cust = targetSub.customer;
+      const plan = targetSub.plan;
+      const globalEnabled = globalSetting?.calendarAutoScheduleEnabled ?? true;
+      const globalDelay =
+        typeof globalSetting?.calendarDefaultDelayDays === 'number'
+          ? globalSetting.calendarDefaultDelayDays
+          : 2;
+
+      if (
+        cust?.calendarCustomStartDate ||
+        typeof cust?.calendarDelayDays === 'number' ||
+        typeof cust?.calendarAutoScheduleEnabled === 'boolean'
+      ) {
+        return {
+          enabled: cust?.calendarAutoScheduleEnabled ?? plan?.calendarAutoScheduleEnabled ?? globalEnabled,
+          delayDays:
+            typeof cust?.calendarDelayDays === 'number'
+              ? cust.calendarDelayDays
+              : typeof plan?.calendarDelayDays === 'number'
+                ? plan.calendarDelayDays
+                : globalDelay,
+          customStartDate: cust?.calendarCustomStartDate ? new Date(cust.calendarCustomStartDate) : null,
+          source: 'CUSTOMER',
+        };
+      }
+      if (
+        typeof plan?.calendarDelayDays === 'number' ||
+        typeof plan?.calendarAutoScheduleEnabled === 'boolean'
+      ) {
+        return {
+          enabled: plan?.calendarAutoScheduleEnabled ?? globalEnabled,
+          delayDays: typeof plan?.calendarDelayDays === 'number' ? plan.calendarDelayDays : globalDelay,
+          customStartDate: null,
+          source: 'PLAN',
+        };
+      }
+      return {
+        enabled: globalEnabled,
+        delayDays: globalDelay,
+        customStartDate: null,
+        source: 'GLOBAL',
+      };
+    })();
+
+    if (!resolvedConfig.enabled && !targetSub.calendarScheduledStartDate) {
+      if (this.prisma.customerSubscription?.update) {
+        await this.prisma.customerSubscription
+          .update({
+            where: { id: targetSub.id },
+            data: {
+              calendarDelayDaysSnapshot: resolvedConfig.delayDays,
+              calendarConfigSource: resolvedConfig.source,
+              calendarGenerationStatus: 'DISABLED',
+            },
+          })
+          .catch(() => null);
+      }
+      return {
+        success: false,
+        message: 'Automatic calendar scheduling is disabled for this configuration.',
+        createdCount: 0,
+        schedules: [],
+      };
+    }
+
+    // 2. Get the actual purchase/subscription start date from backend/database
+    const rawPurchaseDate = (targetSub.purchaseDate ?? targetSub.createdAt)
+      ? new Date(targetSub.purchaseDate ?? targetSub.createdAt)
       : (targetSub.startDate ? new Date(targetSub.startDate) : new Date());
 
     const pYear = rawPurchaseDate.getUTCFullYear();
@@ -2825,20 +2974,22 @@ assignedEmployee: ${item.assignedEmployee}`);
     const pDay = rawPurchaseDate.getUTCDate();
     const purchaseDateStr = `${pYear}-${String(pMonth + 1).padStart(2, '0')}-${String(pDay).padStart(2, '0')}`;
 
-    // 2. Calculate: scheduleStartDate = purchaseDate + 2 calendar days
+    // 3. Calculate: scheduleStartDate = activationDate + configuredDelayDays (default 2 days)
     let scheduleStartDate: Date;
-    if (targetSub.startDate) {
+    if (targetSub.calendarScheduledStartDate) {
+      scheduleStartDate = new Date(targetSub.calendarScheduledStartDate);
+    } else if (resolvedConfig.customStartDate) {
+      scheduleStartDate = resolvedConfig.customStartDate;
+    } else if (targetSub.startDate) {
       const subStart = new Date(targetSub.startDate);
       const subStartStr = `${subStart.getUTCFullYear()}-${String(subStart.getUTCMonth() + 1).padStart(2, '0')}-${String(subStart.getUTCDate()).padStart(2, '0')}`;
       if (subStartStr !== purchaseDateStr) {
-        // targetSub.startDate is already an advanced schedule start date
         scheduleStartDate = subStart;
       } else {
-        // targetSub.startDate equals purchaseDate -> strictly advance by 2 calendar days
-        scheduleStartDate = new Date(Date.UTC(pYear, pMonth, pDay + 2, 10, 0, 0, 0));
+        scheduleStartDate = new Date(Date.UTC(pYear, pMonth, pDay + resolvedConfig.delayDays, 10, 0, 0, 0));
       }
     } else {
-      scheduleStartDate = new Date(Date.UTC(pYear, pMonth, pDay + 2, 10, 0, 0, 0));
+      scheduleStartDate = new Date(Date.UTC(pYear, pMonth, pDay + resolvedConfig.delayDays, 10, 0, 0, 0));
     }
 
     const sYear = scheduleStartDate.getUTCFullYear();
@@ -3050,7 +3201,37 @@ assignedEmployee: ${item.assignedEmployee}`);
       return [...existingWorks, ...createdItems];
     }, { maxWait: 10000, timeout: 30000 });
 
+    if (this.prisma.customerSubscription?.update) {
+      await this.prisma.customerSubscription
+        .update({
+          where: { id: targetSub.id },
+          data: {
+            calendarScheduledStartDate: scheduleStartDate,
+            calendarDelayDaysSnapshot: resolvedConfig.delayDays,
+            calendarConfigSource: resolvedConfig.source,
+            calendarGenerationStatus: 'GENERATED',
+            calendarLastGeneratedAt: new Date(),
+          },
+        })
+        .catch(() => null);
+    }
     if (totalCreated > 0) {
+      if (this.prisma.customerCalendarScheduleLog?.create) {
+        await this.prisma.customerCalendarScheduleLog
+          .create({
+            data: {
+              customerId: numCustomerId,
+              subscriptionId: targetSub.id,
+              action: 'AUTO_SCHEDULED',
+              newStartDate: scheduleStartDate,
+              delayDays: resolvedConfig.delayDays,
+              configSource: resolvedConfig.source,
+              status: 'SUCCESS',
+              notes: `Generated ${totalCreated} calendar activities (${resolvedConfig.source}, delay=${resolvedConfig.delayDays}d)`,
+            },
+          })
+          .catch(() => null);
+      }
       this.notifySchedule({ customerId: numCustomerId, subscriptionId: targetSub.id }, 'GENERATED', { customer: true });
     }
 
@@ -3059,6 +3240,362 @@ assignedEmployee: ${item.assignedEmployee}`);
       message: `Successfully generated ${totalCreated} plan workflow activities for customer CUST-${numCustomerId}.`,
       createdCount: totalCreated,
       schedules: allGeneratedWorks,
+    };
+  }
+
+  /**
+   * Reconcile an existing subscription's calendar to a new start date without
+   * creating duplicate activities. Eligible pending records (SCHEDULED / ASSIGNED)
+   * are updated in place; COMPLETED / IN_PROGRESS records are preserved; any
+   * pre-existing duplicate pending copies are cancelled.
+   */
+  async reconcilePlanSchedules(
+    scopedCustomerId: number | string,
+    subscriptionId: number,
+    newStartDate: Date,
+  ) {
+    const numCustomerId = this.resolveCustomerId(scopedCustomerId);
+    if (!numCustomerId) {
+      return {
+        success: false,
+        message: 'Valid customer ID required.',
+        updatedCount: 0,
+        createdCount: 0,
+        preservedCount: 0,
+        deduplicatedCount: 0,
+      };
+    }
+
+    const targetSub = await this.prisma.customerSubscription.findFirst({
+      where: { id: subscriptionId, customerId: numCustomerId, deletedAt: null },
+      include: {
+        plan: true,
+        customer: {
+          include: {
+            assignedEmployeeRel: {
+              include: {
+                department: { select: { name: true } },
+                designation: { select: { name: true, crmMobileAccess: true } },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!targetSub || targetSub.status !== SubscriptionStatus.ACTIVE) {
+      return {
+        success: false,
+        message: 'Active subscription not found for calendar reconciliation.',
+        updatedCount: 0,
+        createdCount: 0,
+        preservedCount: 0,
+        deduplicatedCount: 0,
+      };
+    }
+
+    const effectiveFeatures = targetSub.customFeatures || targetSub.plan.features || [];
+    let deliverableQuotas = extractDeliverableQuotas(effectiveFeatures);
+    if (deliverableQuotas.length === 0) {
+      const reelCount = extractReelCount(effectiveFeatures);
+      if (reelCount > 0) {
+        deliverableQuotas.push({
+          serviceName: 'Reels',
+          totalQty: reelCount,
+          workType: WorkType.REEL,
+        });
+      }
+    }
+
+    if (deliverableQuotas.length === 0) {
+      return {
+        success: true,
+        message: 'No deliverable quotas configured in purchased plan.',
+        updatedCount: 0,
+        createdCount: 0,
+        preservedCount: 0,
+        deduplicatedCount: 0,
+      };
+    }
+
+    const scheduleStartDate = new Date(newStartDate);
+    const sYear = scheduleStartDate.getUTCFullYear();
+    const sMonth = scheduleStartDate.getUTCMonth();
+    const sDay = scheduleStartDate.getUTCDate();
+
+    let endDate = targetSub.endDate
+      ? new Date(targetSub.endDate)
+      : new Date(scheduleStartDate.getTime() + 30 * 86400000);
+    if (endDate <= scheduleStartDate) {
+      endDate = new Date(Date.UTC(sYear, sMonth + 1, sDay, 23, 59, 59, 999));
+    }
+
+    const quotaMonths = subscriptionQuotaMonths(
+      targetSub.billingCycle,
+      scheduleStartDate,
+      endDate,
+    );
+    const planActivities = generateCyclePlanWorkflowActivities(
+      scheduleStartDate,
+      endDate,
+      deliverableQuotas,
+      quotaMonths,
+    );
+
+    let updatedCount = 0;
+    let createdCount = 0;
+    let preservedCount = 0;
+    let deduplicatedCount = 0;
+
+    await this.prisma.$transaction(
+      async (tx) => {
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(${PLAN_SCHEDULE_LOCK_NAMESPACE}::int, ${Number(targetSub.id)}::int)`;
+
+        const entitlementMap = new Map<string, number>();
+        for (const q of deliverableQuotas) {
+          let entitlement = await tx.planEntitlement.findFirst({
+            where: { customerId: numCustomerId, serviceName: q.serviceName },
+          });
+          if (entitlement) {
+            entitlement = await tx.planEntitlement.update({
+              where: { id: entitlement.id },
+              data: {
+                planId: targetSub.planId,
+                totalQty: q.totalQty * quotaMonths,
+                validUntil: endDate,
+              },
+            });
+          } else {
+            entitlement = await tx.planEntitlement.create({
+              data: {
+                customerId: numCustomerId,
+                planId: targetSub.planId,
+                serviceName: q.serviceName,
+                totalQty: q.totalQty * quotaMonths,
+                usedQty: 0,
+                scheduledQty: 0,
+                validUntil: endDate,
+              },
+            });
+          }
+          entitlementMap.set(q.serviceName.toLowerCase(), entitlement.id);
+        }
+
+        const existingWorks = await tx.work.findMany({
+          where: {
+            customerId: numCustomerId,
+            subscriptionId: targetSub.id,
+            status: { not: WorkStatus.CANCELLED },
+          },
+          orderBy: { id: 'asc' },
+        });
+
+        const ownerEmployeeId = this.isSalesOrBpoEmployee(
+          targetSub.customer?.assignedEmployeeRel,
+        )
+          ? null
+          : targetSub.customer?.assignedEmployeeId || null;
+        const assignedTeamId = targetSub.customer?.assignedTeamId || null;
+        let teamMembers: any[] = [];
+        let teamLeaderId: number | null = null;
+        if (assignedTeamId) {
+          const team = await tx.team.findUnique({
+            where: { id: assignedTeamId },
+            include: {
+              members: {
+                include: {
+                  employee: {
+                    select: {
+                      id: true,
+                      firstName: true,
+                      lastName: true,
+                      designation: { select: { name: true } },
+                      department: { select: { name: true } },
+                    },
+                  },
+                },
+              },
+            },
+          });
+          if (team) {
+            teamLeaderId = team.leaderId;
+            teamMembers = team.members;
+          }
+        }
+
+        const groupedByKey = new Map<string, any[]>();
+        for (const w of existingWorks) {
+          const key = (w.generationKey || w.title || `work-${w.id}`)
+            .toLowerCase()
+            .trim();
+          const list = groupedByKey.get(key) || [];
+          list.push(w);
+          groupedByKey.set(key, list);
+        }
+
+        const statusPriority = (status: WorkStatus) => {
+          if (status === WorkStatus.COMPLETED) return 0;
+          if (status === WorkStatus.IN_PROGRESS) return 1;
+          if (
+            status === WorkStatus.CUSTOMER_REVIEW ||
+            status === WorkStatus.SUBMITTED ||
+            status === WorkStatus.PROCESSING ||
+            status === WorkStatus.APPROVED
+          ) {
+            return 2;
+          }
+          if (status === WorkStatus.ASSIGNED) return 3;
+          return 4;
+        };
+
+        const targetKeys = new Set<string>();
+        for (const act of planActivities) {
+          const key = act.title.toLowerCase().trim();
+          targetKeys.add(key);
+          const matches = (groupedByKey.get(key) || []).sort(
+            (a, b) =>
+              statusPriority(a.status) - statusPriority(b.status) || a.id - b.id,
+          );
+
+          if (matches.length > 0) {
+            const canonical = matches[0];
+            for (const extra of matches.slice(1)) {
+              if (
+                extra.status === WorkStatus.SCHEDULED ||
+                extra.status === WorkStatus.ASSIGNED
+              ) {
+                await tx.work.update({
+                  where: { id: extra.id },
+                  data: { status: WorkStatus.CANCELLED },
+                });
+                deduplicatedCount++;
+              }
+            }
+
+            if (
+              canonical.status === WorkStatus.SCHEDULED ||
+              canonical.status === WorkStatus.ASSIGNED
+            ) {
+              await tx.work.update({
+                where: { id: canonical.id },
+                data: {
+                  scheduledDate: act.scheduledDate,
+                  scheduledTime: act.scheduledTime,
+                  description: act.description,
+                  generationKey: key,
+                },
+              });
+              updatedCount++;
+            } else {
+              preservedCount++;
+            }
+          } else {
+            const entId = entitlementMap.get(act.serviceName.toLowerCase()) || null;
+            const assignedEmpId =
+              ownerEmployeeId ||
+              (assignedTeamId
+                ? this.resolveTeamMemberForActivity(
+                    act,
+                    teamMembers,
+                    teamLeaderId,
+                    createdCount,
+                  )
+                : null);
+
+            const createdWork = await tx.work.create({
+              data: {
+                customerId: numCustomerId,
+                subscriptionId: targetSub.id,
+                planId: targetSub.planId,
+                entitlementId: entId,
+                teamId: assignedTeamId,
+                assignedToId: assignedEmpId,
+                workType: act.workType,
+                title: act.title,
+                generationKey: key,
+                description: act.description,
+                scheduledDate: act.scheduledDate,
+                scheduledTime: act.scheduledTime,
+                priority: 'MEDIUM',
+                status: assignedEmpId ? WorkStatus.ASSIGNED : WorkStatus.SCHEDULED,
+              },
+            });
+
+            await tx.workTask.createMany({
+              data: [
+                {
+                  workId: createdWork.id,
+                  title: `1. Asset & Content Preparation`,
+                  stepOrder: 1,
+                  status: TaskStatus.PENDING,
+                  assignedToId: assignedEmpId,
+                },
+                {
+                  workId: createdWork.id,
+                  title: `2. Review & Client Approval`,
+                  stepOrder: 2,
+                  status: TaskStatus.PENDING,
+                  assignedToId: assignedEmpId,
+                },
+                {
+                  workId: createdWork.id,
+                  title: `3. Final Deliverable Execution`,
+                  stepOrder: 3,
+                  status: TaskStatus.PENDING,
+                  assignedToId: assignedEmpId,
+                },
+              ],
+            });
+            createdCount++;
+          }
+        }
+
+        // Cancel any obsolete unstarted works whose logical key is no longer in targetKeys
+        for (const [key, list] of groupedByKey.entries()) {
+          if (targetKeys.has(key)) continue;
+          for (const extra of list) {
+            if (
+              extra.status === WorkStatus.SCHEDULED ||
+              extra.status === WorkStatus.ASSIGNED
+            ) {
+              await tx.work.update({
+                where: { id: extra.id },
+                data: { status: WorkStatus.CANCELLED },
+              });
+              deduplicatedCount++;
+            }
+          }
+        }
+
+        for (const q of deliverableQuotas) {
+          const entId = entitlementMap.get(q.serviceName.toLowerCase());
+          if (entId) {
+            const activeCount = await tx.work.count({
+              where: {
+                customerId: numCustomerId,
+                subscriptionId: targetSub.id,
+                entitlementId: entId,
+                status: { not: WorkStatus.CANCELLED },
+              },
+            });
+            await tx.planEntitlement.update({
+              where: { id: entId },
+              data: {
+                scheduledQty: Math.min(activeCount, q.totalQty * quotaMonths),
+              },
+            });
+          }
+        }
+      },
+      { maxWait: 10000, timeout: 30000 },
+    );
+
+    return {
+      success: true,
+      updatedCount,
+      createdCount,
+      preservedCount,
+      deduplicatedCount,
     };
   }
 

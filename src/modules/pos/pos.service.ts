@@ -38,6 +38,17 @@ function normalizeStageKey(value: any): string {
     .replace(/[\s-]+/g, '_');
 }
 
+/** Keys/names a tenant may use for its "Proposal Sent" pipeline stage (same tokens the lead-proposal flow accepts). */
+const PROPOSAL_SENT_STAGE_TOKENS = new Set(['PROPOSAL_SENT', 'PROPOSAL_SEND', 'PROPOSAL']);
+
+export function isProposalSentStage(stage: { key?: string | null; name?: string | null } | null | undefined): boolean {
+  if (!stage) return false;
+  return (
+    PROPOSAL_SENT_STAGE_TOKENS.has(normalizeStageKey(stage.key)) ||
+    PROPOSAL_SENT_STAGE_TOKENS.has(normalizeStageKey(stage.name))
+  );
+}
+
 export type ProposalSentStageDecision = 'MOVE' | 'ALREADY_PROPOSAL_SENT' | 'LATER_STAGE' | 'TERMINAL_STAGE';
 
 /**
@@ -53,7 +64,7 @@ export function decideProposalSentTransition(
   if (PROPOSAL_AUTO_STAGE_TERMINAL_KEYS.has(currentKey) || PROPOSAL_AUTO_STAGE_TERMINAL_KEYS.has(normalizeStageKey(lead.status))) {
     return 'TERMINAL_STAGE';
   }
-  if ((currentStage && currentStage.id === targetStage.id) || (!currentStage && currentKey === 'PROPOSAL_SENT')) {
+  if ((currentStage && currentStage.id === targetStage.id) || (!currentStage && PROPOSAL_SENT_STAGE_TOKENS.has(currentKey))) {
     return 'ALREADY_PROPOSAL_SENT';
   }
   if (
@@ -1732,11 +1743,16 @@ export class PosService {
           stages.find((st: any) => st.customerId === lead.customerId && normalizeStageKey(st.key) === key && (!activeOnly || st.isActive)) ||
           stages.find((st: any) => st.customerId == null && normalizeStageKey(st.key) === key && (!activeOnly || st.isActive)) ||
           null;
-        const target: any = byKey('PROPOSAL_SENT', true);
+        // Tenant stage first, then shared; exact PROPOSAL_SENT key first, then PROPOSAL_SEND / PROPOSAL / by name.
+        const activeStages = stages.filter((st: any) => st.isActive && isProposalSentStage(st));
+        const rank = (st: any) =>
+          (st.customerId === lead.customerId ? 0 : 10) + (normalizeStageKey(st.key) === 'PROPOSAL_SENT' ? 0 : 1);
+        const target: any =
+          byKey('PROPOSAL_SENT', true) || [...activeStages].sort((a: any, b: any) => rank(a) - rank(b))[0] || null;
         const fromStageName = lead.stage?.name || lead.status || null;
         if (!target) {
           this.logger.warn(
-            `[POS_LEAD_STAGE] No active PROPOSAL_SENT stage for tenant=${lead.customerId}; lead #${lead.id} stage unchanged.`,
+            `[POS_LEAD_STAGE] No active Proposal Sent stage (key PROPOSAL_SENT/PROPOSAL_SEND/PROPOSAL or that name) for tenant=${lead.customerId}; lead #${lead.id} stage unchanged. Existing stages: ${stages.map((st: any) => `${st.key}${st.isActive ? '' : '(inactive)'}`).join(', ')}`,
           );
           return { outcome: 'NO_PROPOSAL_SENT_STAGE', fromStage: fromStageName };
         }
@@ -1823,6 +1839,13 @@ export class PosService {
             previousStage: stageResult.fromStage ?? null,
             newStage: stageResult.toStage ?? null,
             sentById: Number(user?.id) || null,
+            sentByName:
+              [user?.firstName, user?.lastName].filter(Boolean).join(' ') ||
+              user?.name ||
+              user?.email ||
+              null,
+            proposalStatus: sent && proposal.status === 'DRAFT' ? 'SENT' : proposal.status,
+            posReference: `POS-PROPOSAL:${proposal.proposalNumber}`,
           },
         },
       });

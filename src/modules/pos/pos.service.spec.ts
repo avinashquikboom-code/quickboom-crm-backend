@@ -2,7 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { BadRequestException, ForbiddenException } from '@nestjs/common';
 import { LeadStatus } from '@prisma/client';
 import * as request from 'supertest';
-import { PosService, decideProposalSentTransition } from './pos.service';
+import { PosService, decideProposalSentTransition, isProposalSentStage } from './pos.service';
 import { LeadRepository } from '../lead/lead.repository';
 import { generatePosProposalPdfBuffer } from '../../common/utils/pos-proposal-pdf.util';
 import * as zlib from 'zlib';
@@ -1544,6 +1544,27 @@ describe('PosService', () => {
       expect(statusHistory).toHaveLength(0);
       const outcomes = timeline.filter((t) => t.action === 'POS_PROPOSAL_SENT').map((t) => t.metadata.stageOutcome);
       expect(outcomes).toEqual(['TERMINAL_STAGE', 'LATER_STAGE']);
+    });
+
+    it('moves the lead when the tenant names its Proposal Sent stage PROPOSAL_SEND / PROPOSAL (no exact PROPOSAL_SENT key)', async () => {
+      const row = stages.find((st) => st.key === 'PROPOSAL_SENT')!;
+      row.key = 'PROPOSAL_SEND';
+      const created = await create(103);
+      await service.sendProposal(created.id, { channels: ['WHATSAPP'] }, adminUser);
+      expect(lead(103).stageId).toBe(4);
+      expect(timeline.find((t) => t.action === 'POS_PROPOSAL_SENT')?.metadata).toEqual(
+        expect.objectContaining({ stageOutcome: 'MOVED', newStage: 'Proposal Sent' }),
+      );
+      row.key = 'PROPOSAL';
+      const created2 = await create(100);
+      await service.sendProposal(created2.id, { channels: ['EMAIL'] }, adminUser);
+      expect(lead(100).stageId).toBe(4);
+    });
+
+    it('recognises Proposal Sent stage by key or name', () => {
+      expect(isProposalSentStage({ key: 'proposal-sent', name: 'x' })).toBe(true);
+      expect(isProposalSentStage({ key: 'CUSTOM_1', name: 'Proposal Sent' })).toBe(true);
+      expect(isProposalSentStage({ key: 'WON', name: 'Won' })).toBe(false);
     });
 
     it('decides transitions from configured pipeline order', () => {

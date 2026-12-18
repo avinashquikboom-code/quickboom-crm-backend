@@ -32,6 +32,7 @@ import { isUserSuperAdmin, isUserAdmin, isUserAdminOrStaff } from '../../common/
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
 import { CustomerMobilePermissionService } from './customer-mobile-permission.service';
+import { DataDependencyAuditService } from './data-dependency-audit.service';
 
 /** Numeric PK (or negative synthetic lead ID) — prevents /customer/:id from capturing paths like /customer/influencers */
 const NUMERIC_CUSTOMER_ID = ':id(-?\\d+)';
@@ -52,6 +53,7 @@ export class CustomerController {
     private readonly workService: WorkService,
     private readonly aiCreditService: AiCreditService,
     private readonly customerMobilePermissionService: CustomerMobilePermissionService,
+    private readonly dataAuditService: DataDependencyAuditService,
   ) {}
 
   @Get(['calendar', '/customer/calendar'])
@@ -163,6 +165,16 @@ export class CustomerController {
     return this.customerService.getCustomerProposals(cid);
   }
 
+  @Get(['my-plans', '/customer/my-plans'])
+  @ApiOperation({ summary: 'All plans (POS, proposals, app purchases) of the authenticated customer' })
+  async getMyPlans(@CurrentUser() user: any) {
+    const cid = Number(user?.customerId);
+    if (!cid || isNaN(cid)) {
+      throw new ForbiddenException('Valid customer context required');
+    }
+    return this.customerService.getCustomerPlans(cid);
+  }
+
   @Get(['pos-proposal', '/customer/pos-proposal'])
   @ApiOperation({ summary: 'Admin POS proposal offered to the authenticated customer (saved snapshot)' })
   async getMyPosProposal(@CurrentUser() user: any) {
@@ -260,6 +272,15 @@ export class CustomerController {
     @Body() body?: { dryRun?: boolean; tenantId?: number },
   ) {
     return this.customerService.backfillWonLeads(user, body);
+  }
+
+  @Post('repair-login-provisioning')
+  @ApiOperation({ summary: 'Audit (dryRun, default) or repair lead-converted customers whose login password was never provisioned. Never overwrites an existing password.' })
+  async repairLoginProvisioning(
+    @CurrentUser() user: any,
+    @Body() body?: { dryRun?: boolean; tenantId?: number; limit?: number },
+  ) {
+    return this.customerService.repairLoginProvisioning(user, body);
   }
 
   @Post('reconcile-pos-proposals')
@@ -484,19 +505,40 @@ export class CustomerController {
   }
 
   @Post('bulk-delete')
-  @ApiOperation({ summary: 'Archive customers and cancel their unstarted schedules' })
-  async bulkRemove(@Body() body: { ids?: Array<number | string>; reason?: string }, @CurrentUser() user: any) {
-    return this.customerService.bulkRemove(body?.ids || [], user, body?.reason);
+  @ApiOperation({ summary: 'Permanently hard-delete customers (Super Admin only)' })
+  async bulkRemove(
+    @Body() body: { ids?: Array<number | string>; reason?: string; confirm?: boolean; confirmation?: string },
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.bulkDeleteCustomersPermanently(body?.ids || [], user, body?.reason, {
+      confirm: body?.confirm,
+      confirmation: body?.confirmation,
+    });
+  }
+
+  @Get(`${NUMERIC_CUSTOMER_ID}/data-audit`)
+  @ApiOperation({ summary: 'Read-only database-wide dependency audit and hard-delete preview for a customer' })
+  async dataAudit(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.dataAuditService.auditCustomer(id, user);
+  }
+
+  @Get(`${NUMERIC_CUSTOMER_ID}/deletion-impact`)
+  @ApiOperation({ summary: 'Preview CRM leads that will be deleted together with this customer' })
+  async deletionImpact(@Param('id') id: string, @CurrentUser() user: any) {
+    return this.customerService.getDeletionImpact(id, user);
   }
 
   @Delete(NUMERIC_CUSTOMER_ID)
-  @ApiOperation({ summary: 'Soft-delete customer (move to Recycle Bin) and cancel unstarted customer schedules' })
+  @ApiOperation({ summary: 'Permanently hard-delete customer and its explicitly linked CRM lead (Super Admin only)' })
   async remove(
     @Param('id') id: string,
     @CurrentUser() user: any,
-    @Body() body?: { reason?: string },
+    @Body() body?: { reason?: string; confirm?: boolean; confirmation?: string },
   ) {
-    return this.customerService.remove(id, user, body?.reason);
+    return this.customerService.deleteCustomerPermanently(id, user, body?.reason, {
+      confirm: body?.confirm,
+      confirmation: body?.confirmation,
+    });
   }
 
   @Post([`${NUMERIC_CUSTOMER_ID}/restore`, `/admin/crm/customers/${NUMERIC_CUSTOMER_ID}/restore`])
@@ -509,24 +551,29 @@ export class CustomerController {
   }
 
   @Delete([`${NUMERIC_CUSTOMER_ID}/permanent`, `/admin/crm/customers/${NUMERIC_CUSTOMER_ID}/permanent`])
-  @ApiOperation({ summary: 'Permanently delete a customer while preserving financial and audit retention records' })
+  @ApiOperation({ summary: 'Permanently hard-delete a customer while preserving financial and audit retention records' })
   async permanentDeleteCustomer(
     @Param('id') id: string,
     @CurrentUser() user: any,
-    @Body() body?: { reason?: string },
+    @Body() body?: { reason?: string; confirm?: boolean; confirmation?: string },
   ) {
     return this.customerService.permanentDeleteCustomer(id, user, body?.reason, {
       requireSoftDeleted: true,
+      confirm: body?.confirm,
+      confirmation: body?.confirmation,
     });
   }
 
   @Post(['recycle-bin/bulk-permanent-delete', '/admin/crm/customers/recycle-bin/bulk-permanent-delete'])
-  @ApiOperation({ summary: 'Permanently delete multiple soft-deleted customers from the Recycle Bin' })
+  @ApiOperation({ summary: 'Permanently hard-delete multiple soft-deleted customers from the Recycle Bin' })
   async bulkPermanentDeleteCustomers(
-    @Body() body: { ids?: Array<number | string>; reason?: string },
+    @Body() body: { ids?: Array<number | string>; reason?: string; confirm?: boolean; confirmation?: string },
     @CurrentUser() user: any,
   ) {
-    return this.customerService.bulkPermanentDeleteCustomers(body?.ids || [], user, body?.reason);
+    return this.customerService.bulkPermanentDeleteCustomers(body?.ids || [], user, body?.reason, {
+      confirm: body?.confirm,
+      confirmation: body?.confirmation,
+    });
   }
 
   @Get([`${NUMERIC_CUSTOMER_ID}/reset-summary`, `admin/customers/${NUMERIC_CUSTOMER_ID}/reset-summary`])
@@ -639,5 +686,41 @@ export class CustomerController {
       actionType: 'RESET',
     });
   }
-}
 
+  @Post([`${NUMERIC_CUSTOMER_ID}/initialize-temp-password`, `admin/customers/${NUMERIC_CUSTOMER_ID}/initialize-temp-password`])
+  @ApiOperation({ summary: 'Admin initializes configured temporary default password for a customer without an active password' })
+  async initializeTempPassword(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.initializeCustomerTempPassword(id, user);
+  }
+
+  @Get([`${NUMERIC_CUSTOMER_ID}/login-conflict`, `admin/customers/${NUMERIC_CUSTOMER_ID}/login-conflict`])
+  @ApiOperation({ summary: 'Inspect conflicting login accounts sharing email or mobile with this customer' })
+  async inspectLoginConflict(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.inspectCustomerLoginConflict(id, user);
+  }
+
+  @Post([`${NUMERIC_CUSTOMER_ID}/resolve-login-conflict`, `admin/customers/${NUMERIC_CUSTOMER_ID}/resolve-login-conflict`])
+  @ApiOperation({ summary: 'Verify and safely link an existing login account to this customer with audit logging' })
+  async resolveLoginConflict(
+    @Param('id') id: string,
+    @Body() body: { targetUserId: number; confirm?: boolean; reason?: string },
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.resolveCustomerLoginConflict(id, user, body);
+  }
+
+  @Post([`${NUMERIC_CUSTOMER_ID}/retry-login-provisioning`, `admin/customers/${NUMERIC_CUSTOMER_ID}/retry-login-provisioning`])
+  @ApiOperation({ summary: 'Retry login (default password) provisioning for a lead-converted customer whose provisioning FAILED/PENDING' })
+  async retryLoginProvisioning(
+    @Param('id') id: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.customerService.retryLoginProvisioning(id, user);
+  }
+}

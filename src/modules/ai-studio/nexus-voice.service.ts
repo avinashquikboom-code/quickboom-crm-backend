@@ -5,8 +5,9 @@ import { IntegrationSettingsService } from '../integration-settings/integration-
 import { NexusOrchestratorService } from './nexus-orchestrator.service';
 import { describeElevenLabsError } from '../integration-settings/elevenlabs-errors';
 
-type VoiceBinding = { user: any; expiresAt: number; used: boolean };
-type VoiceSession = { user: any; session: SpeechEngineSession; lastActive: number; controller: AbortController };
+type ProviderPolicy = { primaryProvider?: string; fallbackProvider?: string };
+type VoiceBinding = { user: any; expiresAt: number; used: boolean; policy: ProviderPolicy };
+type VoiceSession = { user: any; session: SpeechEngineSession; lastActive: number; controller: AbortController; policy: ProviderPolicy };
 
 @Injectable()
 export class NexusVoiceService implements OnModuleDestroy {
@@ -42,7 +43,7 @@ export class NexusVoiceService implements OnModuleDestroy {
     }
   }
 
-  async getSessionToken(user: any) {
+  async getSessionToken(user: any, policy: ProviderPolicy = {}) {
     const customerId = Number(user?.customerId);
     const userId = Number(user?.id);
     if (!Number.isInteger(customerId) || customerId < 1 || !Number.isInteger(userId) || userId < 1) {
@@ -58,7 +59,7 @@ export class NexusVoiceService implements OnModuleDestroy {
     if (!config.isEnabled) {
       throw new BadRequestException('Enable ElevenLabs in Admin Settings → Integrations to start voice sessions. Text chat remains available.');
     }
-    await this.startSpeechEngineBridge(config.apiKey);
+    await this.startSpeechEngineBridge(config.apiKey, config.speechEnginePort);
     const client = new ElevenLabsClient({ apiKey: config.apiKey });
     try {
       const token = await client.conversationalAi.conversations.getWebrtcToken({ agentId: config.speechEngineId, participantName: 'QB Nexus' });
@@ -66,7 +67,9 @@ export class NexusVoiceService implements OnModuleDestroy {
       const bindingId = randomBytes(24).toString('base64url');
       const now = Date.now();
       for (const [id, binding] of this.bindings) if (binding.expiresAt < now) this.bindings.delete(id);
-      this.bindings.set(bindingId, { user, expiresAt: Date.now() + 60_000, used: false });
+      // Keep the selected reasoning providers with the one-time binding. Only the two known fields are stored.
+      const providerPolicy = { primaryProvider: policy?.primaryProvider, fallbackProvider: policy?.fallbackProvider };
+      this.bindings.set(bindingId, { user, expiresAt: Date.now() + 60_000, used: false, policy: providerPolicy });
       return { token: token.token, bindingId, voiceId: config.voiceId || null };
     } catch (error: any) {
       const { status, detail, reason } = describeElevenLabsError(error);
@@ -89,11 +92,11 @@ export class NexusVoiceService implements OnModuleDestroy {
     const pending = this.pendingSessions.get(id);
     if (pending && pending.expiresAt >= Date.now()) {
       this.pendingSessions.delete(id);
-      this.attachBoundSession(id, user, pending.session);
+      this.attachBoundSession(id, user, pending.session, binding.policy);
     } else {
-      this.sessions.set(id, { user, session: null as any, lastActive: Date.now(), controller: new AbortController() });
+      this.sessions.set(id, { user, session: null as any, lastActive: Date.now(), controller: new AbortController(), policy: binding.policy });
     }
-    if (config.isEnabled) await this.startSpeechEngineBridge(config.apiKey);
+    if (config.isEnabled) await this.startSpeechEngineBridge(config.apiKey, config.speechEnginePort);
     return { bound: true };
   }
 
@@ -114,13 +117,13 @@ export class NexusVoiceService implements OnModuleDestroy {
       return;
     }
     if (state.lastActive < Date.now() - 5 * 60_000) { session.close(); return; }
-    this.attachBoundSession(conversationId, state.user, session);
+    this.attachBoundSession(conversationId, state.user, session, state.policy);
   }
 
-  private attachBoundSession(conversationId: string, user: any, session: SpeechEngineSession) {
+  private attachBoundSession(conversationId: string, user: any, session: SpeechEngineSession, policy: ProviderPolicy = {}) {
     const current = this.sessions.get(conversationId);
     current?.controller.abort();
-    const state: VoiceSession = { user, session, lastActive: Date.now(), controller: new AbortController() };
+    const state: VoiceSession = { user, session, lastActive: Date.now(), controller: new AbortController(), policy };
     this.sessions.set(conversationId, state);
     session.once('close', () => this.closeSession(conversationId));
     session.once('disconnected', () => this.closeSession(conversationId));
@@ -145,7 +148,7 @@ export class NexusVoiceService implements OnModuleDestroy {
     const current = [...(transcript || [])].reverse().find((item) => item.role === 'user')?.content?.trim();
     if (!current || current.length > 1200) return;
     try {
-      const result = await this.orchestrator.processMessage(state.user, current);
+      const result = await this.orchestrator.processMessage(state.user, current, undefined, undefined, state.policy);
       if (signal.aborted || !state.session?.isOpen) return;
       await state.session.sendResponse(this.streamSpeech(result.answer, signal));
     } catch (error: any) {
@@ -174,17 +177,22 @@ export class NexusVoiceService implements OnModuleDestroy {
 
   private bridgeStarted = false;
   private bridgeApiKey = '';
-  private async startSpeechEngineBridge(apiKey: string) {
-    if (this.bridgeStarted && this.bridgeApiKey === apiKey) return;
+  private bridgePort = 0;
+  private async startSpeechEngineBridge(apiKey: string, requestedPort?: number) {
+    const port = Number(requestedPort || process.env.ELEVENLABS_SPEECH_ENGINE_PORT || 3101);
+    if (this.bridgeStarted && this.bridgeApiKey === apiKey && this.bridgePort === port) return;
+    // A port equal to the API's own listener would fail listen() and take the API process down.
+    if (port === Number(process.env.PORT || 3000)) {
+      throw new BadRequestException('ELEVENLABS_SPEECH_ENGINE_PORT must be different from the API port.');
+    }
     if (this.server) {
       await this.server.stop().catch(() => undefined);
       this.server = null;
       this.bridgeStarted = false;
     }
-    const config = await this.integrations.getElevenLabsConfig();
     const server = new SpeechEngine.Server({
       apiKey,
-      port: Number(config.speechEnginePort || process.env.ELEVENLABS_SPEECH_ENGINE_PORT || 3101),
+      port,
       onInit: (conversationId, session) => this.attachSession(conversationId, session),
       onClose: (session) => { if (session.conversationId) this.closeSession(session.conversationId); },
       onDisconnect: (session) => { if (session.conversationId) this.closeSession(session.conversationId); },
@@ -192,8 +200,20 @@ export class NexusVoiceService implements OnModuleDestroy {
     });
     try {
       server.start();
+      // The SDK calls listen() without an error handler. Attach one before the async bind error fires,
+      // so an occupied port only disables voice and does not crash the API.
+      const httpServer = (server as any).httpServer;
+      httpServer?.on?.('error', (error: any) => {
+        this.logger.error(`[NEXUS_VOICE_BRIDGE_FAILED] ${error?.code || error?.name || 'Error'}`);
+        if (this.server === server) {
+          this.server = null;
+          this.bridgeStarted = false;
+          this.bridgeApiKey = '';
+        }
+      });
       this.server = server;
       this.bridgeApiKey = apiKey;
+      this.bridgePort = port;
       this.bridgeStarted = true;
     } catch (error: any) {
       this.bridgeStarted = false;

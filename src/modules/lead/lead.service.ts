@@ -1,3 +1,4 @@
+import { actorFromUser } from "../data-capture/lead-deletion-sync.util";
 import { pickPosProposal } from "../pos/pos-proposal-offer";
 import {
   BadRequestException,
@@ -9,8 +10,13 @@ import {
 } from "@nestjs/common";
 import { ModuleRef } from "@nestjs/core";
 import { LeadStatus } from "@prisma/client";
-import * as bcrypt from "bcrypt";
 import * as crypto from "crypto";
+import { CustomerLoginProvisioningService } from "../customer/customer-login-provisioning.service";
+import {
+  cleanLocationValue,
+  firstValidName,
+  isPlaceholderCustomerName,
+} from "../customer/customer-display.util";
 import { resolveCreatedFrom } from "../../common/utils/platform.util";
 import { LeadRepository } from "./lead.repository";
 import { NotificationService } from "../notification/notification.service";
@@ -55,6 +61,7 @@ import {
 } from "./lead-stage-automation.util";
 import { LeadStageWhatsappDeliveryService } from "./lead-stage-whatsapp-delivery.service";
 import { LeadStageEmailDeliveryService } from "./lead-stage-email-delivery.service";
+import { isLeadStageWon } from "../../common/utils/customer-account-state.util";
 import { PrismaService } from "../../prisma/prisma.service";
 import { LeadLimitService } from "../lead-limit/lead-limit.service";
 import { EmailService } from "../email/email.service";
@@ -73,6 +80,7 @@ import {
   WHATSAPP_ERROR_CODES,
 } from "../whatsapp/whatsapp.service";
 import { isUserSuperAdmin, isUserAdmin } from "../../common/utils/role.util";
+import { markCapturesLeadDeleted } from "../data-capture/lead-deletion-sync.util";
 import { ContactExtractor } from "../../common/utils/contact-extractor.util";
 import { S3Service } from "../s3/s3.service";
 import { SendDetailsService } from "../send-details/send-details.service";
@@ -150,6 +158,13 @@ export class LeadService {
     @Optional() private readonly moduleRef?: ModuleRef,
     @Optional() private readonly financialMetrics?: FinancialMetricsService,
   ) {}
+
+  private loginProvisioningSvc?: CustomerLoginProvisioningService;
+  private getLoginProvisioning(): CustomerLoginProvisioningService {
+    return (this.loginProvisioningSvc ??= new CustomerLoginProvisioningService(
+      this.prisma,
+    ));
+  }
 
   private getNotificationService(): NotificationService | null {
     if (!this.moduleRef) return null;
@@ -2946,6 +2961,29 @@ export class LeadService {
           ),
       );
 
+      // Revoke active Customer App sessions if a lead moves out of WON stage.
+      const movedToWon = isLeadStageWon({
+        status: updatedLead.status,
+        stage: { key: updatedLead.stage?.key || newStageName, name: updatedLead.stage?.name || newStageName },
+      });
+      if (!movedToWon) {
+        try {
+          const linkedCustomer = await this.prisma.customer?.findFirst?.({
+            where: { leadId: updatedLead.id, deletedAt: null },
+            select: { id: true },
+          });
+          if (linkedCustomer) {
+            await this.prisma.refreshToken?.updateMany?.({
+              where: {
+                isRevoked: false,
+                user: { customerId: linkedCustomer.id, employee: { is: null } },
+              },
+              data: { isRevoked: true },
+            });
+          }
+        } catch (_) {}
+      }
+
       const notifService = this.getNotificationService();
       let pushPromise = Promise.resolve();
       if (notifService) {
@@ -3574,6 +3612,7 @@ export class LeadService {
     accountProvisioned?: boolean;
     loginIdentifiers?: { email: boolean; mobile: boolean };
     provisioningError?: string;
+    provisioningStatus?: string;
     loginStatus?: string;
     lead?: { id: number; stage: string };
     customer?: {
@@ -3831,6 +3870,30 @@ export class LeadService {
         if (!customer.createdByEmployeeId && createdByEmpId) {
           updateData.createdByEmployeeId = createdByEmpId;
         }
+        const leadFullName = [updatedLead.firstName, updatedLead.lastName]
+          .filter(Boolean)
+          .join(" ")
+          .trim();
+        const validLeadBusiness = firstValidName(
+          updatedLead.companyName,
+          updatedLead.title,
+          leadFullName,
+        );
+        if (isPlaceholderCustomerName(customer.name) && validLeadBusiness) {
+          updateData.name = validLeadBusiness;
+        }
+        if (isPlaceholderCustomerName(customer.companyName) && validLeadBusiness) {
+          updateData.companyName = validLeadBusiness;
+        }
+        if (!cleanLocationValue(customer.city) && cleanLocationValue(updatedLead.city)) {
+          updateData.city = cleanLocationValue(updatedLead.city);
+        }
+        if (!cleanLocationValue(customer.state) && cleanLocationValue(updatedLead.state)) {
+          updateData.state = cleanLocationValue(updatedLead.state);
+        }
+        if (!cleanLocationValue(customer.address) && cleanLocationValue(updatedLead.address)) {
+          updateData.address = cleanLocationValue(updatedLead.address);
+        }
         if (Object.keys(updateData).length > 0) {
           const saveCustomer = (data: any) =>
             this.prisma.customer.update({
@@ -3858,16 +3921,16 @@ export class LeadService {
           .filter(Boolean)
           .join(" ")
           .trim();
-        const customerName = (
-          updatedLead.companyName ||
-          updatedLead.title ||
-          leadFullName ||
-          "Customer"
-        ).trim();
+        const resolvedBusinessName = firstValidName(
+          updatedLead.companyName,
+          updatedLead.title,
+          leadFullName,
+        );
+        const customerName = resolvedBusinessName || "Customer";
 
         const createData: any = {
           name: customerName,
-          companyName: updatedLead.companyName || customerName,
+          companyName: resolvedBusinessName || null,
           domain: updatedLead.website
             ? updatedLead.website.replace(/^https?:\/\//, "")
             : undefined,
@@ -3876,9 +3939,9 @@ export class LeadService {
           email: validLoginEmail,
           phone: normalizedPhone,
           alternatePhone: updatedLead.alternatePhone || null,
-          address: updatedLead.address || null,
-          city: updatedLead.city || null,
-          state: updatedLead.state || null,
+          address: cleanLocationValue(updatedLead.address),
+          city: cleanLocationValue(updatedLead.city),
+          state: cleanLocationValue(updatedLead.state),
           country: updatedLead.country || "India",
           pincode: updatedLead.pincode || null,
           customerType: "ENTERPRISE",
@@ -3930,282 +3993,65 @@ export class LeadService {
         );
       }
 
-      // 4. Create or Link Customer User Account
+      // 4. Create or link the customer login account and initialize the configured
+      // temporary default password (shared service; never overwrites a real password).
       let userCreated = false;
       let userExisted = false;
       let accountProvisioned = false;
       let loginPhoneAvailable = false;
-      let passwordSetupRequired = false;
+      let tempPasswordProvisioned = false;
       let provisioningError: string | undefined;
+      let provisioningStatus: string = "PENDING";
 
-      if (validLoginEmail) {
-        let customerUser: any = await this.prisma.user.findFirst({
-          where: {
-            email: { equals: validLoginEmail, mode: "insensitive" },
-            deletedAt: null,
-          },
-          include: { userRoles: { include: { role: true } } },
-        });
-
-        // Email is the stable account identity. A phone match with a different
-        // email must never cause another tenant's account to be reassigned.
-        if (!customerUser && normalizedPhone) {
-          customerUser = await this.prisma.user.findFirst({
-            where: { phone: normalizedPhone, deletedAt: null },
-            include: { userRoles: { include: { role: true } } },
-          });
-          if (
-            customerUser &&
-            String(customerUser.email).toLowerCase() !== validLoginEmail
-          ) {
-            provisioningError =
-              "The lead mobile number is already linked to a different login email.";
-            customerUser = null;
-          }
-        }
-
-        if (customerUser) {
-          userExisted = true;
-          const linkedEmployee = this.prisma.employee
-            ? await this.prisma.employee.findFirst({
-                where: { userId: customerUser.id },
-                select: { id: true, customerId: true },
-              })
-            : null;
-          const belongsToAnotherTenant = Boolean(
-            (linkedEmployee &&
-              Number(linkedEmployee.customerId) !== Number(customer.id)) ||
-            (customerUser.customerId &&
-              Number(customerUser.customerId) !== Number(customer.id)),
-          );
-          if (belongsToAnotherTenant) {
-            this.logger.warn(
-              `[LEAD_WON_CONVERSION] Existing login user #${customerUser.id} belongs to another tenant; not reassigning it to customer #${customer.id}.`,
-            );
-            provisioningError =
-              "This email already belongs to another customer account. Contact support to link it safely.";
-          } else if (!customerUser.isActive) {
-            provisioningError =
-              "The existing login account is inactive and was not reactivated.";
-          } else if (!customerUser.isVerified) {
-            passwordSetupRequired = true;
-            let customerRole: any = this.prisma.role
-              ? await this.prisma.role.findFirst({
-                  where: {
-                    customerId: customer.id,
-                    type: "CUSTOMER_ADMIN",
-                    deletedAt: null,
-                  },
-                })
+      {
+        const provisioned = await this.getLoginProvisioning().provision({
+          customerId: customer.id,
+          leadId,
+          // The customer's own email is what the customer types in the app; the lead email is the fallback.
+          loginEmail: (() => {
+            const ce = customer?.email
+              ? ContactExtractor.normalizeEmail(String(customer.email).trim())
               : null;
-            if (!customerRole && this.prisma.role?.create) {
-              customerRole = await this.prisma.role.create({
-                data: {
-                  customerId: customer.id,
-                  name: "Customer Administrator",
-                  type: "CUSTOMER_ADMIN",
-                  description: "Customer portal access",
-                },
-              });
-            }
-            const hasRole = (customerUser.userRoles || []).some(
-              (entry: any) =>
-                Number(entry.roleId ?? entry.role?.id) ===
-                Number(customerRole?.id),
-            );
-            if (customerRole && !hasRole && this.prisma.userRole?.create) {
-              await this.prisma.userRole.create({
-                data: { userId: customerUser.id, roleId: customerRole.id },
-              });
-            }
-            const setupLinkData: any = {};
-            if (!customerUser.customerId)
-              setupLinkData.customerId = customer.id;
-            if (normalizedPhone && !customerUser.phone) {
-              const phoneConflict = await this.prisma.user.findFirst({
-                where: { phone: normalizedPhone, deletedAt: null },
-                select: { id: true },
-              });
-              if (!phoneConflict) {
-                setupLinkData.phone = normalizedPhone;
-                loginPhoneAvailable = true;
-              }
-            } else if (
-              customerUser.phone &&
-              ContactExtractor.normalizePhoneNumber(customerUser.phone) ===
-                normalizedPhone
-            ) {
-              loginPhoneAvailable = true;
-            }
-            if (Object.keys(setupLinkData).length) {
-              await this.prisma.user.update({
-                where: { id: customerUser.id },
-                data: setupLinkData,
-              });
-            }
-            accountProvisioned = Boolean(customerRole);
-            if (!customerRole)
-              provisioningError =
-                "Customer role could not be provisioned for this workspace.";
-          } else {
-            let customerRole: any = this.prisma.role
-              ? await this.prisma.role.findFirst({
-                  where: {
-                    customerId: customer.id,
-                    type: "CUSTOMER_ADMIN",
-                    deletedAt: null,
-                  },
-                })
-              : null;
-            if (!customerRole && this.prisma.role?.create) {
-              customerRole = await this.prisma.role.create({
-                data: {
-                  customerId: customer.id,
-                  name: "Customer Administrator",
-                  type: "CUSTOMER_ADMIN",
-                  description: "Customer portal access",
-                },
-              });
-            }
-            const alreadyHasCustomerRole = (customerUser.userRoles || []).some(
-              (entry: any) =>
-                Number(entry.roleId ?? entry.role?.id) ===
-                Number(customerRole?.id),
-            );
-            if (
-              customerRole &&
-              !alreadyHasCustomerRole &&
-              this.prisma.userRole?.create
-            ) {
-              await this.prisma.userRole.create({
-                data: { userId: customerUser.id, roleId: customerRole.id },
-              });
-            }
-            const userUpdateData: any = {};
-            if (!customerUser.customerId)
-              userUpdateData.customerId = customer.id;
-            if (normalizedPhone) {
-              const existingPhone = customerUser.phone
-                ? ContactExtractor.normalizePhoneNumber(customerUser.phone)
-                : null;
-              if (existingPhone === normalizedPhone) {
-                loginPhoneAvailable = true;
-              } else if (!customerUser.phone) {
-                const phoneConflict = await this.prisma.user.findFirst({
-                  where: { phone: normalizedPhone, deletedAt: null },
-                  select: { id: true },
-                });
-                if (!phoneConflict) {
-                  userUpdateData.phone = normalizedPhone;
-                  loginPhoneAvailable = true;
-                }
-              }
-            }
-            if (Object.keys(userUpdateData).length) {
-              await this.prisma.user.update({
-                where: { id: customerUser.id },
-                data: userUpdateData,
-              });
-            }
-            accountProvisioned = Boolean(customerRole);
-            if (!customerRole)
-              provisioningError =
-                "Customer role could not be provisioned for this workspace.";
-            this.logger.log(
-              `[LEAD_WON_CONVERSION] Linked existing login user #${customerUser.id} to Customer #${customer.id}`,
-            );
-          }
-        } else {
-          let safePhone: string | null = normalizedPhone;
-          if (safePhone) {
-            const phoneConflict = await this.prisma.user.findFirst({
-              where: { phone: safePhone },
-              select: { id: true },
-            });
-            if (phoneConflict) {
-              safePhone = null;
-            }
-          }
-          loginPhoneAvailable = Boolean(safePhone);
-
-          // Use configured backend default password when present; otherwise seed an unguessable secret.
-          const configuredDefault =
-            process.env.CUSTOMER_DEFAULT_PASSWORD?.trim();
-          const initialSecret =
-            configuredDefault && configuredDefault.length >= 6
-              ? configuredDefault
-              : crypto.randomBytes(48).toString("base64url");
-          const passwordHash = await bcrypt.hash(initialSecret, 10);
-          const firstName =
-            updatedLead.firstName ||
-            customer?.name?.split(" ")[0] ||
-            "Customer";
-          const lastName =
+            return ce && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ce) ? ce : validLoginEmail;
+          })(),
+          phone: normalizedPhone || (customer?.phone ? ContactExtractor.normalizePhoneNumber(customer.phone) : null),
+          firstName:
+            updatedLead.firstName || customer?.name?.split(" ")[0] || "Customer",
+          lastName:
             updatedLead.lastName ||
             customer?.name?.split(" ").slice(1).join(" ") ||
-            "";
-
-          let customerRole: any = this.prisma.role
-            ? await this.prisma.role.findFirst({
-                where: {
-                  customerId: customer.id,
-                  type: "CUSTOMER_ADMIN",
-                  deletedAt: null,
-                },
-              })
-            : null;
-          if (!customerRole && this.prisma.role?.create) {
-            customerRole = await this.prisma.role.create({
-              data: {
-                customerId: customer.id,
-                name: "Customer Administrator",
-                type: "CUSTOMER_ADMIN",
-                description: "Customer portal access",
-              },
-            });
-          }
-
-          customerUser = await this.prisma.user.create({
-            data: {
-              customerId: customer.id,
-              email: validLoginEmail,
-              phone: safePhone,
-              firstName,
-              lastName,
-              passwordHash,
-              isActive: true,
-              isVerified: false,
-            },
-          });
-
-          if (customerRole && this.prisma.userRole) {
-            await this.prisma.userRole.create({
-              data: {
-                userId: customerUser.id,
-                roleId: customerRole.id,
-              },
-            });
-          }
-
-          userCreated = true;
-          passwordSetupRequired = true;
-          accountProvisioned = Boolean(customerRole);
-          if (!customerRole)
-            provisioningError =
-              "Customer role could not be provisioned for this workspace.";
+            "",
+          customerActive: customer.isActive !== false,
+          source: "LEAD_WON",
+        });
+        userCreated = provisioned.userCreated;
+        userExisted = provisioned.userExisted;
+        accountProvisioned = provisioned.success;
+        loginPhoneAvailable = provisioned.loginPhoneAvailable;
+        tempPasswordProvisioned = provisioned.passwordInitialized;
+        provisioningError = provisioned.error;
+        provisioningStatus = provisioned.status;
+        if (
+          provisioned.canonicalCustomerId &&
+          provisioned.canonicalCustomerId !== customer.id
+        ) {
           this.logger.log(
-            `[LEAD_WON_CONVERSION] Created Customer User login account #${customerUser.id}; password setup is required.`,
+            `[WON_CUSTOMER_LINK] Lead #${leadId} resolved canonical customer #${provisioned.canonicalCustomerId} (replacing #${customer.id})`,
+          );
+          const canonical = await this.prisma.customer.findUnique({
+            where: { id: provisioned.canonicalCustomerId },
+            include: { originLead: true },
+          });
+          if (canonical) {
+            customer = canonical;
+          }
+        }
+        if (!provisioned.success) {
+          this.logger.warn(
+            `[LEAD_WON_CONVERSION] Lead #${leadId} converted but login provisioning ${provisioned.status}: ${provisioned.error} (retry: POST /customers/${customer.id}/retry-login-provisioning)`,
           );
         }
-      } else {
-        provisioningError = normalizedEmail
-          ? "The lead email is not a valid login email address."
-          : "A valid email address is required to provision the customer login account.";
-        this.logger.log(
-          `[LEAD_WON_CONVERSION] Lead #${leadId} cannot provision login without valid email.`,
-        );
       }
-
       // 5. Update Lead convertedAt, status, and convertedByEmployeeId
       const wonAtTimestamp = updatedLead.convertedAt || new Date();
       if (this.prisma.lead) {
@@ -4248,13 +4094,14 @@ export class LeadService {
           `PlanAssignment: ${planAssignment?.status || "SKIPPED"}, POSProposal: ${posProposalLink?.status || "SKIPPED"}`,
       );
 
-      const loginStatus = !validLoginEmail
-        ? "EMAIL_REQUIRED"
-        : provisioningError
-          ? "PROVISIONING_BLOCKED"
-          : passwordSetupRequired
-            ? "PASSWORD_SETUP_REQUIRED"
-            : "EXISTING_ACCOUNT";
+      const loginStatus =
+        provisioningStatus === "PENDING"
+          ? "EMAIL_REQUIRED"
+          : provisioningStatus === "FAILED"
+            ? "PROVISIONING_FAILED"
+            : tempPasswordProvisioned
+              ? "TEMP_PASSWORD_READY"
+              : "EXISTING_ACCOUNT";
 
       return {
         success: accountProvisioned,
@@ -4290,6 +4137,7 @@ export class LeadService {
           mobile: Boolean(loginPhoneAvailable && accountProvisioned),
         },
         provisioningError,
+        provisioningStatus,
         loginStatus,
         assignedEmployeeId: customer.assignedEmployeeId || ownerEmpId,
         createdByEmployeeId: customer.createdByEmployeeId || createdByEmpId,
@@ -5772,11 +5620,183 @@ export class LeadService {
     }
   }
 
+  private assertSuperAdminHardDelete(
+    user: any,
+    options?: { confirm?: boolean; confirmation?: string; reason?: string },
+  ): string {
+    if (!isUserSuperAdmin(user)) {
+      throw new ForbiddenException(
+        "Only Super Admin can permanently delete leads.",
+      );
+    }
+    const isConfirmed =
+      options?.confirm === true ||
+      String(options?.confirmation || "").trim().toUpperCase() === "HARD DELETE";
+    if (!isConfirmed) {
+      throw new BadRequestException(
+        "Explicit confirmation (confirm: true) is required for permanent deletion.",
+      );
+    }
+    return String(options?.reason || "").trim() || "Permanent deletion by Super Admin";
+  }
+
+  private async hardDeleteLeadsTransaction(
+    leadRows: any[],
+    user: any,
+    deletionReason: string,
+  ) {
+    const leadIds = leadRows.map((l) => Number(l.id)).filter((n) => n > 0);
+    if (!leadIds.length) return { deletedCount: 0 };
+
+    const now = new Date();
+    const actor = actorFromUser(user);
+    const actorId = Number(user?.id) || null;
+    const actorName =
+      [user?.firstName, user?.lastName].filter(Boolean).join(" ") ||
+      user?.name ||
+      user?.email ||
+      "Super Admin";
+
+    return this.prisma.$transaction(async (tx: any) => {
+      // 1. Mark Data Capture records as LEAD_DELETED before removing the lead rows
+      const affectedCaptures = await markCapturesLeadDeleted(
+        tx,
+        leadIds,
+        actor,
+        now,
+        "LEAD_HARD_DELETE",
+      );
+
+      // 2. Detach references that should not be destroyed (or would block FK deletion)
+      await tx.customer?.updateMany?.({
+        where: { leadId: { in: leadIds } },
+        data: { leadId: null },
+      });
+      const quotationRes = await tx.quotation?.updateMany?.({
+        where: { leadId: { in: leadIds } },
+        data: { leadId: null },
+      });
+      await tx.commission?.updateMany?.({
+        where: { leadId: { in: leadIds } },
+        data: { leadId: null },
+      });
+      await tx.invoice?.updateMany?.({
+        where: { leadId: { in: leadIds } },
+        data: { leadId: null },
+      });
+      await tx.whatsAppConversation?.updateMany?.({
+        where: { linkedLeadId: { in: leadIds } },
+        data: { linkedLeadId: null },
+      });
+      await tx.emailLog?.updateMany?.({
+        where: { leadId: { in: leadIds } },
+        data: { leadId: null },
+      });
+
+      // 3. Remove lead-owned POS proposals, visits, notes, reminders, timelines, and attachments
+      const posProposalRes = await tx.posProposal?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.visitPhoto?.deleteMany?.({ where: { leadId: { in: leadIds } } });
+      const visitRes = await tx.visit?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadNote?.deleteMany?.({ where: { leadId: { in: leadIds } } });
+      await tx.leadActivityTimeline?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadReminder?.deleteMany?.({ where: { leadId: { in: leadIds } } });
+      await tx.leadStatusHistory?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadSocialProfile?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadImage?.deleteMany?.({ where: { leadId: { in: leadIds } } });
+      await tx.employeeLeadFavourite?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadPlanProposal?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.sendDetailsDelivery?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadStageWhatsAppDelivery?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+      await tx.leadStageEmailDelivery?.deleteMany?.({
+        where: { leadId: { in: leadIds } },
+      });
+
+      // 4. Permanently delete the Lead rows from the database
+      const deleted = await tx.lead.deleteMany({
+        where: { id: { in: leadIds } },
+      });
+
+      // 5. Record independent deletion audit logs
+      for (const lead of leadRows) {
+        const previousName =
+          lead.companyName ||
+          [lead.firstName, lead.lastName].filter(Boolean).join(" ").trim() ||
+          lead.title ||
+          `Lead #${lead.id}`;
+        await tx.deletionAuditLog?.create?.({
+          data: {
+            deletedRecordId: Number(lead.id),
+            recordType: "LEAD",
+            previousName,
+            referenceId: lead.phone || lead.email || null,
+            deletedById: actorId,
+            deletedByName: actorName,
+            deletedAt: now,
+            reason: deletionReason,
+            relatedCounts: {
+              posProposalsDeleted: posProposalRes?.count ?? 0,
+              visitsDeleted: visitRes?.count ?? 0,
+              quotationsUnlinked: quotationRes?.count ?? 0,
+              capturesMarkedDeleted: affectedCaptures.length,
+            },
+          },
+        });
+      }
+
+      await tx.auditLog?.create?.({
+        data: {
+          userId: actorId,
+          userName: actorName,
+          userRole: "SUPER_ADMIN",
+          source: "ADMIN_PANEL",
+          action: leadIds.length === 1 ? "PERMANENT_DELETE" : "BULK_PERMANENT_DELETE",
+          module: "CRM",
+          entityType: "Lead",
+          entityId: leadIds.length === 1 ? String(leadIds[0]) : undefined,
+          description: `Permanently hard-deleted ${deleted.count} lead(s). Reason: ${deletionReason}`,
+          method: "DELETE",
+          status: "SUCCESS",
+          details: {
+            leadIds,
+            reason: deletionReason,
+            deletedCount: deleted.count,
+            posProposalsDeleted: posProposalRes?.count ?? 0,
+            visitsDeleted: visitRes?.count ?? 0,
+            capturesMarkedDeleted: affectedCaptures.length,
+            timestamp: now.toISOString(),
+          },
+        },
+      });
+
+      return { deletedCount: deleted.count };
+    });
+  }
+
   async deleteLead(
     customerId: number | string | undefined,
     id: number | string,
     user?: any,
+    options?: { confirm?: boolean; confirmation?: string; reason?: string },
   ) {
+    const deletionReason = this.assertSuperAdminHardDelete(user, options);
     const numId = Number(id);
     if (isNaN(numId) || numId <= 0) {
       throw new BadRequestException(
@@ -5784,63 +5804,31 @@ export class LeadService {
       );
     }
     this.logger.log(
-      `[SINGLE_LEAD_DELETE] service deleting leadId=${numId} customerId=${customerId} userId=${user?.id}`,
+      `[SINGLE_LEAD_DELETE] permanent hard delete leadId=${numId} customerId=${customerId} userId=${user?.id}`,
     );
-    const lead = await this.getLeadById(customerId, numId, user);
+    const lead = await this.prisma.lead.findUnique({ where: { id: numId } });
     if (!lead) {
       throw new NotFoundException(`Lead with ID ${id} not found`);
     }
 
-    const numCustomerId =
-      customerId !== undefined && customerId !== null
-        ? Number(customerId)
-        : undefined;
-    const isSuperAdmin = isUserSuperAdmin(user);
-    const isAdmin = isUserAdmin(user) || isSuperAdmin;
-
-    if (!isSuperAdmin && numCustomerId && lead.customerId !== numCustomerId) {
-      throw new ForbiddenException(
-        "Lead does not belong to your company/tenant.",
-      );
-    }
-
-    if (user && !isAdmin) {
-      const isAssigned =
-        lead.assignedToId === user?.id ||
-        (user?.employee?.id && (lead as any).employeeId === user.employee.id) ||
-        lead.createdById === user?.id;
-
-      if (!isAssigned) {
-        throw new ForbiddenException(
-          "You do not have permission to delete this lead as it is not assigned to you.",
-        );
-      }
-    }
-
-    const res = await this.leadRepository.softDelete(customerId, id);
-    await this.leadRepository
-      .logTimeline(
-        lead.id,
-        "DELETED",
-        `Lead deleted by ${user?.firstName || user?.email || "User"}`,
-        {
-          deletedBy: user?.id,
-          employeeId: user?.employee?.id,
-          timestamp: new Date(),
-        },
-      )
-      .catch(() => {});
-
-    return res;
+    const res = await this.hardDeleteLeadsTransaction([lead], user, deletionReason);
+    return {
+      success: true,
+      deletionStatus: "PERMANENTLY_DELETED",
+      deletedCount: res.deletedCount,
+      id: numId,
+    };
   }
 
   async bulkDeleteLeads(
     customerId: number | string | undefined,
     user: any,
     ids: number[],
+    options?: { confirm?: boolean; confirmation?: string; reason?: string },
   ) {
+    const deletionReason = this.assertSuperAdminHardDelete(user, options);
     this.logger.log(
-      `[BULK_LEAD_DELETE] service bulk deleting ids=${JSON.stringify(ids)} count=${ids?.length} customerId=${customerId} userId=${user?.id}`,
+      `[BULK_LEAD_DELETE] permanent hard deleting ids=${JSON.stringify(ids)} count=${ids?.length} customerId=${customerId} userId=${user?.id}`,
     );
     if (!Array.isArray(ids) || ids.length === 0) {
       throw new BadRequestException("Lead IDs array must not be empty.");
@@ -5853,154 +5841,52 @@ export class LeadService {
       throw new BadRequestException("No valid lead IDs provided.");
     }
 
-    const numCustomerId =
-      customerId !== undefined && customerId !== null
-        ? Number(customerId)
-        : undefined;
-    const isSuperAdmin = isUserSuperAdmin(user);
-    const isAdmin = isUserAdmin(user) || isSuperAdmin;
-
-    const where: any = {
-      id: { in: uniqueIds },
-      deletedAt: null,
-    };
-    if (
-      !isSuperAdmin &&
-      numCustomerId !== undefined &&
-      !isNaN(numCustomerId) &&
-      numCustomerId > 0
-    ) {
-      where.customerId = numCustomerId;
-    }
-
     const existingLeads = await this.prisma.lead.findMany({
-      where,
-      include: {
-        convertedCustomer: { select: { id: true } },
-      },
+      where: { id: { in: uniqueIds } },
     });
 
     const leadMap = new Map<number, any>();
     existingLeads.forEach((l) => leadMap.set(l.id, l));
 
-    const results: Array<{ id: number; success: boolean; message?: string }> =
-      [];
-    const eligibleIdsToDelete: number[] = [];
+    const results: Array<{ id: number; success: boolean; message?: string }> = [];
+    const eligibleLeads: any[] = [];
 
     for (const id of uniqueIds) {
       const lead = leadMap.get(id);
-
       if (!lead) {
         results.push({
           id,
           success: false,
-          message: "Lead not found or does not belong to your company/tenant.",
+          message: "Lead not found.",
         });
         continue;
       }
-
-      if (!isSuperAdmin && numCustomerId && lead.customerId !== numCustomerId) {
-        results.push({
-          id,
-          success: false,
-          message: "Lead does not belong to your company/tenant.",
-        });
-        continue;
-      }
-
-      if (!isAdmin) {
-        const isAssigned =
-          lead.assignedToId === user?.id ||
-          (user?.employee?.id && lead.employeeId === user.employee.id) ||
-          lead.createdById === user?.id;
-
-        if (!isAssigned) {
-          results.push({
-            id,
-            success: false,
-            message:
-              "You do not have permission to delete this lead as it is not assigned to you.",
-          });
-          continue;
-        }
-      }
-
-      eligibleIdsToDelete.push(id);
+      eligibleLeads.push(lead);
     }
 
-    if (eligibleIdsToDelete.length > 0) {
-      await this.leadRepository.bulkSoftDelete(
-        eligibleIdsToDelete,
-        isSuperAdmin ? undefined : numCustomerId,
+    let deletedCount = 0;
+    if (eligibleLeads.length > 0) {
+      const res = await this.hardDeleteLeadsTransaction(
+        eligibleLeads,
+        user,
+        deletionReason,
       );
-
-      const deleteTimestamp = new Date();
-      for (const id of eligibleIdsToDelete) {
-        results.push({
-          id,
-          success: true,
-        });
-        await this.leadRepository
-          .logTimeline(
-            id,
-            "BULK_DELETE",
-            `Lead deleted by ${user?.firstName || user?.email || "User"}`,
-            {
-              deletedBy: user?.id,
-              employeeId: user?.employee?.id,
-              timestamp: deleteTimestamp,
-            },
-          )
-          .catch(() => {});
-      }
-
-      if (this.prisma && this.prisma.auditLog) {
-        await this.prisma.auditLog
-          .create({
-            data: {
-              customerId:
-                !isSuperAdmin && numCustomerId
-                  ? numCustomerId
-                  : user?.customerId || null,
-              userId: user?.id ? Number(user.id) : null,
-              userName:
-                [user?.firstName, user?.lastName].filter(Boolean).join(" ") ||
-                user?.email ||
-                "User",
-              userRole: user?.role || "USER",
-              source: user?.employee ? "MOBILE_APP" : "ADMIN_PANEL",
-              action: "BULK_DELETE",
-              module: "CRM",
-              entityType: "Lead",
-              description: `Bulk soft-deleted ${eligibleIdsToDelete.length} leads`,
-              endpoint: "/api/v1/leads/bulk",
-              method: "DELETE",
-              status: "SUCCESS",
-              details: {
-                requestedCount: uniqueIds.length,
-                deletedCount: eligibleIdsToDelete.length,
-                failedCount: uniqueIds.length - eligibleIdsToDelete.length,
-                leadIds: eligibleIdsToDelete,
-                deletedBy: user?.id,
-                employeeId: user?.employee?.id,
-                timestamp: deleteTimestamp.toISOString(),
-              },
-            },
-          })
-          .catch(() => {});
+      deletedCount = res.deletedCount;
+      for (const lead of eligibleLeads) {
+        results.push({ id: lead.id, success: true });
       }
     }
 
-    const deletedCount = eligibleIdsToDelete.length;
     const failedCount = results.filter((r) => !r.success).length;
 
     return {
       success: deletedCount > 0,
+      deletionStatus: "PERMANENTLY_DELETED",
       requested: uniqueIds.length,
       deleted: deletedCount,
-      deletedCount: deletedCount,
+      deletedCount,
       failed: failedCount,
-      ids: eligibleIdsToDelete,
+      ids: eligibleLeads.map((l) => l.id),
       results,
     };
   }

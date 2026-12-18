@@ -6,7 +6,10 @@ import {
   ForbiddenException,
   Logger,
   Optional,
+  ServiceUnavailableException,
 } from '@nestjs/common';
+import { PaymentVerificationSettingsService } from '../payment-verification/payment-verification-settings.service';
+import { fetchAppStoreTransactionInfo } from '../payment-verification/app-store-server-api';
 import { PrismaService } from '../../prisma/prisma.service';
 import { ScheduleService } from '../schedule/schedule.service';
 import { WorkService } from '../work/work.service';
@@ -23,7 +26,7 @@ import {
   RazorpayDynamicConfig,
   maskKeyId,
 } from '../integration-settings/integration-settings.service';
-import { PaymentMethod, SubscriptionStatus, InvoiceStatus, InstallmentStatus } from '@prisma/client';
+import { Prisma, PaymentMethod, SubscriptionStatus, InvoiceStatus, InstallmentStatus } from '@prisma/client';
 import {
   billingCycleDurationMonths,
   normalizeBillingCycle,
@@ -31,11 +34,16 @@ import {
 } from '../subscription/billing-cycle.util';
 import { extractDeliverableQuotas } from '../../common/utils/plan-deliverable.util';
 import {
+  calculateDefaultNextPaymentDate,
+  calculateSecondInstallmentDate,
   calculatePlanExpiry,
   resolvePlanSubscriptionDates,
   resolveSubscriptionActivationDate,
 } from '../../common/utils/subscription-date.util';
 import * as crypto from 'crypto';
+import { ModuleRef } from '@nestjs/core';
+import { computeAmounts, confirmedInvoiceReceived, pickPosInvoice } from '../customer/customer-plans.util';
+import { buildInvoicePricing } from '../customer/customer-pricing.util';
 const Razorpay = require('razorpay');
 import { EmailService } from '../email/email.service';
 import { EmailTemplateService, renderEmailTemplate } from '../email/email-template.service';
@@ -69,6 +77,8 @@ export class PaymentService {
     @Optional() private readonly invoiceService?: InvoiceService,
     @Optional() private readonly commissionService?: CommissionService,
     @Optional() private readonly planPurchaseNotificationsService?: PlanPurchaseNotificationsService,
+    @Optional() private readonly paymentVerificationSettings?: PaymentVerificationSettingsService,
+    @Optional() private readonly moduleRef?: ModuleRef,
   ) {}
 
   /**
@@ -180,7 +190,8 @@ export class PaymentService {
       ? proposalCtx.agreedPrice
       : resolvePlanPriceForCycle(plan, cycle);
 
-    const fullTaxAmount = Math.round(fullBasePrice * 0.18);
+    // Admin POS proposals are priced by POS (net total is final): no GST is added at checkout.
+    const fullTaxAmount = posCtx ? 0 : Math.round(fullBasePrice * 0.18);
     const fullTotalAmount = fullBasePrice + fullTaxAmount;
 
     // Determine payment option: FULL (100%), ADVANCE (50%), or BALANCE (remaining)
@@ -423,7 +434,7 @@ export class PaymentService {
     const fullBasePrice = proposalCtx
       ? proposalCtx.agreedPrice
       : resolvePlanPriceForCycle(plan, cycle);
-    const fullTaxAmount = Math.round(fullBasePrice * 0.18);
+    const fullTaxAmount = posCtx ? 0 : Math.round(fullBasePrice * 0.18);
     const fullTotalAmount = fullBasePrice + fullTaxAmount;
 
     // Calculate charged amount based on payment option
@@ -615,8 +626,11 @@ export class PaymentService {
         const halfTotal = Math.round(fullTotalAmount * 0.5 * 100) / 100;
         const halfBase = Math.round((halfTotal / 1.18) * 100) / 100;
         const halfTax = Math.round((halfTotal - halfBase) * 100) / 100;
-        const secondDueDate = new Date(startDate);
-        secondDueDate.setDate(secondDueDate.getDate() + 30);
+        const secondTotal = Math.round((fullTotalAmount - halfTotal) * 100) / 100;
+        const secondBase = Math.round((secondTotal / 1.18) * 100) / 100;
+        const secondTax = Math.round((secondTotal - secondBase) * 100) / 100;
+        const firstPaidAt = payment.createdAt ? new Date(payment.createdAt) : new Date();
+        const secondDueDate = calculateSecondInstallmentDate({ purchaseDate: firstPaidAt, startDate, endDate: expiryDate, durationMonths });
 
         await tx.subscriptionInstallment.create({
           data: {
@@ -629,11 +643,11 @@ export class PaymentService {
             taxAmount: halfTax,
             totalAmount: halfTotal,
             status: InstallmentStatus.PAID,
-            dueDate: startDate,
+            dueDate: firstPaidAt,
             expiryDate: secondDueDate,
             bufferDays: 0,
             bufferEndDate: secondDueDate,
-            paidAt: startDate,
+            paidAt: firstPaidAt,
             paymentHistoryId: payment.id,
             notes: '50% advance payment',
           },
@@ -646,9 +660,9 @@ export class PaymentService {
             installmentNumber: 2,
             totalInstallments: 2,
             title: 'Second Installment (50%)',
-            amount: halfBase,
-            taxAmount: halfTax,
-            totalAmount: halfTotal,
+            amount: secondBase,
+            taxAmount: secondTax,
+            totalAmount: secondTotal,
             status: InstallmentStatus.DUE,
             dueDate: secondDueDate,
             expiryDate: expiryDate,
@@ -693,12 +707,9 @@ export class PaymentService {
         include: { payments: true },
       });
 
+      const firstPaidAtForDue = payment.createdAt ? new Date(payment.createdAt) : new Date();
       const secondInstallmentDue = !isFullyPaid
-        ? (() => {
-            const d = new Date(startDate);
-            d.setDate(d.getDate() + 30);
-            return d;
-          })()
+        ? calculateSecondInstallmentDate({ purchaseDate: firstPaidAtForDue, startDate, endDate: expiryDate, durationMonths })
         : null;
 
       const invoiceStatus = isFullyPaid ? InvoiceStatus.PAID : InvoiceStatus.PARTIALLY_PAID;
@@ -1069,7 +1080,9 @@ export class PaymentService {
       const planId = Number(notes.planId);
       const billingCycle = notes.billingCycle || 'MONTHLY';
 
-      if (customerId && planId && paymentId && orderId) {
+      if (String(notes.kind) === 'BALANCE') {
+        await this.settleBalanceFromWebhook(notes, orderId, paymentId);
+      } else if (customerId && planId && paymentId && orderId) {
         // Webhook event already passed HMAC verification at entry point.
         // Use the trusted internal activation path that skips client-side signature re-check.
         try {
@@ -1126,7 +1139,7 @@ export class PaymentService {
 
     const cycle = normalizeBillingCycle(posCtx?.billingCycle || billingCycle);
     const basePrice = posCtx ? posCtx.agreedPrice : resolvePlanPriceForCycle(plan, cycle);
-    const tax = Math.round(basePrice * 0.18);
+    const tax = posCtx ? 0 : Math.round(basePrice * 0.18);
     const total = basePrice + tax;
     if (posCtx && params.paidAmountPaise != null && params.paidAmountPaise !== Math.round(total * 100)) {
       throw new BadRequestException(
@@ -1943,6 +1956,62 @@ export class PaymentService {
     return payload;
   }
 
+  /** Writes the App Store transaction record inside the same DB transaction as the payment it belongs to. */
+  private async recordAppStoreTransaction(
+    tx: Prisma.TransactionClient,
+    record: {
+      transactionId: string;
+      originalTransactionId: string | null;
+      productId: string;
+      bundleId: string;
+      environment: string;
+      purchaseType: string;
+      verificationStatus: string;
+      verificationMode: string;
+      signedTransactionInfo: string | null;
+      purchaseDate: unknown;
+      expiresDate: unknown;
+      customerId: number;
+      paymentHistoryId: number;
+    },
+  ) {
+    // Apple sends dates as epoch milliseconds.
+    const toDate = (value: unknown) => (value == null || value === '' ? null : new Date(Number(value)));
+    const data = {
+      originalTransactionId: record.originalTransactionId,
+      productId: record.productId,
+      bundleId: record.bundleId,
+      environment: record.environment,
+      purchaseType: record.purchaseType,
+      verificationStatus: record.verificationStatus,
+      verificationMode: record.verificationMode,
+      signedTransactionInfo: record.signedTransactionInfo,
+      purchaseDate: toDate(record.purchaseDate),
+      expiresDate: toDate(record.expiresDate),
+      customerId: record.customerId,
+      paymentHistoryId: record.paymentHistoryId,
+    };
+    await tx.appStoreTransaction.upsert({
+      where: { transactionId: record.transactionId },
+      create: { transactionId: record.transactionId, ...data },
+      update: data,
+    });
+  }
+
+  /**
+   * Lenient-mode helper: returns the decoded signed transaction when it verifies, otherwise null.
+   * A failed signature is logged and the store-reported purchase is still accepted (switch OFF).
+   */
+  private tryDecodeAppleJws(signedTransactionInfo?: string | null): Record<string, any> | null {
+    if (!signedTransactionInfo || !String(signedTransactionInfo).includes('.')) return null;
+    try {
+      return this.verifyAppleJws(String(signedTransactionInfo));
+    } catch (err: any) {
+      this.logger.warn(`[APPLE_IAP_JWS_UNVERIFIED] Signed transaction did not verify; using store-reported identifiers. ${err?.message}`);
+      return null;
+    }
+  }
+
   /**
    * Verifies StoreKit 2 / App Store transaction on backend and activates subscription or AI credits idempotently.
    */
@@ -1970,26 +2039,76 @@ export class PaymentService {
     });
     if (!activeCustomer) throw new NotFoundException('Active customer organization not found');
 
-    const expectedBundleId = process.env.APPLE_IAP_BUNDLE_ID || 'com.qbsuite.qbCustomer';
+    // "Restrict invalid payments" switch (Payment Verification settings, Super Admin).
+    // When App Store credentials are uploaded, Apple's App Store Server API is asked about every transaction.
+    //  - Apple confirms it: the purchase is VERIFIED and its records are written from Apple's response.
+    //  - Apple cannot confirm it (or no credentials are uploaded): switch ON rejects it; switch OFF accepts the
+    //    store-reported purchase as UNVERIFIED.
+    //  - When Apple does answer, that answer is final in both modes: a different transaction, product or bundle,
+    //    or a refunded/revoked transaction is always rejected.
+    const verificationPolicy = this.paymentVerificationSettings
+      ? await this.paymentVerificationSettings.getVerificationPolicy()
+      : null;
+    const restrictInvalidPayments = verificationPolicy?.restrictInvalidPayments === true;
+    const expectedBundleId =
+      verificationPolicy?.appStore?.bundleId || process.env.APPLE_IAP_BUNDLE_ID || 'com.qbsuite.qbCustomer';
     let verifiedTxId = String(dto.transactionId || '').trim();
     let verifiedOriginalTxId = String(dto.originalTransactionId || verifiedTxId).trim();
     let verifiedProductId = String(dto.productId || '').trim();
     let environment = String(dto.environment || 'Production');
+    let appleVerified = false;
+    let appleSignedTransaction: string | null = null;
+    let appleDecoded: Record<string, any> | null = null;
 
-    if (dto.signedTransactionInfo && String(dto.signedTransactionInfo).includes('.')) {
-      const decoded = this.verifyAppleJws(dto.signedTransactionInfo);
+    const adoptAppleTransaction = (decoded: Record<string, any>) => {
+      if (decoded.transactionId && String(decoded.transactionId) !== verifiedTxId) {
+        throw new BadRequestException('Apple returned a different transaction than the one submitted.');
+      }
       if (decoded.bundleId && decoded.bundleId !== expectedBundleId) {
         throw new BadRequestException(`Apple bundleId mismatch (${decoded.bundleId}).`);
       }
       if (decoded.revocationDate) {
         throw new BadRequestException('This Apple transaction has been refunded or revoked.');
       }
-      if (decoded.transactionId) verifiedTxId = String(decoded.transactionId);
+      if (decoded.productId && dto.productId && String(decoded.productId) !== String(dto.productId)) {
+        throw new BadRequestException('Product does not match the Apple transaction.');
+      }
       if (decoded.originalTransactionId) verifiedOriginalTxId = String(decoded.originalTransactionId);
       if (decoded.productId) verifiedProductId = String(decoded.productId);
       if (decoded.environment) environment = String(decoded.environment);
-    } else if (!dto.signedTransactionInfo) {
-      throw new BadRequestException('Signed StoreKit 2 transaction (signedTransactionInfo) is required for server verification.');
+      appleDecoded = decoded;
+    };
+
+    let lookupFailure: any = null;
+    let signedFromApple: string | null = null;
+    if (!verificationPolicy?.appStore) {
+      lookupFailure = new ServiceUnavailableException(
+        'Payment verification is not configured. Ask a Super Admin to upload the App Store credentials in IAP Settings.',
+      );
+    } else {
+      try {
+        signedFromApple = await fetchAppStoreTransactionInfo({
+          transactionId: verifiedTxId,
+          environment: verificationPolicy.environment,
+          credentials: verificationPolicy.appStore,
+        });
+      } catch (err) {
+        lookupFailure = err;
+      }
+    }
+
+    if (signedFromApple) {
+      adoptAppleTransaction(this.verifyAppleJws(signedFromApple));
+      appleVerified = true;
+      appleSignedTransaction = signedFromApple;
+    } else if (restrictInvalidPayments) {
+      throw lookupFailure ?? new ServiceUnavailableException('Apple could not confirm this purchase. Please try again.');
+    } else {
+      this.logger.warn(
+        `[APPLE_IAP_UNVERIFIED] Accepting store-reported purchase txId=${verifiedTxId} (switch off): ${lookupFailure?.message ?? 'no App Store response'}`,
+      );
+      const signedFromClient = this.tryDecodeAppleJws(dto.signedTransactionInfo);
+      if (signedFromClient) adoptAppleTransaction(signedFromClient);
     }
 
     if (!verifiedTxId || !verifiedProductId) {
@@ -2022,6 +2141,20 @@ export class PaymentService {
     }
 
     const purchaseType = dto.purchaseType || (verifiedProductId.includes('.aicredits.') ? 'AI_CREDITS' : 'SUBSCRIPTION');
+    const decodedForRecord = appleDecoded as Record<string, any> | null;
+    const appStoreRecord = {
+      transactionId: verifiedTxId,
+      originalTransactionId: verifiedOriginalTxId,
+      productId: verifiedProductId,
+      bundleId: expectedBundleId,
+      environment,
+      purchaseType,
+      verificationStatus: appleVerified ? 'VERIFIED' : 'UNVERIFIED',
+      verificationMode: restrictInvalidPayments ? 'STRICT' : 'LENIENT',
+      signedTransactionInfo: appleSignedTransaction,
+      purchaseDate: decodedForRecord?.purchaseDate ?? null,
+      expiresDate: decodedForRecord?.expiresDate ?? null,
+    };
 
     if (purchaseType === 'AI_CREDITS') {
       const packCredits = Number(dto.credits || verifiedProductId.split('.').pop() || 0);
@@ -2049,6 +2182,7 @@ export class PaymentService {
             transactionId: txnRef,
           },
         });
+        await this.recordAppStoreTransaction(tx, { ...appStoreRecord, customerId, paymentHistoryId: payment.id });
         const receiptNo = `REC-${new Date().getFullYear()}-${String(payment.id).padStart(6, '0')}`;
         await tx.paymentHistory.update({
           where: { id: payment.id },
@@ -2130,6 +2264,7 @@ export class PaymentService {
         },
       });
 
+      await this.recordAppStoreTransaction(tx, { ...appStoreRecord, customerId, paymentHistoryId: payment.id });
       const subscriptionDates = resolvePlanSubscriptionDates(payment.createdAt, durationMonths, dto.activationDate);
       let sub = await tx.customerSubscription.findFirst({
         where: { customerId, deletedAt: null },
@@ -2286,6 +2421,270 @@ export class PaymentService {
       throw new BadRequestException('The plan in this proposal is no longer available. Please contact your account manager for a new proposal.');
     }
     return plan;
+  }
+
+  // ==========================================
+  // Outstanding-balance payment (partially paid POS invoice / installment plan)
+  // ==========================================
+
+  /**
+   * Resolves what a balance payment settles, from server records only: the customer's own subscription
+   * -> its POS invoice (whole outstanding balance) or its next unpaid installment.
+   */
+  private async resolveBalanceTarget(customerId: number, subscriptionIdRaw: unknown) {
+    const subscriptionId = Number(subscriptionIdRaw);
+    if (!subscriptionId || isNaN(subscriptionId)) throw new BadRequestException('A valid subscriptionId is required.');
+    const sub = await this.prisma.customerSubscription.findFirst({
+      where: { id: subscriptionId, customerId, deletedAt: null },
+      include: {
+        plan: true,
+        invoices: { where: { deletedAt: null }, include: { payments: true, items: true } },
+        installments: { where: { deletedAt: null }, include: { paymentHistory: { select: { status: true } } } },
+        payments: true,
+      },
+    });
+    // Same response for "not found" and "someone else's": ownership is never revealed.
+    if (!sub) throw new NotFoundException('Subscription not found.');
+    if (sub.status === SubscriptionStatus.CANCELED || sub.status === SubscriptionStatus.EXPIRED) {
+      throw new BadRequestException('This plan is no longer open for payment.');
+    }
+    const posInvoice = pickPosInvoice(sub);
+    const amounts = computeAmounts(sub, posInvoice);
+    if (amounts.basis === 'PAYMENTS' || amounts.balance <= 0.01) {
+      throw new BadRequestException('There is no outstanding balance on this plan.');
+    }
+    if (posInvoice) {
+      return { sub, kind: 'INVOICE' as const, invoice: posInvoice, installment: null, amountDue: amounts.balance };
+    }
+    const next = (sub.installments || [])
+      .filter((i: any) => String(i.status).toUpperCase() !== 'PAID' && String(i.status).toUpperCase() !== 'CANCELLED')
+      .sort((a: any, b: any) => a.installmentNumber - b.installmentNumber)[0];
+    if (!next) throw new BadRequestException('There is no outstanding balance on this plan.');
+    return { sub, kind: 'INSTALLMENT' as const, invoice: null, installment: next, amountDue: Number(next.totalAmount) };
+  }
+
+  private resolveBalanceChargeAmount(target: any, option?: string): { amount: number; option: 'FULL' | 'ADVANCE' } {
+    const normalized = String(option || 'FULL').toUpperCase() === 'ADVANCE' ? 'ADVANCE' : 'FULL';
+    const paidSoFar = Number(target?.invoice?.paidAmount || 0);
+    if (normalized === 'ADVANCE' && target?.kind === 'INVOICE' && paidSoFar <= 0.01) {
+      return { amount: Math.round(target.amountDue * 0.5 * 100) / 100, option: 'ADVANCE' };
+    }
+    return { amount: target.amountDue, option: 'FULL' };
+  }
+
+  async createBalanceOrder(user: any, dto: { subscriptionId: number | string; paymentOption?: string }, customerId?: number) {
+    const cid = Number(customerId ?? user?.customerId);
+    if (!cid || isNaN(cid)) throw new ForbiddenException('User does not belong to any customer organization');
+    const target = await this.resolveBalanceTarget(cid, dto.subscriptionId);
+    const { amount: chargeRupees, option: paymentOption } = this.resolveBalanceChargeAmount(target, dto?.paymentOption);
+    const amountInPaise = Math.round(chargeRupees * 100);
+    const { instance, config } = await this.getRazorpayClient();
+    let order: any;
+    try {
+      order = await instance.orders.create({
+        amount: amountInPaise,
+        currency: 'INR',
+        receipt: `bal_${cid}_${Date.now().toString(36)}`,
+        notes: {
+          customerId: String(cid),
+          kind: 'BALANCE',
+          subscriptionId: String(target.sub.id),
+          paymentOption,
+          ...(target.invoice ? { invoiceId: String(target.invoice.id) } : {}),
+          ...(target.installment ? { installmentId: String(target.installment.id) } : {}),
+        },
+      });
+      if (!order?.id) throw new Error('Razorpay returned an empty order response.');
+    } catch (err: any) {
+      const desc = err?.error?.description || err?.message || 'Failed to create payment order.';
+      this.logger.error(`[BALANCE_ORDER_FAILED] customer=${cid} sub=${target.sub.id} ${desc}`);
+      throw new BadRequestException(`Payment order could not be created: ${desc}`);
+    }
+    const customer = await this.prisma.customer.findUnique({ where: { id: cid } });
+    return {
+      success: true,
+      orderId: order.id,
+      amount: amountInPaise,
+      totalAmountRupees: chargeRupees,
+      paymentOption,
+      currency: 'INR',
+      razorpayKeyId: config.keyId,
+      subscriptionId: target.sub.id,
+      planName: target.sub.plan?.name,
+      // Same persisted POS breakdown the plan card shows; the charged amount is always `amount` above.
+      pricing: target.invoice
+        ? buildInvoicePricing(target.invoice, confirmedInvoiceReceived(target.invoice.payments || []), target.amountDue)
+        : null,
+      customer: {
+        id: cid,
+        name: customer?.companyName || customer?.name || 'QuikBoom Customer',
+        email: customer?.email || user?.email || '',
+        phone: customer?.phone || user?.phone || '',
+      },
+    };
+  }
+
+  async verifyBalancePayment(
+    user: any,
+    dto: { subscriptionId: number | string; razorpay_order_id: string; razorpay_payment_id: string; razorpay_signature: string },
+    customerId?: number,
+  ) {
+    const cid = Number(customerId ?? user?.customerId);
+    if (!cid || isNaN(cid)) throw new ForbiddenException('User does not belong to any customer organization');
+    const { razorpay_order_id: orderId, razorpay_payment_id: paymentId, razorpay_signature: signature } = dto;
+
+    // 1. Gateway signature (HMAC) - the Flutter callback alone is never proof of payment.
+    const rzp = await this.integrationSettingsService.getRazorpayConfig();
+    if (!rzp.isConfigured || !rzp.isEnabled || !rzp.keySecret) {
+      throw new BadRequestException('Razorpay payment gateway is not available.');
+    }
+    const expected = crypto.createHmac('sha256', rzp.keySecret).update(`${orderId}|${paymentId}`).digest('hex');
+    if (expected !== signature) {
+      this.logger.error(`[BALANCE_SIGNATURE_MISMATCH] order=${orderId} payment=${paymentId} customer=${cid}`);
+      throw new BadRequestException('Payment signature verification failed. Transaction rejected.');
+    }
+
+    // 2. The order must be the one we created for this customer + subscription, and be fully paid for the amount we compute now.
+    const target = await this.resolveBalanceTarget(cid, dto.subscriptionId).catch(async (err) => {
+      // After a first successful verify the balance is gone: a retry of the same payment must still answer idempotently.
+      const done = await this.prisma.invoicePayment.findFirst({ where: { customerId: cid, gatewayPaymentId: paymentId } });
+      if (done) return null;
+      throw err;
+    });
+    if (!target) return { success: true, alreadyProcessed: true, subscriptionId: Number(dto.subscriptionId) };
+
+    let order: any;
+    try {
+      const { instance } = await this.getRazorpayClient();
+      order = await instance.orders.fetch(orderId);
+    } catch (err: any) {
+      this.logger.error(`[BALANCE_VERIFY] Could not fetch Razorpay order ${orderId}: ${err?.message}`);
+      throw new BadRequestException('Payment received, but the order could not be confirmed yet. Please retry shortly.');
+    }
+    const notes = order?.notes || {};
+    const { amount: expectedRupees } = this.resolveBalanceChargeAmount(target, notes.paymentOption);
+    const orderOk =
+      String(notes.kind) === 'BALANCE' &&
+      String(notes.customerId) === String(cid) &&
+      String(notes.subscriptionId) === String(target.sub.id) &&
+      Number(order?.amount) === Math.round(expectedRupees * 100) &&
+      Number(order?.amount_paid ?? order?.amount) >= Number(order?.amount);
+    if (!orderOk) {
+      this.logger.error(
+        `[BALANCE_ORDER_MISMATCH] order=${orderId} customer=${cid} sub=${target.sub.id} orderAmount=${order?.amount} expected=${Math.round(expectedRupees * 100)} notes=${JSON.stringify(notes)}`,
+      );
+      throw new BadRequestException('The payment does not match this plan balance. Please contact support.');
+    }
+
+    // 3. Settle exactly once (verify + webhook / double tap serialise on the gateway payment id).
+    return this.settleBalanceTarget(cid, target, orderId, paymentId, user, expectedRupees);
+  }
+
+  /**
+   * Records a verified gateway payment against the plan's outstanding balance (POS invoice or
+   * installment). Idempotent per gateway payment id, so the client verify call, a Razorpay webhook
+   * retry and a double tap can never record the same money twice or activate twice. Activation /
+   * calendar generation is decided by InvoiceService.recordPayment -> syncPosInvoicePayment
+   * (partial payments never activate unless the configured partial-payment policy allows it).
+   */
+  private async settleBalanceTarget(cid: number, target: any, orderId: string, paymentId: string, user: any, chargeAmount?: number) {
+    const settleRupees = chargeAmount ?? target.amountDue;
+    return this.prisma.$transaction(
+      async (tx: any) => {
+        await lockPaymentForActivation(tx, paymentId);
+        const existing = await tx.invoicePayment.findFirst({ where: { customerId: cid, gatewayPaymentId: paymentId } });
+        if (existing) {
+          return { success: true, alreadyProcessed: true, subscriptionId: target.sub.id, invoiceId: existing.invoiceId };
+        }
+        const paidAt = new Date();
+        if (target.kind === 'INVOICE' && target.invoice && this.invoiceService) {
+          const result: any = await this.invoiceService.recordPayment(
+            cid,
+            target.invoice.id,
+            {
+              amount: settleRupees,
+              paymentMode: 'ONLINE',
+              paymentMethod: 'RAZORPAY',
+              paymentDate: paidAt.toISOString(),
+              transactionRef: `TXN-${paymentId}`,
+              gatewayPaymentId: paymentId,
+              remarks: 'Customer App balance payment',
+            } as any,
+            user,
+          );
+          await this.prisma.invoicePayment.update({
+            where: { id: result.payment.id },
+            data: { gatewayPaymentId: paymentId, gatewayOrderId: orderId },
+          });
+          return {
+            success: true,
+            subscriptionId: target.sub.id,
+            invoiceId: target.invoice.id,
+            paidAmount: result.paidAmount,
+            balanceAmount: result.balanceAmount,
+            invoiceStatus: result.invoiceStatus,
+          };
+        }
+        if (target.kind === 'INSTALLMENT' && target.installment && this.moduleRef) {
+          const { InstallmentService } = require('../subscription/installment.service');
+          const installments = this.moduleRef.get(InstallmentService, { strict: false });
+          const res = await installments.payInstallment(cid, target.installment.id, {
+            amount: target.amountDue,
+            paymentMethod: PaymentMethod.RAZORPAY,
+            transactionId: `TXN-${paymentId}`,
+            orderId,
+          });
+          return { success: true, subscriptionId: target.sub.id, installmentId: target.installment.id, ...res };
+        }
+        throw new BadRequestException('This balance cannot be settled online.');
+      },
+      { timeout: 60000, maxWait: 10000 },
+    );
+  }
+
+  /**
+   * Webhook path for Customer App balance orders (notes.kind === 'BALANCE'). The webhook HMAC is
+   * already verified; the order is still fetched from Razorpay and must match this customer, plan
+   * and the balance computed now, exactly like the client verify call. Never throws to the gateway.
+   */
+  private async settleBalanceFromWebhook(notes: any, orderId: string, paymentId: string) {
+    const cid = Number(notes?.customerId);
+    const subscriptionId = Number(notes?.subscriptionId);
+    if (!cid || !subscriptionId || !orderId || !paymentId) {
+      this.logger.warn(`[WEBHOOK_BALANCE_SKIP] Insufficient notes: ${JSON.stringify({ cid, subscriptionId, orderId, paymentId })}`);
+      return;
+    }
+    try {
+      const target = await this.resolveBalanceTarget(cid, subscriptionId).catch(async (err) => {
+        const done = await this.prisma.invoicePayment.findFirst({ where: { customerId: cid, gatewayPaymentId: paymentId } });
+        if (done) return null;
+        throw err;
+      });
+      if (!target) {
+        this.logger.log(`[WEBHOOK_BALANCE_IDEMPOTENT] Payment ${paymentId} already recorded.`);
+        return;
+      }
+      const { instance } = await this.getRazorpayClient();
+      const order: any = await instance.orders.fetch(orderId);
+      const n = order?.notes || {};
+      const { amount: expectedRupees } = this.resolveBalanceChargeAmount(target, n.paymentOption);
+      const orderOk =
+        String(n.kind) === 'BALANCE' &&
+        String(n.customerId) === String(cid) &&
+        String(n.subscriptionId) === String(target.sub.id) &&
+        Number(order?.amount) === Math.round(expectedRupees * 100) &&
+        Number(order?.amount_paid ?? 0) >= Number(order?.amount);
+      if (!orderOk) {
+        this.logger.error(
+          `[WEBHOOK_BALANCE_MISMATCH] order=${orderId} payment=${paymentId} customer=${cid} sub=${target.sub.id} orderAmount=${order?.amount} paid=${order?.amount_paid} expected=${Math.round(expectedRupees * 100)} — needs manual review`,
+        );
+        return;
+      }
+      const res: any = await this.settleBalanceTarget(cid, target, orderId, paymentId, null, expectedRupees);
+      this.logger.log(`[WEBHOOK_BALANCE_SETTLED] customer=${cid} sub=${target.sub.id} payment=${paymentId} alreadyProcessed=${Boolean(res?.alreadyProcessed)}`);
+    } catch (err: any) {
+      this.logger.error(`[WEBHOOK_BALANCE_FAILED] customer=${cid} sub=${subscriptionId} payment=${paymentId} — ${err?.message}`);
+    }
   }
 
   /** The paid Razorpay order must be this customer's order for this proposal and amount. */

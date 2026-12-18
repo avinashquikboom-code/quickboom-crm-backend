@@ -191,7 +191,8 @@ export const INTEGRATION_REGISTRY: IntegrationDefinition[] = [
     category: "AI",
     fields: [
       { key: "apiKey", label: "API Key", secret: true, required: true },
-      { key: "model", label: "Model", group: "config", placeholder: "claude-3-5-sonnet-20241022" },
+      { key: "model", label: "Model", group: "config", placeholder: "claude-sonnet-5-5" },
+      { key: "maxTokens", label: "Max Tokens", group: "config", type: "number", min: 1, max: 64000, placeholder: "1024" },
       { key: "isDefault", label: "Default AI Provider", type: "boolean", group: "config" },
     ],
   },

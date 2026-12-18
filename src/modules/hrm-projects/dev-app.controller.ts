@@ -423,6 +423,16 @@ export class DevAppController {
     );
   }
 
+  @Post('tasks/:taskId/attachments')
+  addTaskAttachments(
+    @CurrentCustomer() tenantId: number,
+    @Param('taskId', ParseIntPipe) taskId: number,
+    @Body() body: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.addTaskAttachments(tenantId, taskId, body, user);
+  }
+
   @Post('issues/:issueId/attachments')
   addIssueAttachments(
     @CurrentCustomer() tenantId: number,
@@ -522,8 +532,11 @@ export class DevAppController {
   }
 
   @Get('attachments/signed-url')
-  getSignedAttachmentUrl(@Query('key') key: string) {
-    return this.service.getSignedAttachmentUrl(key);
+  getSignedAttachmentUrl(
+    @CurrentCustomer() tenantId: number,
+    @Query('key') key: string,
+  ) {
+    return this.service.getSignedAttachmentUrl(key, tenantId);
   }
 
   @Get('skills')

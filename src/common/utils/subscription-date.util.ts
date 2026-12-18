@@ -323,3 +323,69 @@ export function generateMonthlyScheduleIntervals(
 
   return intervals;
 }
+
+/**
+ * Default next scheduled payment date for a subscription with an outstanding balance.
+ * Calculates the midpoint of the selected subscription duration from the base date
+ * (first successful payment date or start date) using actual calendar days:
+ *   - Monthly (1 month): ~15 days
+ *   - Quarterly (3 months): ~45 days
+ *   - Half-Yearly (6 months): ~90 days
+ *   - Yearly (12 months): ~182 days
+ */
+export function calculateDefaultNextPaymentDate(
+  baseDate: Date | string,
+  durationMonths = 1,
+): Date {
+  const d = new Date(baseDate);
+  const startUtc = new Date(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0),
+  );
+  const months = Math.max(1, Number(durationMonths) || 1);
+  const periodEnd = calculatePlanExpiry(startUtc, months);
+  const durationDays = Math.max(
+    2,
+    Math.floor((periodEnd.getTime() - startUtc.getTime()) / 86400000),
+  );
+  const offsetDays = Math.max(1, Math.floor(durationDays / 2));
+  return new Date(
+    Date.UTC(
+      startUtc.getUTCFullYear(),
+      startUtc.getUTCMonth(),
+      startUtc.getUTCDate() + offsetDays,
+      0,
+      0,
+      0,
+      0,
+    ),
+  );
+}
+
+/**
+ * Second (50%) installment date: purchase date + half of the ACTUAL subscription period
+ * (end - start in whole UTC calendar days). 1 month ~ +15d, quarterly ~ +45d, half-yearly ~ +90d,
+ * yearly ~ +182d. Pure UTC date arithmetic, so there are no month-end or timezone off-by-one issues.
+ * Falls back to the billing-cycle midpoint when the period dates are missing or invalid.
+ */
+export function calculateSecondInstallmentDate(opts: {
+  purchaseDate: Date | string;
+  startDate?: Date | string | null;
+  endDate?: Date | string | null;
+  durationMonths?: number;
+}): Date {
+  const purchase = new Date(opts.purchaseDate);
+  const base = new Date(Date.UTC(purchase.getUTCFullYear(), purchase.getUTCMonth(), purchase.getUTCDate()));
+  const start = opts.startDate ? new Date(opts.startDate) : null;
+  const end = opts.endDate ? new Date(opts.endDate) : null;
+  if (start && end && !Number.isNaN(start.getTime()) && !Number.isNaN(end.getTime()) && end > start) {
+    const dayMs = 86400000;
+    const startDay = Date.UTC(start.getUTCFullYear(), start.getUTCMonth(), start.getUTCDate());
+    const endDay = Date.UTC(end.getUTCFullYear(), end.getUTCMonth(), end.getUTCDate());
+    const totalDays = Math.round((endDay - startDay) / dayMs);
+    if (totalDays >= 2) {
+      const offset = Math.max(1, Math.floor(totalDays / 2));
+      return new Date(base.getTime() + offset * dayMs);
+    }
+  }
+  return calculateDefaultNextPaymentDate(base, opts.durationMonths ?? 1);
+}

@@ -5,6 +5,8 @@ import {
   BadRequestException,
   ConflictException,
   NotFoundException,
+  HttpException,
+  HttpStatus,
   Logger,
   Optional,
   Inject,
@@ -40,7 +42,7 @@ import { WHATSAPP_EVENT_KEYS } from '../../common/constants/whatsapp-events';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { NotificationService } from '../notification/notification.service';
 import { PlanScheduleGateway } from '../work/plan-schedule.gateway';
-import { assertCustomerAccountActive, isUserOfDeletedCustomer } from '../../common/utils/customer-account-state.util';
+import { assertCustomerAccountActive, assertCustomerLeadWon, isUserOfDeletedCustomer } from '../../common/utils/customer-account-state.util';
 import {
   ALL_STANDARD_MODULES,
   ROLE_PERMISSION_DEFAULTS,
@@ -57,6 +59,46 @@ import {
 export class AuthService {
   private readonly logger = new Logger(AuthService.name);
   private readonly refreshGraceCache = new Map<string, { response: any; expiresAt: number }>();
+  private readonly loginAttempts = new Map<string, { count: number; resetAt: number }>();
+  private static readonly LOGIN_RATE_LIMIT_MAX = 15;
+  private static readonly LOGIN_RATE_LIMIT_WINDOW_MS = 5 * 60 * 1000;
+
+  private assertLoginRateLimit(identifier: string) {
+    if (!identifier) return;
+    const now = Date.now();
+    const entry = this.loginAttempts.get(identifier);
+    if (entry && entry.resetAt > now && entry.count >= AuthService.LOGIN_RATE_LIMIT_MAX) {
+      throw new HttpException(
+        {
+          statusCode: HttpStatus.TOO_MANY_REQUESTS,
+          message: 'Too many failed login attempts. Please wait a few minutes before trying again.',
+          code: 'TOO_MANY_LOGIN_ATTEMPTS',
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (entry && entry.resetAt <= now) {
+      this.loginAttempts.delete(identifier);
+    }
+  }
+
+  private recordFailedLoginAttempt(identifier: string) {
+    if (!identifier) return;
+    const now = Date.now();
+    const entry = this.loginAttempts.get(identifier);
+    if (!entry || entry.resetAt <= now) {
+      this.loginAttempts.set(identifier, {
+        count: 1,
+        resetAt: now + AuthService.LOGIN_RATE_LIMIT_WINDOW_MS,
+      });
+    } else {
+      entry.count += 1;
+    }
+  }
+
+  private clearLoginAttempts(identifier: string) {
+    if (identifier) this.loginAttempts.delete(identifier);
+  }
 
   constructor(
     private prisma: PrismaService,
@@ -697,6 +739,7 @@ export class AuthService {
 
     const rawInput = (email || '').trim();
     const normalizedEmail = rawInput.toLowerCase();
+    this.assertLoginRateLimit(normalizedEmail);
     const emailLookupVariants = this.getEmailLookupVariants(normalizedEmail);
     const emailConditions = emailLookupVariants.map((e) => ({
       email: { equals: e, mode: 'insensitive' as const },
@@ -923,6 +966,25 @@ export class AuthService {
       user = await this.resolveCustomerPhoneAccount(user, phoneDigits, password);
     }
 
+    if (!user && isCustomerLogin && rawInput.includes('@')) {
+      // The customer's own email may differ from the login User email (e.g. account created from the
+      // lead email). Resolve ONLY an unambiguous portal account of that customer; password is still verified.
+      const linked = await this.prisma.user.findMany({
+        where: {
+          deletedAt: null,
+          employee: { is: null },
+          customer: { email: { equals: rawInput, mode: 'insensitive' }, deletedAt: null },
+        },
+        include: {
+          customer: true,
+          employee: { include: { department: true, designation: true } },
+          userRoles: { include: { role: true } },
+        },
+        take: 2,
+      });
+      if (linked.length === 1) user = linked[0];
+    }
+
     if (!user && isCustomerLogin) {
       throw await this.customerLoginMissingException(rawInput);
     }
@@ -970,6 +1032,7 @@ export class AuthService {
       isPasswordValid = await bcrypt.compare(password.trim(), user.passwordHash);
     }
     if (!isPasswordValid) {
+      this.recordFailedLoginAttempt(normalizedEmail);
       // A lead-converted login that was never verified or has no password hash yet.
       if (
         isCustomerLogin &&
@@ -978,6 +1041,7 @@ export class AuthService {
         (!hasHash || (!user.isVerified && user.customer?.leadId))
       ) {
         await assertCustomerAccountActive(this.prisma, user);
+        await assertCustomerLeadWon(this.prisma, user);
         throw new UnauthorizedException({
           statusCode: 401,
           message: 'Your password has not been set up yet. Use Forgot Password to create it.',
@@ -993,8 +1057,11 @@ export class AuthService {
       });
     }
 
+    this.clearLoginAttempts(normalizedEmail);
+
     // Never issue tokens for a deleted / mid-deletion workspace, whatever the User row says.
     await assertCustomerAccountActive(this.prisma, user);
+    await assertCustomerLeadWon(this.prisma, user);
 
     if (!user.isActive) {
       // Never auto-reactivate a credential during login. In particular, removed
@@ -1550,7 +1617,8 @@ export class AuthService {
       lastName: cleanUserLastName,
       fullName: personFullName || user.firstName,
       avatar: user.avatar || null,
-      mustChangePassword: Boolean((user as any).mustChangePassword),
+      // Customer App never forces a temporary-password change (voluntary: Profile -> Change Password).
+      mustChangePassword: ['CUSTOMER', 'CUSTOMER_ADMIN', 'TENANT_ADMIN'].includes(userRole) ? false : Boolean((user as any).mustChangePassword),
       role: userRole,
       roleId: roleId,
       roleType: userRoleType,
@@ -1769,6 +1837,22 @@ export class AuthService {
 
     if (!user.isActive) {
       throw new UnauthorizedException('Account is inactive, suspended, or does not exist.');
+    }
+
+    try {
+      await assertCustomerLeadWon(this.prisma, user);
+    } catch (err) {
+      if (existingToken) {
+        await this.prisma.refreshToken.update({
+          where: { id: existingToken.id },
+          data: { isRevoked: true },
+        }).catch(() => null);
+      }
+      await this.prisma.refreshToken?.updateMany?.({
+        where: { userId: user.id, isRevoked: false },
+        data: { isRevoked: true },
+      }).catch(() => null);
+      throw err;
     }
 
     const isSuperAdminRole = (user as any).userRoles?.some((ur: any) => {
@@ -2474,6 +2558,7 @@ export class AuthService {
     if (user.employee && (user.employee.userId !== user.id || user.employee.status !== 'ACTIVE' || !user.employee.mobileLoginEnabled)) {
       throw new ForbiddenException('Your employee account is inactive or has been deleted. Please contact your administrator.');
     }
+    await assertCustomerLeadWon(this.prisma, user);
 
     // Resend cooldown check (60 seconds)
     if (user.otpLastSentAt) {
@@ -2595,6 +2680,7 @@ export class AuthService {
     if (user.employee && (user.employee.userId !== user.id || user.employee.status !== 'ACTIVE' || !user.employee.mobileLoginEnabled)) {
       throw new ForbiddenException('Your employee account is inactive or has been deleted. Please contact your administrator.');
     }
+    await assertCustomerLeadWon(this.prisma, user);
 
     // Check if OTP was generated
     if (!user.otpCode || !user.otpExpiresAt) {
@@ -2805,6 +2891,7 @@ export class AuthService {
     if (user.employee && (user.employee.userId !== user.id || user.employee.status !== 'ACTIVE' || !user.employee.mobileLoginEnabled)) {
       throw new ForbiddenException('Your employee account is inactive or has been deleted. Please contact your administrator.');
     }
+    await assertCustomerLeadWon(this.prisma, user);
 
     // Enforce 60 seconds cooldown
     if (user.otpLastSentAt) {
@@ -2943,6 +3030,7 @@ export class AuthService {
     if (user.employee && (user.employee.userId !== user.id || user.employee.status !== 'ACTIVE' || !user.employee.mobileLoginEnabled)) {
       throw new ForbiddenException('Your employee account is inactive or has been deleted. Please contact your administrator.');
     }
+    await assertCustomerLeadWon(this.prisma, user);
 
     // Check if OTP was generated
     if (!user.otpCode || !user.otpExpiresAt) {

@@ -36,6 +36,7 @@ export interface CapturedPlace {
   rawData?: any;
   isImported?: boolean;
   importedLeadId?: number;
+  leadDeletedAt?: Date;
   /** Customer account converted from the imported lead (CLOSED_WON), if any. */
   linkedCustomerId?: number;
   capturedAt: Date | string;
