@@ -1840,7 +1840,7 @@ result: SUCCESS`);
     },
   ) {
     const customerId = await this.resolveCustomerId(user, customerIdParam);
-    await this.processAutoCheckOuts({ customerId });
+    await this.processAutoCheckOuts({ customerId }).catch(() => undefined);
     const targetDateStr = filters?.toDate || dateParam || getBusinessDate(new Date());
     const startRange = getBusinessDayRange(filters?.fromDate || targetDateStr);
     const endRange = getBusinessDayRange(filters?.toDate || targetDateStr);

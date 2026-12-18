@@ -101,6 +101,14 @@ export class HrmProjectsController {
     return this.service.uploadAttachment(tenantId, file);
   }
 
+  @Get('attachments/signed-url')
+  getSignedAttachmentUrl(
+    @CurrentCustomer() tenantId: number,
+    @Query('key') key: string,
+  ) {
+    return this.service.getSignedAttachmentUrl(key, tenantId);
+  }
+
   // Technologies & Skills
   @Get('technologies')
   listTechnologies(
