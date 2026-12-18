@@ -279,6 +279,20 @@ export class S3Service {
       throw new BadRequestException('Buffer is required for upload');
     }
 
+    // Support callers that pass (buffer, storageKey, contentType) after pre-validating attachments
+    const looksLikeKeyAndMime =
+      Boolean(filename && filename.includes('/')) &&
+      !mimetype.startsWith('image/') &&
+      !mimetype.startsWith('application/') &&
+      !mimetype.startsWith('text/') &&
+      !mimetype.startsWith('video/');
+    if (looksLikeKeyAndMime) {
+      const storageKey = mimetype;
+      const contentType = filename;
+      await this.uploadPrivatePdf(buffer, storageKey, contentType);
+      return { imageUrl: storageKey, imageKey: storageKey };
+    }
+
     const allowedMimes = [
       'image/jpeg',
       'image/jpg',

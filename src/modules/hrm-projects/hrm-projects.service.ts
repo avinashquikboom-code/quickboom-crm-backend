@@ -242,9 +242,13 @@ export class HrmProjectsService {
     }
 
     const key = `hrm-projects/${tenantId}/${Date.now()}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
-    const uploaded = await (this.s3Service as any).uploadFile?.(file, key)
-      ?? await (this.s3Service as any).uploadBuffer?.(file.buffer, key, file.mimetype);
-    const storedKey = typeof uploaded === 'object' && uploaded?.key ? uploaded.key : key;
+    const uploaded =
+      (await (this.s3Service as any).uploadPrivatePdf?.(file.buffer, key, mime)) ??
+      (await (this.s3Service as any).uploadBuffer?.(file.buffer, key, mime));
+    const storedKey =
+      typeof uploaded === 'object' && (uploaded?.key || uploaded?.imageKey)
+        ? uploaded.key || uploaded.imageKey
+        : key;
     return {
       key: storedKey,
       url: storedKey,
