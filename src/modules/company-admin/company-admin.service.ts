@@ -11,6 +11,7 @@ import {
 import { PrismaService } from '../../prisma/prisma.service';
 import { NotificationService } from '../notification/notification.service';
 import { WorkspaceContext } from './company-admin.guard';
+import { getBusinessDate, getBusinessDayRange } from '../../common/utils/timezone.util';
 
 @Injectable()
 export class CompanyAdminService {
@@ -923,8 +924,9 @@ export class CompanyAdminService {
     const attendanceRange = query?.attendanceRange === 'weekly' ? 'weekly' : 'daily';
 
     const now = new Date();
-    const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    const tomorrowStart = new Date(todayStart.getTime() + 24 * 60 * 60 * 1000);
+    const todayRange = getBusinessDayRange(now);
+    const todayStart = todayRange.start;
+    const tomorrowStart = new Date(todayRange.end.getTime() + 1);
     const weekStart = new Date(todayStart.getTime() - 6 * 24 * 60 * 60 * 1000);
     const attFrom = attendanceRange === 'weekly' ? weekStart : todayStart;
 
@@ -958,6 +960,7 @@ export class CompanyAdminService {
       unreadNotifications,
       employeeJoinDates,
       attendanceRows,
+      approvedLeaves,
       leadRows,
       invoiceRows,
     ] = await Promise.all([
@@ -1017,7 +1020,16 @@ export class CompanyAdminService {
           customerId: ctx.customerId,
           date: { gte: attFrom, lt: tomorrowStart },
         },
-        select: { status: true, isLate: true, date: true },
+        select: { employeeId: true, status: true, isLate: true, date: true },
+      }),
+      this.prisma.leaveRequest.findMany({
+        where: {
+          customerId: ctx.customerId,
+          status: 'APPROVED',
+          fromDate: { lt: tomorrowStart },
+          toDate: { gte: attFrom },
+        },
+        select: { employeeId: true, fromDate: true, toDate: true },
       }),
       this.prisma.lead.findMany({
         where: { customerId: ctx.customerId, deletedAt: null },
@@ -1047,23 +1059,68 @@ export class CompanyAdminService {
     const employeeGrowthPercent =
       prevEmp > 0 ? Number((((curEmp - prevEmp) / prevEmp) * 100).toFixed(1)) : null;
 
-    // B. Attendance Analytics
-    let present = 0;
-    let absent = 0;
-    let late = 0;
-    let onLeave = 0;
-    let attendanceToday = 0;
+    // B. Attendance Analytics (real-time IST day boundaries, deduplicated per employee/day)
+    const presentSet = new Set<string>();
+    const lateSet = new Set<string>();
+    const explicitAbsentSet = new Set<string>();
+    const leaveSet = new Set<string>();
+    const todayPresentSet = new Set<number>();
+    const todayLeaveSet = new Set<number>();
+
     for (const row of attendanceRows) {
       const st = String(row.status || '').toUpperCase();
-      const rowDate = new Date(row.date);
-      if (rowDate >= todayStart && rowDate < tomorrowStart && ['PRESENT', 'HALF_DAY', 'LATE'].includes(st)) {
-        attendanceToday++;
+      const dayKey = getBusinessDate(new Date(row.date));
+      const empKey = `${row.employeeId}:${dayKey}`;
+      const isToday = dayKey === todayRange.dateStr;
+
+      if (row.isLate || st === 'LATE') {
+        lateSet.add(empKey);
       }
-      if (row.isLate || st === 'LATE') late++;
-      if (st === 'ABSENT') absent++;
-      else if (st === 'ON_LEAVE' || st === 'LEAVE') onLeave++;
-      else if (st === 'PRESENT' || st === 'HALF_DAY') present++;
+      if (st === 'PRESENT' || st === 'HALF_DAY' || st === 'LATE') {
+        presentSet.add(empKey);
+        if (isToday) todayPresentSet.add(row.employeeId);
+      } else if (st === 'ON_LEAVE' || st === 'LEAVE') {
+        leaveSet.add(empKey);
+        if (isToday) todayLeaveSet.add(row.employeeId);
+      } else if (st === 'ABSENT') {
+        explicitAbsentSet.add(empKey);
+      }
     }
+
+    const numDays = attendanceRange === 'weekly' ? 7 : 1;
+    const periodDays: Array<{ key: string; start: Date; end: Date }> = [];
+    for (let i = 0; i < numDays; i++) {
+      const r = getBusinessDayRange(new Date(attFrom.getTime() + i * 24 * 60 * 60 * 1000));
+      periodDays.push({ key: r.dateStr, start: r.start, end: r.end });
+    }
+
+    for (const leave of approvedLeaves) {
+      const lStart = new Date(leave.fromDate);
+      const lEnd = new Date(leave.toDate);
+      for (const day of periodDays) {
+        if (lStart <= day.end && lEnd >= day.start) {
+          const empKey = `${leave.employeeId}:${day.key}`;
+          if (!presentSet.has(empKey)) {
+            leaveSet.add(empKey);
+            if (day.key === todayRange.dateStr) {
+              todayLeaveSet.add(leave.employeeId);
+            }
+          }
+        }
+      }
+    }
+
+    const present = presentSet.size;
+    const late = lateSet.size;
+    const onLeave = Array.from(leaveSet).filter((k) => !presentSet.has(k)).length;
+    const attendanceToday = todayPresentSet.size;
+
+    const todayOnLeave = Array.from(todayLeaveSet).filter((id) => !todayPresentSet.has(id)).length;
+    const todayAbsent = Math.max(0, activeEmployees - todayPresentSet.size - todayOnLeave);
+    const pastExplicitAbsent = Array.from(explicitAbsentSet).filter(
+      (k) => !k.endsWith(`:${todayRange.dateStr}`) && !presentSet.has(k) && !leaveSet.has(k),
+    ).length;
+    const absent = attendanceRange === 'weekly' ? pastExplicitAbsent + todayAbsent : todayAbsent;
 
     // C. CRM Leads Analytics
     let won = 0;

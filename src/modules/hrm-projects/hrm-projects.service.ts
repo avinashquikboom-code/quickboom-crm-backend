@@ -182,6 +182,27 @@ export class HrmProjectsService {
     }
   }
 
+  private async notifyEmployeeUser(
+    tenantId: number,
+    employeeId: number | null | undefined,
+    title: string,
+    message: string,
+    link = '/developer/work',
+  ) {
+    if (!employeeId) return;
+    try {
+      const emp = await this.prisma.employee.findFirst({
+        where: { id: Number(employeeId), customerId: tenantId },
+        select: { userId: true },
+      });
+      if (emp?.userId) {
+        await this.notifyUser(emp.userId, title, message, link, tenantId);
+      }
+    } catch {
+      // non-blocking
+    }
+  }
+
   async uploadAttachment(tenantId: number, file?: Express.Multer.File) {
     if (!file) throw new BadRequestException('File is required.');
     if (!this.s3Service) {
@@ -3407,11 +3428,12 @@ export class HrmProjectsService {
 
     const workloadMap = new Map<number, any>();
     for (const a of assignments) {
-      const name = `${a.employee.firstName} ${a.employee.lastName}`.trim();
+      if (!a.employee) continue;
+      const name = `${a.employee.firstName || ''} ${a.employee.lastName || ''}`.trim();
       const entry = workloadMap.get(a.employeeId) || {
         employeeId: a.employeeId,
-        employeeName: name,
-        employeeCode: a.employee.employeeCode,
+        employeeName: name || a.employee.employeeCode || `Emp #${a.employeeId}`,
+        employeeCode: a.employee.employeeCode || '',
         totalAllocationPercent: 0,
         projectCount: 0,
         completedTasks: 0,
@@ -3446,6 +3468,7 @@ export class HrmProjectsService {
 
     const techMap = new Map<string, { technology: string; category: string; projectCount: number }>();
     for (const pt of technologies) {
+      if (!pt.technology) continue;
       const k = pt.technology.name;
       const cur = techMap.get(k) || { technology: k, category: pt.technology.category, projectCount: 0 };
       cur.projectCount += 1;
@@ -3482,7 +3505,7 @@ export class HrmProjectsService {
       delayedTasks: delayedTasks.map((t) => ({
         id: t.id,
         title: t.title,
-        projectName: t.project.name,
+        projectName: t.project?.name || '—',
         assignee: t.assignedEmployee
           ? `${t.assignedEmployee.firstName} ${t.assignedEmployee.lastName}`.trim()
           : 'Unassigned',
@@ -4028,6 +4051,7 @@ export class HrmProjectsService {
     tenantId: number,
     query: {
       projectId?: string;
+      relatedTaskId?: string;
       status?: string;
       severity?: string;
       priority?: string;
@@ -4045,6 +4069,7 @@ export class HrmProjectsService {
       where.customerId = tenantId;
     }
     if (query?.projectId) where.projectId = Number(query.projectId);
+    if (query?.relatedTaskId) where.relatedTaskId = Number(query.relatedTaskId);
     if (query?.status) where.status = query.status;
     if (query?.severity) where.severity = query.severity;
     if (query?.priority) where.priority = this.normalizePriority(query.priority);
@@ -4158,6 +4183,24 @@ export class HrmProjectsService {
     const project = await this.prisma.hrmProject.findUnique({ where: { id: projectId } });
     if (!project) throw new NotFoundException('Project not found.');
 
+    const relatedTaskId = body.relatedTaskId ? Number(body.relatedTaskId) : null;
+    if (relatedTaskId) {
+      const relatedTask = await this.prisma.hrmProjectTask.findFirst({
+        where: {
+          id: relatedTaskId,
+          customerId: project.customerId || tenantId,
+          deletedAt: null,
+        },
+        select: { id: true, projectId: true },
+      });
+      if (!relatedTask) {
+        throw new NotFoundException('Linked task not found.');
+      }
+      if (relatedTask.projectId !== projectId) {
+        throw new BadRequestException('Linked task does not belong to the selected project.');
+      }
+    }
+
     const actorName =
       [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() ||
       user?.name ||
@@ -4222,33 +4265,79 @@ export class HrmProjectsService {
       `${actorName} reported an issue on ${project.name}.`,
     );
 
+    if (created.assignedToId) {
+      await this.notifyEmployeeUser(
+        project.customerId || tenantId,
+        created.assignedToId,
+        `Issue Assigned: ${created.title}`,
+        `${actorName} assigned an issue on ${project.name} to you.`,
+      );
+    }
+
     return created;
   }
 
   async updateIssue(tenantId: number, issueId: number, body: any, user?: any) {
     const existing = await this.getIssueById(tenantId, issueId, user);
     const nextStatus = body.status || existing.status;
-    const updated = await this.prisma.hrmProjectIssue.update({
-      where: { id: issueId },
-      data: {
-        status: nextStatus,
-        severity: body.severity || existing.severity,
-        priority: body.priority || existing.priority,
-        assignedToId: body.assignedToId !== undefined ? (body.assignedToId ? Number(body.assignedToId) : null) : existing.assignedToId,
-        resolutionNotes: body.resolutionNotes !== undefined ? body.resolutionNotes : existing.resolutionNotes,
-        resolvedAt: ['FIXED', 'CLOSED'].includes(nextStatus) && !existing.resolvedAt ? new Date() : existing.resolvedAt,
-      },
-      include: {
-        project: { select: { id: true, name: true, code: true } },
-        comments: { orderBy: { createdAt: 'asc' } },
-      },
-    });
-
+    const nextPriority = body.priority ? this.normalizePriority(body.priority) : existing.priority;
+    const nextAssignedToId =
+      body.assignedToId !== undefined
+        ? body.assignedToId
+          ? Number(body.assignedToId)
+          : null
+        : existing.assignedToId;
     const actorName =
       [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() ||
       user?.name ||
       user?.email ||
       'Developer';
+    const empId = await this.resolveEmployeeId(existing.customerId || tenantId, user);
+
+    const updated = await this.prisma.hrmProjectIssue.update({
+      where: { id: issueId },
+      data: {
+        status: nextStatus,
+        severity: body.severity || existing.severity,
+        priority: nextPriority,
+        assignedToId: nextAssignedToId,
+        resolutionNotes: body.resolutionNotes !== undefined ? body.resolutionNotes : existing.resolutionNotes,
+        attachmentsJson: body.attachmentsJson !== undefined ? body.attachmentsJson : existing.attachmentsJson,
+        resolvedAt: ['FIXED', 'CLOSED'].includes(nextStatus) && !existing.resolvedAt ? new Date() : existing.resolvedAt,
+        ...(nextStatus !== existing.status
+          ? {
+              statusHistory: {
+                create: {
+                  customerId: existing.customerId,
+                  fromStatus: existing.status,
+                  toStatus: nextStatus,
+                  changedById: empId || Number(user?.id) || null,
+                  changedByName: actorName,
+                  notes: body.statusNotes || body.resolutionNotes || null,
+                },
+              },
+            }
+          : {}),
+        ...(nextAssignedToId !== existing.assignedToId && empId
+          ? {
+              assignmentHistory: {
+                create: {
+                  customerId: existing.customerId,
+                  previousAssigneeId: existing.assignedToId,
+                  newAssigneeId: nextAssignedToId,
+                  assignedById: empId,
+                  notes: body.assignmentNotes || null,
+                },
+              },
+            }
+          : {}),
+      },
+      include: {
+        project: { select: { id: true, name: true, code: true } },
+        relatedTask: { select: { id: true, title: true, status: true } },
+        comments: { orderBy: { createdAt: 'asc' } },
+      },
+    });
 
     await this.prisma.hrmProjectAuditLog.create({
       data: {
@@ -4259,6 +4348,30 @@ export class HrmProjectsService {
         details: { issueId, status: nextStatus, previousStatus: existing.status },
       },
     });
+
+    if (nextAssignedToId && nextAssignedToId !== existing.assignedToId) {
+      await this.notifyEmployeeUser(
+        existing.customerId,
+        nextAssignedToId,
+        `Issue Assigned: ${updated.title}`,
+        `${actorName} assigned issue #${issueId} to you.`,
+      );
+    } else if (nextPriority !== existing.priority && nextAssignedToId) {
+      await this.notifyEmployeeUser(
+        existing.customerId,
+        nextAssignedToId,
+        `Issue Priority Updated: ${updated.title}`,
+        `Priority changed to ${nextPriority} by ${actorName}.`,
+      );
+    }
+
+    if (nextStatus !== existing.status && ['FIXED', 'READY_FOR_TESTING', 'CLOSED'].includes(nextStatus)) {
+      await this.notifyAdmins(
+        existing.customerId,
+        `Issue #${issueId} ${nextStatus.replace(/_/g, ' ')}`,
+        `${actorName} updated "${updated.title}" to ${nextStatus.replace(/_/g, ' ')}.`,
+      );
+    }
 
     return updated;
   }
@@ -4291,6 +4404,15 @@ export class HrmProjectsService {
         details: { issueId, commentId: comment.id },
       },
     });
+
+    if (existing.assignedToId) {
+      await this.notifyEmployeeUser(
+        existing.customerId,
+        existing.assignedToId,
+        `New Comment on Issue #${issueId}`,
+        `${actorName}: ${comment.comment.slice(0, 120)}`,
+      );
+    }
 
     return comment;
   }
