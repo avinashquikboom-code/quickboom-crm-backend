@@ -4350,8 +4350,48 @@ export class HrmProjectsService {
 
   async updateIssue(tenantId: number, issueId: number, body: any, user?: any) {
     const existing = await this.getIssueById(tenantId, issueId, user);
+    const nextProjectId =
+      body.projectId !== undefined && body.projectId !== ''
+        ? Number(body.projectId)
+        : existing.projectId;
+    if (nextProjectId !== existing.projectId) {
+      const proj = await this.prisma.hrmProject.findFirst({
+        where: { id: nextProjectId, customerId: existing.customerId, deletedAt: null },
+        select: { id: true },
+      });
+      if (!proj) throw new NotFoundException('Selected project not found.');
+    }
+
+    let nextRelatedTaskId =
+      body.relatedTaskId !== undefined
+        ? body.relatedTaskId
+          ? Number(body.relatedTaskId)
+          : null
+        : existing.relatedTaskId;
+    if (nextRelatedTaskId) {
+      const task = await this.prisma.hrmProjectTask.findFirst({
+        where: { id: nextRelatedTaskId, customerId: existing.customerId, deletedAt: null },
+        select: { id: true, projectId: true },
+      });
+      if (!task) {
+        if (body.relatedTaskId !== undefined) {
+          throw new NotFoundException('Linked task not found.');
+        }
+        nextRelatedTaskId = null;
+      } else if (task.projectId !== nextProjectId) {
+        if (body.relatedTaskId !== undefined) {
+          throw new BadRequestException('Linked task does not belong to the selected project.');
+        }
+        nextRelatedTaskId = null;
+      }
+    }
+
     const nextStatus = body.status || existing.status;
-    const nextPriority = body.priority ? this.normalizePriority(body.priority) : existing.priority;
+    const nextPriority = body.priority
+      ? this.normalizePriority(body.priority)
+      : body.severity
+        ? this.normalizePriority(body.severity)
+        : existing.priority;
     const nextAssignedToId =
       body.assignedToId !== undefined
         ? body.assignedToId
@@ -4379,6 +4419,14 @@ export class HrmProjectsService {
     const updated = await this.prisma.hrmProjectIssue.update({
       where: { id: issueId },
       data: {
+        ...(body.title !== undefined && String(body.title).trim()
+          ? { title: String(body.title).trim() }
+          : {}),
+        ...(body.description !== undefined ? { description: body.description || null } : {}),
+        ...(body.issueType !== undefined ? { issueType: String(body.issueType).toUpperCase() } : {}),
+        ...(body.notes !== undefined ? { notes: body.notes || null } : {}),
+        projectId: nextProjectId,
+        relatedTaskId: nextRelatedTaskId,
         status: nextStatus,
         severity: body.severity || existing.severity,
         priority: nextPriority,
