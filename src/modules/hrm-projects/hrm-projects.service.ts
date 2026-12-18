@@ -187,11 +187,50 @@ export class HrmProjectsService {
     if (!this.s3Service) {
       throw new BadRequestException('File upload service is not configured.');
     }
+    const maxBytes = 10 * 1024 * 1024; // 10 MB
+    if (file.size > maxBytes) {
+      throw new BadRequestException('File exceeds maximum allowed size of 10 MB.');
+    }
+    const allowedMimes = new Set([
+      'image/png',
+      'image/jpeg',
+      'image/jpg',
+      'image/webp',
+      'application/pdf',
+    ]);
+    const mime = String(file.mimetype || '').toLowerCase();
+    if (!allowedMimes.has(mime)) {
+      throw new BadRequestException(
+        'Unsupported file type. Allowed: PNG, JPG/JPEG, WEBP, and PDF.',
+      );
+    }
+    const buf = file.buffer;
+    if (buf && buf.length >= 4) {
+      const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+      const isJpg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+      const isWebp = buf.length >= 12 && buf.slice(0, 4).toString('ascii') === 'RIFF' && buf.slice(8, 12).toString('ascii') === 'WEBP';
+      const isPdf = buf.slice(0, 4).toString('ascii') === '%PDF';
+      if (
+        (mime === 'image/png' && !isPng) ||
+        ((mime === 'image/jpeg' || mime === 'image/jpg') && !isJpg) ||
+        (mime === 'image/webp' && !isWebp) ||
+        (mime === 'application/pdf' && !isPdf)
+      ) {
+        throw new BadRequestException('File signature does not match declared MIME type.');
+      }
+    }
+
     const key = `hrm-projects/${tenantId}/${Date.now()}-${file.originalname.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
     const uploaded = await (this.s3Service as any).uploadFile?.(file, key)
       ?? await (this.s3Service as any).uploadBuffer?.(file.buffer, key, file.mimetype);
-    const url = typeof uploaded === 'string' ? uploaded : uploaded?.url || uploaded?.Location || key;
-    return { url, fileName: file.originalname };
+    const storedKey = typeof uploaded === 'object' && uploaded?.key ? uploaded.key : key;
+    return {
+      key: storedKey,
+      url: storedKey,
+      fileName: file.originalname,
+      mimeType: mime,
+      fileSize: file.size,
+    };
   }
 
   // ==========================================
@@ -4317,12 +4356,24 @@ export class HrmProjectsService {
     });
   }
 
-  async getSignedAttachmentUrl(keyOrUrl: string) {
+  async getSignedAttachmentUrl(keyOrUrl: string, tenantId?: number) {
     if (!keyOrUrl || !keyOrUrl.trim()) {
       throw new BadRequestException('Attachment key or URL is required.');
     }
     if (!this.s3Service) throw new BadRequestException('S3 service is unavailable.');
-    const url = await this.s3Service.getPresignedUrl(keyOrUrl.trim(), 120);
+    let raw = keyOrUrl.trim();
+    if (raw.startsWith('http://') || raw.startsWith('https://')) {
+      try {
+        const parsed = new URL(raw);
+        raw = parsed.pathname.replace(/^\/+/, '');
+      } catch {
+        // leave as-is
+      }
+    }
+    if (tenantId && raw.startsWith('hrm-projects/') && !raw.startsWith(`hrm-projects/${tenantId}/`)) {
+      throw new ForbiddenException('You are not authorized to access this attachment.');
+    }
+    const url = await this.s3Service.getPresignedUrl(raw, 120);
     return { url, expiresInSeconds: 120 };
   }
 
@@ -5161,6 +5212,30 @@ export class HrmProjectsService {
     }
 
     return updated;
+  }
+
+  async addTaskAttachments(
+    tenantId: number,
+    taskId: number,
+    body: any,
+    user: any,
+  ) {
+    const existing = await this.getTaskById(tenantId, taskId, user);
+    const incoming = Array.isArray(body?.attachments)
+      ? body.attachments
+      : body?.attachment
+        ? [body.attachment]
+        : [];
+    if (!incoming.length) {
+      throw new BadRequestException('At least one attachment is required.');
+    }
+    const currentList = Array.isArray(existing.attachments) ? existing.attachments : [];
+    const nextList = [...currentList, ...incoming];
+    const updated = await this.prisma.hrmProjectTask.update({
+      where: { id: taskId },
+      data: { attachments: nextList },
+    });
+    return { success: true, attachments: updated.attachments };
   }
 
   async addIssueAttachments(
