@@ -1523,16 +1523,29 @@ export class DevChatService {
     if (!conversationId || Number.isNaN(conversationId)) {
       throw new BadRequestException('conversationId is required.');
     }
+    if (!file) {
+      throw new BadRequestException('File is required.');
+    }
     await this.assertConversationAccess(tenantId, conversationId, employee.id);
 
-    const validated = validateChatAttachment(file!, this.getMaxAttachmentBytes());
+    const validated = validateChatAttachment(file, this.getMaxAttachmentBytes());
     if (!this.s3Service) {
       throw new BadRequestException('S3 storage service is not configured.');
     }
 
     const storageKey = `dev-chat/${tenantId}/${conversationId}/${validated.storedFileName}`;
-    await this.s3Service.uploadBuffer(validated.buffer, storageKey, validated.mimeType);
-    const signedUrl = await this.s3Service.getPresignedUrl(storageKey, 900);
+    try {
+      await this.s3Service.uploadBuffer(validated.buffer, storageKey, validated.mimeType);
+    } catch (err: any) {
+      this.logger.error(
+        `[DEV_CHAT_UPLOAD_FAIL] tenant=${tenantId} emp=${employee.id} conv=${conversationId} key=${storageKey} err=${err?.message || err}`,
+      );
+      if (err?.status && err?.response) throw err;
+      throw new BadRequestException(
+        err?.message || 'Unable to store attachment. Please verify storage configuration.',
+      );
+    }
+    const signedUrl = await this.s3Service.getPresignedUrl(storageKey, 900).catch(() => null);
 
     this.logger.log(
       `[DEV_CHAT_UPLOAD] tenant=${tenantId} emp=${employee.id} conv=${conversationId} ext=${validated.extension} size=${validated.buffer.length}`,
