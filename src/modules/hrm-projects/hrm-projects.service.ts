@@ -4574,24 +4574,96 @@ export class HrmProjectsService {
     });
   }
 
+  private extractIssueS3Keys(attachmentsJson: any): string[] {
+    if (!Array.isArray(attachmentsJson)) return [];
+    const keys: string[] = [];
+    for (const att of attachmentsJson) {
+      const k = String(att?.key || att?.storageKey || att?.url || '').trim();
+      if (k && !k.startsWith('http://') && !k.startsWith('https://')) {
+        keys.push(k);
+      }
+    }
+    return Array.from(new Set(keys));
+  }
+
+  private async cleanupOrphanedIssueAttachments(keys: string[]) {
+    if (!keys.length || !this.s3Service) return;
+    for (const key of keys) {
+      try {
+        await (this.s3Service as any).deletePrivateObject?.(key);
+      } catch {
+        // non-blocking S3 cleanup
+      }
+    }
+  }
+
   async deleteIssue(tenantId: number, issueId: number, user?: any) {
+    this.assertAdminOrManager(user);
     const existing = await this.getIssueById(tenantId, issueId, user);
-    await this.prisma.hrmProjectIssue.delete({ where: { id: issueId } });
     const actorName =
       [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() ||
       user?.name ||
       user?.email ||
-      'Developer';
-    await this.prisma.hrmProjectAuditLog.create({
-      data: {
-        projectId: existing.projectId,
-        actorUserId: Number(user?.id) || null,
-        actorLabel: actorName,
-        action: 'ISSUE_DELETED',
-        details: { issueId, title: existing.title },
-      },
+      'Admin';
+    const attKeys = this.extractIssueS3Keys(existing.attachmentsJson);
+
+    await this.prisma.$transaction(async (tx) => {
+      await tx.hrmProjectTask.updateMany({
+        where: { relatedIssueId: issueId, customerId: existing.customerId },
+        data: { relatedIssueId: null },
+      });
+      await tx.hrmProjectIssue.delete({ where: { id: issueId } });
+      await tx.hrmProjectAuditLog.create({
+        data: {
+          projectId: existing.projectId,
+          actorUserId: Number(user?.id) || null,
+          actorLabel: actorName,
+          action: 'ISSUE_DELETED',
+          details: { issueId, title: existing.title },
+        },
+      });
     });
-    return { success: true };
+
+    await this.cleanupOrphanedIssueAttachments(attKeys);
+    return { success: true, id: issueId };
+  }
+
+  async bulkDeleteIssues(tenantId: number, rawIds: number[], user?: any) {
+    this.assertAdminOrManager(user);
+    const ids = Array.from(
+      new Set(
+        (Array.isArray(rawIds) ? rawIds : [])
+          .map((n) => Number(n))
+          .filter((n) => Number.isInteger(n) && n > 0),
+      ),
+    );
+    if (ids.length === 0) {
+      throw new BadRequestException('At least one valid issue ID is required.');
+    }
+
+    const deletedIds: number[] = [];
+    const failed: Array<{ id: number; reason: string }> = [];
+
+    for (const id of ids) {
+      try {
+        await this.deleteIssue(tenantId, id, user);
+        deletedIds.push(id);
+      } catch (err: any) {
+        failed.push({
+          id,
+          reason: err?.message || 'Unable to delete issue',
+        });
+      }
+    }
+
+    return {
+      success: failed.length === 0,
+      totalRequested: ids.length,
+      deletedCount: deletedIds.length,
+      failedCount: failed.length,
+      deletedIds,
+      failed,
+    };
   }
 
   async listDevDepartmentMembers(tenantId: number) {
