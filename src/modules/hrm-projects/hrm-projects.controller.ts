@@ -241,6 +241,24 @@ export class HrmProjectsController {
     return this.service.addIssueComment(tenantId, issueId, body, user);
   }
 
+  @Delete('issues/:issueId')
+  deleteIssue(
+    @CurrentCustomer() tenantId: number,
+    @Param('issueId', ParseIntPipe) issueId: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.service.deleteIssue(tenantId, issueId, user);
+  }
+
+  @Post('issues/bulk-delete')
+  bulkDeleteIssues(
+    @CurrentCustomer() tenantId: number,
+    @Body() body: { ids?: number[] },
+    @CurrentUser() user: any,
+  ) {
+    return this.service.bulkDeleteIssues(tenantId, body?.ids || [], user);
+  }
+
   @Get('tasks')
   listTasks(
     @CurrentCustomer() tenantId: number,
