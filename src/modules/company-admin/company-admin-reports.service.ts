@@ -1,12 +1,12 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger } from '@nestjs/common';
 import {
   HrmProjectIssueStatus,
   HrmProjectStatus,
   HrmProjectTaskStatus,
   WorkSessionStatus,
 } from '@prisma/client';
-import * as ExcelJS from 'exceljs';
-import PDFDocument from 'pdfkit';
+import ExcelJS = require('exceljs');
+import PDFDocument = require('pdfkit');
 import { PrismaService } from '../../prisma/prisma.service';
 import { getBusinessDate, getBusinessDayRange } from '../../common/utils/timezone.util';
 import { WorkspaceContext } from './company-admin.guard';
@@ -992,11 +992,12 @@ export class CompanyAdminReportsService {
     }
 
     const dateStamp = getBusinessDate(new Date());
-    const safeType = type.replace(/[^a-z0-9-]/gi, '-');
+    const safeType = String(type || 'report').replace(/[^a-z0-9-]/gi, '-');
+    const safeSheetName = title.replace(/[*?:\\/[\]]/g, '').slice(0, 31) || 'Report';
 
     if (format === 'xlsx') {
       const workbook = new ExcelJS.Workbook();
-      const sheet = workbook.addWorksheet(title);
+      const sheet = workbook.addWorksheet(safeSheetName);
       if (rows.length > 0) {
         const keys = Object.keys(rows[0]);
         sheet.columns = keys.map((k) => ({ header: k, key: k, width: 20 }));

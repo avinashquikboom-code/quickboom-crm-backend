@@ -1,4 +1,4 @@
-import { Controller, Get, Query, Req, Res, UseGuards } from '@nestjs/common';
+import { Controller, Get, Logger, Query, Req, Res, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Response } from 'express';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
@@ -11,6 +11,7 @@ import { CompanyAdminReportsService, ReportQueryParams } from './company-admin-r
 @Controller('company-admin/reports')
 @UseGuards(JwtAuthGuard, CustomerGuard, CompanyAdminGuard)
 export class CompanyAdminReportsController {
+  private readonly logger = new Logger(CompanyAdminReportsController.name);
   constructor(private readonly reports: CompanyAdminReportsService) {}
 
   private ctx(req: any): WorkspaceContext {
@@ -81,9 +82,19 @@ export class CompanyAdminReportsController {
     @Res() res: Response,
   ) {
     const fmt = format === 'pdf' ? 'pdf' : 'xlsx';
-    const file = await this.reports.exportReport(this.ctx(req), type, fmt, query);
-    res.setHeader('Content-Type', file.contentType);
-    res.setHeader('Content-Disposition', `attachment; filename="${file.filename}"`);
-    res.send(file.buffer);
+    try {
+      const file = await this.reports.exportReport(this.ctx(req), type || 'employees', fmt, query);
+      res.setHeader('Content-Type', file.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${file.filename}"`);
+      res.setHeader('Content-Length', String(file.buffer.length));
+      res.send(file.buffer);
+    } catch (err: any) {
+      const reqId = req?.headers?.['x-request-id'] || 'unknown';
+      this.logger.error(
+        `[EXPORT_FAIL] reqId=${reqId} type=${type} fmt=${fmt} msg=${err?.message || err}`,
+        err?.stack,
+      );
+      throw err;
+    }
   }
 }
