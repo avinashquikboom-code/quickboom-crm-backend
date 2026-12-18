@@ -188,6 +188,8 @@ export class HrmProjectsService {
     title: string,
     message: string,
     link = '/developer/work',
+    metadata?: Record<string, string>,
+    skipUserId?: number | null,
   ) {
     if (!employeeId) return;
     try {
@@ -195,8 +197,24 @@ export class HrmProjectsService {
         where: { id: Number(employeeId), customerId: tenantId },
         select: { userId: true },
       });
-      if (emp?.userId) {
-        await this.notifyUser(emp.userId, title, message, link, tenantId);
+      if (!emp?.userId) return;
+      if (skipUserId && Number(emp.userId) === Number(skipUserId)) return;
+
+      await this.notifyUser(emp.userId, title, message, link, tenantId);
+
+      const svc: any = this.notificationService;
+      if (typeof svc?.sendPushNotification === 'function') {
+        await svc.sendPushNotification({
+          userId: emp.userId,
+          customerId: tenantId,
+          title,
+          body: message,
+          data: {
+            type: 'HRM_PROJECT_ISSUE',
+            link,
+            ...(metadata || {}),
+          },
+        });
       }
     } catch {
       // non-blocking
@@ -4205,14 +4223,44 @@ export class HrmProjectsService {
       }
     }
 
+    const assignedToId = body.assignedToId ? Number(body.assignedToId) : null;
+    if (assignedToId) {
+      const target = await this.prisma.employee.findFirst({
+        where: { id: assignedToId, customerId: project.customerId || tenantId, status: 'ACTIVE' },
+        include: { department: { select: { name: true, code: true } } },
+      });
+      if (!target || !isDevelopmentDepartmentRecord(target.department)) {
+        throw new BadRequestException(
+          'Issues can only be assigned to active Development Department employees.',
+        );
+      }
+    }
+
+    const recentDup = await this.prisma.hrmProjectIssue.findFirst({
+      where: {
+        customerId: project.customerId || tenantId,
+        projectId,
+        title: String(body.title).trim(),
+        relatedTaskId: relatedTaskId ?? null,
+        createdAt: { gte: new Date(Date.now() - 5000) },
+      },
+      include: {
+        project: { select: { id: true, name: true, code: true } },
+        relatedTask: { select: { id: true, title: true, status: true } },
+      },
+    });
+    if (recentDup) {
+      return recentDup;
+    }
+
     const actorName =
       [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() ||
       user?.name ||
       user?.email ||
-      'Developer';
+      'Admin';
     const empId = await this.resolveEmployeeId(project.customerId || tenantId, user);
     const issueType = String(body.issueType || 'BUG').toUpperCase();
-    const initialStatus = body.assignedToId ? 'ASSIGNED' : 'OPEN';
+    const initialStatus = assignedToId ? 'ASSIGNED' : 'OPEN';
     const isFeature =
       issueType === 'NEW_FEATURE_REQUEST' || issueType === 'ENHANCEMENT_REQUEST';
 
@@ -4224,14 +4272,14 @@ export class HrmProjectsService {
         description: body.description || null,
         reproductionSteps: body.reproductionSteps || null,
         severity: (body.severity || 'MEDIUM') as any,
-        priority: this.normalizePriority(body.priority),
+        priority: this.normalizePriority(body.priority || body.severity),
         status: initialStatus as any,
         issueType,
-        relatedTaskId: body.relatedTaskId ? Number(body.relatedTaskId) : null,
+        relatedTaskId,
         expectedResult: body.expectedResult || null,
         actualResult: body.actualResult || null,
         notes: body.notes || null,
-        assignedToId: body.assignedToId ? Number(body.assignedToId) : null,
+        assignedToId,
         reportedById: empId || Number(user?.id) || null,
         reportedByName: actorName,
         attachmentsJson: body.attachmentsJson || null,
@@ -4246,6 +4294,19 @@ export class HrmProjectsService {
             notes: 'Issue reported',
           },
         },
+        ...(assignedToId && empId
+          ? {
+              assignmentHistory: {
+                create: {
+                  customerId: project.customerId || tenantId,
+                  previousAssigneeId: null,
+                  newAssigneeId: assignedToId,
+                  assignedById: empId,
+                  notes: 'Initial assignment',
+                },
+              },
+            }
+          : {}),
       },
       include: {
         project: { select: { id: true, name: true, code: true } },
@@ -4273,8 +4334,14 @@ export class HrmProjectsService {
       await this.notifyEmployeeUser(
         project.customerId || tenantId,
         created.assignedToId,
-        `Issue Assigned: ${created.title}`,
-        `${actorName} assigned an issue on ${project.name} to you.`,
+        'New Issue Assigned',
+        `You have been assigned a new ${created.severity} Severity issue in ${project.name}: ${created.title}`,
+        '/developer/issues',
+        {
+          issueId: String(created.id),
+          projectId: String(projectId),
+        },
+        Number(user?.id) || null,
       );
     }
 
@@ -4291,6 +4358,17 @@ export class HrmProjectsService {
           ? Number(body.assignedToId)
           : null
         : existing.assignedToId;
+    if (nextAssignedToId && nextAssignedToId !== existing.assignedToId) {
+      const target = await this.prisma.employee.findFirst({
+        where: { id: nextAssignedToId, customerId: existing.customerId, status: 'ACTIVE' },
+        include: { department: { select: { name: true, code: true } } },
+      });
+      if (!target || !isDevelopmentDepartmentRecord(target.department)) {
+        throw new BadRequestException(
+          'Issues can only be assigned to active Development Department employees.',
+        );
+      }
+    }
     const actorName =
       [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() ||
       user?.name ||
@@ -4357,8 +4435,14 @@ export class HrmProjectsService {
       await this.notifyEmployeeUser(
         existing.customerId,
         nextAssignedToId,
-        `Issue Assigned: ${updated.title}`,
-        `${actorName} assigned issue #${issueId} to you.`,
+        'New Issue Assigned',
+        `You have been assigned issue #${issueId} (${updated.severity} Severity) in ${updated.project?.name || 'project'}: ${updated.title}`,
+        '/developer/issues',
+        {
+          issueId: String(issueId),
+          projectId: String(existing.projectId),
+        },
+        Number(user?.id) || null,
       );
     } else if (nextPriority !== existing.priority && nextAssignedToId) {
       await this.notifyEmployeeUser(
@@ -4366,6 +4450,12 @@ export class HrmProjectsService {
         nextAssignedToId,
         `Issue Priority Updated: ${updated.title}`,
         `Priority changed to ${nextPriority} by ${actorName}.`,
+        '/developer/issues',
+        {
+          issueId: String(issueId),
+          projectId: String(existing.projectId),
+        },
+        Number(user?.id) || null,
       );
     }
 
