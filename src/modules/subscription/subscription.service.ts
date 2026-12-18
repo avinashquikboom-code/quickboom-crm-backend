@@ -71,8 +71,8 @@ export class SubscriptionService {
     return calculatePlanExpiry(startDate, months);
   }
 
-  async getPlans(includeInactive = false) {
-    this.logger.log(`[PLAN_API_DEBUG]\nendpoint: /plans\nincludeInactive: ${includeInactive}`);
+  async getPlans(includeInactive = false, platform?: string) {
+    this.logger.log(`[PLAN_API_DEBUG]\nendpoint: /plans\nincludeInactive: ${includeInactive}\nplatform: ${platform || 'all'}`);
 
     const totalCount = await this.prisma.plan.count();
     if (totalCount === 0) {
@@ -160,6 +160,12 @@ export class SubscriptionService {
     const where: any = { deletedAt: null };
     if (!includeInactive) {
       where.isActive = true;
+      const pNorm = String(platform || '').trim().toLowerCase();
+      if (pNorm === 'website') {
+        where.showOnWebsite = true;
+      } else if (pNorm === 'customer_app' || pNorm === 'app') {
+        where.showOnCustomerApp = true;
+      }
     }
 
     const plans = await this.prisma.plan.findMany({
@@ -191,6 +197,10 @@ export class SubscriptionService {
         storageLimitBytes: p.storageLimit != null ? Number(p.storageLimit) : null,
         features: p.features,
         isActive: p.isActive,
+        showOnCustomerApp: p.showOnCustomerApp,
+        showOnWebsite: p.showOnWebsite,
+        isDefaultCustomerApp: p.isDefaultCustomerApp,
+        isDefaultWebsite: p.isDefaultWebsite,
         isRecommended: p.code === 'STANDARD',
       };
     });
@@ -200,7 +210,7 @@ export class SubscriptionService {
   }
 
   /** Admin management view; does not seed or change the shared catalog. */
-  async getPlanManagement(query: { search?: string; status?: string; sort?: string; page?: string; limit?: string }) {
+  async getPlanManagement(query: { search?: string; status?: string; visibility?: string; sort?: string; page?: string; limit?: string }) {
     const page = Math.max(1, Math.floor(Number(query.page) || 1));
     const limit = Math.min(100, Math.max(1, Math.floor(Number(query.limit) || 12)));
     if (!Number.isSafeInteger(page)) throw new BadRequestException('Invalid page.');
@@ -215,7 +225,12 @@ export class SubscriptionService {
       yearlyPrice: plan.yearlyPrice,
       userLimit: plan.userLimit ?? null,
       leadLimit: plan.leadLimit ?? null, storageLimitBytes: plan.storageLimit != null ? plan.storageLimit.toString() : null, features: plan.features,
-      isActive: plan.isActive, deletedAt: plan.deletedAt, createdAt: plan.createdAt, updatedAt: plan.updatedAt,
+      isActive: plan.isActive,
+      showOnCustomerApp: plan.showOnCustomerApp,
+      showOnWebsite: plan.showOnWebsite,
+      isDefaultCustomerApp: plan.isDefaultCustomerApp,
+      isDefaultWebsite: plan.isDefaultWebsite,
+      deletedAt: plan.deletedAt, createdAt: plan.createdAt, updatedAt: plan.updatedAt,
       subscriberCount: plan._count.subscriptions,
     }));
     const current = normalized.filter((plan) => !plan.deletedAt);
@@ -230,10 +245,14 @@ export class SubscriptionService {
     if (!['all', 'active', 'inactive', 'archived'].includes(status)) throw new BadRequestException('Invalid status.');
     const sort = String(query.sort || 'name');
     if (!['name', 'subscribers', 'seats', 'created'].includes(sort)) throw new BadRequestException('Invalid sort.');
+    const visibility = String(query.visibility || 'all').toLowerCase();
     const rows = normalized.filter((plan) => {
       if (status === 'archived' ? !plan.deletedAt : plan.deletedAt) return false;
       if (status === 'active' && !plan.isActive) return false;
       if (status === 'inactive' && plan.isActive) return false;
+      if (visibility === 'app_visible' && !plan.showOnCustomerApp) return false;
+      if (visibility === 'website_visible' && !plan.showOnWebsite) return false;
+      if (visibility === 'default' && !plan.isDefaultCustomerApp && !plan.isDefaultWebsite) return false;
       return !search || [plan.name, plan.code, plan.description || ''].some((value) => value.toLowerCase().includes(search));
     });
     rows.sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name) : sort === 'subscribers' ? b.subscriberCount - a.subscriberCount : sort === 'seats' ? (a.userLimit ?? -1) - (b.userLimit ?? -1) : +b.createdAt - +a.createdAt);
@@ -1718,6 +1737,23 @@ export class SubscriptionService {
       throw err;
     }
 
+    if (
+      dto.showOnCustomerApp !== undefined ||
+      dto.showOnWebsite !== undefined ||
+      dto.isDefaultCustomerApp !== undefined ||
+      dto.isDefaultWebsite !== undefined ||
+      dto.isActive !== undefined
+    ) {
+      const vis = await this.updatePlanVisibility(planId, {
+        showOnCustomerApp: dto.showOnCustomerApp,
+        showOnWebsite: dto.showOnWebsite,
+        isDefaultCustomerApp: dto.isDefaultCustomerApp,
+        isDefaultWebsite: dto.isDefaultWebsite,
+        isActive: dto.isActive,
+      });
+      plan = { ...plan, ...vis };
+    }
+
     return {
       id: plan.id,
       name: plan.name,
@@ -1732,20 +1768,102 @@ export class SubscriptionService {
       storageLimitBytes: plan.storageLimit != null ? Number(plan.storageLimit) : null,
       features: plan.features,
       isActive: plan.isActive,
+      showOnCustomerApp: plan.showOnCustomerApp,
+      showOnWebsite: plan.showOnWebsite,
+      isDefaultCustomerApp: plan.isDefaultCustomerApp,
+      isDefaultWebsite: plan.isDefaultWebsite,
     };
   }
 
-  async updatePlanStatus(id: number | string, isActive: boolean) {
+  async updatePlanVisibility(
+    id: number | string,
+    dto: {
+      showOnCustomerApp?: boolean;
+      showOnWebsite?: boolean;
+      isDefaultCustomerApp?: boolean;
+      isDefaultWebsite?: boolean;
+      isActive?: boolean;
+    },
+  ) {
     const planId = Number(id);
-    const plan = await this.prisma.plan.update({
-      where: { id: planId },
-      data: { isActive },
+    if (!planId || isNaN(planId)) throw new BadRequestException('Valid Plan ID is required');
+    const existing = await this.prisma.plan.findUnique({ where: { id: planId } });
+    if (!existing || existing.deletedAt) throw new NotFoundException(`Plan #${planId} not found`);
+
+    const nextActive = dto.isActive !== undefined ? Boolean(dto.isActive) : existing.isActive;
+    const nextApp =
+      dto.showOnCustomerApp !== undefined ? Boolean(dto.showOnCustomerApp) : existing.showOnCustomerApp;
+    const nextWeb =
+      dto.showOnWebsite !== undefined ? Boolean(dto.showOnWebsite) : existing.showOnWebsite;
+
+    let nextDefApp =
+      dto.isDefaultCustomerApp !== undefined
+        ? Boolean(dto.isDefaultCustomerApp)
+        : existing.isDefaultCustomerApp;
+    let nextDefWeb =
+      dto.isDefaultWebsite !== undefined ? Boolean(dto.isDefaultWebsite) : existing.isDefaultWebsite;
+
+    if (dto.isDefaultCustomerApp === true && (!nextActive || !nextApp)) {
+      throw new BadRequestException(
+        'Default Customer App plan must be active and visible on Customer App.',
+      );
+    }
+    if (dto.isDefaultWebsite === true && (!nextActive || !nextWeb)) {
+      throw new BadRequestException(
+        'Default Website plan must be active and visible on Website.',
+      );
+    }
+    if (!nextActive || !nextApp) nextDefApp = false;
+    if (!nextActive || !nextWeb) nextDefWeb = false;
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      if (nextDefApp) {
+        await tx.plan.updateMany({
+          where: { id: { not: planId }, isDefaultCustomerApp: true },
+          data: { isDefaultCustomerApp: false },
+        });
+      }
+      if (nextDefWeb) {
+        await tx.plan.updateMany({
+          where: { id: { not: planId }, isDefaultWebsite: true },
+          data: { isDefaultWebsite: false },
+        });
+      }
+      return tx.plan.update({
+        where: { id: planId },
+        data: {
+          isActive: nextActive,
+          showOnCustomerApp: nextApp,
+          showOnWebsite: nextWeb,
+          isDefaultCustomerApp: nextDefApp,
+          isDefaultWebsite: nextDefWeb,
+        },
+      });
     });
+
     return {
-      id: plan.id,
-      name: plan.name,
-      isActive: plan.isActive,
+      id: updated.id,
+      name: updated.name,
+      isActive: updated.isActive,
+      showOnCustomerApp: updated.showOnCustomerApp,
+      showOnWebsite: updated.showOnWebsite,
+      isDefaultCustomerApp: updated.isDefaultCustomerApp,
+      isDefaultWebsite: updated.isDefaultWebsite,
     };
+  }
+
+  async setDefaultPlan(id: number | string, platform: 'customer_app' | 'website') {
+    if (platform !== 'customer_app' && platform !== 'website') {
+      throw new BadRequestException('platform must be "customer_app" or "website".');
+    }
+    return this.updatePlanVisibility(
+      id,
+      platform === 'customer_app' ? { isDefaultCustomerApp: true } : { isDefaultWebsite: true },
+    );
+  }
+
+  async updatePlanStatus(id: number | string, isActive: boolean) {
+    return this.updatePlanVisibility(id, { isActive });
   }
 
   async getPlanFeatures(id: number | string) {

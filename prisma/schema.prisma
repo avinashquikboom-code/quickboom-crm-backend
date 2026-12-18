@@ -208,6 +208,10 @@ model Plan {
   storageLimit      BigInt?
   features                    Json
   isActive                    Boolean                @default(true)
+  showOnCustomerApp           Boolean                @default(true)
+  showOnWebsite               Boolean                @default(true)
+  isDefaultCustomerApp        Boolean                @default(false)
+  isDefaultWebsite            Boolean                @default(false)
   calendarAutoScheduleEnabled Boolean?
   calendarDelayDays           Int?
   /// null = inherit the global GeneralSetting policy

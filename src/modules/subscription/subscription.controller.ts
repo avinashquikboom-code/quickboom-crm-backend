@@ -303,8 +303,14 @@ export class SubscriptionController {
   @Get('plans')
   @Get('customer/plans')
   @ApiOperation({ summary: 'Get all active subscription plans (Customer & Public)' })
-  async getPlans() {
-    return this.subscriptionService.getPlans(false);
+  async getPlans(@Query('platform') platform?: string) {
+    return this.subscriptionService.getPlans(false, platform);
+  }
+
+  @Get('website/plans')
+  @ApiOperation({ summary: 'Get active subscription plans visible on Website' })
+  async getWebsitePlans() {
+    return this.subscriptionService.getPlans(false, 'website');
   }
 
   @Get('plans/:id')
@@ -546,6 +552,30 @@ export class SubscriptionController {
   async updateSubscriptionPlanStatusAdmin(@Param('id') id: string, @Body() body: { isActive: boolean }, @CurrentUser() user: any) {
     if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
     return this.subscriptionService.updatePlanStatus(id, body.isActive);
+  }
+
+  @Patch('admin/plans/:id/visibility')
+  @Patch('admin/subscription-plans/:id/visibility')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Update plan visibility and default platform settings (Admin)' })
+  async updatePlanVisibilityAdmin(@Param('id') id: string, @Body() body: any, @CurrentUser() user: any) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
+    return this.subscriptionService.updatePlanVisibility(id, body);
+  }
+
+  @Patch('admin/plans/:id/default')
+  @Patch('admin/subscription-plans/:id/default')
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({ summary: 'Set default plan for Customer App or Website (Admin)' })
+  async setDefaultPlanAdmin(
+    @Param('id') id: string,
+    @Body() body: { platform: 'customer_app' | 'website' },
+    @CurrentUser() user: any,
+  ) {
+    if (!isUserAdmin(user)) throw new ForbiddenException('Admin access required.');
+    return this.subscriptionService.setDefaultPlan(id, body?.platform);
   }
 
   @Delete('admin/plans/:id')
