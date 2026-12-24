@@ -1,5 +1,8 @@
 import { BadRequestException, ConflictException, NotFoundException } from '@nestjs/common';
 import { GstInvoiceService } from './gst-invoice.service';
+import { computeGstinChecksumChar } from './gstin.util';
+
+const validGstin = (first14: string) => `${first14}${computeGstinChecksumChar(first14)}`;
 
 describe('GstInvoiceService', () => {
   const adminUser = { id: 1, name: 'Super Admin', role: 'SUPER_ADMIN', roleType: 'SUPER_ADMIN' };
@@ -39,9 +42,12 @@ describe('GstInvoiceService', () => {
           stateCode: '24',
           email: 'sangam@example.com',
           phone: '+919999999999',
-          gstin: '24ABCDE1234F1Z5',
+          gstin: validGstin('24ABCDE1234F1Z'),
         }),
         update: jest.fn().mockResolvedValue({}),
+      },
+      customerGstProfile: {
+        findFirst: jest.fn().mockResolvedValue(null),
       },
       work: {
         findFirst: jest.fn().mockResolvedValue({
@@ -178,7 +184,7 @@ describe('GstInvoiceService', () => {
     const res = await service.generateGstInvoice(
       {
         customerId: 10,
-        customerGstin: '27ABCDE1234F1Z5',
+        customerGstin: validGstin('27ABCDE1234F1Z'),
         placeOfSupply: 'Maharashtra',
         placeOfSupplyCode: '27',
         gstRate: 5,
@@ -269,5 +275,151 @@ describe('GstInvoiceService', () => {
     await expect(
       service.downloadGstInvoicePdf('501', { customerId: 999, isCustomerScope: true }, fakeRes),
     ).rejects.toThrow(NotFoundException);
+  });
+});
+
+describe('Customer-Wise GST Profiles & Checksum Validation', () => {
+  const adminUser = { id: 1, name: 'Super Admin', role: 'SUPER_ADMIN', roleType: 'SUPER_ADMIN' };
+
+  const makeProfileDeps = () => {
+    const generalSetting = {
+      id: 1,
+      singletonKey: 'DEFAULT',
+      companyLegalName: 'QuikBoom Marketing Pvt Ltd',
+      companyGstin: '24AABCU9603R1ZM',
+      companyState: 'Gujarat',
+      companyStateCode: '24',
+      companyAddress: 'Vadodara, Gujarat',
+      invoicePrefix: 'INV',
+      nextInvoiceSequence: 10,
+      defaultSacCode: '998311',
+    };
+
+    const profiles: Record<number, any> = {
+      1: {
+        id: 1,
+        customerId: 101,
+        legalName: 'Shreelaxmihall',
+        gstin: '24AHXPS1640L1ZR',
+        billingAddress: 'Akota, Vadodara, Gujarat',
+        state: 'Gujarat',
+        stateCode: '24',
+        isDefault: true,
+      },
+      2: {
+        id: 2,
+        customerId: 102,
+        legalName: 'Mumbai Retail LLP',
+        gstin: validGstin('27AABCU9603R1Z'),
+        billingAddress: 'Andheri West, Mumbai, Maharashtra',
+        state: 'Maharashtra',
+        stateCode: '27',
+        isDefault: true,
+      },
+    };
+
+    const customers: Record<number, any> = {
+      101: { id: 101, name: 'Shreelaxmihall', companyName: 'Shreelaxmihall', state: 'Gujarat', stateCode: '24' },
+      102: { id: 102, name: 'Mumbai Retail', companyName: 'Mumbai Retail LLP', state: 'Maharashtra', stateCode: '27' },
+      103: { id: 103, name: 'Unregistered Client', companyName: 'Local Shop', state: 'Gujarat', stateCode: '24' },
+    };
+
+    const prisma: any = {
+      generalSetting: {
+        findUnique: jest.fn().mockResolvedValue(generalSetting),
+        update: jest.fn().mockResolvedValue({ ...generalSetting, nextInvoiceSequence: 11 }),
+      },
+      customer: {
+        findFirst: jest.fn().mockImplementation(async ({ where }: any) => customers[where.id] || null),
+      },
+      customerGstProfile: {
+        findFirst: jest.fn().mockImplementation(async ({ where }: any) => {
+          if (where.id) {
+            const p = profiles[where.id];
+            return p && p.customerId === where.customerId ? p : null;
+          }
+          return Object.values(profiles).find((p) => p.customerId === where.customerId && p.isDefault) || null;
+        }),
+        count: jest.fn().mockResolvedValue(0),
+        updateMany: jest.fn().mockResolvedValue({}),
+        create: jest.fn().mockImplementation(async ({ data }: any) => ({ id: 99, ...data })),
+      },
+      invoice: {
+        findUnique: jest.fn().mockResolvedValue(null),
+        findFirst: jest.fn().mockResolvedValue(null),
+        create: jest.fn().mockImplementation(async ({ data }: any) => ({
+          id: Math.floor(Math.random() * 1000),
+          ...data,
+          items: data.items?.create || [],
+        })),
+      },
+      $transaction: jest.fn(async (cb: any) => cb(prisma)),
+    };
+
+    const service = new GstInvoiceService(
+      prisma,
+      { uploadPrivatePdf: jest.fn() } as any,
+      { create: jest.fn() } as any,
+    );
+
+    return { service, prisma };
+  };
+
+  it('validates 24AHXPS1640L1ZR format & checksum and marks official verification as pending', () => {
+    const { service } = makeProfileDeps();
+    const res = service.validateGstin('24AHXPS1640L1ZR');
+    expect(res.data.stateCode).toBe('24');
+    expect(res.data.stateName).toBe('Gujarat');
+    expect(res.data.checksumValid).toBe(true);
+    expect(res.data.verificationStatus).toBe('FORMAT_VALIDATED');
+    expect(res.data.officialVerificationStatus).toBe('OFFICIAL_VERIFICATION_PENDING');
+  });
+
+  it('generates independent customer-wise GST invoices with immutable billingSnapshot for Gujarat, Maharashtra, and Unregistered customers', async () => {
+    const { service } = makeProfileDeps();
+
+    // Customer A: Gujarat (Intra-state CGST + SGST)
+    const invA = await service.generateGstInvoice(
+      {
+        customerId: 101,
+        gstProfileId: 1,
+        gstRate: 18,
+        items: [{ description: 'Event Marketing', quantity: 1, unitPrice: 10000, taxRate: 18 }],
+      },
+      adminUser,
+    );
+    expect(invA.data.gstin).toBe('24AHXPS1640L1ZR');
+    expect(invA.data.supplyType).toBe('INTRA_STATE');
+    expect(invA.data.cgstAmount).toBe(900);
+    expect(invA.data.sgstAmount).toBe(900);
+    expect((invA.data.billingSnapshot as any).customer.companyName).toBe('Shreelaxmihall');
+    expect((invA.data.billingSnapshot as any).supplier.companyGstin).toBe('24AABCU9603R1ZM');
+
+    // Customer B: Maharashtra (Inter-state IGST)
+    const invB = await service.generateGstInvoice(
+      {
+        customerId: 102,
+        gstProfileId: 2,
+        gstRate: 18,
+        items: [{ description: 'App Development', quantity: 1, unitPrice: 10000, taxRate: 18 }],
+      },
+      adminUser,
+    );
+    expect(invB.data.gstin).toBe(validGstin('27AABCU9603R1Z'));
+    expect(invB.data.supplyType).toBe('INTER_STATE');
+    expect(invB.data.igstAmount).toBe(1800);
+    expect((invB.data.billingSnapshot as any).customer.companyName).toBe('Mumbai Retail LLP');
+
+    // Customer C: Unregistered (No GSTIN)
+    const invC = await service.generateGstInvoice(
+      {
+        customerId: 103,
+        gstRate: 12,
+        items: [{ description: 'Local Design', quantity: 1, unitPrice: 5000, taxRate: 12 }],
+      },
+      adminUser,
+    );
+    expect(invC.data.gstin).toBeNull();
+    expect((invC.data.billingSnapshot as any).customer.companyName).toBe('Local Shop');
   });
 });

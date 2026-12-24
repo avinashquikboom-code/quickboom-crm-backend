@@ -167,6 +167,7 @@ model Customer {
   hrmNotificationTemplates    HrmNotificationTemplate[]
   hrmNotificationOutbox       HrmNotificationOutbox[]
   gstInvoiceRequests          GstInvoiceRequest[]
+  gstProfiles                 CustomerGstProfile[]
   overtimeNotificationEvents  OvertimeNotificationEvent[]
   hrmMonthlyCycles            HrmMonthlyCycle[]
   hrmCommissionSnapshots      HrmCommissionMonthlySnapshot[]
@@ -1170,6 +1171,8 @@ model Invoice {
   workId                  Int?
   workRef                 String?
   gstRequestId            Int?                      @unique
+  gstProfileId            Int?
+  billingSnapshot         Json?
   isImmutable             Boolean                   @default(false)
   issuedAt                DateTime?
   issuedById              Int?
@@ -1189,6 +1192,7 @@ model Invoice {
   communicationLogs       InvoiceCommunicationLog[]
   salesReturns            PosSalesReturn[]
   gstRequest              GstInvoiceRequest?
+  gstProfile              CustomerGstProfile?       @relation(fields: [gstProfileId], references: [id], onDelete: SetNull)
 
   @@index([customerId])
   @@index([contactId])
@@ -8245,4 +8249,39 @@ model GstInvoiceRequest {
   @@index([proposalId])
   @@index([workId])
   @@map("gst_invoice_requests")
+}
+
+model CustomerGstProfile {
+  id                 Int       @id @default(autoincrement())
+  customerId         Int
+  legalName          String
+  gstin              String?
+  billingAddress     String?
+  addressLine1       String?
+  addressLine2       String?
+  city               String?
+  state              String?
+  stateCode          String?
+  pincode            String?
+  country            String    @default("India")
+  contactNumber      String?
+  billingEmail       String?
+  isDefault          Boolean   @default(false)
+  verificationStatus String    @default("UNVERIFIED") // UNVERIFIED | FORMAT_VALIDATED | OFFICIAL_VERIFICATION_PENDING | VERIFIED
+  isVerified         Boolean   @default(false)
+  verifiedAt         DateTime?
+  verifiedById       Int?
+  verifiedByName     String?
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+  deletedAt          DateTime?
+
+  customer Customer  @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  invoices Invoice[]
+
+  @@unique([customerId, gstin])
+  @@index([customerId])
+  @@index([gstin])
+  @@index([deletedAt])
+  @@map("customer_gst_profiles")
 }
