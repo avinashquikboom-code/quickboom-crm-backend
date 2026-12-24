@@ -35,6 +35,9 @@ model Customer {
   permanentlyDeletedById      Int?
   permanentlyDeletedByName    String?
   pincode                     String?
+  gstin                       String?
+  stateCode                   String?
+  billingAddress              String?
   companyName                 String?
   alternatePhone              String?
   customerType                String?                        @default("ENTERPRISE")
@@ -163,6 +166,7 @@ model Customer {
   hrmNotificationDeliveries   HrmNotificationDelivery[]
   hrmNotificationTemplates    HrmNotificationTemplate[]
   hrmNotificationOutbox       HrmNotificationOutbox[]
+  gstInvoiceRequests          GstInvoiceRequest[]
   overtimeNotificationEvents  OvertimeNotificationEvent[]
   hrmMonthlyCycles            HrmMonthlyCycle[]
   hrmCommissionSnapshots      HrmCommissionMonthlySnapshot[]
@@ -1150,6 +1154,28 @@ model Invoice {
   isWalkIn                Boolean                   @default(false)
   walkInName              String?
   walkInPhone             String?
+  isGstInvoice            Boolean                   @default(false)
+  gstin                   String?
+  companyGstin            String?
+  placeOfSupply           String?
+  placeOfSupplyCode       String?
+  supplyType              String?
+  cgstAmount              Float                     @default(0)
+  sgstAmount              Float                     @default(0)
+  igstAmount              Float                     @default(0)
+  sacCode                 String?
+  gstRate                 Float?
+  proposalId              Int?
+  proposalRef             String?
+  workId                  Int?
+  workRef                 String?
+  gstRequestId            Int?                      @unique
+  isImmutable             Boolean                   @default(false)
+  issuedAt                DateTime?
+  issuedById              Int?
+  issuedByName            String?
+  pdfS3Key                String?
+  creditNoteNo            String?
   createdAt               DateTime                  @default(now())
   updatedAt               DateTime                  @updatedAt
   deletedAt               DateTime?
@@ -1162,6 +1188,7 @@ model Invoice {
   payments                InvoicePayment[]
   communicationLogs       InvoiceCommunicationLog[]
   salesReturns            PosSalesReturn[]
+  gstRequest              GstInvoiceRequest?
 
   @@index([customerId])
   @@index([contactId])
@@ -1242,6 +1269,10 @@ model InvoiceItem {
   discount     Float    @default(0)
   taxRate      Float    @default(0)
   taxAmount    Float    @default(0)
+  cgstAmount   Float    @default(0)
+  sgstAmount   Float    @default(0)
+  igstAmount   Float    @default(0)
+  sacHsnCode   String?
   billingCycle String?
   total        Float
   invoice      Invoice  @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
@@ -3480,6 +3511,16 @@ model GeneralSetting {
   partialPaymentActivationPolicy String   @default("FULL_PAYMENT")
   partialPaymentCalendarPolicy   String   @default("FULL_PAYMENT")
   calendarApplyToNewCustomers   Boolean   @default(true)
+  companyLegalName              String?
+  companyGstin                  String?
+  companyState                  String?
+  companyStateCode              String?
+  companyAddress                String?
+  companyEmail                  String?
+  companyPhone                  String?
+  invoicePrefix                 String    @default("INV")
+  nextInvoiceSequence           Int       @default(1)
+  defaultSacCode                String?
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 
@@ -8166,4 +8207,42 @@ model DeletionAuditLog {
   @@index([deletedById])
   @@index([deletedAt])
   @@map("deletion_audit_logs")
+}
+
+model GstInvoiceRequest {
+  id                Int       @id @default(autoincrement())
+  requestNo         String    @unique
+  customerId        Int
+  proposalId        Int?
+  proposalRef       String?
+  workId            Int?
+  workRef           String?
+  invoiceId         Int?      @unique
+  status            String    @default("REQUESTED") // REQUESTED | UNDER_REVIEW | APPROVED | REJECTED | INVOICE_ISSUED
+  requestedByUserId Int?
+  requestedAt       DateTime  @default(now())
+  reviewedById      Int?
+  reviewedByName    String?
+  reviewedAt        DateTime?
+  assignedAdminId   Int?
+  assignedAdminName String?
+  rejectionReason   String?
+  customerGstin     String?
+  billingName       String?
+  billingAddress    String?
+  billingState      String?
+  billingStateCode  String?
+  notes             String?   @db.Text
+  idempotencyKey    String?   @unique
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  customer Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
+  invoice  Invoice? @relation(fields: [invoiceId], references: [id], onDelete: SetNull)
+
+  @@index([customerId])
+  @@index([status])
+  @@index([proposalId])
+  @@index([workId])
+  @@map("gst_invoice_requests")
 }
