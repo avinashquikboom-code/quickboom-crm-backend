@@ -138,6 +138,11 @@ export class GenerateGstInvoiceDto {
   workId?: number;
 
   @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  gstProfileId?: number;
+
+  @IsOptional()
   @IsString()
   customerGstin?: string;
 
@@ -148,6 +153,34 @@ export class GenerateGstInvoiceDto {
   @IsOptional()
   @IsString()
   billingAddress?: string;
+
+  @IsOptional()
+  @IsString()
+  addressLine1?: string;
+
+  @IsOptional()
+  @IsString()
+  addressLine2?: string;
+
+  @IsOptional()
+  @IsString()
+  city?: string;
+
+  @IsOptional()
+  @IsString()
+  pincode?: string;
+
+  @IsOptional()
+  @IsString()
+  contactNumber?: string;
+
+  @IsOptional()
+  @IsString()
+  billingEmail?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  saveAsGstProfile?: boolean;
 
   @IsOptional()
   @IsString()
@@ -243,4 +276,67 @@ export class CancelIssuedGstInvoiceDto {
   @IsOptional()
   @IsBoolean()
   issueCreditNote?: boolean;
+}
+
+export class UpsertCustomerGstProfileDto {
+  @IsString()
+  legalName!: string;
+
+  @IsOptional()
+  @IsString()
+  gstin?: string;
+
+  @IsOptional()
+  @IsString()
+  billingAddress?: string;
+
+  @IsOptional()
+  @IsString()
+  addressLine1?: string;
+
+  @IsOptional()
+  @IsString()
+  addressLine2?: string;
+
+  @IsOptional()
+  @IsString()
+  city?: string;
+
+  @IsOptional()
+  @IsString()
+  state?: string;
+
+  @IsOptional()
+  @IsString()
+  stateCode?: string;
+
+  @IsOptional()
+  @IsString()
+  pincode?: string;
+
+  @IsOptional()
+  @IsString()
+  country?: string;
+
+  @IsOptional()
+  @IsString()
+  contactNumber?: string;
+
+  @IsOptional()
+  @IsString()
+  billingEmail?: string;
+
+  @IsOptional()
+  @IsBoolean()
+  isDefault?: boolean;
+}
+
+export class VerifyCustomerGstProfileDto {
+  @IsBoolean()
+  isVerified!: boolean;
+}
+
+export class ValidateGstinDto {
+  @IsString()
+  gstin!: string;
 }

@@ -21,15 +21,21 @@ import {
   GenerateGstInvoiceDto,
   UpdateCompanyGstSettingsDto,
   UpdateGstInvoiceRequestStatusDto,
+  UpsertCustomerGstProfileDto,
+  VerifyCustomerGstProfileDto,
 } from './dto/gst-invoice.dto';
+import {
+  GSTIN_REGEX,
+  INDIAN_STATE_CODES,
+  STATE_CODE_REGEX,
+  validateAndParseGstin,
+} from './gstin.util';
 import {
   generateGstInvoicePdfBuffer,
   GstCompanyConfig,
   GstInvoicePdfItem,
 } from './gst-invoice-pdf.util';
 
-const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
-const STATE_CODE_REGEX = /^[0-9]{2}$/;
 const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
 
 @Injectable()
@@ -53,12 +59,12 @@ export class GstInvoiceService {
   private normalizeGstin(raw?: string | null): string | null {
     const val = String(raw || '').trim().toUpperCase();
     if (!val) return null;
-    if (!GSTIN_REGEX.test(val)) {
-      throw new BadRequestException(
-        `Invalid GSTIN format "${val}". Expected 15-character Indian GSTIN (e.g., 24AABCU9603R1ZM).`,
-      );
-    }
-    return val;
+    return validateAndParseGstin(val).normalized;
+  }
+
+  validateGstin(raw: string) {
+    const parsed = validateAndParseGstin(raw);
+    return { success: true, data: parsed };
   }
 
   private normalizeStateCode(raw?: string | null, gstin?: string | null): string | null {
@@ -630,20 +636,74 @@ export class GstInvoiceService {
       throw new NotFoundException('Verified active customer not found.');
     }
 
+    let selectedProfile: any = null;
+    if (dto.gstProfileId) {
+      selectedProfile = await this.prisma.customerGstProfile.findFirst({
+        where: { id: dto.gstProfileId, customerId: customer.id, deletedAt: null },
+      });
+      if (!selectedProfile) {
+        throw new NotFoundException('Selected GST profile does not belong to this customer.');
+      }
+    } else if (!dto.customerGstin && !dto.billingAddress && !dto.billingName) {
+      selectedProfile = await this.prisma.customerGstProfile.findFirst({
+        where: { customerId: customer.id, deletedAt: null, isDefault: true },
+      });
+    }
+
     const customerGstin = this.normalizeGstin(
-      dto.customerGstin ?? request?.customerGstin ?? customer.gstin,
+      dto.customerGstin !== undefined
+        ? dto.customerGstin
+        : selectedProfile?.gstin ?? request?.customerGstin ?? customer.gstin,
     );
+    const resolvedBillingName =
+      dto.billingName?.trim() ||
+      selectedProfile?.legalName ||
+      request?.billingName ||
+      customer.companyName ||
+      customer.name;
+
+    const composedFromLines = [
+      dto.addressLine1 ?? selectedProfile?.addressLine1,
+      dto.addressLine2 ?? selectedProfile?.addressLine2,
+      dto.city ?? selectedProfile?.city ?? customer.city,
+      dto.billingState ?? selectedProfile?.state ?? customer.state,
+      dto.pincode ?? selectedProfile?.pincode ?? customer.pincode,
+    ]
+      .map((s) => String(s || '').trim())
+      .filter(Boolean)
+      .join(', ');
+
+    const resolvedBillingAddress =
+      dto.billingAddress?.trim() ||
+      selectedProfile?.billingAddress ||
+      composedFromLines ||
+      request?.billingAddress ||
+      customer.billingAddress ||
+      customer.address ||
+      'Address on file';
+
     const placeOfSupply =
       dto.placeOfSupply?.trim() ||
       dto.billingState?.trim() ||
+      selectedProfile?.state ||
       request?.billingState ||
+      (customerGstin ? INDIAN_STATE_CODES[customerGstin.slice(0, 2)] : null) ||
       customer.state ||
       company.companyState;
 
     const placeOfSupplyCode = this.normalizeStateCode(
-      dto.placeOfSupplyCode || dto.billingStateCode || request?.billingStateCode || customer.stateCode,
+      dto.placeOfSupplyCode ||
+        dto.billingStateCode ||
+        selectedProfile?.stateCode ||
+        request?.billingStateCode ||
+        customer.stateCode,
       customerGstin,
     );
+
+    const resolvedContactNumber =
+      dto.contactNumber?.trim() || selectedProfile?.contactNumber || customer.phone || null;
+    const resolvedBillingEmail =
+      dto.billingEmail?.trim() || selectedProfile?.billingEmail || customer.email || null;
 
     const supplyType: 'INTRA_STATE' | 'INTER_STATE' =
       dto.supplyType ||
@@ -789,19 +849,89 @@ export class GstInvoiceService {
     const headerSac = dto.sacCode?.trim() || computedItems[0]?.sacHsnCode || company.defaultSacCode || null;
 
     const invoice = await this.prisma.$transaction(async (tx) => {
+      let profileIdToLink = selectedProfile?.id ?? null;
+
+      if (dto.saveAsGstProfile && !profileIdToLink) {
+        const createdProfile = await tx.customerGstProfile.create({
+          data: {
+            customerId: customer.id,
+            legalName: resolvedBillingName,
+            gstin: customerGstin,
+            billingAddress: resolvedBillingAddress,
+            addressLine1: dto.addressLine1?.trim() || null,
+            addressLine2: dto.addressLine2?.trim() || null,
+            city: dto.city?.trim() || customer.city || null,
+            state: placeOfSupply,
+            stateCode: placeOfSupplyCode,
+            pincode: dto.pincode?.trim() || customer.pincode || null,
+            contactNumber: resolvedContactNumber,
+            billingEmail: resolvedBillingEmail,
+            verificationStatus: customerGstin ? 'FORMAT_VALIDATED' : 'UNVERIFIED',
+            isVerified: false,
+          },
+        });
+        profileIdToLink = createdProfile.id;
+      }
+
       if (dto.updateCustomerBilling) {
         await tx.customer.update({
           where: { id: customer.id },
           data: {
             ...(customerGstin ? { gstin: customerGstin } : {}),
-            ...(dto.billingAddress ? { billingAddress: dto.billingAddress.trim() } : {}),
-            ...(dto.billingState ? { state: dto.billingState.trim() } : {}),
+            ...(resolvedBillingAddress ? { billingAddress: resolvedBillingAddress } : {}),
+            ...(placeOfSupply ? { state: placeOfSupply } : {}),
             ...(placeOfSupplyCode ? { stateCode: placeOfSupplyCode } : {}),
           },
         });
       }
 
       const invoiceNo = await this.allocateInvoiceNumber(tx, company.invoicePrefix);
+
+      const billingSnapshot = {
+        customer: {
+          id: customer.id,
+          name: customer.name,
+          companyName: resolvedBillingName,
+          legalName: resolvedBillingName,
+          gstin: customerGstin,
+          billingAddress: resolvedBillingAddress,
+          city: dto.city?.trim() || selectedProfile?.city || customer.city || null,
+          state: placeOfSupply,
+          stateCode: placeOfSupplyCode,
+          pincode: dto.pincode?.trim() || selectedProfile?.pincode || customer.pincode || null,
+          phone: resolvedContactNumber,
+          email: resolvedBillingEmail,
+        },
+        supplier: {
+          companyLegalName: company.companyLegalName,
+          companyGstin: company.companyGstin,
+          companyState: company.companyState,
+          companyStateCode: company.companyStateCode,
+          companyAddress: company.companyAddress,
+          companyEmail: company.companyEmail,
+          companyPhone: company.companyPhone,
+        },
+        tax: {
+          placeOfSupply,
+          placeOfSupplyCode,
+          supplyType,
+          sacCode: headerSac,
+          gstRate: headerGstRate,
+          cgstAmount: totalCgst,
+          sgstAmount: totalSgst,
+          igstAmount: totalIgst,
+          taxAmount: totalTax,
+        },
+        totals: {
+          subTotal,
+          discount: totalDiscount,
+          extraCharges,
+          roundOff,
+          totalAmount: grandTotal,
+          paidAmount,
+          balanceAmount,
+        },
+      };
 
       const created = await tx.invoice.create({
         data: {
@@ -842,6 +972,8 @@ export class GstInvoiceService {
           workId: dto.workId ?? request?.workId ?? null,
           workRef: request?.workRef || null,
           gstRequestId: request?.id ?? null,
+          gstProfileId: profileIdToLink,
+          billingSnapshot: billingSnapshot as any,
           idempotencyKey: dto.idempotencyKey || null,
           items: {
             create: computedItems.map((ci) => ({
@@ -964,6 +1096,28 @@ export class GstInvoiceService {
             },
           ];
 
+    const snap: any = (invoice as any).billingSnapshot || {};
+    const snapCust = snap.customer || {};
+    const snapSupplier = snap.supplier || company;
+
+    const pdfCustomer = {
+      id: invoice.customer.id,
+      name: snapCust.name || invoice.customer.name,
+      companyName: snapCust.companyName || snapCust.legalName || invoice.customer.companyName,
+      billingAddress:
+        snapCust.billingAddress ||
+        invoice.customer.billingAddress ||
+        invoice.customer.address ||
+        invoice.customer.city ||
+        invoice.placeOfSupply ||
+        'Address on file',
+      state: snapCust.state || invoice.customer.state || invoice.placeOfSupply,
+      stateCode: snapCust.stateCode || invoice.customer.stateCode || invoice.placeOfSupplyCode,
+      email: snapCust.email || invoice.customer.email,
+      phone: snapCust.phone || invoice.customer.phone,
+      gstin: snapCust.gstin !== undefined ? snapCust.gstin : invoice.gstin || invoice.customer.gstin,
+    };
+
     const pdfBuffer = await generateGstInvoicePdfBuffer({
       invoiceNo: invoice.invoiceNo,
       issueDate: invoice.issueDate,
@@ -971,25 +1125,10 @@ export class GstInvoiceService {
       status: invoice.status === 'DRAFT' ? 'ISSUED' : invoice.status,
       proposalRef: invoice.proposalRef,
       workRef: invoice.workRef,
-      company,
-      customer: {
-        id: invoice.customer.id,
-        name: invoice.customer.name,
-        companyName: invoice.customer.companyName,
-        billingAddress:
-          invoice.customer.billingAddress ||
-          invoice.customer.address ||
-          invoice.customer.city ||
-          invoice.placeOfSupply ||
-          'Address on file',
-        state: invoice.customer.state || invoice.placeOfSupply,
-        stateCode: invoice.customer.stateCode || invoice.placeOfSupplyCode,
-        email: invoice.customer.email,
-        phone: invoice.customer.phone,
-        gstin: invoice.gstin || invoice.customer.gstin,
-      },
-      placeOfSupply: invoice.placeOfSupply || invoice.customer.state || company.companyState,
-      placeOfSupplyCode: invoice.placeOfSupplyCode || invoice.customer.stateCode,
+      company: snapSupplier,
+      customer: pdfCustomer,
+      placeOfSupply: invoice.placeOfSupply || pdfCustomer.state || company.companyState,
+      placeOfSupplyCode: invoice.placeOfSupplyCode || pdfCustomer.stateCode,
       supplyType: (invoice.supplyType as 'INTRA_STATE' | 'INTER_STATE') || 'INTRA_STATE',
       items,
       subTotal: invoice.subTotal,
@@ -1275,5 +1414,317 @@ export class GstInvoiceService {
     res.setHeader('Content-Length', pdfBuffer.length);
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
     return res.end(pdfBuffer);
+  }
+
+  // ==========================================
+  // Customer GST Profiles (Per-Customer Billing)
+  // ==========================================
+
+  async listCustomerGstProfiles(customerIdStr: string | number, user?: any, isCustomerScope = false) {
+    if (!isCustomerScope) {
+      this.assertAdmin(user);
+    }
+    const customerId = Number(customerIdStr);
+    if (!customerId || Number.isNaN(customerId)) {
+      throw new BadRequestException('Valid customer ID is required.');
+    }
+
+    const profiles = await this.prisma.customerGstProfile.findMany({
+      where: { customerId, deletedAt: null },
+      orderBy: [{ isDefault: 'desc' }, { createdAt: 'desc' }],
+    });
+    return { success: true, data: profiles };
+  }
+
+  async createCustomerGstProfile(customerIdStr: string | number, dto: UpsertCustomerGstProfileDto, user: any) {
+    this.assertAdmin(user);
+    const customerId = Number(customerIdStr);
+    const customer = await this.prisma.customer.findFirst({
+      where: { id: customerId, deletedAt: null, isDeleted: false },
+    });
+    if (!customer) throw new NotFoundException('Customer not found.');
+
+    const gstin = this.normalizeGstin(dto.gstin);
+    const stateCode = this.normalizeStateCode(dto.stateCode, gstin);
+    const state =
+      dto.state?.trim() ||
+      (stateCode ? INDIAN_STATE_CODES[stateCode] : null) ||
+      null;
+
+    if (gstin && stateCode && gstin.slice(0, 2) !== stateCode) {
+      throw new BadRequestException(
+        `GSTIN state prefix (${gstin.slice(0, 2)}) does not match State Code (${stateCode}).`,
+      );
+    }
+
+    if (gstin) {
+      const existing = await this.prisma.customerGstProfile.findFirst({
+        where: { customerId, gstin, deletedAt: null },
+      });
+      if (existing) {
+        throw new ConflictException(`GSTIN ${gstin} is already registered on this customer.`);
+      }
+    }
+
+    const composedBilling =
+      dto.billingAddress?.trim() ||
+      [dto.addressLine1, dto.addressLine2, dto.city, state, dto.pincode]
+        .map((s) => String(s || '').trim())
+        .filter(Boolean)
+        .join(', ') ||
+      null;
+
+    const existingCount = await this.prisma.customerGstProfile.count({
+      where: { customerId, deletedAt: null },
+    });
+    const makeDefault = dto.isDefault === true || existingCount === 0;
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      if (makeDefault) {
+        await tx.customerGstProfile.updateMany({
+          where: { customerId, deletedAt: null },
+          data: { isDefault: false },
+        });
+      }
+      return tx.customerGstProfile.create({
+        data: {
+          customerId,
+          legalName: dto.legalName.trim(),
+          gstin,
+          billingAddress: composedBilling,
+          addressLine1: dto.addressLine1?.trim() || null,
+          addressLine2: dto.addressLine2?.trim() || null,
+          city: dto.city?.trim() || null,
+          state,
+          stateCode,
+          pincode: dto.pincode?.trim() || null,
+          country: dto.country?.trim() || 'India',
+          contactNumber: dto.contactNumber?.trim() || null,
+          billingEmail: dto.billingEmail?.trim() || null,
+          isDefault: makeDefault,
+          verificationStatus: gstin ? 'FORMAT_VALIDATED' : 'UNVERIFIED',
+          isVerified: false,
+        },
+      });
+    });
+
+    await this.logAudit({
+      user,
+      customerId,
+      action: 'CREATE',
+      description: `Created GST profile for customer #${customerId} (${created.legalName}${gstin ? ` - ${gstin}` : ''})`,
+      entityType: 'CustomerGstProfile',
+      entityId: String(created.id),
+      details: { legalName: created.legalName, gstin, stateCode, isDefault: makeDefault },
+    });
+
+    return { success: true, data: created };
+  }
+
+  async updateCustomerGstProfile(
+    customerIdStr: string | number,
+    profileIdStr: string,
+    dto: UpsertCustomerGstProfileDto,
+    user: any,
+  ) {
+    this.assertAdmin(user);
+    const customerId = Number(customerIdStr);
+    const profileId = Number(profileIdStr);
+
+    const existing = await this.prisma.customerGstProfile.findFirst({
+      where: { id: profileId, customerId, deletedAt: null },
+    });
+    if (!existing) throw new NotFoundException('Customer GST profile not found.');
+
+    const gstin = dto.gstin !== undefined ? this.normalizeGstin(dto.gstin) : existing.gstin;
+    const stateCode =
+      dto.stateCode !== undefined
+        ? this.normalizeStateCode(dto.stateCode, gstin)
+        : existing.stateCode || (gstin ? gstin.slice(0, 2) : null);
+    const state =
+      dto.state?.trim() ||
+      existing.state ||
+      (stateCode ? INDIAN_STATE_CODES[stateCode] : null);
+
+    if (gstin && stateCode && gstin.slice(0, 2) !== stateCode) {
+      throw new BadRequestException(
+        `GSTIN state prefix (${gstin.slice(0, 2)}) does not match State Code (${stateCode}).`,
+      );
+    }
+
+    if (gstin && gstin !== existing.gstin) {
+      const dup = await this.prisma.customerGstProfile.findFirst({
+        where: { customerId, gstin, deletedAt: null, id: { not: profileId } },
+      });
+      if (dup) {
+        throw new ConflictException(`GSTIN ${gstin} already exists for this customer.`);
+      }
+    }
+
+    const composedBilling =
+      dto.billingAddress?.trim() ||
+      [
+        dto.addressLine1 ?? existing.addressLine1,
+        dto.addressLine2 ?? existing.addressLine2,
+        dto.city ?? existing.city,
+        state,
+        dto.pincode ?? existing.pincode,
+      ]
+        .map((s) => String(s || '').trim())
+        .filter(Boolean)
+        .join(', ') ||
+      existing.billingAddress;
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      if (dto.isDefault === true) {
+        await tx.customerGstProfile.updateMany({
+          where: { customerId, deletedAt: null },
+          data: { isDefault: false },
+        });
+      }
+      const gstinChanged = gstin !== existing.gstin;
+      return tx.customerGstProfile.update({
+        where: { id: profileId },
+        data: {
+          legalName: dto.legalName.trim(),
+          gstin,
+          billingAddress: composedBilling,
+          addressLine1: dto.addressLine1?.trim() ?? existing.addressLine1,
+          addressLine2: dto.addressLine2?.trim() ?? existing.addressLine2,
+          city: dto.city?.trim() ?? existing.city,
+          state,
+          stateCode,
+          pincode: dto.pincode?.trim() ?? existing.pincode,
+          country: dto.country?.trim() || existing.country,
+          contactNumber: dto.contactNumber?.trim() ?? existing.contactNumber,
+          billingEmail: dto.billingEmail?.trim() ?? existing.billingEmail,
+          ...(dto.isDefault !== undefined ? { isDefault: dto.isDefault } : {}),
+          ...(gstinChanged
+            ? {
+                verificationStatus: gstin ? 'FORMAT_VALIDATED' : 'UNVERIFIED',
+                isVerified: false,
+                verifiedAt: null,
+                verifiedById: null,
+                verifiedByName: null,
+              }
+            : {}),
+        },
+      });
+    });
+
+    await this.logAudit({
+      user,
+      customerId,
+      action: 'UPDATE',
+      description: `Updated GST profile #${profileId} for customer #${customerId}`,
+      entityType: 'CustomerGstProfile',
+      entityId: String(profileId),
+      details: { previousGstin: existing.gstin, newGstin: gstin, legalName: updated.legalName },
+    });
+
+    return { success: true, data: updated };
+  }
+
+  async setDefaultCustomerGstProfile(customerIdStr: string | number, profileIdStr: string, user: any) {
+    this.assertAdmin(user);
+    const customerId = Number(customerIdStr);
+    const profileId = Number(profileIdStr);
+
+    const existing = await this.prisma.customerGstProfile.findFirst({
+      where: { id: profileId, customerId, deletedAt: null },
+    });
+    if (!existing) throw new NotFoundException('Customer GST profile not found.');
+
+    const updated = await this.prisma.$transaction(async (tx) => {
+      await tx.customerGstProfile.updateMany({
+        where: { customerId, deletedAt: null },
+        data: { isDefault: false },
+      });
+      return tx.customerGstProfile.update({
+        where: { id: profileId },
+        data: { isDefault: true },
+      });
+    });
+
+    await this.logAudit({
+      user,
+      customerId,
+      action: 'UPDATE',
+      description: `Set GST profile #${profileId} as default for customer #${customerId}`,
+      entityType: 'CustomerGstProfile',
+      entityId: String(profileId),
+    });
+
+    return { success: true, data: updated };
+  }
+
+  async verifyCustomerGstProfile(
+    customerIdStr: string | number,
+    profileIdStr: string,
+    dto: VerifyCustomerGstProfileDto,
+    user: any,
+  ) {
+    this.assertAdmin(user);
+    const customerId = Number(customerIdStr);
+    const profileId = Number(profileIdStr);
+
+    const existing = await this.prisma.customerGstProfile.findFirst({
+      where: { id: profileId, customerId, deletedAt: null },
+    });
+    if (!existing) throw new NotFoundException('Customer GST profile not found.');
+
+    const updated = await this.prisma.customerGstProfile.update({
+      where: { id: profileId },
+      data: {
+        isVerified: dto.isVerified,
+        verificationStatus: dto.isVerified
+          ? 'VERIFIED'
+          : existing.gstin
+            ? 'FORMAT_VALIDATED'
+            : 'UNVERIFIED',
+        verifiedAt: dto.isVerified ? new Date() : null,
+        verifiedById: dto.isVerified ? user?.id || user?.userId || null : null,
+        verifiedByName: dto.isVerified ? user?.name || user?.email || 'Admin' : null,
+      },
+    });
+
+    await this.logAudit({
+      user,
+      customerId,
+      action: dto.isVerified ? 'APPROVE' : 'UPDATE',
+      description: `${dto.isVerified ? 'Verified' : 'Unverified'} GST profile #${profileId} for customer #${customerId}`,
+      entityType: 'CustomerGstProfile',
+      entityId: String(profileId),
+      details: { gstin: existing.gstin, isVerified: dto.isVerified },
+    });
+
+    return { success: true, data: updated };
+  }
+
+  async deleteCustomerGstProfile(customerIdStr: string | number, profileIdStr: string, user: any) {
+    this.assertAdmin(user);
+    const customerId = Number(customerIdStr);
+    const profileId = Number(profileIdStr);
+
+    const existing = await this.prisma.customerGstProfile.findFirst({
+      where: { id: profileId, customerId, deletedAt: null },
+    });
+    if (!existing) throw new NotFoundException('Customer GST profile not found.');
+
+    await this.prisma.customerGstProfile.update({
+      where: { id: profileId },
+      data: { deletedAt: new Date(), isDefault: false },
+    });
+
+    await this.logAudit({
+      user,
+      customerId,
+      action: 'DELETE',
+      description: `Removed GST profile #${profileId} for customer #${customerId}`,
+      entityType: 'CustomerGstProfile',
+      entityId: String(profileId),
+    });
+
+    return { success: true };
   }
 }

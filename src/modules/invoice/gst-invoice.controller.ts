@@ -1,6 +1,7 @@
 import {
   Body,
   Controller,
+  Delete,
   Get,
   Param,
   Patch,
@@ -25,6 +26,9 @@ import {
   GenerateGstInvoiceDto,
   UpdateCompanyGstSettingsDto,
   UpdateGstInvoiceRequestStatusDto,
+  UpsertCustomerGstProfileDto,
+  ValidateGstinDto,
+  VerifyCustomerGstProfileDto,
 } from './dto/gst-invoice.dto';
 
 @ApiTags('GST Invoices & Requests')
@@ -218,5 +222,82 @@ export class GstInvoiceController {
       { customerId, user, isCustomerScope: true },
       res,
     );
+  }
+
+  // ==========================================
+  // Customer-Wise GST Profiles & Validation
+  // ==========================================
+
+  @Post('admin/gstin/validate')
+  @ApiOperation({ summary: 'Validate GSTIN format, state code, and checksum' })
+  async validateGstin(@Body() dto: ValidateGstinDto) {
+    return this.gstInvoiceService.validateGstin(dto.gstin);
+  }
+
+  @Get('admin/customers/:customerId/gst-profiles')
+  @ApiOperation({ summary: 'List all GST billing profiles for a customer (Admin)' })
+  async listAdminCustomerGstProfiles(
+    @Param('customerId') customerId: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.gstInvoiceService.listCustomerGstProfiles(customerId, user, false);
+  }
+
+  @Post('admin/customers/:customerId/gst-profiles')
+  @ApiOperation({ summary: 'Create a customer GST billing profile (Admin)' })
+  async createAdminCustomerGstProfile(
+    @Param('customerId') customerId: string,
+    @Body() dto: UpsertCustomerGstProfileDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.gstInvoiceService.createCustomerGstProfile(customerId, dto, user);
+  }
+
+  @Patch('admin/customers/:customerId/gst-profiles/:profileId')
+  @ApiOperation({ summary: 'Update a customer GST billing profile (Admin)' })
+  async updateAdminCustomerGstProfile(
+    @Param('customerId') customerId: string,
+    @Param('profileId') profileId: string,
+    @Body() dto: UpsertCustomerGstProfileDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.gstInvoiceService.updateCustomerGstProfile(customerId, profileId, dto, user);
+  }
+
+  @Patch('admin/customers/:customerId/gst-profiles/:profileId/default')
+  @ApiOperation({ summary: 'Set default GST billing profile for a customer (Admin)' })
+  async setDefaultAdminCustomerGstProfile(
+    @Param('customerId') customerId: string,
+    @Param('profileId') profileId: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.gstInvoiceService.setDefaultCustomerGstProfile(customerId, profileId, user);
+  }
+
+  @Patch('admin/customers/:customerId/gst-profiles/:profileId/verify')
+  @ApiOperation({ summary: 'Mark a customer GST billing profile as verified/unverified (Admin)' })
+  async verifyAdminCustomerGstProfile(
+    @Param('customerId') customerId: string,
+    @Param('profileId') profileId: string,
+    @Body() dto: VerifyCustomerGstProfileDto,
+    @CurrentUser() user: any,
+  ) {
+    return this.gstInvoiceService.verifyCustomerGstProfile(customerId, profileId, dto, user);
+  }
+
+  @Delete('admin/customers/:customerId/gst-profiles/:profileId')
+  @ApiOperation({ summary: 'Delete a customer GST billing profile (Admin)' })
+  async deleteAdminCustomerGstProfile(
+    @Param('customerId') customerId: string,
+    @Param('profileId') profileId: string,
+    @CurrentUser() user: any,
+  ) {
+    return this.gstInvoiceService.deleteCustomerGstProfile(customerId, profileId, user);
+  }
+
+  @Get('customer/gst-profiles')
+  @ApiOperation({ summary: 'Get authenticated customer GST billing profiles' })
+  async listOwnGstProfiles(@CurrentCustomer() customerId: string) {
+    return this.gstInvoiceService.listCustomerGstProfiles(customerId, null, true);
   }
 }
