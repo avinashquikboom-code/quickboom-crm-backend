@@ -30,6 +30,7 @@ import { InstallmentService } from './installment.service';
 import { isUserSuperAdmin, isUserAdmin } from '../../common/utils/role.util';
 import { PermissionsGuard } from '../../common/guards/permissions.guard';
 import { RequirePermissions } from '../../common/decorators/permissions.decorator';
+import { Public } from '../../common/decorators/public.decorator';
 
 @ApiTags('Subscriptions & Plans')
 @Controller()
@@ -300,6 +301,7 @@ export class SubscriptionController {
   // Public & Customer Plan Endpoints
   // ==========================================
 
+  @Public()
   @Get('plans')
   @Get('customer/plans')
   @ApiOperation({ summary: 'Get all active subscription plans (Customer & Public)' })
@@ -307,12 +309,14 @@ export class SubscriptionController {
     return this.subscriptionService.getPlans(false, platform);
   }
 
+  @Public()
   @Get('website/plans')
   @ApiOperation({ summary: 'Get active subscription plans visible on Website' })
   async getWebsitePlans() {
     return this.subscriptionService.getPlans(false, 'website');
   }
 
+  @Public()
   @Get('plans/:id')
   @Get('customer/plans/:id')
   @ApiOperation({ summary: 'Get single plan details (Customer & Public)' })

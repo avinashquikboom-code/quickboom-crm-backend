@@ -920,7 +920,12 @@ export class InvoiceService {
 
   async update(customerId: number | string, id: number | string, dto: UpdateInvoiceDto, user?: any) {
     const numId = Number(id);
-    await this.findOne(customerId, numId, user);
+    const existing = await this.findOne(customerId, numId, user);
+    if ((existing as any)?.isImmutable) {
+      throw new ForbiddenException(
+        'Issued GST invoices are immutable and cannot be modified directly. Cancel with a credit note instead.',
+      );
+    }
 
     return this.prisma.invoice.update({
       where: { id: numId },
