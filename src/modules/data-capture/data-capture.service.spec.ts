@@ -72,6 +72,19 @@ describe('DataCaptureService', () => {
   });
 
   describe('getCustomerJobs ownership scope', () => {
+    it('pages in the database with a default and a maximum page size', async () => {
+      mockPrisma.dataCaptureJob.count.mockResolvedValue(120);
+      mockPrisma.dataCaptureJob.findMany.mockResolvedValue([]);
+      const admin = { id: 1, role: 'SUPER_ADMIN' };
+
+      const first = await service.getCustomerJobs(7, admin);
+      expect(mockPrisma.dataCaptureJob.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ skip: 0, take: 20 }));
+      expect(first.pagination).toEqual({ page: 1, limit: 20, total: 120, totalPages: 6 });
+
+      await service.getCustomerJobs(7, admin, { page: '3', limit: '5000' });
+      expect(mockPrisma.dataCaptureJob.findMany).toHaveBeenLastCalledWith(expect.objectContaining({ skip: 100, take: 50 }));
+    });
+
     it('lists only the authenticated employee jobs within the requested tenant', async () => {
       mockPrisma.dataCaptureJob.findMany.mockResolvedValueOnce([]);
 

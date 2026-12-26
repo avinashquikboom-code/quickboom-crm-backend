@@ -204,4 +204,9 @@ handledBy: NestJS`);
   logger.log(`📚 Swagger documentation at http://localhost:${port}/api/docs`);
 }
 
-bootstrap();
+// A failed startup must exit: the unhandledRejection handler above only logs, which
+// would leave a process that is alive but not listening, so Docker never restarts it.
+bootstrap().catch((err: Error) => {
+  appLogger.fatal(`Startup failed: ${err?.message || String(err)}`, err?.stack, 'Process');
+  process.exit(1);
+});

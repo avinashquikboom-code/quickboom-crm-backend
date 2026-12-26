@@ -4190,7 +4190,11 @@ export class DataCaptureService implements OnModuleInit {
   /**
    * Get extraction history for customer from PostgreSQL
    */
-  async getCustomerJobs(customerId?: string | number, user?: any): Promise<ExtractionJob[]> {
+  async getCustomerJobs(
+    customerId?: string | number,
+    user?: any,
+    query: { page?: string; limit?: string; search?: string; from?: string; to?: string } = {},
+  ): Promise<{ data: ExtractionJob[]; pagination: { page: number; limit: number; total: number; totalPages: number } }> {
     const numCustomerId = Number(customerId);
     const where: any = {};
     if (!isNaN(numCustomerId) && numCustomerId > 0) {
@@ -4204,9 +4208,31 @@ export class DataCaptureService implements OnModuleInit {
       where.userId = ownerUserId;
     }
 
+    const search = String(query.search || '').trim();
+    if (search) {
+      where.OR = [
+        { keyword: { contains: search, mode: 'insensitive' } },
+        { location: { contains: search, mode: 'insensitive' } },
+      ];
+    }
+    const from = new Date(query.from || '');
+    const to = new Date(query.to || '');
+    const createdAt = {
+      ...(isNaN(from.getTime()) ? {} : { gte: from }),
+      ...(isNaN(to.getTime()) ? {} : { lte: to }),
+    };
+    if (Object.keys(createdAt).length) where.createdAt = createdAt;
+
+    // Always paged: loading every job with every captured place ran the API out of memory.
+    const page = Math.max(1, Math.floor(Number(query.page)) || 1);
+    const limit = Math.min(50, Math.max(1, Math.floor(Number(query.limit)) || 20));
+
+    const total = await this.prisma.dataCaptureJob.count({ where });
     const jobs = await this.prisma.dataCaptureJob.findMany({
       where,
       orderBy: { createdAt: 'desc' },
+      skip: (page - 1) * limit,
+      take: limit,
       include: {
         places: {
           where: { deletedAt: null },
@@ -4214,7 +4240,7 @@ export class DataCaptureService implements OnModuleInit {
       },
     });
 
-    return jobs.map((j) => ({
+    const data = jobs.map((j) => ({
       jobId: j.jobId,
       customerId: String(j.customerId),
       userId: String(j.userId),
@@ -4258,6 +4284,8 @@ export class DataCaptureService implements OnModuleInit {
         };
       }),
     }));
+
+    return { data, pagination: { page, limit, total, totalPages: Math.max(1, Math.ceil(total / limit)) } };
   }
 
   /**

@@ -342,15 +342,23 @@ export class DataCaptureController {
   @Get('jobs')
   @RequirePermissions({ module: 'DATA_CAPTURE', action: 'VIEW' })
   @ApiOperation({ summary: 'Get extraction job history' })
-  async getCustomerJobs(@CurrentCustomer() customerId: string, @CurrentUser() user: any) {
-    return this.dataCaptureService.getCustomerJobs(customerId, user);
+  async getCustomerJobs(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Query() query: Record<string, string>,
+  ) {
+    return this.dataCaptureService.getCustomerJobs(customerId, user, query);
   }
 
   @Get('history')
   @RequirePermissions({ module: 'DATA_CAPTURE', action: 'VIEW' })
   @ApiOperation({ summary: 'Alias for extraction job history' })
-  async getCustomerHistory(@CurrentCustomer() customerId: string, @CurrentUser() user: any) {
-    return this.dataCaptureService.getCustomerJobs(customerId, user);
+  async getCustomerHistory(
+    @CurrentCustomer() customerId: string,
+    @CurrentUser() user: any,
+    @Query() query: Record<string, string>,
+  ) {
+    return this.dataCaptureService.getCustomerJobs(customerId, user, query);
   }
 
   @Get('sessions')
