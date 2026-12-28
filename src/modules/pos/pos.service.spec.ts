@@ -1253,7 +1253,7 @@ describe('PosService', () => {
       expect(singleText).toContain(clause);
     }
     expect(singleText.match(/TERMS & CONDITIONS/g)?.length).toBe(1);
-    expect(singleText).toContain('Page 1 of 1');
+    expect(singleText).not.toContain('Page 1 of');
 
     // 1b. Standard proposal with plan description, limits, and features fits on ONE A4 page with all 4 Terms
     const standardOnePage = await generatePosProposalPdfBuffer({
@@ -1287,7 +1287,7 @@ describe('PosService', () => {
     for (const clause of expectedClauses) {
       expect(stdText).toContain(clause);
     }
-    expect(stdText).toContain('Page 1 of 1');
+    expect(stdText).not.toContain('Page 1 of');
 
     // 2. Multiple plans + long feature descriptions spanning multiple pages
     const longFeatures = Array.from({ length: 28 }, (_, i) => `Deliverable item #${i + 1}: Full campaign setup, weekly reporting, and optimization support.`);

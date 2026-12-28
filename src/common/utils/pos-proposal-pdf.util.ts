@@ -1,8 +1,8 @@
 import PDFDocument = require('pdfkit');
-import { drawPdfHeaderLogo } from './report-branding.util';
+import { drawPdfHeaderLogo, getFullLogoBuffer } from './report-branding.util';
 
-const BRAND_DARK = '#14532D';
-const BRAND_GREEN = '#16A34A';
+const BRAND_DARK = '#163A2E';
+const BRAND_GREEN = '#22C55E'; // same green as the POS screen
 const BRAND_BRIGHT = '#22C55E';
 const SOFT_BG = '#F0FDF4';
 const CARD_BG = '#F8FAFC';
@@ -13,7 +13,6 @@ const TEXT_SECONDARY = '#475569';
 const TEXT_MUTED = '#64748B';
 
 const MARGIN = 34;
-const FOOTER_SPACE = 42;
 
 const safe = (value: unknown): string =>
   String(value ?? '').replace(/₹\s*/g, 'INR ');
@@ -173,71 +172,59 @@ export async function generatePosProposalPdfBuffer(
     const pageWidth = doc.page.width;
     const pageHeight = doc.page.height;
     const contentWidth = pageWidth - MARGIN * 2;
-    const pageBottom = () => pageHeight - FOOTER_SPACE;
+    const pageBottom = () => pageHeight - MARGIN;
 
-    // 1. GREEN BRANDED HEADER
+    // 1. HEADER (same layout as the invoice: logo and company left, title right)
+    const fullLogo = getFullLogoBuffer();
     const drawPageHeader = (isContinuation = false) => {
-      const headerHeight = isContinuation ? 52 : 84;
-      doc.rect(0, 0, pageWidth, headerHeight).fill(BRAND_DARK);
-      doc.rect(0, headerHeight - 4, pageWidth, 4).fill(BRAND_BRIGHT);
-
-      const logoY = isContinuation ? 10 : 18;
-      const logoRes = drawPdfHeaderLogo(doc, {
+      const top = isContinuation ? 20 : 34;
+      const logo = drawPdfHeaderLogo(doc, {
         x: MARGIN,
-        y: logoY,
-        maxWidth: isContinuation ? 30 : 42,
-        maxHeight: isContinuation ? 30 : 42,
+        y: top,
+        maxWidth: isContinuation ? 70 : 148,
+        maxHeight: isContinuation ? 28 : 46,
+        customLogoBuffer: fullLogo,
       });
 
-      const leftTextX = logoRes.rendered ? logoRes.textStartX + 4 : MARGIN;
-      const leftTextW = contentWidth - 190 - (leftTextX - MARGIN);
-
-      doc
-        .fillColor('#FFFFFF')
-        .font('Helvetica-Bold')
-        .fontSize(isContinuation ? 12 : 15)
-        .text(safe(data.companyName || 'QB Suite'), leftTextX, isContinuation ? 13 : 20, {
-          width: leftTextW,
-        });
-
-      if (!isContinuation && data.companyAddress) {
+      const rightW = 230;
+      const rightX = pageWidth - MARGIN - rightW;
+      const rightText = (text: string, ty: number, size: number, color: string, bold = false) =>
         doc
-          .fillColor('#D1FAE5')
-          .font('Helvetica')
-          .fontSize(7.8)
-          .text(safe(data.companyAddress), leftTextX, 40, {
-            width: leftTextW,
-            lineGap: 1.5,
-          });
+          .fillColor(color)
+          .font(bold ? 'Helvetica-Bold' : 'Helvetica')
+          .fontSize(size)
+          .text(text, rightX, ty, { width: rightW, align: 'right' });
+
+      let bottom: number;
+      if (isContinuation) {
+        rightText('PROPOSAL', top, 13, TEXT, true);
+        rightText(`${safe(data.proposalNumber)}  |  Date: ${formatDate(data.posDate)}`, top + 17, 8, TEXT_MUTED);
+        bottom = top + 34;
+      } else {
+        const companyW = 270;
+        let curY = logo.rendered ? top + 52 : top;
+        const name = safe(data.companyName || 'QB Suite');
+        doc.font('Helvetica-Bold').fontSize(9.5);
+        const nameH = doc.heightOfString(name, { width: companyW });
+        doc.fillColor(TEXT).text(name, MARGIN, curY, { width: companyW });
+        curY += nameH + 4;
+        if (data.companyAddress) {
+          const address = safe(data.companyAddress);
+          doc.font('Helvetica').fontSize(8);
+          const addressH = doc.heightOfString(address, { width: companyW, lineGap: 1.5 });
+          doc.fillColor(TEXT_MUTED).text(address, MARGIN, curY, { width: companyW, lineGap: 1.5 });
+          curY += addressH;
+        }
+
+        rightText('PROPOSAL', top, 20, TEXT, true);
+        rightText(`Proposal Number: ${safe(data.proposalNumber)}`, top + 26, 10, BRAND_GREEN, true);
+        rightText(`Status: ${String(data.status || 'DRAFT').toUpperCase()}`, top + 42, 8.5, TEXT_MUTED);
+        rightText(`Date: ${formatDate(data.posDate)}`, top + 56, 8.5, TEXT_MUTED);
+        bottom = Math.max(curY, top + 68) + 10;
       }
 
-      // Right side: Large PROPOSAL title + Proposal date below
-      doc
-        .fillColor('#FFFFFF')
-        .font('Helvetica-Bold')
-        .fontSize(isContinuation ? 13 : 22)
-        .text('PROPOSAL', MARGIN, isContinuation ? 12 : 18, {
-          width: contentWidth,
-          align: 'right',
-        });
-
-      doc
-        .fillColor('#BBF7D0')
-        .font('Helvetica')
-        .fontSize(isContinuation ? 8 : 9)
-        .text(
-          isContinuation
-            ? `${safe(data.proposalNumber)}  |  Date: ${formatDate(data.posDate)}`
-            : `Date: ${formatDate(data.posDate)}`,
-          MARGIN,
-          isContinuation ? 29 : 46,
-          {
-            width: contentWidth,
-            align: 'right',
-          },
-        );
-
-      return headerHeight + 14;
+      doc.moveTo(MARGIN, bottom).lineTo(pageWidth - MARGIN, bottom).strokeColor(BORDER_LIGHT).lineWidth(1).stroke();
+      return bottom + 12;
     };
 
     const addContinuationPage = () => {
@@ -305,12 +292,14 @@ export async function generatePosProposalPdfBuffer(
       title: string,
       rows: Array<{ label: string; value: string }>,
     ) => {
-      doc
-        .roundedRect(x, y, colW, cardH, 6)
-        .fillAndStroke(CARD_BG, BORDER);
-      doc
-        .rect(x, y, colW, 20)
-        .fill(SOFT_BG);
+      // Clip the header band to the card outline so its corners stay rounded,
+      // then stroke the border last so the band cannot paint over it.
+      doc.roundedRect(x, y, colW, cardH, 6).fill(CARD_BG);
+      doc.save();
+      doc.roundedRect(x, y, colW, cardH, 6).clip();
+      doc.rect(x, y, colW, 20).fill(SOFT_BG);
+      doc.restore();
+      doc.roundedRect(x, y, colW, cardH, 6).lineWidth(1).stroke(BORDER);
       doc
         .fillColor(BRAND_DARK)
         .font('Helvetica-Bold')
@@ -359,7 +348,7 @@ export async function generatePosProposalPdfBuffer(
 
     const drawTableHeader = (startY: number) => {
       const thH = 22;
-      doc.rect(MARGIN, startY, contentWidth, thH).fill(BRAND_DARK);
+      doc.rect(MARGIN, startY, contentWidth, thH).fill(BRAND_GREEN);
       let cx = MARGIN;
       doc.fillColor('#FFFFFF').font('Helvetica-Bold').fontSize(7.4);
       for (const col of cols) {
@@ -640,135 +629,134 @@ export async function generatePosProposalPdfBuffer(
 
     y += neededSummaryH + 16;
 
-    // 5. WHAT'S INCLUDED (Two-column layout; hidden if no features/descriptions configured)
-    const includedItems = items.filter((it) => {
-      const hasFeatures = Array.isArray(it.features) && it.features.some((f) => String(f || '').trim());
-      const hasDesc = Boolean(it.description && String(it.description).trim());
-      const hasQuotas =
-        it.userLimit != null ||
-        it.leadLimit != null ||
-        formatStorage(it.storageLimit, it.storageQuota) != null;
-      return hasFeatures || hasDesc || hasQuotas;
-    });
+    // 5. WHAT'S INCLUDED (one block per plan; hidden when no item has features)
+    const includedItems = items
+      .map((item) => ({
+        item,
+        features: Array.isArray(item.features)
+          ? item.features.map((f) => safe(f).trim()).filter(Boolean)
+          : [],
+      }))
+      .filter((entry) => entry.features.length > 0);
 
-    if (includedItems.length > 0) {
-      if (y + 50 > pageBottom()) {
-        y = addContinuationPage();
+    const boxPad = 12;
+    const colGap = 16;
+    const bulletW = 10;
+    const featColW = (contentWidth - boxPad * 2 - colGap) / 2;
+    const featTextW = featColW - bulletW;
+    let sectionTitleDrawn = false;
+
+    for (const { item, features } of includedItems) {
+      const planTitle = item.planCode
+        ? `${safe(item.planName)} (${safe(item.planCode)})`
+        : safe(item.planName);
+      const descText = item.description ? safe(item.description).trim() : '';
+      const quotaText = [
+        item.userLimit != null ? `${item.userLimit} Users` : null,
+        item.leadLimit != null ? `${item.leadLimit} Leads` : null,
+        formatStorage(item.storageLimit),
+      ]
+        .filter(Boolean)
+        .join('  |  ');
+
+      doc.font('Helvetica').fontSize(8);
+      const descH = descText
+        ? doc.heightOfString(descText, { width: contentWidth - boxPad * 2, lineGap: 1.3 }) + 6
+        : 0;
+      const quotaH = quotaText ? 14 : 0;
+      const rows: Array<{ cells: string[]; height: number }> = [];
+      for (let fi = 0; fi < features.length; fi += 2) {
+        const cells = features.slice(fi, fi + 2);
+        const height =
+          Math.max(...cells.map((c) => doc.heightOfString(c, { width: featTextW, lineGap: 1.2 }))) + 4;
+        rows.push({ cells, height });
       }
 
-      doc
-        .fillColor(BRAND_DARK)
-        .font('Helvetica-Bold')
-        .fontSize(9.5)
-        .text("WHAT'S INCLUDED", MARGIN, y);
-      doc
-        .moveTo(MARGIN, y + 13)
-        .lineTo(MARGIN + contentWidth, y + 13)
-        .strokeColor(BRAND_BRIGHT)
-        .lineWidth(1.2)
-        .stroke();
-      y += 20;
-
-      const featColW = (contentWidth - 36) / 2;
-
-      for (const item of includedItems) {
-        const descText = item.description ? safe(item.description).trim() : '';
-        const features = Array.isArray(item.features)
-          ? item.features.map((f) => safe(f).trim()).filter(Boolean)
-          : [];
-        const quotaParts = [
-          item.userLimit != null ? `${item.userLimit} Users` : null,
-          item.leadLimit != null ? `${item.leadLimit} Leads` : null,
-          formatStorage(item.storageLimit, item.storageQuota),
-        ].filter(Boolean) as string[];
-
-        doc.font('Helvetica').fontSize(8);
-        const descH = descText
-          ? doc.heightOfString(descText, { width: contentWidth - 20, lineGap: 1.3 })
-          : 0;
-
-        const featRowHeights: number[] = [];
-        let featTotalH = 0;
-        for (let fi = 0; fi < features.length; fi += 2) {
-          const leftH = doc.heightOfString(`• ${features[fi]}`, { width: featColW });
-          const rightH =
-            fi + 1 < features.length
-              ? doc.heightOfString(`• ${features[fi + 1]}`, { width: featColW })
-              : 0;
-          const rh = Math.max(leftH, rightH) + 3;
-          featRowHeights.push(rh);
-          featTotalH += rh;
-        }
-
-        const cardHeight =
-          22 +
-          (descH > 0 ? descH + 6 : 0) +
-          (quotaParts.length > 0 ? 14 : 0) +
-          (features.length > 0 ? featTotalH + 4 : 0) +
-          8;
-
-        if (y + cardHeight > pageBottom()) {
+      // Each pass draws as many rows as fit on the page, so long lists never clip.
+      let next = 0;
+      while (next < rows.length) {
+        const first = next === 0;
+        const headH = 22 + (first ? descH + quotaH : 0) + 6;
+        const titleH = sectionTitleDrawn ? 0 : 20;
+        if (y + titleH + headH + rows[next].height + 8 > pageBottom()) {
           y = addContinuationPage();
         }
 
-        doc
-          .roundedRect(MARGIN, y, contentWidth, cardHeight, 6)
-          .fillAndStroke('#FFFFFF', BORDER);
-        doc.rect(MARGIN, y, contentWidth, 20).fill(SOFT_BG);
+        if (!sectionTitleDrawn) {
+          doc
+            .fillColor(BRAND_DARK)
+            .font('Helvetica-Bold')
+            .fontSize(9.5)
+            .text("WHAT'S INCLUDED", MARGIN, y);
+          doc
+            .moveTo(MARGIN, y + 13)
+            .lineTo(MARGIN + contentWidth, y + 13)
+            .strokeColor(BRAND_BRIGHT)
+            .lineWidth(1.2)
+            .stroke();
+          y += 20;
+          sectionTitleDrawn = true;
+        }
 
-        const titleText = item.planCode
-          ? `${safe(item.planName)} (${safe(item.planCode)})`
-          : safe(item.planName);
+        let end = next;
+        let rowsH = 0;
+        while (end < rows.length && y + headH + rowsH + rows[end].height + 8 <= pageBottom()) {
+          rowsH += rows[end].height;
+          end += 1;
+        }
+        // A single row taller than a page is still drawn rather than looping forever.
+        if (end === next) rowsH = rows[end++].height;
+
+        const boxH = headH + rowsH + 6;
+        doc.roundedRect(MARGIN, y, contentWidth, boxH, 6).lineWidth(1).fillAndStroke(SOFT_BG, BORDER);
         doc
           .fillColor(BRAND_DARK)
           .font('Helvetica-Bold')
           .fontSize(8.8)
-          .text(titleText, MARGIN + 10, y + 6, { width: contentWidth - 20 });
+          .text(first ? planTitle : `${planTitle} (continued)`, MARGIN + boxPad, y + 8, {
+            width: contentWidth - boxPad * 2,
+            height: 11,
+            ellipsis: true,
+          });
 
-        let innerY = y + 26;
-
-        if (descText) {
+        let innerY = y + 24;
+        if (first && descText) {
           doc
             .fillColor(TEXT_SECONDARY)
             .font('Helvetica')
             .fontSize(8)
-            .text(descText, MARGIN + 10, innerY, {
-              width: contentWidth - 20,
+            .text(descText, MARGIN + boxPad, innerY, {
+              width: contentWidth - boxPad * 2,
               lineGap: 1.3,
             });
-          innerY += descH + 6;
+          innerY += descH;
         }
-
-        if (quotaParts.length > 0) {
+        if (first && quotaText) {
           doc
             .fillColor(BRAND_DARK)
             .font('Helvetica-Bold')
             .fontSize(7.6)
-            .text(`Quotas: ${quotaParts.join('  •  ')}`, MARGIN + 10, innerY, {
-              width: contentWidth - 20,
-            });
-          innerY += 14;
+            .text(`Quotas: ${quotaText}`, MARGIN + boxPad, innerY, { width: contentWidth - boxPad * 2 });
+          innerY += quotaH;
         }
 
-        if (features.length > 0) {
-          doc.fillColor(TEXT).font('Helvetica').fontSize(8);
-          let rIdx = 0;
-          for (let fi = 0; fi < features.length; fi += 2) {
-            doc.text(`• ${features[fi]}`, MARGIN + 12, innerY, { width: featColW });
-            if (fi + 1 < features.length) {
-              doc.text(`• ${features[fi + 1]}`, MARGIN + 24 + featColW, innerY, {
-                width: featColW,
-              });
-            }
-            innerY += featRowHeights[rIdx++];
-          }
+        for (; next < end; next += 1) {
+          rows[next].cells.forEach((cell, col) => {
+            const x = MARGIN + boxPad + col * (featColW + colGap);
+            doc.circle(x + 2.5, innerY + 3.6, 1.8).fill(BRAND_GREEN);
+            doc
+              .fillColor(TEXT)
+              .font('Helvetica')
+              .fontSize(8)
+              .text(cell, x + bulletW, innerY, { width: featTextW, lineGap: 1.2 });
+          });
+          innerY += rows[next].height;
         }
 
-        y += cardHeight + 8;
+        y += boxH + 8;
       }
-
-      y += 6;
     }
+    if (sectionTitleDrawn) y += 6;
 
     // 6. TERMS & CONDITIONS (Hide empty sections)
     const rawTerms =
@@ -822,56 +810,6 @@ export async function generatePosProposalPdfBuffer(
           });
         ty += termHeights[idx] + 5;
       }
-    }
-
-    // 7. FOOTER (Company phone, email, website + green styling + page numbers)
-    const contactParts = [
-      data.companyPhone ? `Phone: ${safe(data.companyPhone).trim()}` : null,
-      data.companyEmail && !isSyntheticLocalEmail(data.companyEmail)
-        ? `Email: ${safe(data.companyEmail).trim()}`
-        : null,
-      data.companyWebsite ? `Web: ${safe(data.companyWebsite).trim()}` : null,
-    ].filter(Boolean) as string[];
-
-    const footerLeftText =
-      contactParts.length > 0
-        ? contactParts.join('   |   ')
-        : safe(data.companyName || 'QB Suite');
-
-    const range = doc.bufferedPageRange();
-    for (let i = 0; i < range.count; i++) {
-      doc.switchToPage(range.start + i);
-      const prevBottom = doc.page.margins.bottom;
-      doc.page.margins.bottom = 0;
-
-      const barY = doc.page.height - 30;
-      doc
-        .moveTo(MARGIN, barY)
-        .lineTo(pageWidth - MARGIN, barY)
-        .strokeColor(BRAND_BRIGHT)
-        .lineWidth(1)
-        .stroke();
-
-      doc
-        .fillColor(BRAND_DARK)
-        .font('Helvetica-Bold')
-        .fontSize(7.5)
-        .text(footerLeftText, MARGIN, barY + 7, {
-          width: contentWidth - 80,
-          lineBreak: false,
-        });
-
-      doc
-        .fillColor(TEXT_MUTED)
-        .font('Helvetica')
-        .fontSize(7.5)
-        .text(`Page ${i + 1} of ${range.count}`, MARGIN, barY + 7, {
-          width: contentWidth,
-          align: 'right',
-          lineBreak: false,
-        });
-
-      doc.page.margins.bottom = prevBottom;
     }
 
     doc.end();

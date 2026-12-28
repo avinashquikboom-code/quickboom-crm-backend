@@ -4,6 +4,17 @@ import type * as ExcelJS from 'exceljs';
 
 export const OFFICIAL_BRAND_NAME = 'QB Suite';
 
+/** Full "Quik boom" wordmark used on invoice and proposal headers. */
+export function getFullLogoBuffer(): Buffer | null {
+  const candidates = [
+    path.resolve(__dirname, '../../assets/images/full_logo.png'),
+    path.resolve(process.cwd(), 'dist/src/assets/images/full_logo.png'),
+    path.resolve(process.cwd(), 'src/assets/images/full_logo.png'),
+  ];
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  return found ? fs.readFileSync(found) : null;
+}
+
 let cachedLogoBuffer: Buffer | null | undefined;
 
 export function getOfficialLogoPath(): string | null {
