@@ -2,6 +2,7 @@ import { BadRequestException } from '@nestjs/common';
 
 export const GSTIN_REGEX = /^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}$/;
 export const STATE_CODE_REGEX = /^[0-9]{2}$/;
+export const SANDBOX_TEST_GSTIN = '00AAAAA0000A1ZT';
 
 export const INDIAN_STATE_CODES: Record<string, string> = {
   '01': 'Jammu & Kashmir',
@@ -72,8 +73,22 @@ export interface GstinValidationResult {
   officialVerificationStatus: 'OFFICIAL_VERIFICATION_PENDING';
 }
 
-export function validateAndParseGstin(raw: string): GstinValidationResult {
+export function validateAndParseGstin(
+  raw: string,
+  options?: { allowSandboxTestGstin?: boolean },
+): GstinValidationResult {
   const normalized = String(raw || '').trim().toUpperCase();
+  if (options?.allowSandboxTestGstin && normalized === SANDBOX_TEST_GSTIN) {
+    return {
+      normalized,
+      isValidFormat: true,
+      checksumValid: true,
+      stateCode: '00',
+      stateName: 'Sandbox Test State',
+      verificationStatus: 'FORMAT_VALIDATED',
+      officialVerificationStatus: 'OFFICIAL_VERIFICATION_PENDING',
+    };
+  }
   if (!GSTIN_REGEX.test(normalized)) {
     throw new BadRequestException(
       `Invalid GSTIN format "${normalized}". Expected 15-character Indian GSTIN (e.g., 24AHXPS1640L1ZR).`,

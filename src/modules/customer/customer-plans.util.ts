@@ -285,6 +285,7 @@ export function buildPosProposalEntry(proposal: any, subscription?: { status?: s
     planName: offer.planName || 'Proposed Plan',
     planCode: offer.planCode,
     features: featureLabels(offer.features),
+    items: offer.items || [],
     billingCycle: offer.billingCycle,
     source: 'POS' as PlanSource,
     sourceLabel: 'Proposal (Admin POS)',

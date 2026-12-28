@@ -243,6 +243,16 @@ export class LeadPlanProposalService {
               lead: { select: { id: true, companyName: true, firstName: true, lastName: true, email: true, phone: true } },
               linkedCustomer: { select: { id: true, name: true, companyName: true, phone: true, email: true } },
               createdBy: { select: { id: true, firstName: true, lastName: true } },
+              assignedEmployee: {
+                select: {
+                  id: true,
+                  employeeCode: true,
+                  firstName: true,
+                  lastName: true,
+                  profileImage: true,
+                  designation: { select: { id: true, name: true } },
+                },
+              },
             },
           })
         : Promise.resolve([]),
@@ -267,8 +277,35 @@ export class LeadPlanProposalService {
     }));
 
     const normalizedPos = posRows.map((p: any) => {
-      const firstItem = Array.isArray(p.items) ? p.items[0] : null;
+      const rawItems = Array.isArray(p.items) ? p.items : [];
+      const firstItem = rawItems[0] || null;
       const snap = firstItem?.planSnapshot && typeof firstItem.planSnapshot === 'object' ? firstItem.planSnapshot : {};
+      const items = rawItems.map((it: any, idx: number) => {
+        const itSnap = it?.planSnapshot && typeof it.planSnapshot === 'object' ? it.planSnapshot : {};
+        return {
+          id: it.id,
+          itemOrder: Number(itSnap.itemOrder || idx + 1),
+          planId: it.planId ?? null,
+          productId: itSnap.productId ?? null,
+          itemType: itSnap.itemType || (it.planId ? 'PLAN' : itSnap.productId ? 'PRODUCT' : 'CUSTOM'),
+          planName: it.planName,
+          description: itSnap.description ?? null,
+          billingCycle: it.planType || itSnap.billingCycle || 'MONTHLY',
+          quantity: Number(it.quantity || 1),
+          unitPrice: Number(it.unitPrice || 0),
+          discount: Number(itSnap.totalDiscount ?? itSnap.discount ?? 0),
+          taxableAmount: Number(itSnap.taxableAmount ?? it.lineTotal ?? 0),
+          taxPct: Number(itSnap.taxPct ?? 0),
+          taxAmount: Number(itSnap.taxAmount ?? 0),
+          lineTotal: Number(it.lineTotal || 0),
+        };
+      });
+      const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
+      const totalTax = round2(items.reduce((s: number, it: any) => s + it.taxAmount, 0));
+      const totalTaxable = round2(items.reduce((s: number, it: any) => s + it.taxableAmount, 0));
+      const totalExtraCharges = round2(
+        rawItems.reduce((s: number, it: any) => s + Number(it?.planSnapshot?.extraCharges || 0), 0),
+      );
       return {
         id: `pos-${p.id}`,
         posProposalId: p.id,
@@ -280,8 +317,8 @@ export class LeadPlanProposalService {
         linkedCustomerId: p.linkedCustomerId || null,
         planId: firstItem?.planId || null,
         planName:
-          Array.isArray(p.items) && p.items.length > 0
-            ? p.items.map((it: any) => it.planName).join(', ')
+          items.length > 0
+            ? items.map((it: any) => it.planName).join(', ')
             : 'POS Plan Proposal',
         billingCycle: firstItem?.planType || snap.billingCycle || null,
         planPrice: p.netTotal,
@@ -289,8 +326,10 @@ export class LeadPlanProposalService {
         discount: p.discountAmount ?? 0,
         discountAmount: p.discountAmount ?? 0,
         discountType: p.discountType || 'PERCENTAGE',
-        taxAmount: Number(snap.taxAmount || 0),
+        taxableAmount: totalTaxable,
+        taxAmount: totalTax,
         taxPct: Number(snap.taxPct || 0),
+        extraCharges: totalExtraCharges,
         finalAmount: p.netTotal ?? 0,
         invoiceId: snap.invoiceId || null,
         invoiceNo: snap.invoiceNo || null,
@@ -307,9 +346,11 @@ export class LeadPlanProposalService {
         whatsappStatus: 'PENDING',
         createdAt: p.createdAt,
         createdBy: p.createdBy || null,
+        assignedEmployeeId: p.assignedEmployeeId ?? null,
+        assignedEmployee: p.assignedEmployee || null,
         lead: p.lead || null,
         linkedCustomer: p.linkedCustomer || null,
-        items: p.items || [],
+        items,
         notes: p.notes || null,
       };
     });
