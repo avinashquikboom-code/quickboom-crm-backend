@@ -45,7 +45,7 @@ import {
   utcCalendarDateKey,
 } from '../../common/utils/subscription-date.util';
 
-const INVOICE_ISSUER = Object.freeze({
+export const INVOICE_ISSUER = Object.freeze({
   brand: 'QB SUITE',
   companyName: 'QUIK BOOM MARKETING AGENCY',
   address: [
@@ -1167,7 +1167,7 @@ export class InvoiceService {
           boldFont = 'InvoiceFont-Bold';
         }
 
-        const primaryColor = '#10B981';
+        const primaryColor = '#22C55E';
         const darkColor = '#0F172A';
         const grayColor = '#64748B';
         const borderCol = '#E2E8F0';
@@ -1263,13 +1263,11 @@ export class InvoiceService {
             width: rightWidth,
             align: 'right',
           });
-        const purchaseDateLabel = new Date(invoice.issueDate).toLocaleDateString('en-IN');
-        const planStartLabel = invoice.activationDate
-          ? new Date(invoice.activationDate).toLocaleDateString('en-IN')
-          : purchaseDateLabel;
-        const planEndLabel = invoice.expiryDate
-          ? new Date(invoice.expiryDate).toLocaleDateString('en-IN')
-          : null;
+        const ddmmyyyy = (value: Date | string) =>
+          new Date(value).toLocaleDateString('en-GB', { day: '2-digit', month: '2-digit', year: 'numeric' });
+        const purchaseDateLabel = ddmmyyyy(invoice.issueDate);
+        const planStartLabel = invoice.activationDate ? ddmmyyyy(invoice.activationDate) : purchaseDateLabel;
+        const planEndLabel = invoice.expiryDate ? ddmmyyyy(invoice.expiryDate) : null;
 
         const invoiceStatus = String(invoice.status || 'ISSUED').toUpperCase();
         const isPaid = invoiceStatus === 'PAID';
@@ -1410,15 +1408,12 @@ export class InvoiceService {
           { label: 'Plan Start Date:', value: planStartLabel },
           {
             label: 'Plan Validity:',
-            value: `${planStartLabel}${planEndLabel ? ` → ${planEndLabel}` : ''}`,
+            value: `${planStartLabel}${planEndLabel ? ` - ${planEndLabel}` : ''}`,
           },
           {
             label: 'Telecaller:',
             value: cleanText(snapTelecaller?.fullName) || '—',
           },
-          ...(cleanText(snapTelecaller?.phone)
-            ? [{ label: 'Telecaller No.:', value: String(snapTelecaller.phone).trim() }]
-            : []),
         ];
 
         const renderKeyValueColumn = (
@@ -1490,8 +1485,8 @@ export class InvoiceService {
 
         // Itemized Table Header helper (reused on page breaks)
         const drawTableHeader = (topY: number) => {
-          doc.rect(40, topY, 515, 22).fill('#F1F5F9');
-          doc.fillColor(darkColor).fontSize(7.5).font(boldFont);
+          doc.rect(40, topY, 515, 22).fill(primaryColor);
+          doc.fillColor('#FFFFFF').fontSize(7.5).font(boldFont);
           doc.text('ITEM / SERVICE', 44, topY + 7, { width: 180 });
           doc.text('CYCLE', 228, topY + 7, { width: 52, align: 'center' });
           doc.text('QTY', 282, topY + 7, { width: 24, align: 'right' });
@@ -1568,7 +1563,7 @@ export class InvoiceService {
                     : rawCycle === 'ADD_ON'
                       ? 'Billing Type: Add-on'
                       : rawItems.length === 1 && planEndLabel
-                        ? `Validity: ${planStartLabel} → ${planEndLabel}`
+                        ? `Validity: ${planStartLabel} - ${planEndLabel}`
                         : '';
                 return {
                   name: String(it.itemName || it.description || 'Service').trim(),
@@ -1587,7 +1582,7 @@ export class InvoiceService {
                 {
                   name: this.resolveInvoicePlanName(invoice),
                   subLine: planEndLabel
-                    ? `Validity: ${planStartLabel} → ${planEndLabel}`
+                    ? `Validity: ${planStartLabel} - ${planEndLabel}`
                     : `Invoice Reference: ${invoiceNo}`,
                   sacCode: '998311',
                   cycle: 'PLAN',

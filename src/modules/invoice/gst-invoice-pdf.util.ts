@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import PDFDocument = require('pdfkit');
-import { drawPdfHeaderLogo } from '../../common/utils/report-branding.util';
+import { drawPdfHeaderLogo, getFullLogoBuffer } from '../../common/utils/report-branding.util';
 import { formatInrCurrency } from '../receipt/receipt.service';
 
 export interface GstCompanyConfig {
@@ -113,7 +113,7 @@ export async function generateGstInvoicePdfBuffer(
       }
 
       const primary = '#163A2E';
-      const accent = '#10B981';
+      const accent = '#22C55E';
       const dark = '#0F172A';
       const muted = '#475569';
       const border = '#CBD5E1';
@@ -123,8 +123,9 @@ export async function generateGstInvoicePdfBuffer(
       const { textStartX } = drawPdfHeaderLogo(doc, {
         x: 36,
         y: 36,
-        maxWidth: 42,
-        maxHeight: 42,
+        maxWidth: 90,
+        maxHeight: 50,
+        customLogoBuffer: getFullLogoBuffer(),
       });
 
       const leftW = 280 - (textStartX - 36);
@@ -251,7 +252,7 @@ export async function generateGstInvoicePdfBuffer(
 
       // Line Items Table
       let y = infoTop + 104;
-      doc.rect(36, y, 523, 22).fill(primary);
+      doc.rect(36, y, 523, 22).fill(accent);
       doc.fillColor('#FFFFFF').fontSize(7.5).font(boldFont);
       doc.text('DESCRIPTION', 42, y + 7, { width: 150 });
       doc.text('SAC/HSN', 194, y + 7, { width: 48, align: 'center' });

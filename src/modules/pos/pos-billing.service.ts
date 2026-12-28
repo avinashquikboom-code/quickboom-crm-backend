@@ -1,3 +1,4 @@
+import { planContentSnapshot } from './pos-plan-content.util';
 import {
   BadRequestException,
   ForbiddenException,
@@ -259,6 +260,16 @@ export class PosBillingService {
     }
 
     return { customer, contact, isWalkIn, walkInName, walkInPhone, leadId };
+  }
+
+  private async loadPlanContent(tx: any, items: Array<{ planId: number | null }>) {
+    const content = new Map<number, ReturnType<typeof planContentSnapshot>>();
+    for (const planId of new Set(items.map((i) => i.planId))) {
+      if (!planId) continue;
+      const plan = await tx.plan?.findFirst({ where: { id: planId, deletedAt: null } });
+      if (plan) content.set(planId, planContentSnapshot(plan));
+    }
+    return content;
   }
 
   private isTelecallerRequired(): boolean {
@@ -1011,6 +1022,7 @@ export class PosBillingService {
       if (shouldCreateProposal && typeof (tx as any).posProposal?.create === 'function') {
         const propNumber = `POS-PROP-${now.getFullYear()}-${String(Date.now()).slice(-6)}${Math.floor(10 + Math.random() * 89)}`;
         const propCustomerName = String(customer.companyName || customer.name || 'Customer').trim();
+        const planContent = await this.loadPlanContent(tx, taxCalc.items);
         const proposalItemsData = taxCalc.items.map((item, idx) => {
           const rawInput = rawLineInputs[idx];
           const itemCycle = String(item.billingCycle || 'MONTHLY').toUpperCase();
@@ -1053,10 +1065,7 @@ export class PosBillingService {
                 item.planId && planLines.length === 1
                   ? (planSync?.subscription?.id ?? null)
                   : null,
-              features:
-                item.planId && planLines.length === 1
-                  ? (planSync?.subscription?.plan?.features ?? null)
-                  : null,
+              ...(item.planId ? planContent.get(item.planId) : {}),
               source: 'POS',
               storeName,
               branchName,
@@ -1573,6 +1582,8 @@ export class PosBillingService {
       const storeName = String(body?.storeName || 'QB Suite Store').trim();
       const branchName = String(body?.branchName || 'Main Branch').trim();
 
+      const planContent = await this.loadPlanContent(tx, taxCalc.items);
+
       const proposalItemsData = taxCalc.items.map((item, idx) => {
         const rawInput = validItems[idx];
         const itemCycle = String(item.billingCycle || 'MONTHLY').toUpperCase();
@@ -1609,6 +1620,7 @@ export class PosBillingService {
             igstAmount: item.igstAmount,
             extraCharges: idx === 0 ? taxCalc.extraCharges : 0,
             roundOff: idx === 0 ? taxCalc.roundOff : 0,
+            ...(item.planId ? planContent.get(item.planId) : {}),
             telecaller: validatedTelecaller,
             customerGstin: taxCalc.customerGstin,
             gstProfileId: taxCalc.gstProfileId,
