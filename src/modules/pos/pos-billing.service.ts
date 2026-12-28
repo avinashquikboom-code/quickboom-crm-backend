@@ -395,7 +395,121 @@ export class PosBillingService {
     };
   }
 
-  async createBill(body: any, user: any) {
+  /**
+   * Converts a saved POS proposal into an invoice through createBill.
+   * Returns the existing invoice when the proposal already has one.
+   */
+  async generateInvoiceFromProposal(proposalId: number, user: any) {
+    this.assertAdminOrStaff(user);
+    const tenantId = this.resolveTenantId(user);
+    const proposal: any = await this.prisma.posProposal.findFirst({
+      where: { id: proposalId, deletedAt: null, ...(isUserSuperAdmin(user) ? {} : { tenantId }) },
+      include: { items: { orderBy: { id: 'asc' } } },
+    });
+    if (!proposal) {
+      throw new NotFoundException(`POS Proposal #${proposalId} not found.`);
+    }
+
+    const snaps: any[] = proposal.items.map((i: any) => i.planSnapshot || {});
+    const snapshotInvoiceIds = snaps.map((s) => Number(s.invoiceId)).filter((id) => id > 0);
+    const findExisting = () =>
+      this.prisma.invoice.findFirst({
+        where: {
+          deletedAt: null,
+          OR: [{ posProposalId: proposal.id }, { id: { in: snapshotInvoiceIds } }],
+        },
+        include: { customer: true, contact: true, items: { include: { product: true } }, payments: true },
+      });
+    const existing = await findExisting();
+    if (existing) {
+      return { invoice: existing, alreadyExists: true };
+    }
+
+    const deletedInvoices = await this.prisma.invoice.count({
+      where: { posProposalId: proposal.id, deletedAt: { not: null } },
+    });
+    const status = String(proposal.status || '').toUpperCase();
+    const eligible =
+      ['DRAFT', 'SENT', 'PENDING', 'ACCEPTED'].includes(status) ||
+      (status === 'CONVERTED' && deletedInvoices > 0);
+    if (!eligible) {
+      throw new BadRequestException(`An invoice cannot be generated for a ${status || 'unknown'} proposal.`);
+    }
+    if (!proposal.linkedCustomerId && !proposal.leadId) {
+      throw new BadRequestException('This proposal is not linked to a customer or lead.');
+    }
+    if (!proposal.items.length) {
+      throw new BadRequestException('This proposal has no line items.');
+    }
+
+    const sum = (key: string) => round2(snaps.reduce((t, s) => t + Number(s[key] || 0), 0));
+    // Proposals made in the proposal workspace carry no tax snapshot and no GST.
+    const totalTax = sum('taxAmount');
+    const first = snaps[0];
+
+    const items = proposal.items.map((item: any, idx: number) => {
+      const snap = snaps[idx];
+      const net = round2(item.quantity * item.unitPrice - Number(snap.totalDiscount || 0));
+      const taxInclusive =
+        snap.taxInclusive ??
+        (Number(snap.taxAmount || 0) > 0 && Math.abs(Number(snap.taxableAmount || 0) - net) > 0.01);
+      return {
+        planId: item.planId || undefined,
+        productId: snap.productId || undefined,
+        itemCode: snap.code || undefined,
+        name: item.planName,
+        description: snap.description || undefined,
+        cycle: item.planType,
+        qty: item.quantity,
+        price: item.unitPrice,
+        discount: Number(snap.discount || 0),
+        discountType: 'FLAT',
+        manualOverride: true,
+        taxClassification: snap.taxClassification || 'TAXABLE',
+        taxPct: Number(snap.taxPct || 0),
+        taxInclusive,
+      };
+    });
+
+    const body = {
+      idempotencyKey: `pos-proposal-invoice-${proposal.id}-${deletedInvoices}`,
+      customerId: proposal.linkedCustomerId || undefined,
+      leadId: proposal.leadId || undefined,
+      assignedEmployeeId: proposal.assignedEmployeeId || undefined,
+      storeName: first.storeName || undefined,
+      branchName: first.branchName || undefined,
+      notes: proposal.notes || undefined,
+      discountType: String(proposal.discountType).toUpperCase() === 'PERCENTAGE' ? 'PERCENTAGE' : 'FLAT',
+      discountValue: Number(proposal.discountValue || 0),
+      gstEnabled: totalTax > 0,
+      taxType: totalTax <= 0 ? 'EXEMPT' : sum('igstAmount') > 0 ? 'IGST' : 'CGST_SGST',
+      ...(first.customerGstin !== undefined ? { customerGstin: first.customerGstin || '' } : {}),
+      gstProfileId: first.gstProfileId || undefined,
+      placeOfSupply: first.placeOfSupply || undefined,
+      placeOfSupplyCode: first.placeOfSupplyCode || undefined,
+      extraCharges: sum('extraCharges'),
+      roundOff: sum('roundOff'),
+      paymentMethod: 'PAY_LATER',
+      paidAmount: 0,
+      skipProposal: true,
+      items,
+    };
+
+    try {
+      return await this.createBill(body, user, {
+        id: proposal.id,
+        proposalNumber: proposal.proposalNumber,
+        netTotal: Number(proposal.netTotal),
+      });
+    } catch (error: any) {
+      // A concurrent request won the unique idempotency key: return its invoice.
+      const created = error?.code === 'P2002' ? await findExisting() : null;
+      if (created) return { invoice: created, alreadyExists: true };
+      throw error;
+    }
+  }
+
+  async createBill(body: any, user: any, fromProposal?: { id: number; proposalNumber: string; netTotal: number }) {
     this.assertAdminOrStaff(user);
     const tenantId = this.resolveTenantId(user);
     const isSuper = isUserSuperAdmin(user);
@@ -541,13 +655,16 @@ export class PosBillingService {
           });
           itemCode = itemCode || prod.sku;
           mrp = mrp || prod.unitPrice;
-          unitPrice = round2(prod.unitPrice);
-          dbTaxClassification = String(prod.taxClassification || 'TAXABLE').toUpperCase();
-          dbTaxRate = dbTaxClassification === 'TAXABLE' ? Math.max(0, round2(prod.taxRate || 0)) : 0;
-          dbTaxInclusive = Boolean(prod.taxInclusive);
+          if (!fromProposal) unitPrice = round2(prod.unitPrice);
+          // A proposal conversion keeps the tax terms saved on the proposal.
+          if (!fromProposal) {
+            dbTaxClassification = String(prod.taxClassification || 'TAXABLE').toUpperCase();
+            dbTaxRate = dbTaxClassification === 'TAXABLE' ? Math.max(0, round2(prod.taxRate || 0)) : 0;
+            dbTaxInclusive = Boolean(prod.taxInclusive);
+          }
           dbSacHsn = dbSacHsn || prod.sacHsnCode || null;
 
-          const activeAuto = this.computeActiveEntityDiscount(prod, qty * unitPrice, nowTime);
+          const activeAuto = fromProposal ? null : this.computeActiveEntityDiscount(prod, qty * unitPrice, nowTime);
           if (activeAuto) {
             autoDiscount = activeAuto.amount;
             autoDiscType = activeAuto.type;
@@ -559,13 +676,13 @@ export class PosBillingService {
             where: { id: planId, deletedAt: null },
           });
           if (plan) {
-            dbTaxClassification = String(plan.taxClassification || 'TAXABLE').toUpperCase();
+            if (!fromProposal) dbTaxClassification = String(plan.taxClassification || 'TAXABLE').toUpperCase();
             if (dbTaxRate === null) {
               dbTaxRate = dbTaxClassification === 'TAXABLE' ? Math.max(0, round2(plan.taxRate || 0)) : 0;
             }
-            dbTaxInclusive = Boolean(plan.taxInclusive);
+            if (!fromProposal) dbTaxInclusive = Boolean(plan.taxInclusive);
             dbSacHsn = dbSacHsn || plan.sacHsnCode || null;
-            const activeAuto = this.computeActiveEntityDiscount(plan, qty * unitPrice, nowTime);
+            const activeAuto = fromProposal ? null : this.computeActiveEntityDiscount(plan, qty * unitPrice, nowTime);
             if (activeAuto) {
               autoDiscount = activeAuto.amount;
               autoDiscType = activeAuto.type;
@@ -653,6 +770,13 @@ export class PosBillingService {
       const roundOff = taxCalc.roundOff;
       const grandTotal = taxCalc.grandTotal;
       subTotal = taxCalc.subTotal;
+
+      // Throwing inside the transaction rolls back stock and customer changes.
+      if (fromProposal && Math.abs(grandTotal - fromProposal.netTotal) > 0.01) {
+        throw new BadRequestException(
+          `Invoice total (INR ${grandTotal}) does not match proposal ${fromProposal.proposalNumber} (INR ${fromProposal.netTotal}). No invoice was created.`,
+        );
+      }
 
       // Build payment legs (supports Single, Multiple/Split, Partial, and Pay Later)
       const rawIncoming = Array.isArray(body?.payments) ? body.payments : [];
@@ -793,6 +917,9 @@ export class PosBillingService {
           orderStatus: 'COMPLETED',
           leadId,
           idempotencyKey,
+          ...(fromProposal
+            ? { posProposalId: fromProposal.id, proposalRef: fromProposal.proposalNumber }
+            : {}),
           isWalkIn,
           walkInName,
           walkInPhone,
@@ -857,7 +984,9 @@ export class PosBillingService {
       let planSync: any = null;
       let planProposal: any = null;
       const shouldCreateProposal =
-        (String(body?.paymentMethod || '').toUpperCase() === 'PAY_LATER' || planLines.length === 1) && !isWalkIn;
+        !body?.skipProposal &&
+        (String(body?.paymentMethod || '').toUpperCase() === 'PAY_LATER' || planLines.length === 1) &&
+        !isWalkIn;
       if (planLines.length === 1) {
         if (isWalkIn) throw new BadRequestException('Select an existing customer to sell a subscription plan.');
         const planRaw = planLines[0];
@@ -1058,6 +1187,14 @@ export class PosBillingService {
         }
       }
 
+      if (fromProposal) {
+        // Stops the same proposal from also being paid separately in the Customer App.
+        await (tx as any).posProposal.update({
+          where: { id: fromProposal.id },
+          data: { status: 'CONVERTED', linkedCustomerId: customer.id },
+        });
+      }
+
       if (
         Number.isInteger(Number(body?.holdBillId)) &&
         Number(body.holdBillId) > 0
@@ -1129,8 +1266,16 @@ export class PosBillingService {
     if (query?.storeName && query.storeName !== 'ALL') {
       where.storeName = String(query.storeName);
     }
+    if (query?.branchName && query.branchName !== 'ALL') {
+      where.branchName = String(query.branchName);
+    }
+    if (query?.assignedEmployeeId && Number(query.assignedEmployeeId) > 0) {
+      where.assignedEmployeeId = Number(query.assignedEmployeeId);
+    }
     if (query?.salespersonId && Number(query.salespersonId) > 0) {
       where.salespersonId = Number(query.salespersonId);
+    } else if (query?.createdById && Number(query.createdById) > 0) {
+      where.salespersonId = Number(query.createdById);
     }
     if (query?.orderStatus && query.orderStatus !== 'ALL') {
       where.orderStatus = String(query.orderStatus).toUpperCase();
@@ -1224,10 +1369,33 @@ export class PosBillingService {
       }),
     ]);
 
-    const enrichedItems = items.map((inv: any) => ({
-      ...inv,
-      customerDisplayName: this.resolveOrderCustomerDisplayName(inv),
-    }));
+    const empIds = Array.from(
+      new Set(
+        items
+          .map((inv: any) => inv.assignedEmployeeId)
+          .filter((id: any) => Number.isInteger(Number(id)) && Number(id) > 0),
+      ),
+    );
+    const employees =
+      empIds.length > 0
+        ? await this.prisma.employee.findMany({
+            where: { id: { in: empIds } },
+            select: { id: true, employeeCode: true, firstName: true, lastName: true },
+          })
+        : [];
+    const empMap = new Map(employees.map((e: any) => [e.id, e]));
+
+    const enrichedItems = items.map((inv: any) => {
+      const emp = inv.assignedEmployeeId ? empMap.get(inv.assignedEmployeeId) : null;
+      return {
+        ...inv,
+        customerDisplayName: this.resolveOrderCustomerDisplayName(inv),
+        telecallerName: emp
+          ? [emp.firstName, emp.lastName].filter(Boolean).join(' ').trim()
+          : null,
+        createdByName: inv.salespersonName || null,
+      };
+    });
 
     return {
       items: enrichedItems,
@@ -1295,6 +1463,213 @@ export class PosBillingService {
       ...invoice,
       customerDisplayName: this.resolveOrderCustomerDisplayName(invoice),
     };
+  }
+
+  async generateProposalOnly(body: any, user: any) {
+    this.assertAdminOrStaff(user);
+    const tenantId = this.resolveTenantId(user);
+    const isSuper = isUserSuperAdmin(user);
+    const rawItems = Array.isArray(body?.items) ? body.items : [];
+    const validItems = rawItems.filter(
+      (i: any) =>
+        Number(i?.qty || i?.quantity || 0) > 0 &&
+        Number(i?.price ?? i?.unitPrice ?? 0) >= 0 &&
+        String(i?.name || i?.itemName || '').trim(),
+    );
+    if (validItems.length === 0) {
+      throw new BadRequestException('At least one valid item is required to generate a proposal.');
+    }
+    if (
+      !(Number.isInteger(Number(body?.customerId)) && Number(body.customerId) > 0) &&
+      !(Number.isInteger(Number(body?.leadId)) && Number(body.leadId) > 0)
+    ) {
+      throw new BadRequestException('Please select a customer or CRM lead before generating a proposal.');
+    }
+
+    const rawAssignedEmployeeId =
+      body?.assignedEmployeeId != null && body?.assignedEmployeeId !== ''
+        ? Number(body.assignedEmployeeId)
+        : null;
+    if (this.isTelecallerRequired() && (!rawAssignedEmployeeId || !Number.isInteger(rawAssignedEmployeeId) || rawAssignedEmployeeId <= 0)) {
+      throw new BadRequestException('Please select an active telecaller before generating the proposal.');
+    }
+    let validatedTelecaller: { id: number; employeeCode: string; fullName: string; phone: string | null } | null = null;
+    if (rawAssignedEmployeeId && Number.isInteger(rawAssignedEmployeeId) && rawAssignedEmployeeId > 0) {
+      const emp = await this.prisma.employee.findFirst({
+        where: {
+          id: rawAssignedEmployeeId,
+          status: 'ACTIVE',
+          ...(!isSuper && tenantId > 0 ? { customerId: tenantId } : {}),
+        },
+        select: { id: true, employeeCode: true, firstName: true, lastName: true, phone: true },
+      });
+      if (!emp) {
+        throw new BadRequestException(`Selected telecaller (Employee #${rawAssignedEmployeeId}) is not active or eligible.`);
+      }
+      validatedTelecaller = {
+        id: emp.id,
+        employeeCode: emp.employeeCode || `EMP-${emp.id}`,
+        fullName: [emp.firstName, emp.lastName].filter(Boolean).join(' ').trim(),
+        phone: emp.phone || null,
+      };
+    }
+
+    const idempotencyKey = body?.idempotencyKey ? `pos-prop-only-${String(body.idempotencyKey).trim()}` : null;
+    if (idempotencyKey && typeof (this.prisma as any).posProposal?.findUnique === 'function') {
+      const existing = await (this.prisma as any).posProposal.findUnique({
+        where: { idempotencyKey },
+        include: { items: true, assignedEmployee: true },
+      });
+      if (existing) {
+        return { proposal: existing, deduplicated: true };
+      }
+    }
+
+    const proposal = await this.prisma.$transaction(async (tx) => {
+      const { customer, isWalkIn, leadId } = await this.resolvePosCustomerAndContact(tx, tenantId, body);
+      if (isWalkIn) {
+        throw new BadRequestException('Select an existing customer or lead to generate a proposal.');
+      }
+      const rawLineInputs = validItems.map((raw: any) => {
+        const qty = Math.max(1, Number(raw.qty || raw.quantity || 1));
+        const unitPrice = round2(Number(raw.price ?? raw.unitPrice ?? 0));
+        const productId = Number.isInteger(Number(raw.productId)) && Number(raw.productId) > 0 ? Number(raw.productId) : null;
+        const planId = Number.isInteger(Number(raw.planId)) && Number(raw.planId) > 0 ? Number(raw.planId) : null;
+        const base = round2(qty * unitPrice);
+        const manualInput = Math.max(0, Number(raw.discount || 0));
+        const discType = String(raw.discountType || body?.discountType || 'FLAT').toUpperCase();
+        const discAmt = discType === 'PERCENTAGE'
+          ? round2((base * Math.min(100, manualInput)) / 100)
+          : Math.min(base, round2(manualInput));
+        const taxClass = String(raw.taxClassification || 'TAXABLE').toUpperCase();
+        const taxPct = taxClass === 'TAXABLE' ? Math.max(0, round2(raw.taxPct ?? raw.taxRate ?? 0)) : 0;
+        return {
+          productId,
+          planId,
+          itemName: String(raw.name || raw.itemName || 'Item').trim(),
+          itemCode: raw.itemCode ? String(raw.itemCode) : null,
+          mrp: round2(Number(raw.mrp || unitPrice)),
+          quantity: qty,
+          unitPrice,
+          discount: discAmt,
+          discountType: discAmt > 0 ? discType : 'FLAT',
+          discountValue: discAmt > 0 ? manualInput : null,
+          discountSource: discAmt > 0 ? 'MANUAL' : 'NONE',
+          taxRate: taxPct,
+          taxClassification: taxClass,
+          taxInclusive: Boolean(raw.taxInclusive),
+          sacHsnCode: raw.sacHsnCode ? String(raw.sacHsnCode) : null,
+          billingCycle: raw.cycle || raw.billingCycle || null,
+          description: raw.description ? String(raw.description).trim() : null,
+        };
+      });
+
+      const taxCalc = await this.calculatePosTaxSummary(tx, rawLineInputs, body, customer);
+
+      const now = new Date();
+      const propNumber = `POS-PROP-${now.getFullYear()}-${String(Date.now()).slice(-6)}${Math.floor(10 + Math.random() * 89)}`;
+      const propCustomerName = String(customer.companyName || customer.name || 'Customer').trim();
+      const salespersonId = user?.id ? Number(user.id) : null;
+      const storeName = String(body?.storeName || 'QB Suite Store').trim();
+      const branchName = String(body?.branchName || 'Main Branch').trim();
+
+      const proposalItemsData = taxCalc.items.map((item, idx) => {
+        const rawInput = validItems[idx];
+        const itemCycle = String(item.billingCycle || 'MONTHLY').toUpperCase();
+        const itemType =
+          itemCycle === 'ADD_ON'
+            ? 'ADD_ON'
+            : item.planId
+              ? 'PLAN'
+              : item.productId
+                ? 'PRODUCT'
+                : 'CUSTOM';
+        return {
+          planId: item.planId ?? null,
+          planName: item.itemName,
+          planType: itemCycle,
+          quantity: item.quantity,
+          unitPrice: item.unitPrice,
+          lineTotal: item.total,
+          planSnapshot: {
+            itemOrder: idx + 1,
+            itemType,
+            productId: item.productId ?? null,
+            description: rawInput?.description ?? null,
+            billingCycle: itemCycle,
+            discount: item.discount,
+            billDiscountShare: item.billDiscountShare,
+            totalDiscount: item.totalDiscount,
+            taxableAmount: item.taxableAmount,
+            taxClassification: item.taxClassification,
+            taxPct: item.taxRate,
+            taxAmount: item.taxAmount,
+            cgstAmount: item.cgstAmount,
+            sgstAmount: item.sgstAmount,
+            igstAmount: item.igstAmount,
+            extraCharges: idx === 0 ? taxCalc.extraCharges : 0,
+            roundOff: idx === 0 ? taxCalc.roundOff : 0,
+            telecaller: validatedTelecaller,
+            customerGstin: taxCalc.customerGstin,
+            gstProfileId: taxCalc.gstProfileId,
+            placeOfSupply: taxCalc.placeOfSupply,
+            placeOfSupplyCode: taxCalc.placeOfSupplyCode,
+            taxInclusive: Boolean(rawLineInputs[idx]?.taxInclusive),
+            source: 'POS',
+            storeName,
+            branchName,
+          },
+        };
+      });
+
+      const created = await (tx as any).posProposal.create({
+        data: {
+          proposalNumber: propNumber,
+          tenantId,
+          leadId: leadId || customer.leadId || null,
+          linkedCustomerId: customer.id,
+          customerName: propCustomerName,
+          customerPhone: customer.phone || null,
+          customerEmail: customer.email || null,
+          posDate: now,
+          subtotal: taxCalc.subTotal,
+          discountType: taxCalc.discountType,
+          discountValue: taxCalc.discountValue,
+          discountAmount: taxCalc.totalDiscount,
+          netTotal: taxCalc.grandTotal,
+          currency: 'INR',
+          notes: body?.notes ? String(body.notes) : null,
+          status: 'SENT',
+          idempotencyKey,
+          createdById: salespersonId,
+          assignedEmployeeId: validatedTelecaller?.id ?? null,
+          items: { create: proposalItemsData },
+        },
+        include: { items: true, assignedEmployee: true },
+      });
+
+      if (typeof (tx as any).customerNotification?.create === 'function') {
+        await (tx as any).customerNotification.create({
+          data: {
+            customerId: customer.id,
+            type: 'POS_PROPOSAL',
+            title: 'New Proposal Received',
+            message: `Proposal ${propNumber} (${proposalItemsData.map((i) => i.planName).join(', ')}) for INR ${taxCalc.grandTotal.toFixed(2)} is ready for review.`,
+            metadata: {
+              posProposalId: created.id,
+              proposalNumber: propNumber,
+              itemCount: proposalItemsData.length,
+              netTotal: taxCalc.grandTotal,
+              route: '/plans',
+            },
+          },
+        }).catch(() => null);
+      }
+
+      return created;
+    });
+
+    return { proposal, deduplicated: false };
   }
 
   async createHoldBill(body: any, user: any) {

@@ -691,16 +691,20 @@ export class PosService {
       limit?: number;
       search?: string;
       status?: string;
+      paymentStatus?: string;
       fromDate?: string;
       toDate?: string;
       leadId?: number;
+      assignedEmployeeId?: number;
+      createdById?: number;
+      branchName?: string;
     },
     user: any,
   ) {
     this.assertAdminOrStaff(user);
     const tenantId = this.resolveTenantId(user);
     const page = Math.max(1, Number(query?.page) || 1);
-    const limit = Math.min(50, Math.max(1, Number(query?.limit) || 20));
+    const limit = Math.min(100, Math.max(1, Number(query?.limit) || 20));
     const skip = (page - 1) * limit;
 
     const where: any = {
@@ -710,6 +714,17 @@ export class PosService {
 
     if (Number.isInteger(Number(query?.leadId)) && Number(query?.leadId) > 0) {
       where.leadId = Number(query.leadId);
+    }
+
+    if (
+      Number.isInteger(Number(query?.assignedEmployeeId)) &&
+      Number(query?.assignedEmployeeId) > 0
+    ) {
+      where.assignedEmployeeId = Number(query.assignedEmployeeId);
+    }
+
+    if (Number.isInteger(Number(query?.createdById)) && Number(query?.createdById) > 0) {
+      where.createdById = Number(query.createdById);
     }
 
     if (query?.status && String(query.status).toUpperCase() !== 'ALL') {
@@ -739,6 +754,8 @@ export class PosService {
         { customerName: { contains: s, mode: 'insensitive' } },
         { customerPhone: { contains: s, mode: 'insensitive' } },
         { customerEmail: { contains: s, mode: 'insensitive' } },
+        { assignedEmployee: { firstName: { contains: s, mode: 'insensitive' } } },
+        { assignedEmployee: { lastName: { contains: s, mode: 'insensitive' } } },
       ];
     }
 
@@ -755,18 +772,56 @@ export class PosService {
             orderBy: { sentAt: 'desc' },
             take: 1,
           },
+          tenant: { select: { id: true, name: true, companyName: true, city: true } },
           lead: { select: { id: true, firstName: true, lastName: true, status: true } },
-          linkedCustomer: { select: { id: true, name: true } },
+          linkedCustomer: { select: { id: true, name: true, phone: true } },
+          assignedEmployee: {
+            select: { id: true, employeeCode: true, firstName: true, lastName: true, phone: true },
+          },
+          createdBy: {
+            select: { id: true, firstName: true, lastName: true, email: true },
+          },
         },
       }),
       this.prisma.posProposal.count({ where }),
     ]);
 
+    const proposalIds = rows.map((r: any) => r.id);
+    const snapshotInvoiceIds: number[] = rows
+      .flatMap((r: any) => (r.items || []).map((it: any) => Number(it?.planSnapshot?.invoiceId || 0)))
+      .filter((id: number) => id > 0);
+    const linkedInvoices =
+      proposalIds.length > 0
+        ? await this.prisma.invoice.findMany({
+            // Bills raised directly at POS record their invoice on the item snapshot.
+            where: {
+              deletedAt: null,
+              OR: [{ posProposalId: { in: proposalIds } }, { id: { in: snapshotInvoiceIds } }],
+            },
+            select: {
+              id: true,
+              invoiceNo: true,
+              posProposalId: true,
+              status: true,
+              taxAmount: true,
+              totalAmount: true,
+              paidAmount: true,
+              balanceAmount: true,
+            },
+          })
+        : [];
+    const invoiceByPropId = new Map<number, any>();
+    for (const inv of linkedInvoices) {
+      if (inv.posProposalId != null && !invoiceByPropId.has(inv.posProposalId)) {
+        invoiceByPropId.set(inv.posProposalId, inv);
+      }
+    }
+
     // Latest WhatsApp / Email delivery status per proposal (additive fields for history views)
     const channelRows =
       rows.length > 0
         ? await this.prisma.posProposalDelivery.findMany({
-            where: { proposalId: { in: rows.map((r: any) => r.id) } },
+            where: { proposalId: { in: proposalIds } },
             orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
             select: { proposalId: true, channel: true, status: true },
           })
@@ -774,12 +829,59 @@ export class PosService {
     const latestChannelStatus = (proposalId: number, channel: string) =>
       channelRows.find((d: any) => d.proposalId === proposalId && d.channel === channel)?.status || null;
 
-    const data = rows.map((row: any) => ({
-      ...row,
-      sentOn: row.deliveries?.[0]?.sentAt || null,
-      whatsappStatus: latestChannelStatus(row.id, 'WHATSAPP'),
-      emailStatus: latestChannelStatus(row.id, 'EMAIL'),
-    }));
+    let data = rows.map((row: any) => {
+      const inv =
+        invoiceByPropId.get(row.id) ||
+        linkedInvoices.find((l: any) =>
+          (row.items || []).some((it: any) => Number(it?.planSnapshot?.invoiceId) === l.id),
+        ) ||
+        null;
+      const itemGst = round2(
+        (row.items || []).reduce(
+          (sum: number, it: any) => sum + Number(it?.planSnapshot?.taxAmount || 0),
+          0,
+        ),
+      );
+      const gstAmount = inv ? round2(Number(inv.taxAmount || 0)) : itemGst;
+      const paymentStatus = inv ? String(inv.status || 'UNPAID') : 'UNPAID';
+      const telecallerName = row.assignedEmployee
+        ? [row.assignedEmployee.firstName, row.assignedEmployee.lastName].filter(Boolean).join(' ').trim()
+        : null;
+      const createdByName = row.createdBy
+        ? [row.createdBy.firstName, row.createdBy.lastName].filter(Boolean).join(' ').trim() || row.createdBy.email
+        : null;
+      const branchName =
+        row.items?.[0]?.planSnapshot?.branchName ||
+        row.tenant?.city ||
+        row.tenant?.companyName ||
+        row.tenant?.name ||
+        null;
+      return {
+        ...row,
+        gstAmount,
+        paymentStatus,
+        invoiceId: inv?.id ?? null,
+        invoiceNo: inv?.invoiceNo ?? null,
+        paidAmount: inv ? round2(Number(inv.paidAmount || 0)) : 0,
+        balanceAmount: inv ? round2(Number(inv.balanceAmount || 0)) : round2(Number(row.netTotal || 0)),
+        telecallerName,
+        createdByName,
+        branchName,
+        sentOn: row.deliveries?.[0]?.sentAt || null,
+        whatsappStatus: latestChannelStatus(row.id, 'WHATSAPP'),
+        emailStatus: latestChannelStatus(row.id, 'EMAIL'),
+      };
+    });
+
+    if (query?.branchName && String(query.branchName).toUpperCase() !== 'ALL') {
+      const bn = String(query.branchName).trim().toLowerCase();
+      data = data.filter((d: any) => String(d.branchName || '').toLowerCase() === bn);
+    }
+
+    if (query?.paymentStatus && String(query.paymentStatus).toUpperCase() !== 'ALL') {
+      const ps = String(query.paymentStatus).trim().toUpperCase();
+      data = data.filter((d: any) => String(d.paymentStatus || '').toUpperCase() === ps);
+    }
 
     return {
       data,
@@ -943,7 +1045,18 @@ export class PosService {
           orderBy: { createdAt: 'desc' },
         },
         tenant: {
-          select: { id: true, name: true, companyName: true, phone: true, email: true, address: true, city: true, state: true },
+          select: {
+            id: true,
+            name: true,
+            companyName: true,
+            phone: true,
+            email: true,
+            address: true,
+            city: true,
+            state: true,
+            pincode: true,
+            domain: true,
+          },
         },
         lead: {
           select: {
@@ -954,13 +1067,31 @@ export class PosService {
             companyName: true,
             phone: true,
             email: true,
+            address: true,
+            city: true,
+            state: true,
+            pincode: true,
             status: true,
             stage: { select: { name: true } },
             assignedTo: { select: { firstName: true, lastName: true, phone: true } },
           },
         },
         linkedCustomer: {
-          select: { id: true, name: true, phone: true, email: true },
+          select: {
+            id: true,
+            name: true,
+            companyName: true,
+            phone: true,
+            email: true,
+            address: true,
+            billingAddress: true,
+            city: true,
+            state: true,
+            pincode: true,
+          },
+        },
+        assignedEmployee: {
+          select: { id: true, employeeCode: true, firstName: true, lastName: true, phone: true },
         },
         createdBy: {
           select: { id: true, firstName: true, lastName: true, email: true },
@@ -978,8 +1109,144 @@ export class PosService {
     const proposal: any = await this.getProposalById(id, user);
     const tenant = proposal.tenant || {};
     const companyName = tenant.companyName || tenant.name || 'QB Suite';
-    const companyAddress = [tenant.address, tenant.city, tenant.state].filter(Boolean).join(', ') || null;
+    const companyAddress =
+      [tenant.address, tenant.city, tenant.state, tenant.pincode]
+        .filter(Boolean)
+        .join(', ') || null;
     const filename = `Proposal-${proposal.proposalNumber}.pdf`;
+
+    const cleanEmail = (val?: string | null): string | null => {
+      if (!val) return null;
+      const trimmed = String(val).trim();
+      const lower = trimmed.toLowerCase();
+      if (
+        !trimmed ||
+        lower.endsWith('@pos.quikboom.local') ||
+        lower.endsWith('@quikboom.local') ||
+        lower.endsWith('.local')
+      ) {
+        return null;
+      }
+      return trimmed;
+    };
+
+    const linkedCust = proposal.linkedCustomer || null;
+    const linkedLead = proposal.lead || null;
+
+    const customerName =
+      linkedCust?.companyName ||
+      linkedCust?.name ||
+      proposal.customerName ||
+      linkedLead?.companyName ||
+      [linkedLead?.firstName, linkedLead?.lastName].filter(Boolean).join(' ') ||
+      '-';
+    const customerPhone =
+      proposal.customerPhone || linkedCust?.phone || linkedLead?.phone || null;
+    const customerEmail =
+      cleanEmail(linkedCust?.email) ||
+      cleanEmail(proposal.customerEmail) ||
+      cleanEmail(linkedLead?.email) ||
+      null;
+
+    const custAddrSource = linkedCust || linkedLead;
+    const customerAddress = custAddrSource
+      ? [
+          custAddrSource.billingAddress || custAddrSource.address,
+          custAddrSource.city,
+          custAddrSource.state,
+          custAddrSource.pincode,
+        ]
+          .filter(Boolean)
+          .join(', ') || null
+      : null;
+
+    const telecallerName = proposal.assignedEmployee
+      ? [proposal.assignedEmployee.firstName, proposal.assignedEmployee.lastName]
+          .filter(Boolean)
+          .join(' ')
+          .trim() || null
+      : null;
+
+    const rawItems = (proposal.items || []) as any[];
+    let taxableSum = 0;
+    let gstSum = 0;
+    let cgstSum = 0;
+    let sgstSum = 0;
+    let igstSum = 0;
+    let extraChargesSum = 0;
+
+    const mappedItems = rawItems.map((item: any) => {
+      const snap = item.planSnapshot && typeof item.planSnapshot === 'object' ? item.planSnapshot : null;
+      const planRec = !snap ? (item.plan || null) : null;
+      const features = snap
+        ? extractPlanFeatures(snap.features)
+        : extractPlanFeatures(planRec?.features);
+      const description = snap
+        ? (String(snap.description || '').trim() || null)
+        : (String(planRec?.description || '').trim() || null);
+      const code = snap
+        ? (String(snap.code || '').trim() || null)
+        : (String(planRec?.code || '').trim() || null);
+      const userLimit = snap
+        ? (snap.userLimit != null ? Number(snap.userLimit) : null)
+        : (planRec?.userLimit != null ? Number(planRec.userLimit) : null);
+      const leadLimit = snap
+        ? (snap.leadLimit != null ? Number(snap.leadLimit) : null)
+        : (planRec?.leadLimit != null ? Number(planRec.leadLimit) : null);
+      const storageLimit = snap
+        ? (snap.storageLimit ?? snap.storageQuota ?? null)
+        : (planRec?.storageLimit ?? null);
+      const duration = snap
+        ? (String(snap.duration || '').trim() || null)
+        : extractPlanDuration(planRec?.features);
+      const cycleKey = String(snap?.billingCycle || item.planType || '').toUpperCase();
+      const cycle = POS_BILLING_CYCLES[cycleKey] || null;
+      const durationMonths =
+        snap?.durationMonths != null ? Number(snap.durationMonths) : cycle ? cycle.months : null;
+
+      const itemDiscount = Number(
+        snap?.totalDiscount ?? snap?.discountAmount ?? snap?.discount ?? 0,
+      );
+      const itemTaxAmt = Number(snap?.taxAmount ?? 0);
+      const itemTaxRate = Number(snap?.taxPct ?? snap?.gstRate ?? 0);
+      const itemTaxable = Number(
+        snap?.taxableAmount ??
+          Math.max(0, Number(item.unitPrice || 0) * Number(item.quantity || 1) - itemDiscount),
+      );
+
+      taxableSum += itemTaxable;
+      gstSum += itemTaxAmt;
+      cgstSum += Number(snap?.cgstAmount ?? 0);
+      sgstSum += Number(snap?.sgstAmount ?? 0);
+      igstSum += Number(snap?.igstAmount ?? 0);
+      if (snap?.extraCharges != null) {
+        extraChargesSum = Math.max(extraChargesSum, Number(snap.extraCharges || 0));
+      }
+
+      return {
+        planName: item.planName,
+        planCode: code,
+        planType: item.planType,
+        billingCycleLabel: String(snap?.billingCycleLabel || cycle?.label || '').trim() || null,
+        billingDuration:
+          durationMonths != null && Number.isFinite(durationMonths)
+            ? `${durationMonths} ${durationMonths === 1 ? 'Month' : 'Months'}`
+            : null,
+        planPrice: snap?.planPrice != null ? Number(snap.planPrice) : null,
+        duration,
+        description,
+        userLimit,
+        leadLimit,
+        storageLimit,
+        features,
+        quantity: item.quantity,
+        unitPrice: item.unitPrice,
+        discountAmount: itemDiscount,
+        taxRate: itemTaxRate,
+        taxAmount: itemTaxAmt,
+        lineTotal: item.lineTotal,
+      };
+    });
 
     const buffer = await generatePosProposalPdfBuffer({
       proposalNumber: proposal.proposalNumber,
@@ -987,72 +1254,33 @@ export class PosService {
       posDate: proposal.posDate,
       packageStartDate: proposal.packageStartDate,
       packageEndDate: proposal.packageEndDate,
-      // Same source as the email/WhatsApp `valid_until` variable
       validUntil: proposal.validUntil || proposal.packageEndDate || null,
-      customerName: proposal.customerName,
-      customerPhone: proposal.customerPhone || proposal.lead?.phone || null,
-      customerEmail: proposal.customerEmail || proposal.lead?.email || null,
+      customerName,
+      customerPhone,
+      customerEmail,
+      customerAddress,
+      telecallerName,
       subtotal: proposal.subtotal,
       discountType: proposal.discountType,
       discountValue: proposal.discountValue,
       discountAmount: proposal.discountAmount,
+      taxableAmount:
+        rawItems.length > 0
+          ? taxableSum
+          : Math.max(0, Number(proposal.subtotal || 0) - Number(proposal.discountAmount || 0)),
+      gstAmount: gstSum,
+      cgstAmount: cgstSum,
+      sgstAmount: sgstSum,
+      igstAmount: igstSum,
+      extraCharges: extraChargesSum,
       netTotal: proposal.netTotal,
       notes: proposal.notes,
       companyName,
       companyPhone: tenant.phone || null,
-      companyEmail: tenant.email || null,
+      companyEmail: cleanEmail(tenant.email),
       companyAddress,
-      items: (proposal.items || []).map((item: any) => {
-        const snap = item.planSnapshot && typeof item.planSnapshot === 'object' ? item.planSnapshot : null;
-        const planRec = !snap ? (item.plan || null) : null;
-        const features = snap
-          ? extractPlanFeatures(snap.features)
-          : extractPlanFeatures(planRec?.features);
-        const description = snap
-          ? (String(snap.description || '').trim() || null)
-          : (String(planRec?.description || '').trim() || null);
-        const code = snap
-          ? (String(snap.code || '').trim() || null)
-          : (String(planRec?.code || '').trim() || null);
-        const userLimit = snap
-          ? (snap.userLimit != null ? Number(snap.userLimit) : null)
-          : (planRec?.userLimit != null ? Number(planRec.userLimit) : null);
-        const leadLimit = snap
-          ? (snap.leadLimit != null ? Number(snap.leadLimit) : null)
-          : (planRec?.leadLimit != null ? Number(planRec.leadLimit) : null);
-        const storageQuota = snap
-          ? (String(snap.storageQuota || '').trim() || null)
-          : formatStorageQuota(planRec?.storageLimit);
-        const duration = snap
-          ? (String(snap.duration || '').trim() || null)
-          : extractPlanDuration(planRec?.features);
-        // Billing cycle comes from the stored item (+ snapshot), never from the live plan
-        const cycleKey = String(snap?.billingCycle || item.planType || '').toUpperCase();
-        const cycle = POS_BILLING_CYCLES[cycleKey] || null;
-        const durationMonths =
-          snap?.durationMonths != null ? Number(snap.durationMonths) : cycle ? cycle.months : null;
-
-        return {
-          planName: item.planName,
-          planCode: code,
-          planType: item.planType,
-          billingCycleLabel: String(snap?.billingCycleLabel || cycle?.label || '').trim() || null,
-          billingDuration:
-            durationMonths != null && Number.isFinite(durationMonths)
-              ? `${durationMonths} ${durationMonths === 1 ? 'Month' : 'Months'}`
-              : null,
-          planPrice: snap?.planPrice != null ? Number(snap.planPrice) : null,
-          duration,
-          description,
-          userLimit,
-          leadLimit,
-          storageQuota,
-          features,
-          quantity: item.quantity,
-          unitPrice: item.unitPrice,
-          lineTotal: item.lineTotal,
-        };
-      }),
+      companyWebsite: tenant.domain || null,
+      items: mappedItems,
     });
 
     if (!buffer || buffer.length === 0 || buffer.subarray(0, 5).toString('ascii') !== '%PDF-') {
