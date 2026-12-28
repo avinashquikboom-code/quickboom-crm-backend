@@ -65,6 +65,12 @@ export class PosController {
     return this.posService.createProposal(body, user);
   }
 
+  @Post('proposals/generate')
+  @ApiOperation({ summary: 'Generate and send a POS proposal without creating an invoice' })
+  async generateProposalOnly(@Body() body: any, @CurrentUser() user: any) {
+    return this.posBillingService.generateProposalOnly(body, user);
+  }
+
   @Get('proposals/summary')
   @ApiOperation({ summary: 'Get POS proposal summary counts' })
   async getProposalSummary(@CurrentUser() user: any) {
@@ -79,9 +85,13 @@ export class PosController {
     @Query('limit') limit?: string,
     @Query('search') search?: string,
     @Query('status') status?: string,
+    @Query('paymentStatus') paymentStatus?: string,
     @Query('fromDate') fromDate?: string,
     @Query('toDate') toDate?: string,
     @Query('leadId') leadId?: string,
+    @Query('assignedEmployeeId') assignedEmployeeId?: string,
+    @Query('createdById') createdById?: string,
+    @Query('branchName') branchName?: string,
   ) {
     return this.posService.listProposals(
       {
@@ -90,8 +100,12 @@ export class PosController {
         limit: limit ? Number(limit) : undefined,
         search,
         status,
+        paymentStatus,
         fromDate,
         toDate,
+        assignedEmployeeId: assignedEmployeeId ? Number(assignedEmployeeId) : undefined,
+        createdById: createdById ? Number(createdById) : undefined,
+        branchName,
       },
       user,
     );
@@ -119,6 +133,12 @@ export class PosController {
     res.setHeader('Content-Length', String(buffer.length));
     res.setHeader('Cache-Control', 'no-store');
     res.send(buffer);
+  }
+
+  @Post('proposals/:id/invoice')
+  @ApiOperation({ summary: 'Generate the invoice for a saved POS proposal, or return the existing one' })
+  async generateProposalInvoice(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: any) {
+    return this.posBillingService.generateInvoiceFromProposal(id, user);
   }
 
   @Post('proposals/:id/send')
