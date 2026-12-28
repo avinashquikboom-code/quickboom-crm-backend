@@ -222,6 +222,15 @@ model Plan {
   /// null = inherit the global GeneralSetting policy
   partialPaymentActivationPolicy String?
   partialPaymentCalendarPolicy   String?
+  taxClassification              String                 @default("TAXABLE") // TAXABLE | EXEMPT | NIL_RATED | NON_GST
+  taxRate                        Float                  @default(0)
+  sacHsnCode                     String?
+  taxInclusive                   Boolean                @default(false)
+  discountType                   String?
+  discountValue                  Float?
+  discountStartsAt               DateTime?
+  discountEndsAt                 DateTime?
+  discountIsActive               Boolean                @default(false)
   createdAt                   DateTime               @default(now())
   updatedAt         DateTime               @updatedAt
   deletedAt         DateTime?
@@ -1054,6 +1063,15 @@ model Product {
   unitPrice      Float
   currency       String          @default("INR")
   taxRate        Float           @default(18.0)
+  taxClassification String       @default("TAXABLE") // TAXABLE | EXEMPT | NIL_RATED | NON_GST
+  sacHsnCode     String?
+  taxInclusive   Boolean         @default(false)
+  discountType   String?         // PERCENTAGE | FLAT
+  discountValue  Float?
+  discountStartsAt DateTime?
+  discountEndsAt DateTime?
+  maxDiscountAmount Float?
+  discountIsActive Boolean       @default(false)
   stock          Int             @default(0)
   isActive       Boolean         @default(true)
   createdAt      DateTime        @default(now())
@@ -1164,6 +1182,8 @@ model Invoice {
   cgstAmount              Float                     @default(0)
   sgstAmount              Float                     @default(0)
   igstAmount              Float                     @default(0)
+  exemptAmount            Float                     @default(0)
+  manualDiscountReason    String?
   sacCode                 String?
   gstRate                 Float?
   proposalId              Int?
@@ -1172,6 +1192,8 @@ model Invoice {
   workRef                 String?
   gstRequestId            Int?                      @unique
   gstProfileId            Int?
+  posProposalId           Int?
+  assignedEmployeeId      Int?
   billingSnapshot         Json?
   isImmutable             Boolean                   @default(false)
   issuedAt                DateTime?
@@ -1200,6 +1222,8 @@ model Invoice {
   @@index([status])
   @@index([source])
   @@index([issueDate])
+  @@index([posProposalId])
+  @@index([assignedEmployeeId])
   @@index([deletedAt])
 }
 
@@ -1271,7 +1295,11 @@ model InvoiceItem {
   quantity     Int
   unitPrice    Float
   discount     Float    @default(0)
+  discountType String?
+  discountValue Float?
+  discountSource String?
   taxRate      Float    @default(0)
+  taxClassification String? @default("TAXABLE")
   taxAmount    Float    @default(0)
   cgstAmount   Float    @default(0)
   sgstAmount   Float    @default(0)
@@ -1636,6 +1664,7 @@ model Employee {
   convertedLeads              Lead[]                             @relation("ConvertedLeads")
   assignedCustomers           Customer[]                         @relation("CustomerAssignedStaff")
   createdCustomers            Customer[]                         @relation("CustomerCreatedStaff")
+  assignedPosProposals        PosProposal[]                      @relation("PosProposalAssignedEmployee")
   commissionConfig            CommissionConfig?
   commissions                 Commission[]
   commissionWithdrawals       CommissionWithdrawal[]
@@ -4543,6 +4572,8 @@ model Commission {
   leadId              Int?
   planId              Int?
   purchaseId          Int?             @unique @map("purchase_id")
+  posProposalId       Int?             @map("pos_proposal_id")
+  invoiceId           Int?             @map("invoice_id")
   orderId             String?          @map("order_id")
   commissionType      CommissionType
   commissionRate      Float            @default(0)
@@ -4567,6 +4598,8 @@ model Commission {
   @@index([leadId])
   @@index([planId])
   @@index([purchaseId])
+  @@index([posProposalId])
+  @@index([invoiceId])
   @@index([orderId])
   @@index([status])
   @@index([deletedAt])
@@ -5931,21 +5964,24 @@ model PosProposal {
   status           String                @default("DRAFT")
   pdfStorageKey    String?
   extraRecipients  Json?
-  idempotencyKey   String?               @unique
-  createdById      Int?
-  createdAt        DateTime              @default(now())
-  updatedAt        DateTime              @updatedAt
-  deletedAt        DateTime?
-  items            PosProposalItem[]
-  deliveries       PosProposalDelivery[]
-  tenant           Customer              @relation("PosProposalTenant", fields: [tenantId], references: [id], onDelete: Cascade)
-  lead             Lead?                 @relation(fields: [leadId], references: [id], onDelete: Cascade)
-  linkedCustomer   Customer?             @relation("PosProposalLinkedCustomer", fields: [linkedCustomerId], references: [id], onDelete: SetNull)
-  createdBy        User?                 @relation("PosProposalCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  idempotencyKey     String?               @unique
+  createdById        Int?
+  assignedEmployeeId Int?
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
+  deletedAt          DateTime?
+  items              PosProposalItem[]
+  deliveries         PosProposalDelivery[]
+  tenant             Customer              @relation("PosProposalTenant", fields: [tenantId], references: [id], onDelete: Cascade)
+  lead               Lead?                 @relation(fields: [leadId], references: [id], onDelete: Cascade)
+  linkedCustomer     Customer?             @relation("PosProposalLinkedCustomer", fields: [linkedCustomerId], references: [id], onDelete: SetNull)
+  createdBy          User?                 @relation("PosProposalCreatedBy", fields: [createdById], references: [id], onDelete: SetNull)
+  assignedEmployee   Employee?             @relation("PosProposalAssignedEmployee", fields: [assignedEmployeeId], references: [id], onDelete: SetNull)
 
   @@index([tenantId, createdAt])
   @@index([leadId])
   @@index([linkedCustomerId])
+  @@index([assignedEmployeeId])
   @@index([status])
   @@index([deletedAt])
   @@map("pos_proposals")

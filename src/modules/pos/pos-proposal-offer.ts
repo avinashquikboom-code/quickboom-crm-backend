@@ -21,18 +21,16 @@ export const POS_PROPOSAL_TAX_RATE = 0;
 const upper = (value: unknown) => String(value || '').trim().toUpperCase();
 const time = (value: unknown) => (value ? new Date(value as any).getTime() : 0);
 
-/** The single plan-linked row of a proposal, or a reason it cannot be paid online. */
+/** Primary item for a proposal (supports single plan, multi-plan, or custom rows). */
 export function posProposalPlanItem(proposal: any): { item: any | null; reason?: string } {
-  const planItems = (Array.isArray(proposal?.items) ? proposal.items : []).filter(
+  const allItems = Array.isArray(proposal?.items) ? proposal.items : [];
+  if (allItems.length === 0) {
+    return { item: null, reason: 'This proposal has no line items.' };
+  }
+  const planItems = allItems.filter(
     (item: any) => item?.planId && item?.planSnapshot && typeof item.planSnapshot === 'object',
   );
-  if (planItems.length === 1) return { item: planItems[0] };
-  return {
-    item: null,
-    reason: planItems.length === 0
-      ? 'This proposal does not reference a subscription plan.'
-      : 'This proposal contains more than one subscription plan. Please contact your account manager to complete payment.',
-  };
+  return { item: planItems[0] || allItems[0] };
 }
 
 /**
@@ -74,6 +72,7 @@ export async function findCustomerPosProposal(prisma: any, customerId: number): 
 /** Customer-facing offer built only from the saved proposal snapshot. */
 export function buildPosProposalOffer(proposal: any, subscription?: { status?: string } | null) {
   const status = upper(proposal.status);
+  const allItems = Array.isArray(proposal?.items) ? proposal.items : [];
   const { item, reason } = posProposalPlanItem(proposal);
   const snap = (item?.planSnapshot || {}) as Record<string, any>;
   const cycle = item ? normalizeBillingCycle(snap.billingCycle || item.planType) : null;
@@ -81,7 +80,39 @@ export function buildPosProposalOffer(proposal: any, subscription?: { status?: s
   const durationMonths = item ? Number(snap.durationMonths || 0) * quantity || null : null;
   const finalPayableAmount = Number(proposal.netTotal);
   const amountKnown = Number.isFinite(finalPayableAmount) && finalPayableAmount > 0;
-  const taxAmount = amountKnown ? Math.round(finalPayableAmount * POS_PROPOSAL_TAX_RATE) : null;
+
+  const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
+  const normalizedItems = allItems.map((row: any, idx: number) => {
+    const rSnap = (row?.planSnapshot && typeof row.planSnapshot === 'object' ? row.planSnapshot : {}) as Record<string, any>;
+    return {
+      itemOrder: Number(rSnap.itemOrder || idx + 1),
+      planId: row.planId ?? null,
+      productId: rSnap.productId ?? null,
+      itemType: rSnap.itemType || (row.planId ? 'PLAN' : rSnap.productId ? 'PRODUCT' : 'CUSTOM'),
+      planName: row.planName,
+      description: rSnap.description ?? null,
+      billingCycle: row.planType || rSnap.billingCycle || 'MONTHLY',
+      quantity: Number(row.quantity || 1),
+      unitPrice: Number(row.unitPrice || 0),
+      discount: Number(rSnap.totalDiscount ?? rSnap.discount ?? 0),
+      billDiscountShare: Number(rSnap.billDiscountShare ?? 0),
+      taxableAmount: Number(rSnap.taxableAmount ?? row.lineTotal ?? 0),
+      taxClassification: rSnap.taxClassification || 'TAXABLE',
+      taxPct: Number(rSnap.taxPct ?? 0),
+      taxAmount: Number(rSnap.taxAmount ?? 0),
+      cgstAmount: Number(rSnap.cgstAmount ?? 0),
+      sgstAmount: Number(rSnap.sgstAmount ?? 0),
+      igstAmount: Number(rSnap.igstAmount ?? 0),
+      lineTotal: Number(row.lineTotal || 0),
+    };
+  });
+
+  const snapshotTaxTotal = round2(normalizedItems.reduce((s, r) => s + r.taxAmount, 0));
+  const snapshotTaxableTotal = round2(normalizedItems.reduce((s, r) => s + r.taxableAmount, 0));
+  const snapshotExtraCharges = round2(
+    allItems.reduce((s: number, r: any) => s + Number(r?.planSnapshot?.extraCharges || 0), 0),
+  );
+  const taxAmount = amountKnown ? snapshotTaxTotal : null;
 
   let payable = POS_PAYABLE_STATUSES.includes(status) && Boolean(item) && amountKnown;
   let message: string | null = null;
@@ -92,6 +123,11 @@ export function buildPosProposalOffer(proposal: any, subscription?: { status?: s
   else if (!amountKnown) message = 'The proposal amount is unavailable. Please contact your account manager.';
   if (message) payable = false;
 
+  const displayTitle =
+    normalizedItems.length > 1
+      ? `${normalizedItems[0].planName} + ${normalizedItems.length - 1} more`
+      : snap.planName || item?.planName || null;
+
   return {
     proposalId: proposal.id,
     proposalNumber: proposal.proposalNumber,
@@ -99,7 +135,7 @@ export function buildPosProposalOffer(proposal: any, subscription?: { status?: s
     leadId: proposal.leadId,
     customerId: proposal.linkedCustomerId ?? null,
     planId: item?.planId ?? null,
-    planName: snap.planName || item?.planName || null,
+    planName: displayTitle,
     planCode: snap.code || null,
     planDescription: snap.description || null,
     features: Array.isArray(snap.features) ? snap.features : [],
@@ -113,22 +149,17 @@ export function buildPosProposalOffer(proposal: any, subscription?: { status?: s
     billingCycleLabel: cycle ? billingCycleLabel(cycle) : null,
     durationMonths,
     quantity: item ? quantity : null,
-    items: (proposal.items || []).map((row: any) => ({
-      planId: row.planId ?? null,
-      planName: row.planName,
-      billingCycle: row.planType,
-      quantity: row.quantity,
-      unitPrice: row.unitPrice,
-      lineTotal: row.lineTotal,
-    })),
+    items: normalizedItems,
     originalPrice: Number(proposal.subtotal),
     discountType: proposal.discountType,
     discountValue: Number(proposal.discountValue || 0),
     discountAmount: Number(proposal.discountAmount || 0),
+    taxableAmount: snapshotTaxableTotal,
+    extraCharges: snapshotExtraCharges,
     finalPayableAmount: amountKnown ? finalPayableAmount : null,
     taxRate: POS_PROPOSAL_TAX_RATE,
     taxAmount,
-    totalWithTax: amountKnown ? finalPayableAmount + (taxAmount as number) : null,
+    totalWithTax: amountKnown ? finalPayableAmount : null,
     currency: proposal.currency || 'INR',
     proposalDate: proposal.posDate ?? proposal.createdAt ?? null,
     packageStartDate: proposal.packageStartDate ?? null,
@@ -169,13 +200,13 @@ export async function resolvePosProposalPaymentContext(
     proposalNumber: current.proposalNumber,
     proposalStatus: offer.status,
     leadId: current.leadId,
-    planId: offer.planId as number,
+    planId: (offer.planId ?? null) as number,
     planName: offer.planName || 'Proposed Plan',
     agreedPrice: offer.finalPayableAmount as number,
     originalAmount: offer.originalPrice,
     discountAmount: offer.discountAmount,
-    billingCycle: offer.billingCycle as SubscriptionBillingCycle,
-    durationMonths: offer.durationMonths as number,
+    billingCycle: (offer.billingCycle || SubscriptionBillingCycle.MONTHLY) as SubscriptionBillingCycle,
+    durationMonths: (offer.durationMonths || 1) as number,
     effectiveFeatures: offer.features as string[],
     userLimit: offer.quotas.userLimit != null ? Number(offer.quotas.userLimit) : null,
     leadLimit: offer.quotas.leadLimit != null ? Number(offer.quotas.leadLimit) : null,

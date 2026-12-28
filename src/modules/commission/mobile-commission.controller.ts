@@ -38,6 +38,11 @@ export class MobileCommissionController {
     return this.wallet.transactions(Number(customerId), Number(userId), query);
   }
 
+  @Get('proposals')
+  attributedProposals(@CurrentCustomer() customerId: string, @CurrentUser('id') userId: string) {
+    return this.wallet.attributedProposals(Number(customerId), Number(userId));
+  }
+
   @Get('withdrawals')
   listWithdrawals(@CurrentCustomer() customerId: string, @CurrentUser('id') userId: string) {
     return this.wallet.withdrawals(Number(customerId), Number(userId));

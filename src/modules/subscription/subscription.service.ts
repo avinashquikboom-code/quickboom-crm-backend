@@ -3803,6 +3803,9 @@ export class SubscriptionService {
           purchaseAmount: Number(payment.amount || fullBaseAmount),
           planId: plan.id,
           orderId: payment.orderId,
+          posProposalId: ((payment as any).metadata?.posProposalId || (payment as any).paymentDetails?.posProposalId)
+            ? Number((payment as any).metadata?.posProposalId || (payment as any).paymentDetails?.posProposalId)
+            : undefined,
         });
       }
     } catch (commErr: any) {

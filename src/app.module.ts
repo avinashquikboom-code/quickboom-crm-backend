@@ -22,6 +22,7 @@ import { EmployeeModule } from './modules/employee/employee.module';
 import { TeamModule } from './modules/team/team.module';
 import { VisitModule } from './modules/visit/visit.module';
 import { InvoiceModule } from './modules/invoice/invoice.module';
+import { GstIntegrationModule } from './modules/gst-integration/gst-integration.module';
 import { ReceiptModule } from './modules/receipt/receipt.module';
 import { ReportModule } from './modules/report/report.module';
 import { ExportModule } from './modules/export/export.module';
@@ -112,6 +113,7 @@ import { AppController } from './app.controller';
     TeamModule,
     VisitModule,
     InvoiceModule,
+    GstIntegrationModule,
     ReceiptModule,
     ReportModule,
     ExportModule,

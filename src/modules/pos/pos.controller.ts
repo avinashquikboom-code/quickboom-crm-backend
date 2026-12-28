@@ -17,6 +17,7 @@ import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { PosService } from './pos.service';
 import { PosBillingService } from './pos-billing.service';
+import { GstinApiService } from '../gst-integration/gstinapi.service';
 
 @ApiTags('Point of Sale (POS)')
 @ApiBearerAuth()
@@ -26,6 +27,7 @@ export class PosController {
   constructor(
     private readonly posService: PosService,
     private readonly posBillingService: PosBillingService,
+    private readonly gstinApiService: GstinApiService,
   ) {}
 
   @Get('plans')
@@ -36,6 +38,12 @@ export class PosController {
       data,
       message: 'Subscription plans retrieved successfully',
     };
+  }
+
+  @Get('telecallers')
+  @ApiOperation({ summary: 'List active, eligible telecaller/sales employees with commission rates' })
+  async getEligibleTelecallers(@CurrentUser() user: any) {
+    return this.posBillingService.listEligibleTelecallers(user);
   }
 
   @Get('leads')
@@ -296,5 +304,139 @@ export class PosController {
   @ApiOperation({ summary: 'Backfill missing next billing/installment dates on existing POS subscription invoices' })
   async reconcileBilling(@CurrentUser() user: any) {
     return this.posBillingService.reconcilePosSubscriptionInvoices(user);
+  }
+
+  @Get('last-bill')
+  @ApiOperation({ summary: 'Fetch the latest POS bill/proposal across any customer' })
+  async getLatestPosBill(@CurrentUser() user: any) {
+    return this.posBillingService.getLatestPosBill(user);
+  }
+
+  @Get('customers/:customerId/last-bill')
+  @ApiOperation({ summary: 'Get latest issued bill / invoice for a POS customer' })
+  async getCustomerLastBill(
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Query('kind') kind: string | undefined,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.getCustomerLastBill(customerId, kind, user);
+  }
+
+  @Get('customers/:customerId/last-bill/pdf')
+  @ApiOperation({ summary: 'Stream latest issued bill PDF for a POS customer' })
+  async getCustomerLastBillPdf(
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Query('kind') kind: string | undefined,
+    @Query('invoiceId') invoiceId: string | undefined,
+    @CurrentUser() user: any,
+    @Res() res: Response,
+  ) {
+    return this.posBillingService.downloadCustomerLastBillPdf(
+      customerId,
+      kind,
+      invoiceId ? Number(invoiceId) : undefined,
+      user,
+      res,
+    );
+  }
+
+  @Post('customers/:customerId/last-bill/resend-whatsapp')
+  @ApiOperation({ summary: 'Resend latest issued bill PDF to customer WhatsApp' })
+  async resendCustomerLastBillWhatsapp(
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Body() body: { invoiceId?: number; kind?: string },
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.resendCustomerLastBillWhatsapp(customerId, body, user);
+  }
+
+  @Get('tax-config')
+  @ApiOperation({ summary: 'Get POS GST configuration, supplier state & configured tax slabs' })
+  async getTaxConfig(@CurrentUser() user: any) {
+    return this.posBillingService.getTaxConfig(user);
+  }
+
+  @Get('customers/:customerId/gst-profiles')
+  @ApiOperation({ summary: 'Get customer GST billing profiles for POS' })
+  async getPosCustomerGstProfiles(
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Query('kind') kind: string | undefined,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.getPosCustomerGstProfiles(customerId, kind, user);
+  }
+
+  @Post('tax/preview')
+  @ApiOperation({ summary: 'Calculate backend-verified POS GST breakdown and totals' })
+  async previewTax(@Body() body: any, @CurrentUser() user: any) {
+    return this.posBillingService.previewTax(body, user);
+  }
+
+  @Get('products/:productId/pricing')
+  @ApiOperation({ summary: 'Get product/plan tax classification, SAC/HSN, GST rate & automatic discount' })
+  async getProductPricing(
+    @Param('productId', ParseIntPipe) productId: number,
+    @Query('kind') kind: string | undefined,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.getProductPricing(productId, kind, user);
+  }
+
+  @Get('products/:productId/discounts')
+  @ApiOperation({ summary: 'Get active automatic discounts and eligible coupons for a product/plan' })
+  async getProductDiscounts(
+    @Param('productId', ParseIntPipe) productId: number,
+    @Query('kind') kind: string | undefined,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.getProductDiscounts(productId, kind, user);
+  }
+
+  @Post('discounts/preview')
+  @ApiOperation({ summary: 'Preview automatic and coupon discounts for POS cart' })
+  async previewDiscounts(@Body() body: any, @CurrentUser() user: any) {
+    return this.posBillingService.previewDiscounts(body, user);
+  }
+
+  @Post('billing/preview')
+  @ApiOperation({ summary: 'Full backend-verified POS billing preview (item GST + discounts + totals)' })
+  async previewBilling(@Body() body: any, @CurrentUser() user: any) {
+    return this.posBillingService.previewBilling(body, user);
+  }
+
+  @Get('customers/:customerId/proposals')
+  @ApiOperation({ summary: 'List proposals (POS & Admin Panel) for a selected customer/lead' })
+  async getCustomerProposals(
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Query() query: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.getCustomerProposals(customerId, query, user);
+  }
+
+  @Get('customers/:customerId/payment-history')
+  @ApiOperation({ summary: 'Get verified invoice & payment history for a selected customer/lead' })
+  async getCustomerPaymentHistory(
+    @Param('customerId', ParseIntPipe) customerId: number,
+    @Query() query: any,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.getCustomerPaymentHistory(customerId, query, user);
+  }
+
+  @Post('gst/verify-gstin')
+  @ApiOperation({ summary: 'Verify customer GSTIN via GSTINAPI (with local format/checksum & cache)' })
+  async verifyPosGstin(
+    @Body()
+    body: {
+      gstin: string;
+      customerId?: number;
+      saveProfile?: boolean;
+      includeProfile?: boolean;
+      forceRefresh?: boolean;
+    },
+    @CurrentUser() user: any,
+  ) {
+    return this.gstinApiService.verifyGstinForPos(body, user);
   }
 }

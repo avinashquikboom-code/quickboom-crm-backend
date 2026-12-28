@@ -36,6 +36,9 @@ export class CommissionService {
     purchaseAmount: number;
     planId?: number | null;
     orderId?: string | null;
+    posProposalId?: number | null;
+    invoiceId?: number | null;
+    assignedEmployeeId?: number | null;
     tx?: Prisma.TransactionClient;
   }): Promise<any> {
     if (!params.tx) return this.prisma.$transaction(tx => this.calculateAndAwardCommission({ ...params, tx }));
@@ -90,18 +93,70 @@ export class CommissionService {
       return null;
     }
 
-    // 3. Resolve Employee who won/converted the Lead
+    // 3. Resolve Employee:
+    // Priority 0: Explicit POS Proposal / Invoice telecaller attribution (selected telecaller)
     // Priority 1: customer.originLead.convertedByEmployeeId (employee who actually WON the lead)
     // Priority 2: customer.assignedEmployeeId
     // Priority 3: customer.createdByEmployeeId
     // Priority 4: customer.originLead.employeeId
     // Priority 5: employee linked to customer.originLead.assignedToId
+    const rawMeta = (payment as any).metadata ?? (payment as any).paymentDetails;
+    const paymentMeta =
+      rawMeta && typeof rawMeta === 'object'
+        ? (rawMeta as Record<string, any>)
+        : {};
+    let resolvedPosProposalId: number | null =
+      params.posProposalId != null && Number(params.posProposalId) > 0
+        ? Number(params.posProposalId)
+        : paymentMeta.posProposalId != null && Number(paymentMeta.posProposalId) > 0
+          ? Number(paymentMeta.posProposalId)
+          : null;
+    let resolvedInvoiceId: number | null =
+      params.invoiceId != null && Number(params.invoiceId) > 0
+        ? Number(params.invoiceId)
+        : paymentMeta.invoiceId != null && Number(paymentMeta.invoiceId) > 0
+          ? Number(paymentMeta.invoiceId)
+          : null;
+    let attributedTelecallerId: number | null =
+      params.assignedEmployeeId != null && Number(params.assignedEmployeeId) > 0
+        ? Number(params.assignedEmployeeId)
+        : null;
+
+    if (!attributedTelecallerId && resolvedPosProposalId && typeof (db as any).posProposal?.findFirst === 'function') {
+      const prop = await (db as any).posProposal.findFirst({
+        where: { id: resolvedPosProposalId, deletedAt: null },
+        select: { id: true, assignedEmployeeId: true },
+      });
+      if (prop?.assignedEmployeeId) attributedTelecallerId = prop.assignedEmployeeId;
+    }
+
+    if ((!attributedTelecallerId || !resolvedInvoiceId) && payment.subscriptionId && typeof db.invoice?.findFirst === 'function') {
+      const inv = await db.invoice.findFirst({
+        where: { subscriptionId: payment.subscriptionId, deletedAt: null },
+        orderBy: [{ id: 'desc' }],
+        select: { id: true, posProposalId: true, assignedEmployeeId: true },
+      });
+      if (inv) {
+        if (!resolvedInvoiceId) resolvedInvoiceId = inv.id;
+        if (!resolvedPosProposalId && inv.posProposalId) resolvedPosProposalId = inv.posProposalId;
+        if (!attributedTelecallerId && inv.assignedEmployeeId) attributedTelecallerId = inv.assignedEmployeeId;
+        if (!attributedTelecallerId && resolvedPosProposalId && typeof (db as any).posProposal?.findFirst === 'function') {
+          const prop = await (db as any).posProposal.findFirst({
+            where: { id: resolvedPosProposalId, deletedAt: null },
+            select: { id: true, assignedEmployeeId: true },
+          });
+          if (prop?.assignedEmployeeId) attributedTelecallerId = prop.assignedEmployeeId;
+        }
+      }
+    }
+
     let employeeId: number | null =
+      attributedTelecallerId ||
       customer.originLead?.convertedByEmployeeId ||
       customer.assignedEmployeeId ||
       customer.createdByEmployeeId;
     let employee =
-      customer.originLead?.convertedByEmployeeId
+      attributedTelecallerId || customer.originLead?.convertedByEmployeeId
         ? null
         : (customer.assignedEmployeeRel || customer.createdByEmployeeRel);
 
@@ -225,6 +280,8 @@ export class CommissionService {
             slabId: selection?.slab.id ?? null, slabName: selection?.slab.name ?? null,
             roleId: role?.id ?? null, roleName: role?.name ?? null, employeeId, teamLeaderId: null,
             buyerCustomerId: customerId, tenantId, paymentId: purchaseId, leadId,
+            posProposalId: resolvedPosProposalId, invoiceId: resolvedInvoiceId,
+            attributionSource: attributedTelecallerId ? 'POS_TELECALLER' : 'LEAD_CONVERSION',
             saleAmount: new Prisma.Decimal(purchaseAmount).toFixed(2), appliedRate: String(commissionRate),
             totalCommission: String(commissionAmount), employeeAmount: String(commissionAmount), leaderAmount: '0',
             basis: commissionType === 'PERCENTAGE' ? 'FULL_PAYMENT_AMOUNT' : 'FIXED',
@@ -234,6 +291,8 @@ export class CommissionService {
           leadId,
           planId: resolvedPlanId,
           purchaseId,
+          posProposalId: resolvedPosProposalId,
+          invoiceId: resolvedInvoiceId,
           orderId: orderId || null,
           commissionType,
           commissionRate,

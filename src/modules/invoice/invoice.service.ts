@@ -14,7 +14,7 @@ import {
   SendInvoiceCommunicationDto,
 } from './dto/invoice.dto';
 import { InvoiceStatus, WorkStatus } from '@prisma/client';
-import { isUserSuperAdmin, isUserAdmin } from '../../common/utils/role.util';
+import { isUserSuperAdmin, isUserAdmin, isUserAdminOrStaff } from '../../common/utils/role.util';
 import { Response } from 'express';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -720,6 +720,7 @@ export class InvoiceService {
 
   async findOne(customerId: number | string, id: number | string, user?: any) {
     const isSuperAdmin = user ? isUserSuperAdmin(user) : false;
+    const isAdminOrStaff = user ? isUserAdminOrStaff(user) : false;
     const numCustomerId = Number(customerId);
     const rawId = String(id || '').trim();
 
@@ -727,61 +728,52 @@ export class InvoiceService {
       await this.reconcileCustomerInvoices(numCustomerId);
     }
 
-    let invoice: any = null;
+    const lookupInvoice = async (scopedCustomerId?: number) => {
+      const custFilter =
+        scopedCustomerId && !Number.isNaN(scopedCustomerId) && scopedCustomerId > 0
+          ? { customerId: scopedCustomerId }
+          : {};
 
-    // 1. If numeric ID
-    const numId = Number(rawId);
-    if (!isNaN(numId) && numId > 0) {
-      const where: any = { id: numId, deletedAt: null };
-      if (numCustomerId && !Number.isNaN(numCustomerId) && numCustomerId > 0) {
-        where.customerId = numCustomerId;
+      // 1. If numeric ID
+      const numId = Number(rawId);
+      if (!isNaN(numId) && numId > 0) {
+        const byId = await this.prisma.invoice.findFirst({
+          where: { id: numId, deletedAt: null, ...custFilter },
+          include: { contact: true, items: true, customer: true },
+        });
+        if (byId) return byId;
       }
-      invoice = await this.prisma.invoice.findFirst({
-        where,
-        include: {
-          contact: true,
-          items: true,
-          customer: true,
-        },
-      });
-    }
 
-    // 2. Exact invoiceNo match
-    if (!invoice && rawId) {
-      const where: any = { invoiceNo: rawId, deletedAt: null };
-      if (numCustomerId && !Number.isNaN(numCustomerId) && numCustomerId > 0) {
-        where.customerId = numCustomerId;
+      // 2. Exact invoiceNo match
+      if (rawId) {
+        const byNo = await this.prisma.invoice.findFirst({
+          where: { invoiceNo: rawId, deletedAt: null, ...custFilter },
+          include: { contact: true, items: true, customer: true },
+        });
+        if (byNo) return byNo;
       }
-      invoice = await this.prisma.invoice.findFirst({
-        where,
-        include: {
-          contact: true,
-          items: true,
-          customer: true,
-        },
-      });
-    }
 
-    // 3. Pattern / prefix extraction (e.g. INV-2026-000002 -> 2, DOC-2 -> 2)
-    if (!invoice && rawId) {
-      const match = rawId.match(/(\d+)(?!.*\d)/);
-      if (match) {
-        const extractedNum = parseInt(match[1], 10);
-        if (extractedNum > 0) {
-          const where: any = { id: extractedNum, deletedAt: null };
-          if (numCustomerId && !Number.isNaN(numCustomerId) && numCustomerId > 0) {
-            where.customerId = numCustomerId;
+      // 3. Pattern / prefix extraction (e.g. INV-2026-000002 -> 2, DOC-2 -> 2)
+      if (rawId) {
+        const match = rawId.match(/(\d+)(?!.*\d)/);
+        if (match) {
+          const extractedNum = parseInt(match[1], 10);
+          if (extractedNum > 0) {
+            const byExtracted = await this.prisma.invoice.findFirst({
+              where: { id: extractedNum, deletedAt: null, ...custFilter },
+              include: { contact: true, items: true, customer: true },
+            });
+            if (byExtracted) return byExtracted;
           }
-          invoice = await this.prisma.invoice.findFirst({
-            where,
-            include: {
-              contact: true,
-              items: true,
-              customer: true,
-            },
-          });
         }
       }
+
+      return null;
+    };
+
+    let invoice = await lookupInvoice(numCustomerId > 0 ? numCustomerId : undefined);
+    if (!invoice && numCustomerId > 0 && (isSuperAdmin || isAdminOrStaff)) {
+      invoice = await lookupInvoice(undefined);
     }
 
     if (!invoice) {
@@ -789,7 +781,7 @@ export class InvoiceService {
     }
 
     // Role-based security validation
-    if (!isSuperAdmin && user?.role === 'CUSTOMER') {
+    if (!isSuperAdmin && !isAdminOrStaff && user?.role === 'CUSTOMER') {
       const authCustId = numCustomerId || user?.customerId;
       if (authCustId && invoice.customerId !== authCustId) {
         throw new ForbiddenException('Access to this invoice is forbidden');
@@ -799,15 +791,70 @@ export class InvoiceService {
     const contactFullName = invoice.contact
       ? `${invoice.contact.firstName || ''} ${invoice.contact.lastName || ''}`.trim()
       : '';
-    const clientDisplayName = contactFullName || invoice.customer?.companyName || invoice.customer?.name || 'General Client';
+    const clientDisplayName =
+      invoice.customer?.companyName ||
+      invoice.customer?.name ||
+      contactFullName ||
+      '—';
     const planDates = await this.resolveInvoicePlanDates(invoice);
+
+    let telecaller: {
+      id: number | null;
+      employeeCode: string | null;
+      fullName: string;
+      phone: string | null;
+    } | null = null;
+    const snapTc = (invoice as any).billingSnapshot?.telecaller;
+    if (snapTc?.fullName) {
+      telecaller = {
+        id: snapTc.id ?? null,
+        employeeCode: snapTc.employeeCode ?? null,
+        fullName: String(snapTc.fullName).trim(),
+        phone: snapTc.phone ? String(snapTc.phone).trim() : null,
+      };
+    } else if ((invoice as any).assignedEmployeeId && typeof this.prisma.employee?.findUnique === 'function') {
+      const emp = await this.prisma.employee.findUnique({
+        where: { id: Number((invoice as any).assignedEmployeeId) },
+        select: { id: true, employeeCode: true, firstName: true, lastName: true, phone: true },
+      });
+      if (emp) {
+        telecaller = {
+          id: emp.id,
+          employeeCode: emp.employeeCode || `EMP-${emp.id}`,
+          fullName: [emp.firstName, emp.lastName].filter(Boolean).join(' ').trim(),
+          phone: emp.phone || null,
+        };
+      }
+    } else {
+      const linkedPropId = (invoice as any).posProposalId || (invoice as any).proposalId || null;
+      if (linkedPropId && typeof (this.prisma as any).posProposal?.findFirst === 'function') {
+        const prop = await (this.prisma as any).posProposal.findFirst({
+          where: { id: Number(linkedPropId), deletedAt: null },
+          include: {
+            assignedEmployee: {
+              select: { id: true, employeeCode: true, firstName: true, lastName: true, phone: true },
+            },
+          },
+        });
+        if (prop?.assignedEmployee) {
+          const emp = prop.assignedEmployee;
+          telecaller = {
+            id: emp.id,
+            employeeCode: emp.employeeCode || `EMP-${emp.id}`,
+            fullName: [emp.firstName, emp.lastName].filter(Boolean).join(' ').trim(),
+            phone: emp.phone || null,
+          };
+        }
+      }
+    }
 
     return {
       ...invoice,
       invoiceNumber: invoice.invoiceNo,
       clientName: clientDisplayName,
-      customerName: invoice.customer?.name || 'General Client',
-      companyName: invoice.customer?.companyName || invoice.customer?.name || 'General Client',
+      customerName: invoice.customer?.name || '—',
+      companyName: invoice.customer?.companyName || invoice.customer?.name || '—',
+      telecaller,
       purchaseDate: planDates.purchaseDate,
       activationDate: planDates.activationDate,
       planStartDate: planDates.activationDate,
@@ -1092,7 +1139,7 @@ export class InvoiceService {
     return new Promise<Buffer>((resolve, reject) => {
       try {
         console.log(`[PDF_GENERATION_START]\ndocumentId: ${invoiceNo}`);
-        const doc = new PDFDocument({ margin: 40, size: 'A4' });
+        const doc = new PDFDocument({ margin: 40, size: 'A4', bufferPages: true });
         const chunks: Buffer[] = [];
 
         doc.on('data', (chunk) => chunks.push(chunk));
@@ -1127,34 +1174,78 @@ export class InvoiceService {
         const lightBg = '#F8FAFC';
 
         const leftX = 40;
-        const rightX = 310;
         const leftWidth = 245;
-        const rightWidth = 245;
+        const rightX = 325;
+        const rightWidth = 230;
 
-        // Header & Company Info
-        const { textStartX } = drawPdfHeaderLogo(doc, { x: leftX, y: 40, maxWidth: 42, maxHeight: 42 });
-        const brandWidth = Math.max(160, leftWidth - (textStartX - leftX));
-        doc
-          .fillColor(primaryColor)
-          .fontSize(20)
-          .font(boldFont)
-          .text(INVOICE_ISSUER.brand, textStartX, 40, { width: brandWidth });
-        doc
-          .fillColor(darkColor)
-          .fontSize(10)
-          .font(boldFont)
-          .text(INVOICE_ISSUER.companyName, textStartX, 65, {
-            width: brandWidth,
-            lineGap: 1,
-          });
-        doc
-          .fillColor(grayColor)
-          .fontSize(8.5)
-          .font(regularFont)
-          .text(INVOICE_ISSUER.address, leftX, 82, {
-            width: leftWidth,
-            lineGap: 2,
-          });
+        // Reusable Company Header:
+        // Row 1: Full Quikboom logo (from dev_app/assets/images/logo.png)
+        // Row 2: "QUIK BOOM MARKETING AGENCY"
+        // Row 3: Registered Business Address
+        const resolveFullLogoPath = (): string | null => {
+          const candidates = [
+            path.resolve(__dirname, '../../assets/images/full_logo.png'),
+            path.resolve(__dirname, '../../src/assets/images/full_logo.png'),
+            path.resolve(process.cwd(), 'dist/src/assets/images/full_logo.png'),
+            path.resolve(process.cwd(), 'src/assets/images/full_logo.png'),
+            path.resolve(process.cwd(), '../dev_app/assets/images/logo.png'),
+          ];
+          return candidates.find((p) => fs.existsSync(p)) || null;
+        };
+
+        const drawCompanyHeader = (topY: number): number => {
+          const logoWidth = 148;
+          const logoHeight = 46;
+          const fullLogoPath = resolveFullLogoPath();
+          let curY = topY;
+
+          if (fullLogoPath) {
+            doc.image(fullLogoPath, leftX, curY, {
+              fit: [logoWidth, logoHeight],
+            });
+            curY += logoHeight + 6;
+          } else {
+            drawPdfHeaderLogo(doc, {
+              x: leftX,
+              y: curY,
+              maxWidth: 42,
+              maxHeight: 42,
+            });
+            curY += 48;
+          }
+
+          const companyW = 270;
+          const companyH = doc
+            .fontSize(9.5)
+            .font(boldFont)
+            .heightOfString(INVOICE_ISSUER.companyName, { width: companyW, lineGap: 1 });
+          doc
+            .fillColor(darkColor)
+            .fontSize(9.5)
+            .font(boldFont)
+            .text(INVOICE_ISSUER.companyName, leftX, curY, {
+              width: companyW,
+              lineGap: 1,
+            });
+          curY += companyH + 4;
+
+          const addrH = doc
+            .fontSize(8)
+            .font(regularFont)
+            .heightOfString(INVOICE_ISSUER.address, { width: companyW, lineGap: 1.5 });
+          doc
+            .fillColor(grayColor)
+            .fontSize(8)
+            .font(regularFont)
+            .text(INVOICE_ISSUER.address, leftX, curY, {
+              width: companyW,
+              lineGap: 1.5,
+            });
+
+          return curY + addrH;
+        };
+
+        const leftHeaderBottom = drawCompanyHeader(40);
 
         doc
           .fillColor(darkColor)
@@ -1190,22 +1281,12 @@ export class InvoiceService {
             width: rightWidth,
             align: 'right',
           })
-          .text(`Purchase Date: ${purchaseDateLabel}`, rightX, 90, {
+          .text(`Issue Date: ${purchaseDateLabel}`, rightX, 91, {
             width: rightWidth,
             align: 'right',
-          })
-          .text(`Plan Start: ${planStartLabel}`, rightX, 103, {
-            width: rightWidth,
-            align: 'right',
-          })
-          .text(
-            `Plan Validity: ${planStartLabel}${planEndLabel ? ` → ${planEndLabel}` : ''}`,
-            rightX,
-            116,
-            { width: rightWidth, align: 'right' },
-          );
+          });
 
-        const headerBottom = 139;
+        const headerBottom = Math.max(leftHeaderBottom, 108) + 12;
         doc
           .moveTo(40, headerBottom)
           .lineTo(555, headerBottom)
@@ -1213,118 +1294,241 @@ export class InvoiceService {
           .lineWidth(1)
           .stroke();
 
-        // Customer & Invoice Details 2-Column Section
+        // Customer & Invoice Details 2-Column Section (dynamic height, zero overlap)
         const metaTop = headerBottom + 12;
         doc
           .fillColor(grayColor)
           .fontSize(8.5)
           .font(boldFont)
-          .text('BILLED TO (CUSTOMER)', leftX, metaTop);
-        const clientName = invoice.contact
-          ? `${invoice.contact.firstName || ''} ${invoice.contact.lastName || ''}`.trim()
-          : ((invoice as any).customer?.name || 'Customer Account');
-        const customerEmail =
-          invoice.contact?.email || (invoice as any).customer?.email || 'N/A';
-        const customerPhone =
-          invoice.contact?.phone || (invoice as any).customer?.phone || 'N/A';
-        const placeOfSupply =
-          (invoice as any).customer?.state ||
-          (invoice as any).customer?.city ||
-          'N/A';
-        const customerRows = [
-          ['Customer Name:', clientName || 'Customer Account'],
-          ['Email:', customerEmail],
-          ['Phone:', customerPhone],
-          ['Customer ID:', `#${invoice.customerId}`],
-        ];
-        const metricRows = [
-          [
-            'Due Date:',
-            invoice.dueDate
-              ? new Date(invoice.dueDate).toLocaleDateString('en-IN')
-              : 'Settled',
-          ],
-          ['Payment Status:', invoiceStatus],
-          ['Place of Supply:', placeOfSupply],
-          ['Billing Mode:', 'Full Plan Settlement'],
-        ];
-
-        customerRows.forEach(([label, value], index) => {
-          const y = metaTop + 16 + index * 15;
-          doc
-            .fillColor(grayColor)
-            .fontSize(8)
-            .font(regularFont)
-            .text(label, leftX, y, { width: 70 });
-          doc
-            .fillColor(darkColor)
-            .fontSize(index === 0 ? 9.5 : 8.5)
-            .font(index === 0 ? boldFont : regularFont)
-            .text(String(value), leftX + 74, y, {
-              width: leftWidth - 74,
-              ellipsis: true,
-            });
-        });
-
+          .text('BILLED TO (CUSTOMER)', leftX, metaTop, { width: leftWidth });
         doc
           .fillColor(grayColor)
           .fontSize(8.5)
           .font(boldFont)
-          .text('INVOICE / ORDER METRICS', rightX, metaTop, {
-            width: rightWidth,
-          });
-        metricRows.forEach(([label, value], index) => {
-          const y = metaTop + 16 + index * 15;
-          doc
-            .fillColor(grayColor)
-            .fontSize(8)
-            .font(regularFont)
-            .text(label, rightX, y, { width: 85 });
-          doc
-            .fillColor(darkColor)
-            .fontSize(8.5)
-            .text(String(value), rightX + 89, y, {
-              width: rightWidth - 89,
-              align: 'right',
-              ellipsis: true,
-            });
-        });
+          .text('INVOICE METRICS', rightX, metaTop, { width: rightWidth });
 
-        const metaBottom = metaTop + 82;
+        const snapCustomer = (invoice as any).billingSnapshot?.customer;
+        const snapSupplier = (invoice as any).billingSnapshot?.supplier;
+        const snapTelecaller =
+          (invoice as any).telecaller ||
+          (invoice as any).billingSnapshot?.telecaller ||
+          ((invoice as any).assignedEmployee
+            ? {
+                fullName: [
+                  (invoice as any).assignedEmployee.firstName,
+                  (invoice as any).assignedEmployee.lastName,
+                ]
+                  .filter(Boolean)
+                  .join(' ')
+                  .trim(),
+                phone: (invoice as any).assignedEmployee.phone || null,
+              }
+            : null);
+
+        const isSyntheticEmail = (email: unknown): boolean => {
+          const s = String(email || '').trim().toLowerCase();
+          return !s || s.endsWith('@pos.quikboom.local') || s.endsWith('@quikboom.local');
+        };
+        const cleanText = (val: unknown): string | null => {
+          const s = String(val ?? '').trim();
+          return s ? s : null;
+        };
+
+        const clientName =
+          cleanText(snapCustomer?.companyName) ||
+          cleanText(snapCustomer?.name) ||
+          cleanText((invoice as any).customer?.companyName) ||
+          cleanText((invoice as any).customer?.name) ||
+          (invoice.contact && invoice.contact.customerId === invoice.customerId
+            ? cleanText(`${invoice.contact.firstName || ''} ${invoice.contact.lastName || ''}`)
+            : null) ||
+          cleanText((invoice as any).walkInName) ||
+          '—';
+
+        const customerEmailCandidates = [
+          snapCustomer?.email,
+          (invoice as any).customer?.email,
+          invoice.contact && invoice.contact.customerId === invoice.customerId
+            ? invoice.contact?.email
+            : null,
+        ];
+        const customerEmail =
+          customerEmailCandidates.find((e) => !isSyntheticEmail(e)) || '—';
+
+        const customerPhone =
+          cleanText(snapCustomer?.phone) ||
+          cleanText((invoice as any).customer?.phone) ||
+          (invoice.contact && invoice.contact.customerId === invoice.customerId
+            ? cleanText(invoice.contact?.phone)
+            : null) ||
+          cleanText((invoice as any).walkInPhone) ||
+          '—';
+
+        const customerGstin =
+          cleanText((invoice as any).gstin) ||
+          cleanText(snapCustomer?.gstin) ||
+          cleanText((invoice as any).customer?.gstin) ||
+          '—';
+
+        const supplierGstin =
+          cleanText((invoice as any).companyGstin) ||
+          cleanText(snapSupplier?.companyGstin) ||
+          null;
+
+        const billingAddr =
+          cleanText(snapCustomer?.billingAddress) ||
+          cleanText((invoice as any).customer?.billingAddress) ||
+          cleanText((invoice as any).customer?.address) ||
+          '—';
+
+        const placeOfSupply =
+          cleanText((invoice as any).placeOfSupply) ||
+          cleanText(snapCustomer?.state) ||
+          cleanText((invoice as any).customer?.state) ||
+          cleanText((invoice as any).customer?.city) ||
+          '—';
+
+        const customerRows: Array<{ label: string; value: string; bold?: boolean }> = [
+          { label: 'Customer Name:', value: clientName, bold: true },
+          { label: 'Email:', value: String(customerEmail) },
+          { label: 'Phone:', value: customerPhone },
+          { label: 'Customer GSTIN:', value: customerGstin },
+          { label: 'Billing Address:', value: billingAddr },
+        ];
+        const metricRows: Array<{ label: string; value: string }> = [
+          {
+            label: 'Due Date:',
+            value: invoice.dueDate
+              ? new Date(invoice.dueDate).toLocaleDateString('en-IN')
+              : 'Settled',
+          },
+          { label: 'Payment Status:', value: invoiceStatus },
+          { label: 'Place of Supply:', value: placeOfSupply },
+          ...(supplierGstin ? [{ label: 'Supplier GSTIN:', value: supplierGstin }] : []),
+          { label: 'Billing Mode:', value: 'Full Plan Settlement' },
+          { label: 'Purchase Date:', value: purchaseDateLabel },
+          { label: 'Plan Start Date:', value: planStartLabel },
+          {
+            label: 'Plan Validity:',
+            value: `${planStartLabel}${planEndLabel ? ` → ${planEndLabel}` : ''}`,
+          },
+          {
+            label: 'Telecaller:',
+            value: cleanText(snapTelecaller?.fullName) || '—',
+          },
+          ...(cleanText(snapTelecaller?.phone)
+            ? [{ label: 'Telecaller No.:', value: String(snapTelecaller.phone).trim() }]
+            : []),
+        ];
+
+        const renderKeyValueColumn = (
+          startX: number,
+          colWidth: number,
+          labelWidth: number,
+          startY: number,
+          rows: Array<{ label: string; value: string; bold?: boolean }>,
+          valueAlign: 'left' | 'right' = 'left',
+        ) => {
+          let curY = startY;
+          const valX = startX + labelWidth + 6;
+          const valWidth = Math.max(60, colWidth - labelWidth - 6);
+          for (const row of rows) {
+            const valFont = row.bold ? boldFont : regularFont;
+            const valSize = row.bold ? 9 : 8.5;
+            const valHeight = doc
+              .fontSize(valSize)
+              .font(valFont)
+              .heightOfString(row.value, { width: valWidth, lineGap: 1.5 });
+            const labelHeight = doc
+              .fontSize(8)
+              .font(regularFont)
+              .heightOfString(row.label, { width: labelWidth });
+
+            doc
+              .fillColor(grayColor)
+              .fontSize(8)
+              .font(regularFont)
+              .text(row.label, startX, curY, { width: labelWidth });
+            doc
+              .fillColor(darkColor)
+              .fontSize(valSize)
+              .font(valFont)
+              .text(row.value, valX, curY, {
+                width: valWidth,
+                align: valueAlign,
+                lineGap: 1.5,
+              });
+
+            curY += Math.max(15, Math.max(valHeight, labelHeight) + 5);
+          }
+          return curY;
+        };
+
+        const leftEndY = renderKeyValueColumn(
+          leftX,
+          leftWidth,
+          76,
+          metaTop + 16,
+          customerRows,
+          'left',
+        );
+        const rightEndY = renderKeyValueColumn(
+          rightX,
+          rightWidth,
+          84,
+          metaTop + 16,
+          metricRows,
+          'right',
+        );
+
+        const metaBottom = Math.max(leftEndY, rightEndY) + 8;
         doc
           .moveTo(40, metaBottom)
           .lineTo(555, metaBottom)
           .strokeColor(borderCol)
           .stroke();
 
-        // Itemized Table Header
-        const tableTop = metaBottom + 12;
-        doc.rect(40, tableTop, 515, 22).fill('#F1F5F9');
-        doc.fillColor(darkColor).fontSize(8.5).font(boldFont);
-        doc.text('ITEM / SERVICE DESCRIPTION', 48, tableTop + 6, { width: 188 });
-        doc.text('SAC CODE', 240, tableTop + 6, { width: 60, align: 'center' });
-        doc.text('BASE AMT', 305, tableTop + 6, { width: 78, align: 'right' });
-        doc.text('GST', 388, tableTop + 6, { width: 78, align: 'right' });
-        doc.text('TOTAL', 471, tableTop + 6, { width: 76, align: 'right' });
+        // Itemized Table Header helper (reused on page breaks)
+        const drawTableHeader = (topY: number) => {
+          doc.rect(40, topY, 515, 22).fill('#F1F5F9');
+          doc.fillColor(darkColor).fontSize(7.5).font(boldFont);
+          doc.text('ITEM / SERVICE', 44, topY + 7, { width: 180 });
+          doc.text('CYCLE', 228, topY + 7, { width: 52, align: 'center' });
+          doc.text('QTY', 282, topY + 7, { width: 24, align: 'right' });
+          doc.text('BASE AMT', 308, topY + 7, { width: 60, align: 'right' });
+          doc.text('DISC', 370, topY + 7, { width: 48, align: 'right' });
+          doc.text('GST', 420, topY + 7, { width: 64, align: 'right' });
+          doc.text('TOTAL', 486, topY + 7, { width: 65, align: 'right' });
+          return topY + 22;
+        };
 
-        // Itemized Table Rows
-        // Persisted POS/backend figures, printed as stored (no recalculation):
-        //   subTotal - discount + GST + extraCharges + roundOff = totalAmount
+        // Itemized Table Rows (persisted POS/backend figures, zero recalculation)
         const subTotal = Number(invoice.subTotal || 0);
         const taxAmount = Number(invoice.taxAmount || 0);
         const discountAmount = Math.max(0, Number(invoice.discount || 0));
+        const taxableAmount =
+          (invoice as any).taxableAmount != null
+            ? Number((invoice as any).taxableAmount)
+            : (invoice as any).billingSnapshot?.taxableAmount != null
+              ? Number((invoice as any).billingSnapshot.taxableAmount)
+              : roundCurrency(Math.max(0, subTotal - discountAmount));
         const extraCharges = Math.max(0, Number(invoice.extraCharges || 0));
         const roundOffAmount = Number(invoice.roundOff || 0);
         const totalAmount = Number(invoice.totalAmount || subTotal - discountAmount + taxAmount + extraCharges + roundOffAmount);
         const paidSoFar = isPaid ? totalAmount : Math.min(totalAmount, Math.max(0, Number(invoice.paidAmount || 0)));
         const balanceDue = Math.max(0, roundCurrency(totalAmount - paidSoFar));
         const isTaxCharged = taxAmount > 0.005;
-        const cgst = taxAmount / 2;
-        const sgst = taxAmount / 2;
+        const resolvedTaxType = String(
+          (invoice as any).taxType ||
+            (invoice as any).billingSnapshot?.taxType ||
+            'CGST_SGST',
+        ).toUpperCase();
+        const isIgst = resolvedTaxType === 'IGST';
+        const cgst = isIgst ? 0 : roundCurrency(taxAmount / 2);
+        const sgst = isIgst ? 0 : roundCurrency(taxAmount - cgst);
         const itemRates = Array.from(
           new Set(((invoice.items || []) as any[]).filter((i) => Number(i.taxRate || 0) > 0).map((i) => Number(i.taxRate))),
         );
-        // Uniform POS tax rate when known; invoices without item rows (app purchases) are 18% GST.
         const gstRate: number | null = itemRates.length === 1 ? itemRates[0] : itemRates.length === 0 ? 18 : null;
         const gstLabel = gstRate != null ? `GST ${gstRate}%` : 'GST';
         const money = (n: number) => formatInrCurrency(n);
@@ -1332,134 +1536,230 @@ export class InvoiceService {
           invoice.discountType && Number(invoice.discountValue || 0) > 0
             ? `Discount (${String(invoice.discountType).toUpperCase() === 'PERCENTAGE' ? `${Number(invoice.discountValue)}%` : 'Flat'}):`
             : 'Discount:';
-        const settlementRows: Array<{ label: string; value: string; strong?: boolean }> = [
+        const settlementRows: Array<{ label: string; value: string }> = [
           { label: 'Original Price:', value: money(subTotal) },
-          ...(discountAmount > 0.005 ? [{ label: discountLabel, value: `- ${money(discountAmount)}` }] : []),
-          ...(isTaxCharged ? [{ label: `Total Tax (${gstLabel}):`, value: `+ ${money(taxAmount)}` }] : []),
+          { label: discountLabel, value: discountAmount > 0.005 ? `- ${money(discountAmount)}` : money(0) },
+          { label: 'Taxable Amount:', value: money(taxableAmount) },
+          ...(isTaxCharged ? [{ label: `Total GST (${gstLabel}):`, value: `+ ${money(taxAmount)}` }] : []),
           ...(extraCharges > 0.005 ? [{ label: 'Extra Charges:', value: `+ ${money(extraCharges)}` }] : []),
           ...(Math.abs(roundOffAmount) > 0.005 ? [{ label: 'Round Off:', value: `${roundOffAmount > 0 ? '+' : '-'} ${money(Math.abs(roundOffAmount))}` }] : []),
         ];
-        // rows + divider + grand total + paid + balance
-        const summaryBoxHeight = Math.max(95, 24 + settlementRows.length * 13 + 8 + 3 * 15 + 8);
-        const rowTop = tableTop + 28;
-        const planName = this.resolveInvoicePlanName(invoice);
-        const planNameHeight = doc
-          .fontSize(9.5)
-          .font(boldFont)
-          .heightOfString(planName, { width: 188, lineGap: 1 });
+        const summaryBoxHeight = Math.max(106, 26 + settlementRows.length * 14 + 8 + 3 * 15 + 10);
 
-        doc
-          .fillColor(darkColor)
-          .fontSize(9.5)
-          .font(boldFont)
-          .text(planName, 48, rowTop, { width: 188, lineGap: 1 });
-        const validityLine = planEndLabel
-          ? `Validity: ${planStartLabel} → ${planEndLabel}`
-          : `Invoice Reference: ${invoiceNo}`;
-        const validityY = rowTop + planNameHeight + 3;
-        doc
-          .fontSize(8)
+        const rawItems = Array.isArray(invoice.items) ? invoice.items : [];
+        const pdfLineItems =
+          rawItems.length > 0
+            ? rawItems.map((it: any) => {
+                const qty = Math.max(1, Number(it.quantity || 1));
+                const unitPrice = Number(it.unitPrice || 0);
+                const baseAmt = roundCurrency(unitPrice * qty);
+                const lineDisc = Math.max(0, Number(it.discount || 0));
+                const lineTaxRate = Math.max(0, Number(it.taxRate || 0));
+                const lineTaxAmt = Math.max(0, Number(it.taxAmount || 0));
+                const lineTotal =
+                  it.total != null
+                    ? Number(it.total)
+                    : roundCurrency(baseAmt - lineDisc + lineTaxAmt);
+                const rawCycle = it.billingCycle ? String(it.billingCycle).toUpperCase() : 'ONE-TIME';
+                const cycleText = rawCycle === 'ADD_ON' ? 'Add-on' : rawCycle;
+                const descLine =
+                  it.description && String(it.description).trim() !== String(it.itemName || '').trim()
+                    ? String(it.description).trim()
+                    : rawCycle === 'ADD_ON'
+                      ? 'Billing Type: Add-on'
+                      : rawItems.length === 1 && planEndLabel
+                        ? `Validity: ${planStartLabel} → ${planEndLabel}`
+                        : '';
+                return {
+                  name: String(it.itemName || it.description || 'Service').trim(),
+                  subLine: descLine,
+                  sacCode: String(it.sacHsnCode || '998311').trim(),
+                  cycle: cycleText,
+                  qty,
+                  baseAmt,
+                  discount: lineDisc,
+                  taxRate: lineTaxRate,
+                  taxAmt: lineTaxAmt,
+                  total: lineTotal,
+                };
+              })
+            : [
+                {
+                  name: this.resolveInvoicePlanName(invoice),
+                  subLine: planEndLabel
+                    ? `Validity: ${planStartLabel} → ${planEndLabel}`
+                    : `Invoice Reference: ${invoiceNo}`,
+                  sacCode: '998311',
+                  cycle: 'PLAN',
+                  qty: 1,
+                  baseAmt: subTotal,
+                  discount: discountAmount,
+                  taxRate: gstRate || 0,
+                  taxAmt: taxAmount,
+                  total: roundCurrency(subTotal - discountAmount + taxAmount),
+                },
+              ];
+
+        const pageBottom = 770;
+        let cursorY = drawTableHeader(metaBottom + 12) + 6;
+
+        for (const item of pdfLineItems) {
+          const nameHeight = doc
+            .fontSize(8.5)
+            .font(boldFont)
+            .heightOfString(item.name, { width: 180, lineGap: 1 });
+          const subLineHeight = item.subLine
+            ? doc.fontSize(7.2).font(regularFont).heightOfString(item.subLine, { width: 180, lineGap: 1 })
+            : 0;
+          const rowHeight = Math.max(26, nameHeight + (subLineHeight > 0 ? subLineHeight + 3 : 0) + 10);
+
+          if (cursorY + rowHeight > pageBottom) {
+            doc.addPage();
+            cursorY = drawTableHeader(40) + 6;
+          }
+
+          doc
+            .fillColor(darkColor)
+            .fontSize(8.5)
+            .font(boldFont)
+            .text(item.name, 44, cursorY, { width: 180, lineGap: 1 });
+
+          if (item.subLine) {
+            doc
+              .fontSize(7.2)
+              .font(regularFont)
+              .fillColor(grayColor)
+              .text(item.subLine, 44, cursorY + nameHeight + 2, { width: 180, lineGap: 1 });
+          }
+
+          doc.fillColor(darkColor).fontSize(7.8).font(regularFont);
+          doc.text(item.cycle, 228, cursorY, { width: 52, align: 'center' });
+          doc.text(String(item.qty), 282, cursorY, { width: 24, align: 'right' });
+          doc.text(money(item.baseAmt), 308, cursorY, { width: 60, align: 'right' });
+          doc.text(item.discount > 0 ? `-${money(item.discount)}` : money(0), 370, cursorY, {
+            width: 48,
+            align: 'right',
+          });
+          doc.text(
+            item.taxRate > 0 ? `${money(item.taxAmt)} (${item.taxRate}%)` : money(item.taxAmt),
+            420,
+            cursorY,
+            { width: 64, align: 'right' },
+          );
+          doc.font(boldFont).text(money(item.total), 486, cursorY, {
+            width: 65,
+            align: 'right',
+          });
+
+          cursorY += rowHeight;
+          doc
+            .moveTo(40, cursorY - 2)
+            .lineTo(555, cursorY - 2)
+            .strokeColor(borderCol)
+            .stroke();
+        }
+
+        const taxTerms = isTaxCharged
+          ? 'GST is charged and collected as detailed on this invoice.'
+          : '';
+        const terms =
+          `Terms & Conditions: This is a computer-generated invoice. ${taxTerms} ` +
+          'Payment once made is non-refundable. Services are provided as per the agreed plan package and validity. ' +
+          `For support or billing queries, contact ${INVOICE_ISSUER.supportEmail}`;
+        const termsHeight = doc
+          .fontSize(7.5)
           .font(regularFont)
-          .fillColor(grayColor)
-          .text(validityLine, 48, validityY, { width: 188 });
+          .heightOfString(terms, { width: 499, align: 'center', lineGap: 2 });
 
-        doc.fillColor(darkColor).fontSize(8.5).font(regularFont);
-        doc.text('998311', 240, rowTop, { width: 60, align: 'center' });
-        doc.text(formatInrCurrency(subTotal), 305, rowTop, { width: 78, align: 'right' });
-        doc.text(formatInrCurrency(taxAmount), 388, rowTop, { width: 78, align: 'right' });
-        doc.font(boldFont).text(formatInrCurrency(roundCurrency(subTotal - discountAmount + taxAmount)), 471, rowTop, {
-          width: 76,
-          align: 'right',
-        });
+        // Summary & Tax Breakdown Box (keep together; move to next page if insufficient room)
+        const footerSectionHeight = summaryBoxHeight + 15 + 65 + 10 + termsHeight + 12;
+        if (cursorY + 12 + footerSectionHeight > pageBottom) {
+          doc.addPage();
+          cursorY = 30;
+        }
+        const summaryTop = cursorY + 12;
 
-        const rowBottom = Math.max(rowTop + 34, validityY + 12);
-        doc
-          .moveTo(40, rowBottom)
-          .lineTo(555, rowBottom)
-          .strokeColor(borderCol)
-          .stroke();
-
-        // Summary & Tax Breakdown Box
-        const summaryTop = rowBottom + 12;
-
-        // Left Box: Tax Breakdown - only when the bill actually carries GST
+        // Left Box: GST Breakdown - only when the bill actually carries GST
         if (isTaxCharged) {
-        doc.rect(40, summaryTop, 245, summaryBoxHeight).fill(lightBg);
-        doc.rect(40, summaryTop, 245, summaryBoxHeight).strokeColor(borderCol).stroke();
+          doc.rect(40, summaryTop, 245, summaryBoxHeight).fill(lightBg);
+          doc.rect(40, summaryTop, 245, summaryBoxHeight).strokeColor(borderCol).stroke();
 
-        doc
-          .fillColor(darkColor)
-          .fontSize(8.5)
-          .font(boldFont)
-          .text(isTaxCharged ? `TAX BREAKDOWN (${gstLabel})` : 'TAX BREAKDOWN', 50, summaryTop + 10);
-        if (isTaxCharged) {
           doc
-            .fillColor(grayColor)
-            .fontSize(8)
-            .font(regularFont)
-            .text(gstRate != null ? `CGST (${gstRate / 2}%):` : 'CGST:', 50, summaryTop + 26)
-            .text(formatInrCurrency(cgst), 160, summaryTop + 26, {
-              width: 115,
-              align: 'right',
-            })
-            .text(gstRate != null ? `SGST (${gstRate / 2}%):` : 'SGST:', 50, summaryTop + 42)
-            .text(formatInrCurrency(sgst), 160, summaryTop + 42, {
-              width: 115,
-              align: 'right',
-            })
-            .text('Total Tax Payable:', 50, summaryTop + 58)
-            .text(formatInrCurrency(taxAmount), 160, summaryTop + 58, {
-              width: 115,
-              align: 'right',
-            });
+            .fillColor(darkColor)
+            .fontSize(8.5)
+            .font(boldFont)
+            .text(`GST BREAKDOWN (${gstLabel})`, 50, summaryTop + 10);
+
+          let taxY = summaryTop + 28;
+          doc.fillColor(grayColor).fontSize(8).font(regularFont);
+          if (isIgst) {
+            doc
+              .text(gstRate != null ? `IGST (${gstRate}%):` : 'IGST:', 50, taxY)
+              .text(formatInrCurrency(taxAmount), 160, taxY, { width: 115, align: 'right' });
+            taxY += 16;
+          } else {
+            doc
+              .text(gstRate != null ? `CGST (${gstRate / 2}%):` : 'CGST:', 50, taxY)
+              .text(formatInrCurrency(cgst), 160, taxY, { width: 115, align: 'right' });
+            taxY += 16;
+            doc
+              .text(gstRate != null ? `SGST (${gstRate / 2}%):` : 'SGST:', 50, taxY)
+              .text(formatInrCurrency(sgst), 160, taxY, { width: 115, align: 'right' });
+            taxY += 16;
+          }
+
           doc
-            .moveTo(50, summaryTop + 72)
-            .lineTo(275, summaryTop + 72)
+            .text('Total GST:', 50, taxY)
+            .fillColor(darkColor)
+            .font(boldFont)
+            .text(formatInrCurrency(taxAmount), 160, taxY, { width: 115, align: 'right' });
+
+          doc
+            .moveTo(50, taxY + 16)
+            .lineTo(275, taxY + 16)
             .strokeColor(borderCol)
             .stroke();
           doc
             .fillColor(isPaid ? primaryColor : '#B45309')
-            .fontSize(8.5)
+            .fontSize(8.2)
             .font(boldFont)
             .text(
               isPaid ? 'Tax Status: Paid in Full' : 'Tax Status: Included in Balance Due',
               50,
-              summaryTop + 78,
+              taxY + 24,
               { width: 225 },
             );
         }
-        }
 
-        // Right Box: Total Settlement (original -> discount -> tax -> extra -> round off -> total -> paid -> balance)
+        // Right Box: Payment Settlement
         doc.rect(310, summaryTop, 245, summaryBoxHeight).fill(lightBg);
         doc.rect(310, summaryTop, 245, summaryBoxHeight).strokeColor(borderCol).stroke();
 
         doc.fillColor(darkColor).fontSize(8.5).font(boldFont).text('PAYMENT SETTLEMENT', 320, summaryTop + 10);
-        let rowY = summaryTop + 24;
-        doc.fontSize(8.5).font(regularFont);
+        let rowY = summaryTop + 26;
+        doc.fontSize(8.2).font(regularFont);
         for (const row of settlementRows) {
-          doc.fillColor(grayColor).text(row.label, 320, rowY, { width: 105 })
-            .fillColor(darkColor).text(row.value, 430, rowY, { width: 115, align: 'right' });
-          rowY += 13;
+          doc.fillColor(grayColor).text(row.label, 320, rowY, { width: 110 })
+            .fillColor(darkColor).text(row.value, 432, rowY, { width: 113, align: 'right' });
+          rowY += 14;
         }
         doc.moveTo(320, rowY + 2).lineTo(545, rowY + 2).strokeColor('#CBD5E1').stroke();
         rowY += 8;
         doc.fillColor(darkColor).fontSize(9.5).font(boldFont).text('Total Payable:', 320, rowY)
-          .text(money(totalAmount), 430, rowY, { width: 115, align: 'right' });
+          .text(money(totalAmount), 432, rowY, { width: 113, align: 'right' });
         rowY += 15;
         doc.fillColor(primaryColor).fontSize(9).font(boldFont).text('Amount Paid:', 320, rowY)
-          .text(money(paidSoFar), 430, rowY, { width: 115, align: 'right' });
+          .text(money(paidSoFar), 432, rowY, { width: 113, align: 'right' });
         rowY += 15;
         doc.fillColor(grayColor).fontSize(8.5).font(regularFont).text('Balance Due:', 320, rowY);
         doc
           .fillColor(balanceDue <= 0.005 ? '#059669' : '#B45309')
           .font(boldFont)
-          .text(balanceDue <= 0.005 ? `${money(0)} (PAID)` : money(balanceDue), 430, rowY, { width: 115, align: 'right' });
+          .text(balanceDue <= 0.005 ? `${money(0)} (PAID)` : money(balanceDue), 432, rowY, { width: 113, align: 'right' });
 
         // Official Verification Stamp & Signature Section
         const signTop = summaryTop + summaryBoxHeight + 15;
 
-        // Paid / status stamp
         doc
           .rect(40, signTop, 140, 48)
           .fillAndStroke(isPaid ? '#ECFDF5' : '#F8FAFC', isPaid ? '#10B981' : '#94A3B8');
@@ -1479,7 +1779,6 @@ export class InvoiceService {
             align: 'center',
           });
 
-        // Signatory
         doc.fillColor(darkColor).fontSize(8.5).font(boldFont)
           .text(`For ${INVOICE_ISSUER.companyName}`, 310, signTop + 8, { width: 245, align: 'right' });
         doc.fillColor(grayColor).fontSize(8.5).font(regularFont)
@@ -1488,13 +1787,6 @@ export class InvoiceService {
         // Terms & Conditions Footer
         const footerTop = signTop + 65;
         doc.moveTo(40, footerTop).lineTo(555, footerTop).strokeColor(borderCol).stroke();
-        const taxTerms = isTaxCharged
-          ? 'GST is charged and collected as detailed on this invoice.'
-          : '';
-        const terms =
-          `Terms & Conditions: This is a computer-generated invoice. ${taxTerms} ` +
-          'Payment once made is non-refundable. Services are provided as per the agreed plan package and validity. ' +
-          `For support or billing queries, contact ${INVOICE_ISSUER.supportEmail}`;
         doc
           .fillColor(grayColor)
           .fontSize(7.5)
@@ -1504,21 +1796,22 @@ export class InvoiceService {
             align: 'center',
             lineGap: 2,
           });
-        const termsHeight = doc.heightOfString(terms, {
-          width: 499,
-          align: 'center',
-          lineGap: 2,
-        });
-        doc
-          .fillColor(grayColor)
-          .fontSize(7.5)
-          .font(boldFont)
-          .text(
-            `${INVOICE_ISSUER.brand} • ${INVOICE_ISSUER.companyName} • ${INVOICE_ISSUER.supportEmail}`,
-            48,
-            footerTop + 16 + termsHeight,
-            { width: 499, align: 'center' },
-          );
+
+        // Stamp page numbers + invoice number in footer across all pages (y=784 stays safely within maxY=801.89)
+        const range = doc.bufferedPageRange();
+        for (let i = range.start; i < range.start + range.count; i++) {
+          doc.switchToPage(i);
+          doc
+            .fillColor(grayColor)
+            .fontSize(7.5)
+            .font(regularFont)
+            .text(
+              `${INVOICE_ISSUER.brand} • Invoice ${invoiceNo} • Page ${i + 1} of ${range.count}`,
+              40,
+              784,
+              { width: 515, align: 'center', lineBreak: false },
+            );
+        }
 
         doc.end();
       } catch (err: any) {

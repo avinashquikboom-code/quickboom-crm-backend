@@ -275,6 +275,42 @@ export const INTEGRATION_REGISTRY: IntegrationDefinition[] = [
       { key: "messagingSenderId", label: "Messaging Sender ID" },
     ],
   },
+  {
+    provider: "GSTN",
+    displayName: "GSTN API Integration",
+    category: "Tax & Compliance",
+    fields: [
+      {
+        key: "environment",
+        label: "Environment",
+        group: "environment",
+        type: "select",
+        options: ["SANDBOX", "PRODUCTION"],
+        required: true,
+      },
+      { key: "providerCode", label: "Authorized GSP", group: "config" },
+      { key: "businessGstin", label: "Business GSTIN", group: "config" },
+      { key: "clientId", label: "Client ID", required: true },
+      { key: "clientSecret", label: "Client Secret", secret: true, required: true },
+    ],
+  },
+  {
+    provider: "GSTINAPI",
+    displayName: "GSTINAPI Verification",
+    category: "Tax & Compliance",
+    fields: [
+      {
+        key: "environment",
+        label: "Environment",
+        group: "environment",
+        type: "select",
+        options: ["SANDBOX", "LIVE"],
+        required: true,
+      },
+      { key: "apiKey", label: "GSTINAPI Key", secret: true, required: true },
+      { key: "cacheTtlHours", label: "Cache Validity (Hours)", group: "config" },
+    ],
+  },
 ];
 
 export function integrationDefinition(provider: string) {

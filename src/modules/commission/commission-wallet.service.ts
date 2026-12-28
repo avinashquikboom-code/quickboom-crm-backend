@@ -336,6 +336,65 @@ export class CommissionWalletService {
     };
   }
 
+  async attributedProposals(customerId: number, userId: number) {
+    const employee = await this.employee(customerId, userId);
+    const proposals = await (this.prisma as any).posProposal.findMany({
+      where: {
+        assignedEmployeeId: employee.id,
+        deletedAt: null,
+      },
+      include: {
+        items: true,
+        linkedCustomer: { select: { id: true, name: true, companyName: true } },
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+      take: 100,
+    });
+
+    const proposalIds = proposals.map((p: any) => p.id);
+    const commissions = proposalIds.length > 0
+      ? await this.prisma.commission.findMany({
+          where: {
+            employeeId: employee.id,
+            posProposalId: { in: proposalIds },
+            deletedAt: null,
+          },
+          orderBy: [{ createdAt: 'desc' }],
+        })
+      : [];
+
+    const byPropId = new Map<number, any[]>();
+    for (const c of commissions) {
+      if (c.posProposalId == null) continue;
+      const list = byPropId.get(c.posProposalId) || [];
+      list.push(c);
+      byPropId.set(c.posProposalId, list);
+    }
+
+    return {
+      data: proposals.map((p: any) => {
+        const ledger = byPropId.get(p.id) || [];
+        const earned = this.round(
+          ledger
+            .filter((c) => ['APPROVED', 'PAID'].includes(String(c.status)))
+            .reduce((s, c) => s + Number(c.commissionAmount || 0), 0),
+        );
+        return {
+          id: p.id,
+          proposalNumber: p.proposalNumber,
+          customerName: p.linkedCustomer?.companyName || p.linkedCustomer?.name || p.customerName,
+          netTotal: p.netTotal,
+          status: p.status,
+          paymentStatus: ledger.length > 0 ? 'PAID' : 'PENDING',
+          commissionStatus: ledger[0]?.status || 'PENDING_PAYMENT',
+          commissionAmount: earned,
+          ledgerEntries: ledger.length,
+          createdAt: p.createdAt,
+        };
+      }),
+    };
+  }
+
   async adminRules(customerId: number) {
     return { data: await this.prisma.commissionSlab.findMany({ where: { customerId }, orderBy: { minAmount: 'asc' } }) };
   }

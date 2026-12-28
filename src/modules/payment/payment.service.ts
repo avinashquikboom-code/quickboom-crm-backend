@@ -172,7 +172,7 @@ export class PaymentService {
       });
     }
 
-    if (!plan && proposalCtx && !posCtx) {
+    if (!plan && proposalCtx) {
       plan = await this.prisma.plan.findFirst({
         where: { deletedAt: null, isActive: true },
         orderBy: { id: 'asc' },
@@ -373,7 +373,7 @@ export class PaymentService {
       });
     }
 
-    if (!plan && proposalCtx && !posCtx) {
+    if (!plan && proposalCtx) {
       plan = await this.prisma.plan.findFirst({
         where: { deletedAt: null, isActive: true },
         orderBy: { id: 'asc' },
@@ -880,6 +880,7 @@ export class PaymentService {
           purchaseAmount: Number(result.payment.amount || chargedBase),
           planId: plan.id,
           orderId: dto.razorpay_order_id,
+          posProposalId: posCtx?.posProposalId ? Number(posCtx.posProposalId) : undefined,
         });
       }
     } catch (commErr: any) {
@@ -1130,9 +1131,21 @@ export class PaymentService {
       ? await resolvePosProposalPaymentContext(this.prisma, customerId, params.posProposalId, true)
       : null;
 
-    const plan = await this.prisma.plan.findUnique({
-      where: { id: posCtx ? Number(posCtx.planId) : planId, deletedAt: null },
-    });
+    let plan = posCtx?.planId
+      ? await this.prisma.plan.findUnique({
+          where: { id: Number(posCtx.planId), deletedAt: null },
+        })
+      : !posCtx
+        ? await this.prisma.plan.findUnique({
+            where: { id: planId, deletedAt: null },
+          })
+        : null;
+    if (!plan && posCtx) {
+      plan = await this.prisma.plan.findFirst({
+        where: { deletedAt: null, isActive: true },
+        orderBy: { id: 'asc' },
+      });
+    }
     if (!plan) {
       throw new NotFoundException(`Plan with ID ${planId} not found`);
     }
