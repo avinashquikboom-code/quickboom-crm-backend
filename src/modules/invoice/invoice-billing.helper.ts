@@ -4,7 +4,7 @@ import PDFDocument = require('pdfkit');
 import { drawPdfHeaderLogo } from '../../common/utils/report-branding.util';
 import * as fs from 'fs';
 import * as path from 'path';
-import { formatInrCurrency } from '../receipt/receipt.service';
+import { allocateReceiptLineItems, formatInrCurrency, ReceiptLineItem } from '../receipt/receipt.service';
 
 export function roundCurrency(val: number): number {
   return Math.round((Number(val) || 0) * 100) / 100;
@@ -157,6 +157,17 @@ export async function generateInvoicePaymentReceiptPdfBuffer(params: {
   customerEmail?: string;
   customerPhone?: string;
   planName?: string;
+  billingCycle?: string;
+  items?: Array<{
+    itemName?: string | null;
+    product?: { name?: string | null } | null;
+    billingCycle?: string | null;
+    quantity?: number | null;
+    unitPrice?: number | null;
+    discount?: number | null;
+    taxAmount?: number | null;
+    total?: number | null;
+  }>;
   paymentDate: Date;
   paymentMode: string;
   paymentMethod: string;
@@ -223,34 +234,73 @@ export async function generateInvoicePaymentReceiptPdfBuffer(params: {
     doc.font('Helvetica-Bold').text('Transaction Ref:', 330, boxY + 56);
     doc.font('Helvetica').text(params.transactionRef || '—', 440, boxY + 56);
 
-    // Breakdown Table
-    const tblY = 315;
-    doc.rect(45, tblY, 505, 28).fill('#F8FAFC');
-    doc.fillColor('#475569').font('Helvetica-Bold').fontSize(9).text('DESCRIPTION', 58, tblY + 9);
-    doc.text('AMOUNT', 450, tblY + 9, { width: 85, align: 'right' });
+    // Breakdown Table (All purchased plans/items)
+    const drawPlanHeader = (yPos: number) => {
+      doc.rect(45, yPos, 505, 24).fill('#F8FAFC');
+      doc.fillColor('#475569').font('Helvetica-Bold').fontSize(8.5);
+      doc.text('#', 53, yPos + 7, { width: 22 });
+      doc.text('PLAN', 78, yPos + 7, { width: 145 });
+      doc.text('BILLING CYCLE', 228, yPos + 7, { width: 75 });
+      doc.text('BASE AMT', 308, yPos + 7, { width: 75, align: 'right' });
+      doc.text('TAX', 388, yPos + 7, { width: 65, align: 'right' });
+      doc.text('AMOUNT PAID', 458, yPos + 7, { width: 84, align: 'right' });
+      return yPos + 28;
+    };
 
-    const rows: Array<[string, string]> = [
-      [`Plan / Service (${params.planName || 'Subscription'})`, formatInrCurrency(params.invoiceTotal)],
+    const allocatedItems: ReceiptLineItem[] = allocateReceiptLineItems(
+      params.items || [],
+      params.amountPaid,
+      params.planName || 'Subscription Plan',
+      params.billingCycle || 'MONTHLY',
+      params.amountPaid,
+      0,
+    );
+
+    let curY = drawPlanHeader(315);
+    for (let idx = 0; idx < allocatedItems.length; idx++) {
+      const item = allocatedItems[idx];
+      doc.font('Helvetica').fontSize(9);
+      const nameH = doc.heightOfString(item.planName, { width: 145 });
+      const rowH = Math.max(22, nameH + 8);
+      if (curY + rowH > doc.page.height - 140) {
+        doc.addPage();
+        curY = drawPlanHeader(45);
+      }
+      doc.fillColor('#1E293B').font('Helvetica').fontSize(9);
+      doc.text(String(idx + 1), 53, curY + 2, { width: 22 });
+      doc.font('Helvetica-Bold').text(item.planName, 78, curY + 2, { width: 145 });
+      doc.font('Helvetica').text(item.billingCycle, 228, curY + 2, { width: 75 });
+      doc.text(formatInrCurrency(item.baseAmount), 308, curY + 2, { width: 75, align: 'right' });
+      doc.text(formatInrCurrency(item.taxAmount), 388, curY + 2, { width: 65, align: 'right' });
+      doc.font('Helvetica-Bold').text(formatInrCurrency(item.amountPaid), 458, curY + 2, { width: 84, align: 'right' });
+      curY += rowH;
+    }
+
+    if (curY + 115 > doc.page.height - 50) {
+      doc.addPage();
+      curY = 45;
+    }
+    curY += 8;
+    const summaryRows: Array<[string, string]> = [
+      ['Invoice Total', formatInrCurrency(params.invoiceTotal)],
       ['This Payment Settled', formatInrCurrency(params.amountPaid)],
       ['Total Paid to Date', formatInrCurrency(params.totalPaidToDate)],
       ['Remaining Outstanding Balance', formatInrCurrency(params.remainingBalance)],
     ];
-
-    let curY = tblY + 32;
-    rows.forEach(([label, val], idx) => {
-      if (idx === rows.length - 1) {
-        doc.rect(45, curY - 4, 505, 26).fill('#F8FAFC');
+    summaryRows.forEach(([label, val], idx) => {
+      if (idx === summaryRows.length - 1) {
+        doc.rect(45, curY - 4, 505, 24).fill('#F8FAFC');
       }
-      doc.fillColor('#1E293B').font(idx === rows.length - 1 ? 'Helvetica-Bold' : 'Helvetica').fontSize(10).text(label, 58, curY + 2);
-      doc.font('Helvetica-Bold').text(val, 450, curY + 2, { width: 85, align: 'right' });
-      curY += 28;
+      doc.fillColor('#1E293B').font(idx === summaryRows.length - 1 ? 'Helvetica-Bold' : 'Helvetica').fontSize(9.5).text(label, 58, curY + 2);
+      doc.font('Helvetica-Bold').text(val, 450, curY + 2, { width: 92, align: 'right' });
+      curY += 24;
     });
 
     doc.fillColor('#64748B').font('Helvetica').fontSize(8.5).text(
       'This is a computer-generated payment receipt. Original tax invoice remains immutable.',
       45,
-      740,
-      { align: 'center', width: 505 },
+      doc.page.height - 45,
+      { align: 'center', width: 505, lineBreak: false },
     );
 
     doc.end();
