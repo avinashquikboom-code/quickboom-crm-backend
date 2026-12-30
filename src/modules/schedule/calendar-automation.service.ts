@@ -429,16 +429,28 @@ export class CalendarAutomationService {
       throw new NotFoundException(`Customer #${customerId} not found.`);
     }
 
-    const [sub, firstWork, history, globalSetting, subWorks] = await Promise.all([
-      this.prisma.customerSubscription.findFirst({
-        where: { customerId, deletedAt: null, status: 'ACTIVE' },
-        orderBy: { createdAt: 'desc' },
-        include: { plan: true },
-      }),
-      this.prisma.work.findFirst({
-        where: { customerId, status: { not: WorkStatus.CANCELLED } },
-        orderBy: { scheduledDate: 'asc' },
-        select: { scheduledDate: true },
+    const [allSubs, history, globalSetting, subWorks] = await Promise.all([
+      this.prisma.customerSubscription.findMany({
+        where: {
+          customerId,
+          deletedAt: null,
+          status: { notIn: ['CANCELED', 'EXPIRED'] },
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        include: {
+          plan: true,
+          invoices: {
+            where: { deletedAt: null },
+            select: {
+              id: true,
+              status: true,
+              paidAmount: true,
+              totalAmount: true,
+              source: true,
+              issueDate: true,
+            },
+          },
+        },
       }),
       this.prisma.customerCalendarScheduleLog.findMany({
         where: { customerId },
@@ -452,11 +464,25 @@ export class CalendarAutomationService {
         ? this.prisma.work
             .findMany({
               where: { customerId },
-              select: { status: true, subscriptionId: true },
+              orderBy: [{ scheduledDate: 'asc' }, { id: 'asc' }],
+              select: { id: true, status: true, subscriptionId: true, scheduledDate: true },
             })
             .catch(() => [])
         : Promise.resolve([]),
     ]);
+
+    const sub =
+      allSubs.find((s: any) => s.status === 'ACTIVE') ||
+      allSubs.find((s: any) => s.status === 'TRIAL' || s.status === 'PAST_DUE') ||
+      allSubs.find((s: any) =>
+        (s.invoices || []).some(
+          (inv: any) =>
+            Number(inv.paidAmount || 0) > 0 ||
+            ['PAID', 'PARTIALLY_PAID'].includes(String(inv.status || '').toUpperCase()),
+        ),
+      ) ||
+      allSubs[0] ||
+      null;
 
     const effectiveDelay =
       sub?.calendarDelayDaysSnapshot ??
@@ -465,13 +491,24 @@ export class CalendarAutomationService {
       globalSetting?.calendarDefaultDelayDays ??
       2;
 
-    const activationBase = sub?.startDate ?? (sub ? effectivePurchaseDate(sub) : null);
+    const purchaseDate = sub ? effectivePurchaseDate(sub) : null;
+    const activationBase = sub
+      ? sub.startDate ??
+        (sub.status === 'ACTIVE' || sub.status === 'TRIAL'
+          ? purchaseDate ?? sub.createdAt ?? null
+          : null)
+      : null;
+
     const calculatedScheduledStartDate = (() => {
+      if (sub?.calendarScheduledStartDate) {
+        return sub.calendarScheduledStartDate;
+      }
       if (customer.calendarCustomStartDate) {
         return customer.calendarCustomStartDate;
       }
-      if (!activationBase) return null;
-      const base = new Date(activationBase);
+      const dateBasis = activationBase ?? purchaseDate;
+      if (!dateBasis) return null;
+      const base = new Date(dateBasis);
       if (Number.isNaN(base.getTime())) return null;
       return new Date(
         Date.UTC(
@@ -504,9 +541,21 @@ export class CalendarAutomationService {
         : [];
     const actorMap = new Map(actors.map((u) => [u.id, u]));
 
-    const scopedWorks = sub
-      ? (subWorks || []).filter((w: any) => w.subscriptionId === sub.id)
-      : (subWorks || []);
+    const dedupedWorks = Array.from(
+      new Map((subWorks || []).map((w: any) => [w.id ?? JSON.stringify(w), w])).values(),
+    );
+    const matchedSubWorks = sub
+      ? dedupedWorks.filter((w: any) => w.subscriptionId === sub.id)
+      : dedupedWorks;
+    const scopedWorks =
+      sub && matchedSubWorks.length === 0
+        ? dedupedWorks.filter((w: any) => w.subscriptionId == null)
+        : matchedSubWorks;
+
+    const firstWork =
+      scopedWorks.find((w: any) => w.status !== WorkStatus.CANCELLED && w.scheduledDate) ||
+      null;
+
     const activityCounts = {
       active: scopedWorks.filter(
         (w: any) =>
@@ -523,8 +572,9 @@ export class CalendarAutomationService {
     return {
       customer,
       subscriptionId: sub?.id ?? null,
+      subscriptionStatus: sub?.status ?? null,
       planName: sub?.plan?.name ?? null,
-      planPurchaseDate: sub ? effectivePurchaseDate(sub) : null,
+      planPurchaseDate: purchaseDate,
       planActivationDate: activationBase,
       calculatedScheduledStartDate,
       calendarScheduledDate: sub?.calendarScheduledStartDate ?? null,
