@@ -1,4 +1,5 @@
-import { ForbiddenException, Injectable, NotFoundException } from '@nestjs/common';
+import { ForbiddenException, Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service';
 import { isUserSuperAdmin } from '../../common/utils/role.util';
 
@@ -78,6 +79,12 @@ export interface DataDependencyAuditResult {
     tableName: string;
     count: number;
   }>;
+  failedChecks?: Array<{
+    group: AuditTableEntry['group'];
+    module: string;
+    tableName: string;
+    error: string;
+  }>;
 }
 
 function maskEmail(email?: string | null): string | null {
@@ -90,6 +97,14 @@ function maskEmail(email?: string | null): string | null {
 
 @Injectable()
 export class DataDependencyAuditService {
+  private readonly logger = new Logger(DataDependencyAuditService.name);
+  private readonly dmmfModels: Map<string, Set<string>> = new Map(
+    (Prisma?.dmmf?.datamodel?.models || []).map((m) => [
+      m.name,
+      new Set(m.fields.map((f) => f.name)),
+    ]),
+  );
+
   constructor(private readonly prisma: PrismaService) {}
 
   async auditCustomer(customerId: number | string, user: any): Promise<DataDependencyAuditResult> {
@@ -140,52 +155,87 @@ export class DataDependencyAuditService {
     });
   }
 
+  private modelHasField(tableName: string, fieldName: string): boolean | null {
+    const cleanName = String(tableName || '').split(' ')[0];
+    const fields = this.dmmfModels.get(cleanName);
+    if (!fields) return null;
+    return fields.has(fieldName);
+  }
+
   private async inspectTable(
     delegate: any,
     where: any,
     meta: Omit<AuditTableEntry, 'count' | 'recordIds' | 'oldestCreatedAt' | 'newestUpdatedAt'>,
-    options?: { hasUpdatedAt?: boolean; hasCreatedAt?: boolean },
+    options?: {
+      hasUpdatedAt?: boolean;
+      hasCreatedAt?: boolean;
+      failedChecks?: Array<{
+        group: AuditTableEntry['group'];
+        module: string;
+        tableName: string;
+        error: string;
+      }>;
+    },
   ): Promise<AuditTableEntry> {
     if (!delegate?.findMany || !delegate?.count) {
       return { ...meta, count: 0, recordIds: [], oldestCreatedAt: null, newestUpdatedAt: null };
     }
-    const hasCreated = options?.hasCreatedAt !== false;
-    const hasUpdated = options?.hasUpdatedAt !== false;
+    const schemaHasCreated = this.modelHasField(meta.tableName, 'createdAt');
+    const schemaHasUpdated = this.modelHasField(meta.tableName, 'updatedAt');
+    const hasCreated =
+      options?.hasCreatedAt === false ? false : schemaHasCreated !== null ? schemaHasCreated : true;
+    const hasUpdated =
+      options?.hasUpdatedAt === false ? false : schemaHasUpdated !== null ? schemaHasUpdated : true;
     const select: any = { id: true };
     if (hasCreated) select.createdAt = true;
     if (hasUpdated) select.updatedAt = true;
 
-    const [count, rows] = await Promise.all([
-      delegate.count({ where }),
-      delegate.findMany({
-        where,
-        select,
-        orderBy: { id: 'asc' },
-        take: 50,
-      }),
-    ]);
+    try {
+      const [count, rows] = await Promise.all([
+        delegate.count({ where }),
+        delegate.findMany({
+          where,
+          select,
+          orderBy: { id: 'asc' },
+          take: 50,
+        }),
+      ]);
 
-    let oldestCreatedAt: string | null = null;
-    let newestUpdatedAt: string | null = null;
-    for (const r of rows || []) {
-      if (r.createdAt) {
-        const iso = new Date(r.createdAt).toISOString();
-        if (!oldestCreatedAt || iso < oldestCreatedAt) oldestCreatedAt = iso;
+      let oldestCreatedAt: string | null = null;
+      let newestUpdatedAt: string | null = null;
+      for (const r of rows || []) {
+        if (r.createdAt) {
+          const iso = new Date(r.createdAt).toISOString();
+          if (!oldestCreatedAt || iso < oldestCreatedAt) oldestCreatedAt = iso;
+        }
+        const u = r.updatedAt || r.createdAt;
+        if (u) {
+          const iso = new Date(u).toISOString();
+          if (!newestUpdatedAt || iso > newestUpdatedAt) newestUpdatedAt = iso;
+        }
       }
-      const u = r.updatedAt || r.createdAt;
-      if (u) {
-        const iso = new Date(u).toISOString();
-        if (!newestUpdatedAt || iso > newestUpdatedAt) newestUpdatedAt = iso;
-      }
+
+      return {
+        ...meta,
+        count: Number(count || 0),
+        recordIds: (rows || []).map((r: any) => Number(r.id)),
+        oldestCreatedAt,
+        newestUpdatedAt,
+      };
+    } catch (err: any) {
+      const errMsg = err?.message ? String(err.message).split('\n').slice(-2).join(' ').trim() : 'Query failed';
+      this.logger.error(
+        `[DATA_AUDIT_SECTION_FAILED] group=${meta.group} module="${meta.module}" table=${meta.tableName} error=${errMsg}`,
+        err?.stack,
+      );
+      options?.failedChecks?.push({
+        group: meta.group,
+        module: meta.module,
+        tableName: meta.tableName,
+        error: errMsg,
+      });
+      return { ...meta, count: 0, recordIds: [], oldestCreatedAt: null, newestUpdatedAt: null };
     }
-
-    return {
-      ...meta,
-      count: Number(count || 0),
-      recordIds: (rows || []).map((r: any) => Number(r.id)),
-      oldestCreatedAt,
-      newestUpdatedAt,
-    };
   }
 
   private async buildAudit(ctx: {
@@ -201,11 +251,35 @@ export class DataDependencyAuditService {
     const externalFiles: Array<{ source: string; recordId: number; storageKeyOrUrl: string }> = [];
     const sharedConflicts: DataDependencyAuditResult['sharedConflicts'] = [];
     const blockingDependencies: DataDependencyAuditResult['blockingDependencies'] = [];
+    const failedChecks: NonNullable<DataDependencyAuditResult['failedChecks']> = [];
 
-    // ---- 1. CRM DATA ----
+    const check = (
+      delegate: any,
+      where: any,
+      meta: Omit<AuditTableEntry, 'count' | 'recordIds' | 'oldestCreatedAt' | 'newestUpdatedAt'>,
+      options?: { hasUpdatedAt?: boolean; hasCreatedAt?: boolean },
+    ) => this.inspectTable(delegate, where, meta, { ...options, failedChecks });
+
+    const visitWhere = custId && leadId ? { OR: [{ customerId: custId }, { leadId }] } : custId ? { customerId: custId } : { leadId };
+    const waWhere = custId && leadId
+      ? { OR: [{ linkedCustomerId: custId }, { linkedLeadId: leadId }] }
+      : custId
+        ? { linkedCustomerId: custId }
+        : { linkedLeadId: leadId };
+    const emailLogWhere = custId && leadId ? { OR: [{ customerId: custId }, { leadId }] } : custId ? { customerId: custId } : { leadId };
+    const commissionWhere = custId && leadId ? { OR: [{ customerId: custId }, { leadId }] } : custId ? { customerId: custId } : { leadId };
+    const posProposalWhere =
+      custId && leadId
+        ? { OR: [{ linkedCustomerId: custId }, { leadId }] }
+        : custId
+          ? { linkedCustomerId: custId }
+          : { leadId };
+
+    // ---- 1. CRM DATA (Parallelized) ----
+    const crmPromises: Promise<AuditTableEntry>[] = [];
     if (leadId) {
-      entries.push(
-        await this.inspectTable(p.lead, { id: leadId }, {
+      crmPromises.push(
+        check(p.lead, { id: leadId }, {
           group: 'CRM_DATA',
           module: 'CRM Leads',
           tableName: 'Lead',
@@ -214,7 +288,7 @@ export class DataDependencyAuditService {
           actionPolicy: 'DELETE',
           reason: 'Primary CRM lead record eligible for permanent hard delete.',
         }),
-        await this.inspectTable(p.leadNote, { leadId }, {
+        check(p.leadNote, { leadId }, {
           group: 'CRM_DATA',
           module: 'Lead Notes',
           tableName: 'LeadNote',
@@ -223,7 +297,7 @@ export class DataDependencyAuditService {
           actionPolicy: 'DELETE',
           reason: 'Lead notes removed with lead.',
         }),
-        await this.inspectTable(p.leadActivityTimeline, { leadId }, {
+        check(p.leadActivityTimeline, { leadId }, {
           group: 'CRM_DATA',
           module: 'Lead Timeline',
           tableName: 'LeadActivityTimeline',
@@ -232,7 +306,7 @@ export class DataDependencyAuditService {
           actionPolicy: 'DELETE',
           reason: 'Lead timeline activities removed with lead.',
         }, { hasUpdatedAt: false }),
-        await this.inspectTable(p.leadReminder, { leadId }, {
+        check(p.leadReminder, { leadId }, {
           group: 'CRM_DATA',
           module: 'Lead Reminders',
           tableName: 'LeadReminder',
@@ -240,8 +314,8 @@ export class DataDependencyAuditService {
           ownership: 'TARGET_LEAD',
           actionPolicy: 'DELETE',
           reason: 'Lead reminders removed with lead.',
-        }),
-        await this.inspectTable(p.leadStatusHistory, { leadId }, {
+        }, { hasUpdatedAt: false }),
+        check(p.leadStatusHistory, { leadId }, {
           group: 'CRM_DATA',
           module: 'Lead Status History',
           tableName: 'LeadStatusHistory',
@@ -250,7 +324,7 @@ export class DataDependencyAuditService {
           actionPolicy: 'DELETE',
           reason: 'Lead stage history removed with lead.',
         }, { hasUpdatedAt: false }),
-        await this.inspectTable(p.leadSocialProfile, { leadId }, {
+        check(p.leadSocialProfile, { leadId }, {
           group: 'CRM_DATA',
           module: 'Lead Social Profiles',
           tableName: 'LeadSocialProfile',
@@ -259,7 +333,7 @@ export class DataDependencyAuditService {
           actionPolicy: 'DELETE',
           reason: 'Lead social profiles removed with lead.',
         }),
-        await this.inspectTable(p.leadPlanProposal, { leadId }, {
+        check(p.leadPlanProposal, { leadId }, {
           group: 'CRM_DATA',
           module: 'Telecaller Plan Proposals',
           tableName: 'LeadPlanProposal',
@@ -268,7 +342,7 @@ export class DataDependencyAuditService {
           actionPolicy: 'DELETE',
           reason: 'Lead plan proposals removed with lead.',
         }),
-        await this.inspectTable(p.employeeLeadFavourite, { leadId }, {
+        check(p.employeeLeadFavourite, { leadId }, {
           group: 'CRM_DATA',
           module: 'Lead Favourites',
           tableName: 'EmployeeLeadFavourite',
@@ -277,7 +351,7 @@ export class DataDependencyAuditService {
           actionPolicy: 'DELETE',
           reason: 'Employee favourite mappings removed with lead.',
         }, { hasUpdatedAt: false }),
-        await this.inspectTable(p.sendDetailsDelivery, { leadId }, {
+        check(p.sendDetailsDelivery, { leadId }, {
           group: 'CRM_DATA',
           module: 'Lead Send Details',
           tableName: 'SendDetailsDelivery',
@@ -286,7 +360,7 @@ export class DataDependencyAuditService {
           actionPolicy: 'DELETE',
           reason: 'Send-details delivery logs removed with lead.',
         }, { hasUpdatedAt: false }),
-        await this.inspectTable(p.leadStageWhatsAppDelivery, { leadId }, {
+        check(p.leadStageWhatsAppDelivery, { leadId }, {
           group: 'CRM_DATA',
           module: 'Stage WhatsApp Deliveries',
           tableName: 'LeadStageWhatsAppDelivery',
@@ -295,7 +369,7 @@ export class DataDependencyAuditService {
           actionPolicy: 'DELETE',
           reason: 'Stage WhatsApp delivery logs removed with lead.',
         }, { hasUpdatedAt: false }),
-        await this.inspectTable(p.leadStageEmailDelivery, { leadId }, {
+        check(p.leadStageEmailDelivery, { leadId }, {
           group: 'CRM_DATA',
           module: 'Stage Email Deliveries',
           tableName: 'LeadStageEmailDelivery',
@@ -304,7 +378,7 @@ export class DataDependencyAuditService {
           actionPolicy: 'DELETE',
           reason: 'Stage email delivery logs removed with lead.',
         }, { hasUpdatedAt: false }),
-        await this.inspectTable(p.dataCapturePlace, { importedLeadId: leadId, deletedAt: null }, {
+        check(p.dataCapturePlace, { importedLeadId: leadId, deletedAt: null }, {
           group: 'CRM_DATA',
           module: 'Data Capture Import History',
           tableName: 'DataCapturePlace',
@@ -313,7 +387,7 @@ export class DataDependencyAuditService {
           actionPolicy: 'MARK_LEAD_DELETED',
           reason: 'Captured place data preserved; status updated to LEAD_DELETED.',
         }),
-        await this.inspectTable(p.quotation, { leadId }, {
+        check(p.quotation, { leadId }, {
           group: 'CRM_DATA',
           module: 'Quotations',
           tableName: 'Quotation',
@@ -325,9 +399,8 @@ export class DataDependencyAuditService {
       );
     }
 
-    const visitWhere = custId && leadId ? { OR: [{ customerId: custId }, { leadId }] } : custId ? { customerId: custId } : { leadId };
-    entries.push(
-      await this.inspectTable(p.visit, visitWhere, {
+    crmPromises.push(
+      check(p.visit, visitWhere, {
         group: 'CRM_DATA',
         module: 'Field Visits',
         tableName: 'Visit',
@@ -336,15 +409,7 @@ export class DataDependencyAuditService {
         actionPolicy: 'DELETE',
         reason: 'Customer/lead field visits removed on hard delete.',
       }),
-    );
-
-    const waWhere = custId && leadId
-      ? { OR: [{ linkedCustomerId: custId }, { linkedLeadId: leadId }] }
-      : custId
-        ? { linkedCustomerId: custId }
-        : { linkedLeadId: leadId };
-    entries.push(
-      await this.inspectTable(p.whatsAppConversation, waWhere, {
+      check(p.whatsAppConversation, waWhere, {
         group: 'CRM_DATA',
         module: 'WhatsApp Conversations',
         tableName: 'WhatsAppConversation',
@@ -353,69 +418,100 @@ export class DataDependencyAuditService {
         actionPolicy: 'RETAIN_DETACH',
         reason: 'Conversation history preserved with linkedCustomerId/linkedLeadId set to null.',
       }),
+      check(p.emailLog, emailLogWhere, {
+        group: 'CRM_DATA',
+        module: 'Email Communication Logs',
+        tableName: 'EmailLog',
+        relationshipType: 'DIRECT_FK',
+        ownership: 'RETENTION_DETACHED',
+        actionPolicy: 'RETAIN_DETACH',
+        reason: 'Email delivery logs preserved with leadId/customerId detached.',
+      }, { hasUpdatedAt: false }),
     );
+    entries.push(...(await Promise.all(crmPromises)));
 
     // ---- 2. CUSTOMER ACCOUNT DATA ----
     if (custId) {
-      entries.push(
-        await this.inspectTable(p.customer, { id: custId }, {
-          group: 'CUSTOMER_ACCOUNT_DATA',
-          module: 'Customers',
-          tableName: 'Customer',
-          relationshipType: ctx.targetType === 'CUSTOMER' ? 'DIRECT_FK' : 'ORIGIN_LEAD_FK',
-          ownership: 'TARGET_CUSTOMER',
-          actionPolicy: 'DELETE',
-          reason:
-            ctx.targetType === 'CUSTOMER'
-              ? 'Primary customer record eligible for permanent hard delete.'
-              : 'Converted customer linked to this lead (unlinked unless customer itself is deleted).',
-        }),
-        await this.inspectTable(p.work, { customerId: custId }, {
-          group: 'CUSTOMER_ACCOUNT_DATA',
-          module: 'Customer Works',
-          tableName: 'Work',
-          relationshipType: 'DIRECT_FK',
-          ownership: 'TARGET_CUSTOMER',
-          actionPolicy: 'DELETE',
-          reason: 'Customer work items removed on hard delete.',
-        }),
-        await this.inspectTable(p.task, { customerId: custId }, {
-          group: 'CUSTOMER_ACCOUNT_DATA',
-          module: 'Tasks',
-          tableName: 'Task',
-          relationshipType: 'DIRECT_FK',
-          ownership: 'TARGET_CUSTOMER',
-          actionPolicy: 'DELETE',
-          reason: 'Customer tasks removed on hard delete.',
-        }),
-        await this.inspectTable(p.notification, { customerId: custId }, {
-          group: 'CUSTOMER_ACCOUNT_DATA',
-          module: 'Notifications',
-          tableName: 'Notification',
-          relationshipType: 'DIRECT_FK',
-          ownership: 'TARGET_CUSTOMER',
-          actionPolicy: 'DELETE',
-          reason: 'Customer notifications removed on hard delete.',
-        }, { hasUpdatedAt: false }),
-        await this.inspectTable(p.customerDeletionRequest, { customerId: custId }, {
-          group: 'CUSTOMER_ACCOUNT_DATA',
-          module: 'Account Deletion Jobs',
-          tableName: 'CustomerDeletionRequest',
-          relationshipType: 'DIRECT_FK',
-          ownership: 'RETENTION_DETACHED',
-          actionPolicy: 'RETAIN_DETACH',
-          reason: 'Deletion request history detached (customerId = null).',
-        }),
-      );
+      const safeCount = async (label: string, tableName: string, fn: () => Promise<number>): Promise<number> => {
+        try {
+          return Number(await fn());
+        } catch (err: any) {
+          const errMsg = err?.message ? String(err.message).split('\n').slice(-2).join(' ').trim() : 'Query failed';
+          this.logger.error(`[DATA_AUDIT_SECTION_FAILED] module="${label}" table=${tableName} error=${errMsg}`, err?.stack);
+          failedChecks.push({
+            group: 'CUSTOMER_ACCOUNT_DATA',
+            module: label,
+            tableName,
+            error: errMsg,
+          });
+          return 0;
+        }
+      };
 
-      // Safety check: if this Customer ID is an active tenant owning employees or unrelated leads
-      const [tenantEmployees, tenantLeads, processingRequests] = await Promise.all([
-        p.employee?.count ? p.employee.count({ where: { customerId: custId, deletedAt: null } }) : 0,
-        p.lead?.count ? p.lead.count({ where: { customerId: custId, ...(leadId ? { id: { not: leadId } } : {}) } }) : 0,
+      const [custEntries, tenantEmployees, tenantLeads, processingRequests] = await Promise.all([
+        Promise.all([
+          check(p.customer, { id: custId }, {
+            group: 'CUSTOMER_ACCOUNT_DATA',
+            module: 'Customers',
+            tableName: 'Customer',
+            relationshipType: ctx.targetType === 'CUSTOMER' ? 'DIRECT_FK' : 'ORIGIN_LEAD_FK',
+            ownership: 'TARGET_CUSTOMER',
+            actionPolicy: 'DELETE',
+            reason:
+              ctx.targetType === 'CUSTOMER'
+                ? 'Primary customer record eligible for permanent hard delete.'
+                : 'Converted customer linked to this lead (unlinked unless customer itself is deleted).',
+          }),
+          check(p.work, { customerId: custId }, {
+            group: 'CUSTOMER_ACCOUNT_DATA',
+            module: 'Customer Works',
+            tableName: 'Work',
+            relationshipType: 'DIRECT_FK',
+            ownership: 'TARGET_CUSTOMER',
+            actionPolicy: 'DELETE',
+            reason: 'Customer work items removed on hard delete.',
+          }),
+          check(p.task, { customerId: custId }, {
+            group: 'CUSTOMER_ACCOUNT_DATA',
+            module: 'Tasks',
+            tableName: 'Task',
+            relationshipType: 'DIRECT_FK',
+            ownership: 'TARGET_CUSTOMER',
+            actionPolicy: 'DELETE',
+            reason: 'Customer tasks removed on hard delete.',
+          }),
+          check(p.notification, { customerId: custId }, {
+            group: 'CUSTOMER_ACCOUNT_DATA',
+            module: 'Notifications',
+            tableName: 'Notification',
+            relationshipType: 'DIRECT_FK',
+            ownership: 'TARGET_CUSTOMER',
+            actionPolicy: 'DELETE',
+            reason: 'Customer notifications removed on hard delete.',
+          }, { hasUpdatedAt: false }),
+          check(p.customerDeletionRequest, { customerId: custId }, {
+            group: 'CUSTOMER_ACCOUNT_DATA',
+            module: 'Account Deletion Jobs',
+            tableName: 'CustomerDeletionRequest',
+            relationshipType: 'DIRECT_FK',
+            ownership: 'RETENTION_DETACHED',
+            actionPolicy: 'RETAIN_DETACH',
+            reason: 'Deletion request history detached (customerId = null).',
+          }),
+        ]),
+        p.employee?.count
+          ? safeCount('Tenant Employees', 'Employee', () => p.employee.count({ where: { customerId: custId } }))
+          : 0,
+        p.lead?.count
+          ? safeCount('Tenant Leads', 'Lead', () => p.lead.count({ where: { customerId: custId, ...(leadId ? { id: { not: leadId } } : {}) } }))
+          : 0,
         p.customerDeletionRequest?.count
-          ? p.customerDeletionRequest.count({ where: { customerId: custId, status: { in: ['PENDING', 'APPROVED', 'PROCESSING'] } } })
+          ? safeCount('Active Deletion Jobs', 'CustomerDeletionRequest', () =>
+              p.customerDeletionRequest.count({ where: { customerId: custId, status: { in: ['PENDING', 'APPROVED', 'PROCESSING'] } } }),
+            )
           : 0,
       ]);
+      entries.push(...custEntries);
 
       if (Number(tenantEmployees) > 0) {
         blockingDependencies.push({
@@ -444,13 +540,7 @@ export class DataDependencyAuditService {
     }
 
     // ---- 3. POS DATA ----
-    const posProposalWhere =
-      custId && leadId
-        ? { OR: [{ linkedCustomerId: custId }, { leadId }] }
-        : custId
-          ? { linkedCustomerId: custId }
-          : { leadId };
-    const posProposalEntry = await this.inspectTable(p.posProposal, posProposalWhere, {
+    const posProposalEntry = await check(p.posProposal, posProposalWhere, {
       group: 'POS_DATA',
       module: 'POS Proposals',
       tableName: 'PosProposal',
@@ -476,107 +566,104 @@ export class DataDependencyAuditService {
 
     if (custId) {
       entries.push(
-        await this.inspectTable(p.invoice, { customerId: custId, source: 'POS' }, {
-          group: 'POS_DATA',
-          module: 'POS Orders',
-          tableName: 'Invoice (POS)',
-          relationshipType: 'DIRECT_FK',
-          ownership: 'RETENTION_DETACHED',
-          actionPolicy: 'RETAIN_DETACH',
-          reason: 'POS order/invoice retained for accounting with customerId set to null.',
-        }),
-        await this.inspectTable(p.posSalesReturn, { customerId: custId }, {
-          group: 'POS_DATA',
-          module: 'POS Sales Returns',
-          tableName: 'PosSalesReturn',
-          relationshipType: 'POLYMORPHIC_OR_REFERENCE',
-          ownership: 'RETENTION_DETACHED',
-          actionPolicy: 'RETAIN_DETACH',
-          reason: 'POS sales return retained for financial reconciliation.',
-        }),
+        ...(await Promise.all([
+          check(p.invoice, { customerId: custId, source: 'POS' }, {
+            group: 'POS_DATA',
+            module: 'POS Orders',
+            tableName: 'Invoice (POS)',
+            relationshipType: 'DIRECT_FK',
+            ownership: 'RETENTION_DETACHED',
+            actionPolicy: 'RETAIN_DETACH',
+            reason: 'POS order/invoice retained for accounting with customerId set to null.',
+          }),
+          check(p.posSalesReturn, { customerId: custId }, {
+            group: 'POS_DATA',
+            module: 'POS Sales Returns',
+            tableName: 'PosSalesReturn',
+            relationshipType: 'POLYMORPHIC_OR_REFERENCE',
+            ownership: 'RETENTION_DETACHED',
+            actionPolicy: 'RETAIN_DETACH',
+            reason: 'POS sales return retained for financial reconciliation.',
+          }),
+        ])),
       );
     }
 
     // ---- 4. SUBSCRIPTION DATA ----
     if (custId) {
       entries.push(
-        await this.inspectTable(p.customerSubscription, { customerId: custId }, {
-          group: 'SUBSCRIPTION_DATA',
-          module: 'Customer Subscriptions',
-          tableName: 'CustomerSubscription',
-          relationshipType: 'DIRECT_FK',
-          ownership: 'TARGET_CUSTOMER',
-          actionPolicy: 'DELETE',
-          reason: 'Customer subscriptions removed on hard delete (shared Plan definitions untouched).',
-        }),
-        await this.inspectTable(p.customPlanOrder, { customerId: custId }, {
-          group: 'SUBSCRIPTION_DATA',
-          module: 'Custom Plan Orders',
-          tableName: 'CustomPlanOrder',
-          relationshipType: 'DIRECT_FK',
-          ownership: 'TARGET_CUSTOMER',
-          actionPolicy: 'DELETE',
-          reason: 'Customer custom plan orders removed on hard delete.',
-        }),
-        await this.inspectTable(
-          p.subscriptionInstallment,
-          { customerId: custId, status: { in: ['PENDING', 'OVERDUE', 'CANCELLED'] } },
-          {
+        ...(await Promise.all([
+          check(p.customerSubscription, { customerId: custId }, {
             group: 'SUBSCRIPTION_DATA',
-            module: 'Pending/Unpaid Installments',
-            tableName: 'SubscriptionInstallment (Unpaid)',
+            module: 'Customer Subscriptions',
+            tableName: 'CustomerSubscription',
             relationshipType: 'DIRECT_FK',
             ownership: 'TARGET_CUSTOMER',
             actionPolicy: 'DELETE',
-            reason: 'Unpaid/pending installment schedules removed on hard delete.',
-          },
-        ),
-        await this.inspectTable(
-          p.subscriptionInstallment,
-          { customerId: custId, status: 'PAID' },
-          {
+            reason: 'Customer subscriptions removed on hard delete (shared Plan definitions untouched).',
+          }),
+          check(p.customPlanOrder, { customerId: custId }, {
             group: 'SUBSCRIPTION_DATA',
-            module: 'Paid Installments',
-            tableName: 'SubscriptionInstallment (Paid)',
+            module: 'Custom Plan Orders',
+            tableName: 'CustomPlanOrder',
             relationshipType: 'DIRECT_FK',
-            ownership: 'RETENTION_DETACHED',
-            actionPolicy: 'RETAIN_DETACH',
-            reason: 'Paid installment records retained with customerId & subscriptionId detached.',
-          },
-        ),
+            ownership: 'TARGET_CUSTOMER',
+            actionPolicy: 'DELETE',
+            reason: 'Customer custom plan orders removed on hard delete.',
+          }),
+          check(
+            p.subscriptionInstallment,
+            { customerId: custId, status: { in: ['PENDING', 'OVERDUE', 'CANCELLED'] } },
+            {
+              group: 'SUBSCRIPTION_DATA',
+              module: 'Pending/Unpaid Installments',
+              tableName: 'SubscriptionInstallment (Unpaid)',
+              relationshipType: 'DIRECT_FK',
+              ownership: 'TARGET_CUSTOMER',
+              actionPolicy: 'DELETE',
+              reason: 'Unpaid/pending installment schedules removed on hard delete.',
+            },
+          ),
+          check(
+            p.subscriptionInstallment,
+            { customerId: custId, status: 'PAID' },
+            {
+              group: 'SUBSCRIPTION_DATA',
+              module: 'Paid Installments',
+              tableName: 'SubscriptionInstallment (Paid)',
+              relationshipType: 'DIRECT_FK',
+              ownership: 'RETENTION_DETACHED',
+              actionPolicy: 'RETAIN_DETACH',
+              reason: 'Paid installment records retained with customerId & subscriptionId detached.',
+            },
+          ),
+        ])),
       );
     }
 
     // ---- 5. PAYMENT AND INVOICE DATA ----
     if (custId) {
       entries.push(
-        await this.inspectTable(p.invoice, { customerId: custId }, {
-          group: 'PAYMENT_INVOICE_DATA',
-          module: 'Invoices',
-          tableName: 'Invoice',
-          relationshipType: 'DIRECT_FK',
-          ownership: 'RETENTION_DETACHED',
-          actionPolicy: 'RETAIN_DETACH',
-          reason: 'Invoices retained under financial retention policy with customerId/contactId set to null.',
-        }),
-        await this.inspectTable(p.paymentHistory, { customerId: custId }, {
-          group: 'PAYMENT_INVOICE_DATA',
-          module: 'Payments & Transactions',
-          tableName: 'PaymentHistory',
-          relationshipType: 'DIRECT_FK',
-          ownership: 'RETENTION_DETACHED',
-          actionPolicy: 'RETAIN_DETACH',
-          reason: 'Payment transactions retained under financial retention policy with customerId set to null.',
-        }),
-        await this.inspectTable(p.commission, { customerId: custId }, {
-          group: 'PAYMENT_INVOICE_DATA',
-          module: 'Commissions',
-          tableName: 'Commission',
-          relationshipType: 'DIRECT_FK',
-          ownership: 'RETENTION_DETACHED',
-          actionPolicy: 'RETAIN_DETACH',
-          reason: 'Employee commission records retained with customerId set to null.',
-        }),
+        ...(await Promise.all([
+          check(p.invoice, { customerId: custId }, {
+            group: 'PAYMENT_INVOICE_DATA',
+            module: 'Invoices',
+            tableName: 'Invoice',
+            relationshipType: 'DIRECT_FK',
+            ownership: 'RETENTION_DETACHED',
+            actionPolicy: 'RETAIN_DETACH',
+            reason: 'Invoices retained under financial retention policy with customerId/contactId set to null.',
+          }),
+          check(p.paymentHistory, { customerId: custId }, {
+            group: 'PAYMENT_INVOICE_DATA',
+            module: 'Payments & Transactions',
+            tableName: 'PaymentHistory',
+            relationshipType: 'DIRECT_FK',
+            ownership: 'RETENTION_DETACHED',
+            actionPolicy: 'RETAIN_DETACH',
+            reason: 'Payment transactions retained under financial retention policy with customerId set to null.',
+          }),
+        ])),
       );
 
       if (p.paymentHistory?.findMany) {
@@ -592,11 +679,24 @@ export class DataDependencyAuditService {
         }
       }
     }
+    if (custId || leadId) {
+      entries.push(
+        await check(p.commission, commissionWhere, {
+          group: 'PAYMENT_INVOICE_DATA',
+          module: 'Commissions',
+          tableName: 'Commission',
+          relationshipType: 'DIRECT_FK',
+          ownership: 'RETENTION_DETACHED',
+          actionPolicy: 'RETAIN_DETACH',
+          reason: 'Employee commission records retained with customerId/leadId set to null.',
+        }),
+      );
+    }
 
     // ---- 6. CALENDAR DATA ----
     if (custId) {
       entries.push(
-        await this.inspectTable(p.monthlySchedule, { customerId: custId }, {
+        await check(p.monthlySchedule, { customerId: custId }, {
           group: 'CALENDAR_DATA',
           module: 'Customer Calendar Schedules',
           tableName: 'MonthlySchedule',
@@ -610,7 +710,7 @@ export class DataDependencyAuditService {
 
     // ---- 7. DOCUMENTS AND ATTACHMENTS ----
     if (leadId) {
-      const leadImgEntry = await this.inspectTable(p.leadImage, { leadId }, {
+      const leadImgEntry = await check(p.leadImage, { leadId }, {
         group: 'DOCUMENTS_ATTACHMENTS',
         module: 'Lead Images',
         tableName: 'LeadImage',
@@ -627,7 +727,7 @@ export class DataDependencyAuditService {
         }
       }
     }
-    const visitPhotoEntry = await this.inspectTable(p.visitPhoto, visitWhere, {
+    const visitPhotoEntry = await check(p.visitPhoto, visitWhere, {
       group: 'DOCUMENTS_ATTACHMENTS',
       module: 'Visit Photos',
       tableName: 'VisitPhoto',
@@ -650,42 +750,44 @@ export class DataDependencyAuditService {
     // ---- 8. AUTHENTICATION DATA & DUPLICATE EMAIL CONFLICTS ----
     if (custId) {
       entries.push(
-        await this.inspectTable(p.user, { customerId: custId }, {
-          group: 'AUTHENTICATION_DATA',
-          module: 'Customer App Users',
-          tableName: 'User',
-          relationshipType: 'DIRECT_FK',
-          ownership: 'TARGET_CUSTOMER',
-          actionPolicy: 'DELETE',
-          reason: 'Customer app login accounts removed on hard delete.',
-        }),
-        await this.inspectTable(p.userDeviceToken, { user: { customerId: custId } }, {
-          group: 'AUTHENTICATION_DATA',
-          module: 'Device Push Tokens',
-          tableName: 'UserDeviceToken',
-          relationshipType: 'INDIRECT_VIA_USER',
-          ownership: 'TARGET_CUSTOMER',
-          actionPolicy: 'DELETE',
-          reason: 'FCM device tokens revoked and removed.',
-        }),
-        await this.inspectTable(p.refreshToken, { user: { customerId: custId } }, {
-          group: 'AUTHENTICATION_DATA',
-          module: 'Refresh Tokens',
-          tableName: 'RefreshToken',
-          relationshipType: 'INDIRECT_VIA_USER',
-          ownership: 'TARGET_CUSTOMER',
-          actionPolicy: 'DELETE',
-          reason: 'JWT refresh tokens revoked and removed.',
-        }, { hasUpdatedAt: false }),
-        await this.inspectTable(p.session, { user: { customerId: custId } }, {
-          group: 'AUTHENTICATION_DATA',
-          module: 'Active Sessions',
-          tableName: 'Session',
-          relationshipType: 'INDIRECT_VIA_USER',
-          ownership: 'TARGET_CUSTOMER',
-          actionPolicy: 'DELETE',
-          reason: 'Active sessions terminated and removed.',
-        }, { hasUpdatedAt: false }),
+        ...(await Promise.all([
+          check(p.user, { customerId: custId }, {
+            group: 'AUTHENTICATION_DATA',
+            module: 'Customer App Users',
+            tableName: 'User',
+            relationshipType: 'DIRECT_FK',
+            ownership: 'TARGET_CUSTOMER',
+            actionPolicy: 'DELETE',
+            reason: 'Customer app login accounts removed on hard delete.',
+          }),
+          check(p.userDeviceToken, { user: { customerId: custId } }, {
+            group: 'AUTHENTICATION_DATA',
+            module: 'Device Push Tokens',
+            tableName: 'UserDeviceToken',
+            relationshipType: 'INDIRECT_VIA_USER',
+            ownership: 'TARGET_CUSTOMER',
+            actionPolicy: 'DELETE',
+            reason: 'FCM device tokens revoked and removed.',
+          }),
+          check(p.refreshToken, { user: { customerId: custId } }, {
+            group: 'AUTHENTICATION_DATA',
+            module: 'Refresh Tokens',
+            tableName: 'RefreshToken',
+            relationshipType: 'INDIRECT_VIA_USER',
+            ownership: 'TARGET_CUSTOMER',
+            actionPolicy: 'DELETE',
+            reason: 'JWT refresh tokens revoked and removed.',
+          }, { hasUpdatedAt: false }),
+          check(p.session, { user: { customerId: custId } }, {
+            group: 'AUTHENTICATION_DATA',
+            module: 'Active Sessions',
+            tableName: 'Session',
+            relationshipType: 'INDIRECT_VIA_USER',
+            ownership: 'TARGET_CUSTOMER',
+            actionPolicy: 'DELETE',
+            reason: 'Active sessions terminated and removed.',
+          }, { hasUpdatedAt: false }),
+        ])),
       );
     }
 
@@ -744,6 +846,15 @@ export class DataDependencyAuditService {
       })
       .reduce((sum, e) => sum + e.count, 0);
 
+    for (const fc of failedChecks) {
+      blockingDependencies.push({
+        code: 'AUDIT_SECTION_FAILED',
+        message: `Failed to inspect ${fc.module} (${fc.tableName}): ${fc.error}`,
+        tableName: fc.tableName,
+        count: 0,
+      });
+    }
+
     const blockingCount = blockingDependencies.length;
     const status: DataDependencyAuditResult['summary']['status'] =
       blockingCount > 0
@@ -793,6 +904,7 @@ export class DataDependencyAuditService {
       externalFiles,
       sharedConflicts,
       blockingDependencies,
+      failedChecks,
     };
   }
 }

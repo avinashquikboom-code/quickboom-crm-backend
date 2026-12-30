@@ -1288,18 +1288,21 @@ export class PosBillingService {
     };
 
     const { syncPosInvoicePayment } = require('../subscription/pos-plan-sync.util');
-    const sync = await syncPosInvoicePayment(this.prisma, invoice.id, latestLeg);
+    const sync: any = await syncPosInvoicePayment(this.prisma, invoice.id, latestLeg);
     const subIds: number[] = Array.isArray(sync?.subscriptionIds) && sync.subscriptionIds.length > 0
       ? sync.subscriptionIds
       : sync?.subscriptionId
         ? [sync.subscriptionId]
         : [];
+    const results = Array.isArray(sync?.results) && sync.results.length > 0
+      ? sync.results
+      : subIds.map((sid) => ({ subscriptionId: sid, activated: Boolean(sync?.activated), calendarDue: Boolean(sync?.calendarDue) }));
 
-    for (const sid of subIds) {
+    for (const r of results) {
       await this.subscriptionService?.finalizePosPlanPurchase?.(
-        sid,
-        Boolean(sync.activated),
-        Boolean(sync.calendarDue),
+        r.subscriptionId,
+        Boolean(r.activated),
+        Boolean(r.calendarDue),
       );
     }
 
