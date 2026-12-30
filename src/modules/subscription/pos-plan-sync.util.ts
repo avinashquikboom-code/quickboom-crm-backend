@@ -184,13 +184,16 @@ export async function syncPosPlanPurchase(
  */
 export async function syncPosInvoicePayment(db: any, invoiceId: number, payment: any) {
   const invoice = await db.invoice.findFirst({ where: { id: invoiceId, deletedAt: null } });
-  if (!invoice || invoice.source !== 'POS' || !invoice.subscriptionId) return { activated: false };
+  if (!invoice || !invoice.subscriptionId) return { activated: false };
   const sub = await db.customerSubscription.findUnique({ where: { id: invoice.subscriptionId }, include: { plan: true } });
   if (!sub) return { activated: false, calendarDue: false };
   await createPaymentHistoryForLeg(db, invoice, payment, sub.plan ? { id: sub.plan.id, name: sub.plan.name } : null, sub.id, sub.billingCycle);
   const fullyPaid = invoice.status === InvoiceStatus.PAID;
   const isConfirmed = String(payment.status || 'CONFIRMED').toUpperCase() === 'CONFIRMED';
-  const paid = round2(Number(sub.paidAmount || 0) + (isConfirmed ? Number(payment.amount || 0) : 0));
+  const paid = Math.max(
+    round2(Number(sub.paidAmount || 0) + (isConfirmed ? Number(payment.amount || 0) : 0)),
+    round2(Number(invoice.paidAmount || 0)),
+  );
   const policy = await loadPartialPaymentPolicy(db, sub.planId);
   const decision = decideLifecycle({
     fullyPaid,
@@ -200,7 +203,10 @@ export async function syncPosInvoicePayment(db: any, invoiceId: number, payment:
     calendarGenerated: Boolean(sub.calendarLastGeneratedAt) || String(sub.calendarGenerationStatus || '').toUpperCase() === 'GENERATED',
   });
   const data: any = { paidAmount: paid };
-  if (decision.activate) data.status = SubscriptionStatus.ACTIVE;
+  if (decision.activate) {
+    data.status = SubscriptionStatus.ACTIVE;
+    if (!sub.startDate) data.startDate = new Date();
+  }
   await db.customerSubscription.update({ where: { id: sub.id }, data });
   if (decision.activate && sub.startDate <= new Date()) await expireOtherActive(db, sub.customerId, sub.id);
   if (fullyPaid && typeof db.posProposal?.updateMany === 'function') {

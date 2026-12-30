@@ -1993,8 +1993,8 @@ export class InvoiceService {
       },
     });
 
-    // POS plan sale: mirror the payment into PaymentHistory and activate the plan once fully paid.
-    if ((invoice as any).source === 'POS' && String(created.status).toUpperCase() === 'CONFIRMED') {
+    // Subscription / POS plan sale: mirror confirmed payment into PaymentHistory, activate per policy, and trigger calendar.
+    if (invoice.subscriptionId && String(created.status).toUpperCase() === 'CONFIRMED') {
       const sync = await syncPosInvoicePayment(this.prisma, invoice.id, created);
       if ((sync.activated || sync.calendarDue) && sync.subscriptionId) {
         try {
