@@ -72,9 +72,9 @@ async function createPaymentHistoryForLeg(db: any, invoice: any, leg: any, plan:
 }
 
 /** Expires the customer's other ACTIVE subscriptions, matching the existing admin activation rule. */
-async function expireOtherActive(db: any, customerId: number, keepId: number) {
+async function expireOtherActive(db: any, customerId: number, keepIds: number[]) {
   await db.customerSubscription.updateMany({
-    where: { customerId, status: SubscriptionStatus.ACTIVE, deletedAt: null, id: { not: keepId } },
+    where: { customerId, status: SubscriptionStatus.ACTIVE, deletedAt: null, id: { notIn: keepIds } },
     data: { status: SubscriptionStatus.EXPIRED },
   });
 }
@@ -85,10 +85,19 @@ async function expireOtherActive(db: any, customerId: number, keepId: number) {
  */
 export async function syncPosPlanPurchase(
   db: any,
-  params: { invoice: any; legs: any[]; item: PosPlanItem; itemBase: number; itemDiscount: number; actorId?: number | null },
+  params: {
+    invoice: any;
+    legs: any[];
+    item: PosPlanItem;
+    itemBase: number;
+    itemDiscount: number;
+    actorId?: number | null;
+    allowAdditional?: boolean;
+    keepActiveIds?: number[];
+  },
 ) {
   const { invoice, legs, item } = params;
-  if (invoice.subscriptionId) {
+  if (invoice.subscriptionId && !params.allowAdditional) {
     const existing = await db.customerSubscription.findUnique({ where: { id: invoice.subscriptionId }, include: { plan: true } });
     return { subscription: existing, activated: existing?.status === SubscriptionStatus.ACTIVE, duplicate: true };
   }
@@ -139,7 +148,10 @@ export async function syncPosPlanPurchase(
     },
     include: { plan: true },
   });
-  if (status === SubscriptionStatus.ACTIVE && startDate <= new Date()) await expireOtherActive(db, invoice.customerId, sub.id);
+  const keepIds = Array.from(new Set([...(params.keepActiveIds || []), sub.id]));
+  if (status === SubscriptionStatus.ACTIVE && startDate <= new Date()) {
+    await expireOtherActive(db, invoice.customerId, keepIds);
+  }
 
   const balanceAmt = Math.max(0, round2(Number(invoice.balanceAmount ?? Number(invoice.totalAmount || 0) - confirmedPaid)));
   const hasBalance = !fullyPaid && balanceAmt > 0.01;
@@ -154,9 +166,9 @@ export async function syncPosPlanPurchase(
   await db.invoice.update({
     where: { id: invoice.id },
     data: {
-      subscriptionId: sub.id,
+      ...(invoice.subscriptionId ? {} : { subscriptionId: sub.id }),
       billingCycle: String(cycle),
-      planName: plan.name,
+      planName: invoice.planName || plan.name,
       nextBillingDate,
       nextBillingAmount,
       nextInstallmentDate: nextInstDate,
@@ -183,8 +195,46 @@ export async function syncPosPlanPurchase(
  * PaymentHistory and activates the pending subscription once the invoice is fully paid.
  */
 export async function syncPosInvoicePayment(db: any, invoiceId: number, payment: any) {
-  const invoice = await db.invoice.findFirst({ where: { id: invoiceId, deletedAt: null } });
-  if (!invoice || !invoice.subscriptionId) return { activated: false };
+  const invoice = await db.invoice.findFirst({
+    where: { id: invoiceId, deletedAt: null },
+    include: { items: true, payments: true },
+  });
+  if (!invoice) return { activated: false };
+
+  // Historical / unlinked POS invoice with plan items: create missing canonical subscription first.
+  if (!invoice.subscriptionId && invoice.customerId) {
+    const planItems = (invoice.items || []).filter((it: any) => Number(it.planId) > 0);
+    if (planItems.length === 0) return { activated: false };
+    const settledLegs = (invoice.payments || []).filter((p: any) =>
+      ['CONFIRMED', 'SUCCESS', 'PAID'].includes(String(p.status || '').toUpperCase()),
+    );
+    const keepIds: number[] = [];
+    let primaryResult: any = { activated: false, calendarDue: false };
+    for (let idx = 0; idx < planItems.length; idx++) {
+      const pi = planItems[idx];
+      const synced = await syncPosPlanPurchase(db, {
+        invoice,
+        legs: settledLegs,
+        item: { planId: Number(pi.planId), cycle: pi.billingCycle || invoice.billingCycle || 'MONTHLY' },
+        itemBase: round2(Number(pi.unitPrice || 0) * Number(pi.quantity || 1)),
+        itemDiscount: round2(Number(pi.discount || 0)),
+        allowAdditional: idx > 0,
+        keepActiveIds: keepIds,
+      });
+      if (synced?.subscription?.id) keepIds.push(synced.subscription.id);
+      if (idx === 0) primaryResult = synced;
+    }
+    return {
+      activated: Boolean(primaryResult?.activated),
+      calendarDue: Boolean(primaryResult?.calendarDue),
+      subscriptionId: primaryResult?.subscription?.id,
+      customerId: invoice.customerId,
+      planName: primaryResult?.subscription?.plan?.name,
+      subscriptionIds: keepIds,
+    };
+  }
+
+  if (!invoice.subscriptionId) return { activated: false };
   const sub = await db.customerSubscription.findUnique({ where: { id: invoice.subscriptionId }, include: { plan: true } });
   if (!sub) return { activated: false, calendarDue: false };
   await createPaymentHistoryForLeg(db, invoice, payment, sub.plan ? { id: sub.plan.id, name: sub.plan.name } : null, sub.id, sub.billingCycle);
@@ -208,7 +258,7 @@ export async function syncPosInvoicePayment(db: any, invoiceId: number, payment:
     if (!sub.startDate) data.startDate = new Date();
   }
   await db.customerSubscription.update({ where: { id: sub.id }, data });
-  if (decision.activate && sub.startDate <= new Date()) await expireOtherActive(db, sub.customerId, sub.id);
+  if (decision.activate && sub.startDate <= new Date()) await expireOtherActive(db, sub.customerId, [sub.id]);
   if (fullyPaid && typeof db.posProposal?.updateMany === 'function') {
     await db.posProposal.updateMany({
       where: {

@@ -573,6 +573,7 @@ export class CalendarAutomationService {
       customer,
       subscriptionId: sub?.id ?? null,
       subscriptionStatus: sub?.status ?? null,
+      source: sub ? this.subscriptionSource(sub) : null,
       planName: sub?.plan?.name ?? null,
       planPurchaseDate: purchaseDate,
       planActivationDate: activationBase,

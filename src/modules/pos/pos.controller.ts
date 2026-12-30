@@ -227,6 +227,15 @@ export class PosController {
     return this.posBillingService.getOrderById(id, user);
   }
 
+  @Post('orders/:id/sync-calendar')
+  @ApiOperation({ summary: 'Idempotently sync POS order subscription activation and calendar generation' })
+  async syncOrderCalendar(
+    @Param('id', ParseIntPipe) id: number,
+    @CurrentUser() user: any,
+  ) {
+    return this.posBillingService.syncOrderCalendar(id, user);
+  }
+
   @Delete('orders/:id')
   @ApiOperation({ summary: 'Soft-delete a single POS order / invoice' })
   async deleteOrder(
