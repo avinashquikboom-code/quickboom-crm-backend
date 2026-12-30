@@ -1,6 +1,6 @@
 import { ModuleRef } from '@nestjs/core';
 import { syncPosInvoicePayment } from '../subscription/pos-plan-sync.util';
-import { Injectable, NotFoundException, UnauthorizedException, ForbiddenException, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, UnauthorizedException, ForbiddenException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   CreateInvoiceDto,
@@ -58,6 +58,8 @@ export const INVOICE_ISSUER = Object.freeze({
 
 @Injectable()
 export class InvoiceService {
+  private readonly logger = new Logger(InvoiceService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly emailService?: EmailService,
@@ -2054,17 +2056,32 @@ export class InvoiceService {
           // Resolved lazily: SubscriptionModule already imports InvoiceModule (avoids a module cycle).
           const { SubscriptionService } = require('../subscription/subscription.service');
           const subs = this.moduleRef?.get(SubscriptionService, { strict: false });
+          if (!subs?.finalizePosPlanPurchase) {
+            throw new Error('SubscriptionService.finalizePosPlanPurchase unavailable via ModuleRef');
+          }
           for (const target of targets) {
             if (target.activated || target.calendarDue) {
-              await subs?.finalizePosPlanPurchase?.(
+              await subs.finalizePosPlanPurchase(
                 target.subscriptionId,
                 Boolean(target.activated),
                 Boolean(target.calendarDue),
               );
             }
           }
-        } catch (_) {
-          // side effects must never fail a recorded payment
+        } catch (err: any) {
+          this.logger?.error?.(
+            `[POS_PAYMENT_FINALIZE_ERROR] invoiceId=${invoice.id} customerId=${invoice.customerId} targets=${JSON.stringify(targets.map((t) => t.subscriptionId))} error=${err?.message}`,
+            err?.stack,
+          );
+          const failedSubIds = targets.filter((t) => t.calendarDue).map((t) => t.subscriptionId);
+          if (failedSubIds.length > 0) {
+            await this.prisma.customerSubscription
+              .updateMany({
+                where: { id: { in: failedSubIds }, calendarGenerationStatus: { not: 'CANCELLED' } },
+                data: { calendarGenerationStatus: 'FAILED' },
+              })
+              .catch(() => null);
+          }
         }
       }
     }
