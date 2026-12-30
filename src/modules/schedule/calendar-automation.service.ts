@@ -622,12 +622,42 @@ export class CalendarAutomationService {
     opts: { subscriptionId?: number; reason?: string } = {},
   ) {
     // Per-subscription mode targets exactly that plan and never writes the customer-wide date.
-    const sub = await this.prisma.customerSubscription.findFirst({
+    let sub = await this.prisma.customerSubscription.findFirst({
       where: opts.subscriptionId
         ? { id: opts.subscriptionId, customerId, deletedAt: null }
         : { customerId, deletedAt: null, status: 'ACTIVE' },
       orderBy: { createdAt: 'desc' },
     });
+    if (!sub && !opts.subscriptionId) {
+      const candidateSubs = await this.prisma.customerSubscription.findMany({
+        where: { customerId, deletedAt: null, status: { in: ['TRIAL', 'PAST_DUE', 'PENDING'] } },
+        orderBy: { createdAt: 'desc' },
+        include: {
+          plan: true,
+          invoices: { where: { deletedAt: null }, select: { id: true, status: true, paidAmount: true, totalAmount: true } },
+        },
+      });
+      const globalSetting = await this.prisma.generalSetting.findFirst({ where: { singletonKey: 'DEFAULT' } });
+      for (const cand of candidateSubs) {
+        if (cand.status === 'TRIAL' || cand.status === 'PAST_DUE') {
+          sub = cand;
+          break;
+        }
+        const paid = Math.max(
+          Number(cand.paidAmount || 0),
+          ...(cand.invoices || []).map((i: any) => Number(i.paidAmount || 0)),
+        );
+        const fullyPaid = (cand.invoices || []).some((i: any) => i.status === 'PAID');
+        const pol = resolvePartialPaymentPolicy(globalSetting, cand.plan);
+        if (paid > 0.01 && (fullyPaid || pol.activateOnPartial)) {
+          sub = await this.prisma.customerSubscription.update({
+            where: { id: cand.id },
+            data: { status: 'ACTIVE', startDate: cand.startDate ?? new Date() },
+          });
+          break;
+        }
+      }
+    }
     if (!sub) {
       throw new NotFoundException(
         opts.subscriptionId ? 'Subscription not found for this customer.' : 'No active subscription found for this customer.',
