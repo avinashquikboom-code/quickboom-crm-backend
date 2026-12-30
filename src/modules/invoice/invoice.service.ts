@@ -1926,10 +1926,13 @@ export class InvoiceService {
     const receiptNo = `QUIKBOOM-RECEIPT-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
     const paymentDate = dto.paymentDate ? new Date(dto.paymentDate) : new Date();
 
+    const resolvedCustomerId =
+      invoice.customerId ?? (Number(user?.customerId || user?.tenantId || 1) || 1);
+
     const created = await this.prisma.invoicePayment.create({
       data: {
         invoiceId: invoice.id,
-        customerId: invoice.customerId,
+        customerId: resolvedCustomerId,
         amount,
         paymentMode,
         paymentMethod: dto.paymentMethod || (paymentMode === 'ONLINE' ? 'RAZORPAY' : 'BANK_TRANSFER'),
