@@ -2032,6 +2032,8 @@ export class InvoiceService {
       customerName: invoice.customer?.companyName || invoice.customer?.name || 'Customer',
       customerEmail: invoice.customer?.email || '',
       planName: invoice.planName || 'CRM Subscription Plan',
+      billingCycle: invoice.billingCycle || 'MONTHLY',
+      items: invoice.items || [],
       paymentDate: payment.paymentDate || payment.createdAt,
       amountPaid: Number(payment.amount || 0),
       invoiceTotal: Number(invoice.totalAmount || 0),

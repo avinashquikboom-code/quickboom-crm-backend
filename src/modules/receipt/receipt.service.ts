@@ -25,6 +25,109 @@ export function formatInrCurrency(amount: any): string {
   return inrCurrencyFormatter.format(num);
 }
 
+export interface ReceiptLineItem {
+  planName: string;
+  billingCycle: string;
+  baseAmount: number;
+  taxAmount: number;
+  amountPaid: number;
+}
+
+const round2 = (v: unknown): number =>
+  Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
+
+export function formatReceiptCycleLabel(raw?: string | null): string {
+  const code = String(raw || '').trim().toUpperCase();
+  if (!code) return 'Monthly';
+  if (code === 'MONTHLY') return 'Monthly';
+  if (code === 'QUARTERLY') return 'Quarterly';
+  if (code === 'HALF_YEARLY') return 'Half-Yearly';
+  if (code === 'YEARLY') return 'Yearly';
+  if (code === 'ADD_ON' || code === 'ADDON') return 'Add-on';
+  if (code === 'ONE_TIME') return 'One-Time';
+  return code
+    .split('_')
+    .map((w) => w.charAt(0) + w.slice(1).toLowerCase())
+    .join(' ');
+}
+
+export function allocateReceiptLineItems(
+  rawItems: Array<{
+    itemName?: string | null;
+    product?: { name?: string | null } | null;
+    billingCycle?: string | null;
+    quantity?: number | null;
+    unitPrice?: number | null;
+    discount?: number | null;
+    taxAmount?: number | null;
+    total?: number | null;
+  }>,
+  transactionTotal: number,
+  fallbackPlanName: string,
+  fallbackCycle: string,
+  fallbackBase: number,
+  fallbackTax: number,
+): ReceiptLineItem[] {
+  const items = Array.isArray(rawItems) ? rawItems.filter(Boolean) : [];
+  if (items.length === 0) {
+    return [
+      {
+        planName: fallbackPlanName,
+        billingCycle: formatReceiptCycleLabel(fallbackCycle),
+        baseAmount: round2(fallbackBase),
+        taxAmount: round2(fallbackTax),
+        amountPaid: round2(transactionTotal),
+      },
+    ];
+  }
+
+  const parsed = items.map((it) => {
+    const qty = Math.max(1, Number(it.quantity || 1));
+    const gross = round2(Number(it.unitPrice || 0) * qty - Number(it.discount || 0));
+    const tax = round2(Number(it.taxAmount || 0));
+    const total = round2(
+      it.total != null && Number(it.total) > 0 ? Number(it.total) : gross + tax,
+    );
+    const base = round2(Math.max(0, total - tax));
+    return {
+      planName: String(it.itemName || it.product?.name || fallbackPlanName).trim() || fallbackPlanName,
+      billingCycle: formatReceiptCycleLabel(it.billingCycle || fallbackCycle),
+      baseAmount: base,
+      taxAmount: tax,
+      lineTotal: total,
+    };
+  });
+
+  const orderTotal = round2(parsed.reduce((s, r) => s + r.lineTotal, 0));
+  const targetTotal = round2(transactionTotal);
+  const ratio = orderTotal > 0 ? targetTotal / orderTotal : 1;
+
+  let remainingPaid = targetTotal;
+  return parsed.map((row, idx) => {
+    const isLast = idx === parsed.length - 1;
+    const allocatedPaid = isLast
+      ? round2(Math.max(0, remainingPaid))
+      : round2(row.lineTotal * ratio);
+    remainingPaid = round2(remainingPaid - allocatedPaid);
+
+    const rowTaxRatio = row.lineTotal > 0 ? allocatedPaid / row.lineTotal : ratio;
+    const allocatedTax =
+      Math.abs(ratio - 1) < 0.001 ? row.taxAmount : round2(row.taxAmount * rowTaxRatio);
+    const allocatedBase =
+      Math.abs(ratio - 1) < 0.001
+        ? row.baseAmount
+        : round2(Math.max(0, allocatedPaid - allocatedTax));
+
+    return {
+      planName: row.planName,
+      billingCycle: row.billingCycle,
+      baseAmount: allocatedBase,
+      taxAmount: allocatedTax,
+      amountPaid: allocatedPaid,
+    };
+  });
+}
+
 export interface NormalizedReceiptPayment {
   id: number;
   isCustom: boolean;
@@ -41,6 +144,7 @@ export interface NormalizedReceiptPayment {
   orderNumber: string;
   receiptNumber: string;
   createdAt: Date;
+  items: ReceiptLineItem[];
 }
 
 @Injectable()
@@ -78,6 +182,15 @@ export class ReceiptService {
         customer: true,
         subscription: {
           include: { plan: true },
+        },
+        invoicePayments: {
+          include: {
+            invoice: {
+              include: {
+                items: { include: { product: { select: { name: true } } } },
+              },
+            },
+          },
         },
       },
     });
@@ -218,10 +331,23 @@ export class ReceiptService {
             include: {
               customer: true,
               subscription: { include: { plan: true } },
+              invoicePayments: {
+                include: {
+                  invoice: {
+                    include: {
+                      items: { include: { product: { select: { name: true } } } },
+                    },
+                  },
+                },
+              },
             },
           },
           invoice: {
-            include: { customer: true, subscription: { include: { plan: true } } },
+            include: {
+              customer: true,
+              items: { include: { product: { select: { name: true } } } },
+              subscription: { include: { plan: true } },
+            },
           },
         },
         orderBy: { paymentDate: 'desc' },
@@ -240,6 +366,7 @@ export class ReceiptService {
           customerId: invPay.customerId,
           customer: inv.customer,
           subscription: inv.subscription,
+          invoice: inv,
           status: payStatus === 'CONFIRMED' ? 'SUCCESS' : payStatus,
           planName: inv.planName || inv.subscription?.plan?.name || 'POS Purchase',
           billingCycle: inv.billingCycle || inv.subscription?.billingCycle || 'ONE_TIME',
@@ -263,6 +390,29 @@ export class ReceiptService {
       throw new NotFoundException(`Receipt ${rawId} not found`);
     }
 
+    // Resolve all invoice items linked to this transaction (for multi-plan receipts)
+    let linkedInvoice =
+      record.invoice ||
+      record.invoicePayments?.find((ip: any) => ip?.invoice && !ip.invoice.deletedAt)?.invoice ||
+      null;
+    if (!linkedInvoice && !isCustom && record.orderNumber && this.prisma.invoice?.findFirst) {
+      linkedInvoice = await this.prisma.invoice
+        .findFirst({
+          where: { invoiceNo: record.orderNumber, deletedAt: null },
+          include: { items: { include: { product: { select: { name: true } } } } },
+        })
+        .catch(() => null);
+    }
+    if (!linkedInvoice && !isCustom && record.subscriptionId && this.prisma.invoice?.findFirst) {
+      linkedInvoice = await this.prisma.invoice
+        .findFirst({
+          where: { subscriptionId: record.subscriptionId, deletedAt: null },
+          orderBy: { id: 'desc' },
+          include: { items: { include: { product: { select: { name: true } } } } },
+        })
+        .catch(() => null);
+    }
+
     // Normalize payment/order record
     const createdAt = new Date(record.createdAt || Date.now());
     const receiptNo = isCustom
@@ -271,26 +421,42 @@ export class ReceiptService {
           ? record.invoiceUrl
           : `REC-${createdAt.getFullYear()}-${String(record.id).padStart(6, '0')}`);
 
+    const fallbackPlanName = isCustom
+      ? `Custom Plan (${record.duration || 1} ${(record.durationUnit || 'MONTH').toLowerCase()}${record.duration > 1 ? 's' : ''})`
+      : (record.planName || record.subscription?.plan?.name || 'Subscription Plan');
+    const fallbackCycle = isCustom
+      ? ((record.duration || 1) >= 12 ? 'YEARLY' : 'MONTHLY')
+      : (record.billingCycle || 'MONTHLY');
+    const baseAmount = Number(isCustom ? (record.subtotal || 0) : (record.amount || 0));
+    const taxAmount = Number(isCustom ? (record.tax || (record.subtotal * 0.18) || 0) : (record.taxAmount || 0));
+    const totalAmount = Number(record.totalAmount || (isCustom ? ((record.subtotal || 0) + (record.tax || 0)) : (record.amount || 0)));
+
+    const lineItems = allocateReceiptLineItems(
+      linkedInvoice?.items || [],
+      totalAmount,
+      fallbackPlanName,
+      fallbackCycle,
+      baseAmount,
+      taxAmount,
+    );
+
     const normalized: NormalizedReceiptPayment = {
       id: record.id,
       isCustom,
       customerId: record.customerId,
       customer: record.customer,
       status: String(record.status || '').toUpperCase(),
-      planName: isCustom
-        ? `Custom Plan (${record.duration || 1} ${(record.durationUnit || 'MONTH').toLowerCase()}${record.duration > 1 ? 's' : ''})`
-        : (record.planName || record.subscription?.plan?.name || 'Subscription Plan'),
-      billingCycle: isCustom
-        ? ((record.duration || 1) >= 12 ? 'YEARLY' : 'MONTHLY')
-        : (record.billingCycle || 'MONTHLY'),
-      amount: Number(isCustom ? (record.subtotal || 0) : (record.amount || 0)),
-      taxAmount: Number(isCustom ? (record.tax || (record.subtotal * 0.18) || 0) : (record.taxAmount || 0)),
-      totalAmount: Number(record.totalAmount || (isCustom ? ((record.subtotal || 0) + (record.tax || 0)) : (record.amount || 0))),
+      planName: lineItems.length > 1 ? lineItems.map((i) => i.planName).join(', ') : (lineItems[0]?.planName || fallbackPlanName),
+      billingCycle: fallbackCycle,
+      amount: baseAmount,
+      taxAmount,
+      totalAmount,
       paymentMethod: record.paymentMethod || 'RAZORPAY',
       transactionId: record.transactionId || (isCustom ? `TXN-CP-${record.id}` : `TXN-${record.id}`),
       orderNumber: record.orderNumber || (isCustom ? `ORD-CUST-${record.id}` : `#QB-${String(record.id).padStart(6, '0')}`),
       receiptNumber: receiptNo,
       createdAt,
+      items: lineItems,
     };
 
     // Role-based security validation: customer can only access their own receipts
@@ -454,39 +620,70 @@ export class ReceiptService {
         doc.moveTo(40, metaTop + 70).lineTo(555, metaTop + 70).strokeColor(borderCol).stroke();
 
         // Itemized Table Header (x=40, width=515)
-        const tableTop = metaTop + 82;
-        doc.rect(40, tableTop, 515, 22).fill('#F1F5F9');
-        doc.fillColor(darkColor).fontSize(8.5).font(boldFont);
-        doc.text('#', 48, tableTop + 6, { width: 20 });
-        doc.text('ITEM / PLAN DESCRIPTION', 72, tableTop + 6, { width: 160 });
-        doc.text('BILLING CYCLE', 236, tableTop + 6, { width: 75 });
-        doc.text('BASE AMT', 315, tableTop + 6, { width: 75, align: 'right' });
-        doc.text('TAX (18%)', 395, tableTop + 6, { width: 75, align: 'right' });
-        doc.text('AMOUNT PAID', 475, tableTop + 6, { width: 75, align: 'right' });
+        const drawTableHeader = (yPos: number) => {
+          doc.rect(40, yPos, 515, 22).fill('#F1F5F9');
+          doc.fillColor(darkColor).fontSize(8.5).font(boldFont);
+          doc.text('#', 48, yPos + 6, { width: 20 });
+          doc.text('ITEM / PLAN DESCRIPTION', 72, yPos + 6, { width: 160 });
+          doc.text('BILLING CYCLE', 236, yPos + 6, { width: 75 });
+          doc.text('BASE AMT', 315, yPos + 6, { width: 75, align: 'right' });
+          doc.text('TAX', 395, yPos + 6, { width: 75, align: 'right' });
+          doc.text('AMOUNT PAID', 475, yPos + 6, { width: 75, align: 'right' });
+          return yPos + 28;
+        };
 
-        // Itemized Table Row
-        const planName = payment.planName;
-        const cycle = payment.billingCycle;
+        const tableTop = metaTop + 82;
+        let rowTop = drawTableHeader(tableTop);
+
+        const items =
+          Array.isArray(payment.items) && payment.items.length > 0
+            ? payment.items
+            : [
+                {
+                  planName: payment.planName,
+                  billingCycle: formatReceiptCycleLabel(payment.billingCycle),
+                  baseAmount: Number(payment.amount),
+                  taxAmount: Number(payment.taxAmount),
+                  amountPaid: Number(payment.totalAmount),
+                },
+              ];
+
         const baseAmt = Number(payment.amount);
         const taxAmt = Number(payment.taxAmount);
         const totalAmt = Number(payment.totalAmount);
         const cgst = taxAmt / 2;
         const sgst = taxAmt / 2;
-        const rowTop = tableTop + 28;
 
-        doc.fillColor(darkColor).fontSize(9.5).font(boldFont).text('1', 48, rowTop);
-        doc.text(planName, 72, rowTop, { width: 160 });
-        doc.fontSize(8).font(regularFont).fillColor(grayColor).text(`Receipt Ref: ${receiptNo} • Installment Settlement`, 72, rowTop + 13, { width: 160 });
+        for (let idx = 0; idx < items.length; idx++) {
+          const item = items[idx];
+          doc.fontSize(9.5).font(boldFont);
+          const nameH = doc.heightOfString(item.planName || 'Plan', { width: 160 });
+          const rowH = Math.max(28, nameH + 16);
 
-        doc.fillColor(darkColor).fontSize(8.5).font(regularFont).text(cycle, 236, rowTop, { width: 75 });
-        doc.text(formatInrCurrency(baseAmt), 315, rowTop, { width: 75, align: 'right' });
-        doc.text(formatInrCurrency(taxAmt), 395, rowTop, { width: 75, align: 'right' });
-        doc.font(boldFont).text(formatInrCurrency(totalAmt), 475, rowTop, { width: 75, align: 'right' });
+          if (rowTop + rowH > doc.page.height - 90) {
+            doc.addPage();
+            rowTop = drawTableHeader(45);
+          }
 
-        doc.moveTo(40, rowTop + 32).lineTo(555, rowTop + 32).strokeColor(borderCol).stroke();
+          doc.fillColor(darkColor).fontSize(9.5).font(boldFont).text(String(idx + 1), 48, rowTop);
+          doc.text(item.planName || 'Plan', 72, rowTop, { width: 160 });
+          doc.fontSize(8).font(regularFont).fillColor(grayColor).text(`Receipt Ref: ${receiptNo}`, 72, rowTop + Math.max(12, nameH + 2), { width: 160 });
+          doc.fillColor(darkColor).fontSize(8.5).font(regularFont).text(item.billingCycle || 'Monthly', 236, rowTop, { width: 75 });
+          doc.text(formatInrCurrency(item.baseAmount), 315, rowTop, { width: 75, align: 'right' });
+          doc.text(formatInrCurrency(item.taxAmount), 395, rowTop, { width: 75, align: 'right' });
+          doc.font(boldFont).text(formatInrCurrency(item.amountPaid), 475, rowTop, { width: 75, align: 'right' });
 
-        // Summary & Tax Breakdown Box (x=40..285, x=310..555, width=245 each)
-        const summaryTop = rowTop + 44;
+          rowTop += rowH;
+        }
+
+        doc.moveTo(40, rowTop + 4).lineTo(555, rowTop + 4).strokeColor(borderCol).stroke();
+
+        // Ensure summary + signature + footer fit on current page
+        let summaryTop = rowTop + 16;
+        if (summaryTop + 215 > doc.page.height - 30) {
+          doc.addPage();
+          summaryTop = 45;
+        }
 
         // Left Box: Tax Breakdown
         doc.rect(40, summaryTop, 245, 95).fill(lightBg);
