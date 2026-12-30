@@ -1396,8 +1396,16 @@ export class PosBillingService {
 
     const enrichedItems = items.map((inv: any) => {
       const emp = inv.assignedEmployeeId ? empMap.get(inv.assignedEmployeeId) : null;
+      const amounts = this.computeCanonicalOrderAmounts(inv);
+      const payDisplay = this.resolveOrderPaymentDisplay(inv, amounts.remainingAmount);
       return {
         ...inv,
+        totalAmount: amounts.totalAmount,
+        paidAmount: amounts.paidAmount,
+        balanceAmount: amounts.remainingAmount,
+        remainingAmount: amounts.remainingAmount,
+        paymentModeDisplay: payDisplay.paymentModeDisplay,
+        paymentMethodBreakdown: payDisplay.paymentMethodBreakdown,
         customerDisplayName: this.resolveOrderCustomerDisplayName(inv),
         telecallerName: emp
           ? [emp.firstName, emp.lastName].filter(Boolean).join(' ').trim()
@@ -1468,9 +1476,155 @@ export class PosBillingService {
     if (!invoice) {
       throw new NotFoundException(`POS Order / Invoice #${id} not found.`);
     }
+    const amounts = this.computeCanonicalOrderAmounts(invoice);
+    const payDisplay = this.resolveOrderPaymentDisplay(invoice, amounts.remainingAmount);
     return {
       ...invoice,
+      totalAmount: amounts.totalAmount,
+      paidAmount: amounts.paidAmount,
+      balanceAmount: amounts.remainingAmount,
+      remainingAmount: amounts.remainingAmount,
+      paymentModeDisplay: payDisplay.paymentModeDisplay,
+      paymentMethodBreakdown: payDisplay.paymentMethodBreakdown,
       customerDisplayName: this.resolveOrderCustomerDisplayName(invoice),
+    };
+  }
+
+  private formatPaymentMethodLabel(raw?: string | null): string | null {
+    const code = String(raw || '').trim().toUpperCase();
+    if (!code) return null;
+    if (code === 'UPI' || code === 'MANUAL_UPI') return 'UPI';
+    if (code === 'CASH') return 'Cash';
+    if (
+      code === 'BANK_TRANSFER' ||
+      code === 'NEFT' ||
+      code === 'RTGS' ||
+      code === 'IMPS'
+    ) {
+      return 'Bank Transfer';
+    }
+    if (code === 'CARD' || code === 'CREDIT_CARD' || code === 'DEBIT_CARD') {
+      return 'Card';
+    }
+    if (code === 'CHEQUE') return 'Cheque';
+    if (
+      code === 'RAZORPAY' ||
+      code === 'NET_BANKING' ||
+      code === 'WALLET' ||
+      code === 'ONLINE' ||
+      code === 'PAYMENT_GATEWAY'
+    ) {
+      return 'Online';
+    }
+    if (code === 'NOT_PAID' || code === 'PAY_LATER') return null;
+    return code
+      .split('_')
+      .map((w) => w.charAt(0) + w.slice(1).toLowerCase())
+      .join(' ');
+  }
+
+  private resolveOrderPaymentDisplay(
+    inv: any,
+    remainingAmount: number,
+  ): {
+    paymentModeDisplay: string;
+    paymentMethodBreakdown: Array<{
+      method: string;
+      label: string;
+      amount: number;
+      paymentMode: string;
+      status: string;
+      paymentDate: any;
+      transactionRef: string | null;
+    }>;
+  } {
+    const payments = Array.isArray(inv?.payments) ? inv.payments : [];
+    const settled = payments.filter((p: any) => {
+      const status = String(p?.status || '').toUpperCase();
+      if (status !== 'CONFIRMED' && status !== 'SUCCESS' && status !== 'PAID') {
+        return false;
+      }
+      const net = Math.max(0, Number(p?.amount || 0) - Number(p?.refundedAmount || 0));
+      return net > 0;
+    });
+
+    const breakdown = settled.map((p: any) => {
+      const net = round2(
+        Math.max(0, Number(p?.amount || 0) - Number(p?.refundedAmount || 0)),
+      );
+      const label =
+        this.formatPaymentMethodLabel(p?.paymentMethod) ||
+        (String(p?.paymentMode || '').toUpperCase() === 'ONLINE' ? 'Online' : '—');
+      return {
+        method: String(p?.paymentMethod || ''),
+        label,
+        amount: net,
+        paymentMode: String(p?.paymentMode || 'OFFLINE'),
+        status: String(p?.status || 'CONFIRMED'),
+        paymentDate: p?.paymentDate || p?.createdAt,
+        transactionRef: p?.transactionRef || null,
+      };
+    });
+
+    const distinctLabels: string[] = Array.from(
+      new Set<string>(
+        breakdown
+          .map((b: any) => String(b.label || ''))
+          .filter((l: string) => Boolean(l) && l !== '—'),
+      ),
+    );
+
+    let paymentModeDisplay = '—';
+    if (distinctLabels.length > 1) {
+      paymentModeDisplay = 'Multiple';
+    } else if (distinctLabels.length === 1) {
+      paymentModeDisplay = distinctLabels[0];
+    } else if (settled.length > 0) {
+      // Settled payment exists but method wasn't recorded on historical row
+      paymentModeDisplay = '—';
+    } else {
+      const rawInvMode = String(inv?.paymentMode || '').toUpperCase();
+      if (rawInvMode === 'PAY_LATER' || remainingAmount > 0) {
+        paymentModeDisplay = 'Pay Later';
+      } else {
+        paymentModeDisplay = '—';
+      }
+    }
+
+    return {
+      paymentModeDisplay,
+      paymentMethodBreakdown: breakdown,
+    };
+  }
+
+  private computeCanonicalOrderAmounts(inv: any): {
+    totalAmount: number;
+    paidAmount: number;
+    remainingAmount: number;
+  } {
+    const totalAmount = round2(Number(inv?.totalAmount || 0));
+    const payments = Array.isArray(inv?.payments) ? inv.payments : [];
+
+    let paidAmount = 0;
+    if (payments.length > 0) {
+      const successfulPaid = payments.reduce((sum: number, p: any) => {
+        const status = String(p?.status || '').toUpperCase();
+        if (status !== 'CONFIRMED' && status !== 'SUCCESS' && status !== 'PAID') {
+          return sum;
+        }
+        const net = Math.max(0, Number(p?.amount || 0) - Number(p?.refundedAmount || 0));
+        return sum + net;
+      }, 0);
+      paidAmount = round2(successfulPaid);
+    } else {
+      paidAmount = round2(Number(inv?.paidAmount || 0));
+    }
+
+    const remainingAmount = Math.max(0, round2(totalAmount - paidAmount));
+    return {
+      totalAmount,
+      paidAmount,
+      remainingAmount,
     };
   }
 
