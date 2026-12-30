@@ -7179,12 +7179,13 @@ export class CustomerService {
       orderBy: [{ status: 'asc' }, { endDate: 'desc' }, { id: 'desc' }],
     });
 
+    const activeSubs = subscriptions.filter(
+      (s: any) =>
+        s.status === SubscriptionStatus.ACTIVE &&
+        (!s.endDate || new Date(s.endDate).getTime() >= now.getTime()),
+    );
     const activeSub =
-      subscriptions.find(
-        (s: any) =>
-          s.status === SubscriptionStatus.ACTIVE &&
-          (!s.endDate || new Date(s.endDate).getTime() >= now.getTime()),
-      ) ||
+      activeSubs[0] ||
       subscriptions.find(
         (s: any) => !s.endDate || new Date(s.endDate).getTime() >= now.getTime(),
       );
@@ -7193,29 +7194,57 @@ export class CustomerService {
       throw new NotFoundException('No active subscription found for calendar PDF export.');
     }
 
-    const [works, monthlySchedules] = await Promise.all([
-      (this.prisma as any).work?.findMany
-        ? (this.prisma as any).work.findMany({
-            where: {
-              customerId: numCustomerId,
-              OR: [{ subscriptionId: activeSub.id }, { subscriptionId: null }],
-            },
-            include: { assignedTo: true },
-            orderBy: [{ scheduledDate: 'asc' }, { id: 'asc' }],
-          })
-        : Promise.resolve([]),
-      this.prisma.monthlySchedule?.findMany
-        ? this.prisma.monthlySchedule.findMany({
-            where: {
-              customerId: numCustomerId,
-              subscriptionId: activeSub.id,
-              deletedAt: null,
-            },
-            include: { assignedEmployee: true },
-            orderBy: [{ year: 'asc' }, { month: 'asc' }, { startDate: 'asc' }],
-          })
-        : Promise.resolve([]),
-    ]);
+    const activeSubIds =
+      activeSubs.length > 0 ? activeSubs.map((s: any) => s.id) : [activeSub.id];
+
+    const fetchActivities = () =>
+      Promise.all([
+        (this.prisma as any).work?.findMany
+          ? (this.prisma as any).work.findMany({
+              where: {
+                customerId: numCustomerId,
+                OR: [{ subscriptionId: { in: activeSubIds } }, { subscriptionId: null }],
+              },
+              include: { assignedTo: true },
+              orderBy: [{ scheduledDate: 'asc' }, { id: 'asc' }],
+            })
+          : Promise.resolve([]),
+        this.prisma.monthlySchedule?.findMany
+          ? this.prisma.monthlySchedule.findMany({
+              where: {
+                customerId: numCustomerId,
+                subscriptionId: { in: activeSubIds },
+                deletedAt: null,
+              },
+              include: { assignedEmployee: true },
+              orderBy: [{ year: 'asc' }, { month: 'asc' }, { startDate: 'asc' }],
+            })
+          : Promise.resolve([]),
+      ]);
+
+    let [works, monthlySchedules] = await fetchActivities();
+
+    // Idempotent recovery: if an ACTIVE subscription has no generated activities yet,
+    // trigger calendar generation once before reporting 404.
+    if (
+      (works?.length || 0) === 0 &&
+      (monthlySchedules?.length || 0) === 0 &&
+      this.workService?.generatePlanSchedules
+    ) {
+      const eligibleToGenerate = (activeSubs.length > 0 ? activeSubs : [activeSub]).filter(
+        (s: any) =>
+          s.status === SubscriptionStatus.ACTIVE &&
+          s.calendarGenerationStatus !== 'CANCELLED',
+      );
+      if (eligibleToGenerate.length > 0) {
+        for (const s of eligibleToGenerate) {
+          await this.workService
+            .generatePlanSchedules(numCustomerId, s.id)
+            .catch(() => null);
+        }
+        [works, monthlySchedules] = await fetchActivities();
+      }
+    }
 
     const formatTzDate = (dt: Date | string | null | undefined) => {
       if (!dt) return 'N/A';
@@ -7331,7 +7360,10 @@ export class CustomerService {
       customerEmail: customer.email || 'N/A',
       subscriptionId: activeSub.id,
       companyName: businessName,
-      planName: activeSub.plan?.name || 'Subscription Plan',
+      planName:
+        activeSubs.length > 1
+          ? activeSubs.map((s: any) => s.plan?.name).filter(Boolean).join(', ')
+          : activeSub.plan?.name || 'Subscription Plan',
       purchaseDate: formatTzDate(activeSub.createdAt),
       planStartDate: formatTzDate(activeSub.startDate),
       planEndDate: formatTzDate(activeSub.endDate),

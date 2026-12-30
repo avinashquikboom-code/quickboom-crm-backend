@@ -121,8 +121,21 @@ export interface PlanAmounts {
  */
 export function computeAmounts(sub: any, posInvoice: any | null): PlanAmounts {
   if (posInvoice) {
-    const total = round2(posInvoice.totalAmount);
-    const paid = confirmedInvoiceReceived(posInvoice.payments || []);
+    const planItemsCount = (posInvoice.items || []).filter((it: any) => Number(it.planId) > 0).length;
+    const subNet = round2(
+      Math.max(
+        0,
+        sub.customPrice != null
+          ? Number(sub.customPrice)
+          : Number(sub.originalAmount || 0) - Number(sub.discountAmount || 0),
+      ),
+    );
+    const isMultiPlanOrder = planItemsCount > 1 && subNet > EPS;
+
+    const total = isMultiPlanOrder ? subNet : round2(posInvoice.totalAmount);
+    const paid = isMultiPlanOrder
+      ? Math.min(total, round2(sub.paidAmount || 0))
+      : confirmedInvoiceReceived(posInvoice.payments || []);
     const balance = Math.max(0, round2(total - paid));
     return {
       total,
@@ -131,7 +144,7 @@ export function computeAmounts(sub: any, posInvoice: any | null): PlanAmounts {
       nextDueDate: balance > EPS ? iso(posInvoice.nextInstallmentDate || posInvoice.dueDate) : null,
       nextDueAmount:
         balance > EPS
-          ? Math.min(balance, round2(posInvoice.nextInstallmentAmount ?? balance))
+          ? Math.min(balance, round2(isMultiPlanOrder ? balance : (posInvoice.nextInstallmentAmount ?? balance)))
           : null,
       basis: 'POS_INVOICE',
     };
@@ -157,7 +170,10 @@ export function computeAmounts(sub: any, posInvoice: any | null): PlanAmounts {
   }
 
   const payments = (sub.payments || []).filter((p: any) => upper(p.status) === 'SUCCESS');
-  const paid = round2(payments.reduce((s: number, p: any) => s + Number(p.totalAmount || 0), 0));
+  const hasRefunded = (sub.payments || []).some((p: any) => upper(p.status) === 'REFUNDED');
+  const paidFromHistory = round2(payments.reduce((s: number, p: any) => s + Number(p.totalAmount || 0), 0));
+  const paidFromAllocatedSub = !hasRefunded && payments.length === 0 ? round2(Number(sub.paidAmount || 0)) : 0;
+  const paid = Math.max(paidFromHistory, paidFromAllocatedSub);
   const activeInvoice = (sub.invoices || []).find((i: any) => !i.deletedAt && upper(i.status) !== 'CANCELLED');
   const quoted = activeInvoice?.totalAmount != null
     ? Number(activeInvoice.totalAmount)
@@ -389,9 +405,9 @@ export function sortEntries<T extends { subscriptionStatus: string; purchaseDate
 }
 
 /**
- * Selects the single valid current subscription entry (POS first, otherwise Customer App / Offline)
- * plus any open pending proposal not already represented by that subscription.
- * Excludes deleted, cancelled, expired, or superseded subscriptions.
+ * Returns all valid, non-cancelled, non-expired subscription entries for the customer
+ * (supporting multiple POS plans and existing Customer App subscriptions), deduplicated by
+ * subscriptionId. Falls back to open payable proposals when no valid subscription exists.
  */
 export function selectCanonicalPlanEntries<
   T extends {
@@ -411,11 +427,18 @@ export function selectCanonicalPlanEntries<
       e.subscriptionStatus !== 'CANCELLED' &&
       e.subscriptionStatus !== 'EXPIRED',
   );
-  const posSub = validSubs.find((e) => e.source === 'POS');
-  const selectedSub = posSub || validSubs[0] || null;
 
-  if (selectedSub) {
-    return [selectedSub];
+  if (validSubs.length > 0) {
+    const seenIds = new Set<number>();
+    const deduped: T[] = [];
+    for (const sub of validSubs) {
+      if (sub.subscriptionId != null) {
+        if (seenIds.has(sub.subscriptionId)) continue;
+        seenIds.add(sub.subscriptionId);
+      }
+      deduped.push(sub);
+    }
+    return deduped;
   }
 
   const openProposal = sorted.find(

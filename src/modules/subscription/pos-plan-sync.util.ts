@@ -80,6 +80,94 @@ async function expireOtherActive(db: any, customerId: number, keepIds: number[])
 }
 
 /**
+ * Finds all CustomerSubscriptions belonging to a POS invoice (supports multi-plan orders
+ * where Invoice.subscriptionId only points to the first subscription).
+ */
+async function findOrderSubscriptions(db: any, invoice: any): Promise<any[]> {
+  const subsById = new Map<number, any>();
+  const include = { plan: true };
+
+  if (invoice.subscriptionId) {
+    const primary = await db.customerSubscription.findUnique({
+      where: { id: Number(invoice.subscriptionId) },
+      include,
+    });
+    if (primary && !primary.deletedAt) {
+      subsById.set(primary.id, primary);
+    }
+  }
+
+  const planItems = (invoice.items || []).filter((it: any) => Number(it.planId) > 0);
+  if (planItems.length > 1 && invoice.customerId && db.customerSubscription?.findMany) {
+    const planIds = Array.from(new Set(planItems.map((it: any) => Number(it.planId))));
+    const invCreated = invoice.createdAt ? new Date(invoice.createdAt).getTime() : Date.now();
+    const windowStart = new Date(invCreated - 10 * 60 * 1000);
+    const windowEnd = new Date(invCreated + 10 * 60 * 1000);
+
+    const candidates = await db.customerSubscription.findMany({
+      where: {
+        customerId: invoice.customerId,
+        planId: { in: planIds },
+        deletedAt: null,
+        createdAt: { gte: windowStart, lte: windowEnd },
+      },
+      include,
+      orderBy: { id: 'asc' },
+    });
+
+    for (const c of candidates || []) {
+      if (!subsById.has(c.id)) {
+        subsById.set(c.id, c);
+      }
+    }
+  }
+
+  return Array.from(subsById.values()).sort((a, b) => a.id - b.id);
+}
+
+/**
+ * Proportionally allocates confirmed invoice payments across all subscriptions in an order
+ * based on each subscription's net payable amount. Ensures the sum equals totalConfirmedPaid.
+ */
+export function allocatePaymentAcrossSubscriptions(
+  subs: Array<{ id: number; originalAmount?: any; discountAmount?: any; customPrice?: any }>,
+  totalConfirmedPaid: number,
+): Map<number, number> {
+  const result = new Map<number, number>();
+  if (!subs.length) return result;
+  const totalPaid = Math.max(0, round2(totalConfirmedPaid));
+  if (subs.length === 1) {
+    result.set(subs[0].id, totalPaid);
+    return result;
+  }
+
+  const weights = subs.map((s) => {
+    const raw =
+      s.customPrice != null
+        ? Number(s.customPrice)
+        : Math.max(0, Number(s.originalAmount || 0) - Number(s.discountAmount || 0));
+    return Math.max(0, round2(raw));
+  });
+  const totalWeight = round2(weights.reduce((sum, w) => sum + w, 0));
+
+  let remaining = totalPaid;
+  for (let i = 0; i < subs.length; i++) {
+    if (i === subs.length - 1) {
+      result.set(subs[i].id, Math.max(0, round2(remaining)));
+    } else if (totalWeight > 0) {
+      const share = Math.min(remaining, round2((totalPaid * weights[i]) / totalWeight));
+      result.set(subs[i].id, share);
+      remaining = round2(remaining - share);
+    } else {
+      const share = Math.min(remaining, round2(totalPaid / subs.length));
+      result.set(subs[i].id, share);
+      remaining = round2(remaining - share);
+    }
+  }
+  return result;
+}
+
+/**
  * Called inside the createBill transaction, after Invoice + InvoicePayments exist.
  * ACTIVE only when the invoice is fully paid; otherwise PENDING (never activates unpaid plans).
  */
@@ -192,85 +280,197 @@ export async function syncPosPlanPurchase(
 
 /**
  * Called after an additional payment is recorded on an existing POS invoice. Creates the matching
- * PaymentHistory and activates the pending subscription once the invoice is fully paid.
+ * PaymentHistory, allocates confirmed payments across all subscriptions on the order, activates
+ * eligible subscriptions per partial-payment policy, and returns all affected subscription IDs.
  */
 export async function syncPosInvoicePayment(db: any, invoiceId: number, payment: any) {
   const invoice = await db.invoice.findFirst({
     where: { id: invoiceId, deletedAt: null },
     include: { items: true, payments: true },
   });
-  if (!invoice) return { activated: false };
+  if (!invoice) return { activated: false, calendarDue: false, subscriptionIds: [], results: [] };
 
-  // Historical / unlinked POS invoice with plan items: create missing canonical subscription first.
+  // Historical / unlinked POS invoice with plan items: create missing canonical subscriptions first.
   if (!invoice.subscriptionId && invoice.customerId) {
     const planItems = (invoice.items || []).filter((it: any) => Number(it.planId) > 0);
-    if (planItems.length === 0) return { activated: false };
+    if (planItems.length === 0) return { activated: false, calendarDue: false, subscriptionIds: [], results: [] };
     const settledLegs = (invoice.payments || []).filter((p: any) =>
       ['CONFIRMED', 'SUCCESS', 'PAID'].includes(String(p.status || '').toUpperCase()),
     );
+    const totalConfirmed = round2(
+      settledLegs.reduce((s: number, l: any) => s + Math.max(0, Number(l.amount || 0) - Number(l.refundedAmount || 0)), 0),
+    );
+    const tempSubs = planItems.map((pi: any, idx: number) => ({
+      id: idx + 1,
+      originalAmount: round2(Number(pi.unitPrice || 0) * Number(pi.quantity || 1)),
+      discountAmount: round2(Number(pi.discount || 0)),
+    }));
+    const alloc = allocatePaymentAcrossSubscriptions(tempSubs, totalConfirmed);
+
     const keepIds: number[] = [];
-    let primaryResult: any = { activated: false, calendarDue: false };
+    const results: Array<{ subscriptionId: number; activated: boolean; calendarDue: boolean; allocatedPaid: number; planName?: string }> = [];
     for (let idx = 0; idx < planItems.length; idx++) {
       const pi = planItems[idx];
+      const itemAlloc = alloc.get(idx + 1) ?? 0;
       const synced = await syncPosPlanPurchase(db, {
         invoice,
-        legs: settledLegs,
+        legs: idx === 0 ? settledLegs : [],
         item: { planId: Number(pi.planId), cycle: pi.billingCycle || invoice.billingCycle || 'MONTHLY' },
         itemBase: round2(Number(pi.unitPrice || 0) * Number(pi.quantity || 1)),
         itemDiscount: round2(Number(pi.discount || 0)),
         allowAdditional: idx > 0,
         keepActiveIds: keepIds,
       });
-      if (synced?.subscription?.id) keepIds.push(synced.subscription.id);
-      if (idx === 0) primaryResult = synced;
+      if (synced?.subscription?.id) {
+        if (planItems.length > 1) {
+          await db.customerSubscription.update({
+            where: { id: synced.subscription.id },
+            data: { paidAmount: itemAlloc },
+          });
+        }
+        keepIds.push(synced.subscription.id);
+        results.push({
+          subscriptionId: synced.subscription.id,
+          activated: Boolean(synced.activated),
+          calendarDue: Boolean(synced.calendarDue),
+          allocatedPaid: itemAlloc,
+          planName: synced.subscription.plan?.name,
+        });
+      }
     }
+    const primaryResult = results[0];
     return {
-      activated: Boolean(primaryResult?.activated),
-      calendarDue: Boolean(primaryResult?.calendarDue),
-      subscriptionId: primaryResult?.subscription?.id,
+      activated: results.some((r) => r.activated),
+      calendarDue: results.some((r) => r.calendarDue),
+      subscriptionId: primaryResult?.subscriptionId,
       customerId: invoice.customerId,
-      planName: primaryResult?.subscription?.plan?.name,
+      planName: primaryResult?.planName,
       subscriptionIds: keepIds,
+      results,
     };
   }
 
-  if (!invoice.subscriptionId) return { activated: false };
-  const sub = await db.customerSubscription.findUnique({ where: { id: invoice.subscriptionId }, include: { plan: true } });
-  if (!sub) return { activated: false, calendarDue: false };
-  await createPaymentHistoryForLeg(db, invoice, payment, sub.plan ? { id: sub.plan.id, name: sub.plan.name } : null, sub.id, sub.billingCycle);
-  const fullyPaid = invoice.status === InvoiceStatus.PAID;
-  const isConfirmed = String(payment.status || 'CONFIRMED').toUpperCase() === 'CONFIRMED';
-  const paid = Math.max(
-    round2(Number(sub.paidAmount || 0) + (isConfirmed ? Number(payment.amount || 0) : 0)),
-    round2(Number(invoice.paidAmount || 0)),
+  if (!invoice.subscriptionId) return { activated: false, calendarDue: false, subscriptionIds: [], results: [] };
+
+  const orderSubs = await findOrderSubscriptions(db, invoice);
+  if (orderSubs.length === 0) return { activated: false, calendarDue: false, subscriptionIds: [], results: [] };
+
+  const primarySub = orderSubs[0];
+  await createPaymentHistoryForLeg(
+    db,
+    invoice,
+    payment,
+    primarySub.plan ? { id: primarySub.plan.id, name: primarySub.plan.name } : null,
+    primarySub.id,
+    primarySub.billingCycle,
   );
-  const policy = await loadPartialPaymentPolicy(db, sub.planId);
-  const decision = decideLifecycle({
-    fullyPaid,
-    confirmedPaid: paid,
-    policy,
-    currentStatus: sub.status,
-    calendarGenerated: Boolean(sub.calendarLastGeneratedAt) || String(sub.calendarGenerationStatus || '').toUpperCase() === 'GENERATED',
-  });
-  const data: any = { paidAmount: paid };
-  if (decision.activate) {
-    data.status = SubscriptionStatus.ACTIVE;
-    if (!sub.startDate) data.startDate = new Date();
-  }
-  await db.customerSubscription.update({ where: { id: sub.id }, data });
-  if (decision.activate && sub.startDate <= new Date()) await expireOtherActive(db, sub.customerId, [sub.id]);
-  if (fullyPaid && typeof db.posProposal?.updateMany === 'function') {
-    await db.posProposal.updateMany({
-      where: {
-        linkedCustomerId: sub.customerId,
-        deletedAt: null,
-        status: { in: ['DRAFT', 'SENT', 'PENDING', 'ACCEPTED'] },
-        items: { some: { planId: sub.planId } },
-      },
-      data: { status: 'PAID' },
+
+  const invoicePaidStatus = String(invoice.status || '').toUpperCase() === 'PAID';
+  const settledLegs = (invoice.payments || []).filter((p: any) =>
+    ['CONFIRMED', 'SUCCESS', 'PAID'].includes(String(p.status || '').toUpperCase()),
+  );
+  const confirmedFromLegs = round2(
+    settledLegs.reduce((s: number, l: any) => s + Math.max(0, Number(l.amount || 0) - Number(l.refundedAmount || 0)), 0),
+  );
+  const isPaymentConfirmed = ['CONFIRMED', 'SUCCESS', 'PAID'].includes(
+    String(payment?.status || 'CONFIRMED').toUpperCase(),
+  );
+  const totalConfirmedPaid =
+    settledLegs.length > 0
+      ? confirmedFromLegs
+      : orderSubs.length === 1
+        ? Math.max(
+            round2(Number(primarySub.paidAmount || 0) + (isPaymentConfirmed ? Number(payment?.amount || 0) : 0)),
+            round2(Number(invoice.paidAmount || 0)),
+          )
+        : round2(Number(invoice.paidAmount || 0));
+
+  const allocatedBySub = allocatePaymentAcrossSubscriptions(orderSubs, totalConfirmedPaid);
+  const orderSubIds = orderSubs.map((s) => s.id);
+  const results: Array<{
+    subscriptionId: number;
+    activated: boolean;
+    calendarDue: boolean;
+    allocatedPaid: number;
+    planName?: string;
+  }> = [];
+
+  let anyActivatedNow = false;
+  let anyNeedExpireCheck = false;
+
+  for (const sub of orderSubs) {
+    const allocatedPaid = allocatedBySub.get(sub.id) ?? 0;
+    const subPayable = Math.max(
+      0,
+      round2(
+        sub.customPrice != null
+          ? Number(sub.customPrice)
+          : Number(sub.originalAmount || 0) - Number(sub.discountAmount || 0),
+      ),
+    );
+    const subFullyPaid = invoicePaidStatus || (subPayable > 0.01 && allocatedPaid >= subPayable - 0.01);
+    const policy = await loadPartialPaymentPolicy(db, sub.planId);
+    const decision = decideLifecycle({
+      fullyPaid: subFullyPaid,
+      confirmedPaid: allocatedPaid,
+      policy,
+      currentStatus: sub.status,
+      calendarGenerated:
+        Boolean(sub.calendarLastGeneratedAt) ||
+        String(sub.calendarGenerationStatus || '').toUpperCase() === 'GENERATED',
+    });
+
+    const data: any = { paidAmount: allocatedPaid };
+    if (allocatedPaid > 0.01 && !sub.purchaseDate) {
+      data.purchaseDate = invoice.issueDate || new Date();
+    }
+    if (decision.activate) {
+      data.status = SubscriptionStatus.ACTIVE;
+      if (!sub.startDate) data.startDate = new Date();
+      anyActivatedNow = true;
+      if (!sub.startDate || new Date(sub.startDate) <= new Date()) {
+        anyNeedExpireCheck = true;
+      }
+    }
+    await db.customerSubscription.update({ where: { id: sub.id }, data });
+
+    results.push({
+      subscriptionId: sub.id,
+      activated: decision.activate,
+      calendarDue: decision.calendarDue,
+      allocatedPaid,
+      planName: sub.plan?.name,
     });
   }
-  return { activated: decision.activate, calendarDue: decision.calendarDue, subscriptionId: sub.id, customerId: sub.customerId, planName: sub.plan?.name };
+
+  if (anyNeedExpireCheck) {
+    await expireOtherActive(db, invoice.customerId, orderSubIds);
+  }
+
+  if (invoicePaidStatus && typeof db.posProposal?.updateMany === 'function') {
+    const planIds = Array.from(new Set(orderSubs.map((s) => s.planId).filter(Boolean)));
+    if (planIds.length > 0) {
+      await db.posProposal.updateMany({
+        where: {
+          linkedCustomerId: invoice.customerId,
+          deletedAt: null,
+          status: { in: ['DRAFT', 'SENT', 'PENDING', 'ACCEPTED'] },
+          items: { some: { planId: { in: planIds } } },
+        },
+        data: { status: 'PAID' },
+      });
+    }
+  }
+
+  return {
+    activated: anyActivatedNow,
+    calendarDue: results.some((r) => r.calendarDue),
+    subscriptionId: primarySub.id,
+    subscriptionIds: orderSubIds,
+    results,
+    customerId: invoice.customerId,
+    planName: primarySub.plan?.name,
+  };
 }
 
 /** Full POS return/refund: cancel the linked subscription and mark its payment rows refunded. */

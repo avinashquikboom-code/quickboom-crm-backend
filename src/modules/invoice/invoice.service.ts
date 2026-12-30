@@ -1916,6 +1916,23 @@ export class InvoiceService {
       throw new BadRequestException(`Payment amount (₹${amount}) exceeds remaining balance (₹${calc.balanceAmount}).`);
     }
 
+    // Idempotency guard: prevent duplicate submissions on double-click/retry
+    const idemKey = String(dto.idempotencyKey || '').trim();
+    if (idemKey) {
+      const existingByIdem = existingPayments.find(
+        (p: any) => String(p.idempotencyKey || '').trim() === idemKey,
+      );
+      if (existingByIdem) {
+        return {
+          payment: existingByIdem,
+          invoiceStatus: invoice.status,
+          paidAmount: calc.paidAmount,
+          balanceAmount: calc.balanceAmount,
+          deduplicated: true,
+        };
+      }
+    }
+
     // The same reference on the same invoice is a duplicate submission, not a new payment.
     const ref = String(dto.transactionRef || '').trim();
     if (ref && existingPayments.some((p: any) => String(p.transactionRef || '').trim().toLowerCase() === ref.toLowerCase() && !['FAILED', 'REVERSED'].includes(String(p.status).toUpperCase()))) {
@@ -1923,11 +1940,33 @@ export class InvoiceService {
     }
 
     const paymentMode = dto.paymentMode || (isOnlinePaymentMethod(dto.paymentMethod) ? 'ONLINE' : 'OFFLINE');
+    const gwPayId = String(dto.gatewayPaymentId || '').trim();
+    if (paymentMode === 'ONLINE' && !gwPayId && !ref) {
+      throw new BadRequestException(
+        'Gateway Payment ID or Transaction Reference is required for Online payment verification.',
+      );
+    }
+    if (
+      gwPayId &&
+      existingPayments.some(
+        (p: any) =>
+          String(p.gatewayPaymentId || '').trim() === gwPayId &&
+          !['FAILED', 'REVERSED'].includes(String(p.status).toUpperCase()),
+      )
+    ) {
+      throw new BadRequestException(`Gateway payment "${gwPayId}" is already recorded on this invoice.`);
+    }
+
     const receiptNo = `QUIKBOOM-RECEIPT-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
     const paymentDate = dto.paymentDate ? new Date(dto.paymentDate) : new Date();
 
     const resolvedCustomerId =
       invoice.customerId ?? (Number(user?.customerId || user?.tenantId || 1) || 1);
+    const recordedByName =
+      [user?.firstName, user?.lastName].filter(Boolean).join(' ').trim() ||
+      user?.name ||
+      user?.email ||
+      null;
 
     const created = await this.prisma.invoicePayment.create({
       data: {
@@ -1936,13 +1975,17 @@ export class InvoiceService {
         amount,
         paymentMode,
         paymentMethod: dto.paymentMethod || (paymentMode === 'ONLINE' ? 'RAZORPAY' : 'BANK_TRANSFER'),
-        transactionRef: dto.transactionRef || null,
+        transactionRef: ref || null,
+        gatewayPaymentId: gwPayId || null,
+        gatewayOrderId: dto.gatewayOrderId ? String(dto.gatewayOrderId).trim() : null,
+        idempotencyKey: idemKey || null,
         receiptNo,
         proofUrl: dto.proofUrl || null,
         remarks: dto.remarks || null,
         status: dto.pendingVerification ? 'PENDING' : 'CONFIRMED',
         paymentDate,
         recordedById: user?.id ? Number(user.id) : null,
+        recordedByName,
       },
     });
 
@@ -1993,15 +2036,33 @@ export class InvoiceService {
       },
     });
 
-    // Subscription / POS plan sale: mirror confirmed payment into PaymentHistory, activate per policy, and trigger calendar.
-    if (invoice.subscriptionId && String(created.status).toUpperCase() === 'CONFIRMED') {
-      const sync = await syncPosInvoicePayment(this.prisma, invoice.id, created);
-      if ((sync.activated || sync.calendarDue) && sync.subscriptionId) {
+    // Subscription / POS plan sale: mirror confirmed payment into PaymentHistory, allocate across all
+    // order subscriptions, activate per policy, and trigger calendar generation for each activated plan.
+    if (
+      (invoice.subscriptionId || String(invoice.source || '').toUpperCase() === 'POS') &&
+      String(created.status).toUpperCase() === 'CONFIRMED'
+    ) {
+      const sync: any = await syncPosInvoicePayment(this.prisma, invoice.id, created);
+      const targets: Array<{ subscriptionId: number; activated: boolean; calendarDue: boolean }> =
+        Array.isArray(sync?.results) && sync.results.length > 0
+          ? sync.results
+          : sync?.subscriptionId
+            ? [{ subscriptionId: sync.subscriptionId, activated: Boolean(sync.activated), calendarDue: Boolean(sync.calendarDue) }]
+            : [];
+      if (targets.some((t) => t.activated || t.calendarDue)) {
         try {
           // Resolved lazily: SubscriptionModule already imports InvoiceModule (avoids a module cycle).
           const { SubscriptionService } = require('../subscription/subscription.service');
           const subs = this.moduleRef?.get(SubscriptionService, { strict: false });
-          await subs?.finalizePosPlanPurchase?.(sync.subscriptionId, Boolean(sync.activated), Boolean(sync.calendarDue));
+          for (const target of targets) {
+            if (target.activated || target.calendarDue) {
+              await subs?.finalizePosPlanPurchase?.(
+                target.subscriptionId,
+                Boolean(target.activated),
+                Boolean(target.calendarDue),
+              );
+            }
+          }
         } catch (_) {
           // side effects must never fail a recorded payment
         }

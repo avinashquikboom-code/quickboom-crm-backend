@@ -204,8 +204,9 @@ describe('customer my-plans read model', () => {
     expect(list.map((x) => x.subscriptionStatus)).toEqual(['ACTIVE', 'PROPOSAL_SENT', 'EXPIRED', 'CANCELLED']);
   });
 
-  it('selectCanonicalPlanEntries picks POS first, then offline/app, and excludes cancelled/expired/duplicate cards', () => {
-    const pos = buildSubscriptionEntry(posSub({ id: 101, createdAt: day(-1) }), NOW);
+  it('selectCanonicalPlanEntries returns all valid POS and app subscriptions, and excludes cancelled/expired/duplicate cards', () => {
+    const pos1 = buildSubscriptionEntry(posSub({ id: 101, createdAt: day(-1) }), NOW);
+    const pos2 = buildSubscriptionEntry(posSub({ id: 105, planId: 2, plan: { id: 2, name: 'Premium', code: 'PREMIUM', features: [] }, createdAt: day(-1) }), NOW);
     const app = buildSubscriptionEntry(
       { id: 102, planId: 1, plan, status: 'ACTIVE', billingCycle: 'MONTHLY', startDate: day(-2), endDate: day(28), createdAt: day(0), invoices: [], customPlanOrders: [], payments: [{ id: 1, status: 'SUCCESS', totalAmount: 999, createdAt: day(0) }], installments: [] },
       NOW,
@@ -213,13 +214,19 @@ describe('customer my-plans read model', () => {
     const expired = buildSubscriptionEntry(posSub({ id: 103, status: 'ACTIVE', endDate: day(-1) }), NOW);
     const cancelled = buildSubscriptionEntry(posSub({ id: 104, status: 'CANCELED' }), NOW);
 
-    // 1. Both POS and App exist -> POS card only
-    expect(selectCanonicalPlanEntries([app, pos, expired, cancelled]).map((x) => x.subscriptionId)).toEqual([101]);
+    // 1. Multiple POS plans + App subscription -> all valid subscriptions returned (deduplicated)
+    expect(selectCanonicalPlanEntries([app, pos1, pos2, pos1, expired, cancelled]).map((x) => x.subscriptionId)).toEqual([102, 101, 105]);
 
-    // 2. POS deleted -> App/offline card only
-    expect(selectCanonicalPlanEntries([app, expired, cancelled]).map((x) => x.subscriptionId)).toEqual([102]);
+    // 2. Two POS plans only -> both returned
+    expect(selectCanonicalPlanEntries([pos1, pos2, expired, cancelled]).map((x) => x.subscriptionId)).toEqual([101, 105]);
 
-    // 3. Only expired/cancelled exist -> empty
+    // 3. Five POS plans -> all five returned
+    const fivePos = [1, 2, 3, 4, 5].map((n) =>
+      buildSubscriptionEntry(posSub({ id: 200 + n, planId: n, createdAt: day(-n) }), NOW),
+    );
+    expect(selectCanonicalPlanEntries(fivePos).map((x) => x.subscriptionId)).toEqual([201, 202, 203, 204, 205]);
+
+    // 4. Only expired/cancelled exist -> empty
     expect(selectCanonicalPlanEntries([expired, cancelled])).toEqual([]);
   });
 });
