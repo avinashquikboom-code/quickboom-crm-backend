@@ -991,32 +991,44 @@ export class PosBillingService {
         createdPayments.push(payRow);
       }
 
-      // Subscription plan / POS proposal: create pending subscription (single plan) & persistent PosProposal with ALL billing rows.
+      // Subscription plan / POS proposal: create canonical CustomerSubscription(s) for ALL plan items & persistent PosProposal.
       let planSync: any = null;
+      const planSyncs: any[] = [];
       let planProposal: any = null;
       const shouldCreateProposal =
         !body?.skipProposal &&
-        (String(body?.paymentMethod || '').toUpperCase() === 'PAY_LATER' || planLines.length === 1) &&
+        (String(body?.paymentMethod || '').toUpperCase() === 'PAY_LATER' || planLines.length >= 1) &&
         !isWalkIn;
-      if (planLines.length === 1) {
+      if (planLines.length >= 1) {
         if (isWalkIn) throw new BadRequestException('Select an existing customer to sell a subscription plan.');
-        const planRaw = planLines[0];
-        const planRow = itemCreateRows.find((r) => r.planId === Number(planRaw.planId));
-        planSync = await syncPosPlanPurchase(tx, {
-          invoice: createdInvoice,
-          legs: createdPayments,
-          item: {
-            planId: Number(planRaw.planId),
-            cycle: planRaw.cycle || planRaw.billingCycle,
-            startDate: planRaw.startDate || null,
-            endDate: planRaw.endDate || null,
-            autoRenew: body?.autoRenew !== false && planRaw?.autoRenew !== false,
-            nextInstallmentDate: body?.nextInstallmentDate || null,
-          },
-          itemBase: round2((planRow?.unitPrice || 0) * (planRow?.quantity || 1)),
-          itemDiscount: planRow?.discount || 0,
-          actorId: salespersonId,
-        });
+        const keepActiveIds: number[] = [];
+        for (let pIdx = 0; pIdx < planLines.length; pIdx++) {
+          const planRaw = planLines[pIdx];
+          const planRow = itemCreateRows.find((r) => r.planId === Number(planRaw.planId));
+          const synced = await syncPosPlanPurchase(tx, {
+            invoice: createdInvoice,
+            legs: createdPayments,
+            item: {
+              planId: Number(planRaw.planId),
+              cycle: planRaw.cycle || planRaw.billingCycle,
+              startDate: planRaw.startDate || null,
+              endDate: planRaw.endDate || null,
+              autoRenew: body?.autoRenew !== false && planRaw?.autoRenew !== false,
+              nextInstallmentDate: body?.nextInstallmentDate || null,
+            },
+            itemBase: round2((planRow?.unitPrice || 0) * (planRow?.quantity || 1)),
+            itemDiscount: planRow?.discount || 0,
+            actorId: salespersonId,
+            allowAdditional: pIdx > 0,
+            keepActiveIds,
+          });
+          if (synced?.subscription?.id) {
+            keepActiveIds.push(synced.subscription.id);
+            if (pIdx === 0) createdInvoice.subscriptionId = synced.subscription.id;
+          }
+          planSyncs.push(synced);
+        }
+        planSync = planSyncs[0] || null;
       }
 
       if (shouldCreateProposal && typeof (tx as any).posProposal?.create === 'function') {
@@ -1236,18 +1248,68 @@ export class PosBillingService {
         },
       });
 
-      return { ...createdInvoice, subscriptionId: planSync?.subscription?.id ?? null, proposalId: planProposal?.id ?? null, payments: createdPayments, _planSync: planSync, _planProposal: planProposal };
+      return { ...createdInvoice, subscriptionId: planSync?.subscription?.id ?? null, proposalId: planProposal?.id ?? null, payments: createdPayments, _planSync: planSync, _planSyncs: planSyncs, _planProposal: planProposal };
     });
 
-    const { _planSync: planSync, _planProposal: planProposal, ...invoiceOut } = invoice as any;
-    if (planSync?.subscription) {
-      try {
-        await this.subscriptionService?.finalizePosPlanPurchase?.(planSync.subscription.id, planSync.activated, planSync.calendarDue);
-      } catch (_) {
-        // schedule generation / notification failures must never undo a completed payment
+    const { _planSync: planSync, _planSyncs: planSyncs = [], _planProposal: planProposal, ...invoiceOut } = invoice as any;
+    const syncList = Array.isArray(planSyncs) && planSyncs.length > 0 ? planSyncs : planSync ? [planSync] : [];
+    for (const s of syncList) {
+      if (s?.subscription) {
+        try {
+          await this.subscriptionService?.finalizePosPlanPurchase?.(s.subscription.id, s.activated, s.calendarDue);
+        } catch (_) {
+          // schedule generation / notification failures must never undo a completed payment
+        }
       }
     }
     return { invoice: invoiceOut, subscription: planSync?.subscription ?? null, proposal: planProposal ?? null, deduplicated: false };
+  }
+
+  /**
+   * Idempotent recovery: ensures an eligible POS order has its canonical subscription(s)
+   * activated (per policy) and missing calendar activities generated without duplicates.
+   */
+  async syncOrderCalendar(orderId: number, user: any) {
+    this.assertAdminOrStaff(user);
+    const invoice = await this.prisma.invoice.findFirst({
+      where: { id: Number(orderId), deletedAt: null },
+      include: { items: true, payments: true },
+    });
+    if (!invoice) throw new NotFoundException(`POS Order #${orderId} not found.`);
+
+    const settled = (invoice.payments || []).filter((p: any) =>
+      ['CONFIRMED', 'SUCCESS', 'PAID'].includes(String(p.status || '').toUpperCase()),
+    );
+    const latestLeg = settled[0] || {
+      id: 0,
+      amount: invoice.paidAmount || 0,
+      status: Number(invoice.paidAmount || 0) > 0 ? 'CONFIRMED' : 'PENDING',
+      paymentMethod: invoice.paymentMode || 'CASH',
+    };
+
+    const { syncPosInvoicePayment } = require('../subscription/pos-plan-sync.util');
+    const sync = await syncPosInvoicePayment(this.prisma, invoice.id, latestLeg);
+    const subIds: number[] = Array.isArray(sync?.subscriptionIds) && sync.subscriptionIds.length > 0
+      ? sync.subscriptionIds
+      : sync?.subscriptionId
+        ? [sync.subscriptionId]
+        : [];
+
+    for (const sid of subIds) {
+      await this.subscriptionService?.finalizePosPlanPurchase?.(
+        sid,
+        Boolean(sync.activated),
+        Boolean(sync.calendarDue),
+      );
+    }
+
+    return {
+      success: true,
+      invoiceId: invoice.id,
+      subscriptionIds: subIds,
+      activated: Boolean(sync?.activated),
+      calendarDue: Boolean(sync?.calendarDue),
+    };
   }
 
   async listOrders(query: any, user: any) {
