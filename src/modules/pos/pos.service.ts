@@ -646,6 +646,8 @@ export class PosService {
       paymentStatus?: string;
       fromDate?: string;
       toDate?: string;
+      datePreset?: string;
+      customerId?: number;
       leadId?: number;
       assignedEmployeeId?: number;
       createdById?: number;
@@ -663,6 +665,10 @@ export class PosService {
       deletedAt: null,
       ...(!isUserSuperAdmin(user) ? { tenantId } : {}),
     };
+
+    if (Number.isInteger(Number(query?.customerId)) && Number(query?.customerId) > 0) {
+      where.linkedCustomerId = Number(query.customerId);
+    }
 
     if (Number.isInteger(Number(query?.leadId)) && Number(query?.leadId) > 0) {
       where.leadId = Number(query.leadId);
@@ -697,6 +703,33 @@ export class PosService {
         }
       }
       if (Object.keys(where.createdAt).length === 0) delete where.createdAt;
+    } else if (query?.datePreset && String(query.datePreset).toUpperCase() !== 'ALL') {
+      const preset = String(query.datePreset).toUpperCase();
+      const now = new Date();
+      let start: Date | null = null;
+      let end: Date | null = null;
+      if (preset === 'TODAY') {
+        start = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+        end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      } else if (preset === 'YESTERDAY') {
+        const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+        start = new Date(y.getFullYear(), y.getMonth(), y.getDate(), 0, 0, 0, 0);
+        end = new Date(y.getFullYear(), y.getMonth(), y.getDate(), 23, 59, 59, 999);
+      } else if (preset === 'THIS_WEEK') {
+        const day = now.getDay();
+        const diff = day === 0 ? 6 : day - 1;
+        start = new Date(now.getFullYear(), now.getMonth(), now.getDate() - diff, 0, 0, 0, 0);
+        end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      } else if (preset === 'THIS_MONTH') {
+        start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+        end = new Date(now.getFullYear(), now.getMonth() + 1, 0, 23, 59, 59, 999);
+      } else if (preset === 'PREVIOUS_MONTH') {
+        start = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0);
+        end = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
+      }
+      if (start || end) {
+        where.createdAt = { ...(start ? { gte: start } : {}), ...(end ? { lte: end } : {}) };
+      }
     }
 
     if (query?.search && query.search.trim()) {
@@ -708,6 +741,8 @@ export class PosService {
         { customerEmail: { contains: s, mode: 'insensitive' } },
         { assignedEmployee: { firstName: { contains: s, mode: 'insensitive' } } },
         { assignedEmployee: { lastName: { contains: s, mode: 'insensitive' } } },
+        { createdBy: { firstName: { contains: s, mode: 'insensitive' } } },
+        { createdBy: { lastName: { contains: s, mode: 'insensitive' } } },
       ];
     }
 
