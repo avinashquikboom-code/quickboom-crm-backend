@@ -1992,7 +1992,9 @@ export class InvoiceService {
       throw new BadRequestException(`Gateway payment "${gwPayId}" is already recorded on this invoice.`);
     }
 
-    const receiptNo = `QUIKBOOM-RECEIPT-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}`;
+    const receiptNo = dto.pendingVerification
+      ? null
+      : `QUIKBOOM-RECEIPT-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
     const paymentDate = dto.paymentDate ? new Date(dto.paymentDate) : new Date();
 
     const resolvedCustomerId =
@@ -2155,26 +2157,73 @@ export class InvoiceService {
       where: { id: Number(paymentId), invoiceId: invoice.id },
     });
     if (!payment) throw new NotFoundException('Payment receipt not found.');
+    const paymentStatusUpper = String(payment.status || '').toUpperCase();
+    if (!['CONFIRMED', 'SUCCESS', 'PAID'].includes(paymentStatusUpper)) {
+      throw new BadRequestException(
+        `Payment receipt is not available for payment with status "${payment.status}".`,
+      );
+    }
+
+    // Compute point-in-time cumulative totals up to and including this payment
+    const confirmedPayments = await this.prisma.invoicePayment.findMany({
+      where: {
+        invoiceId: invoice.id,
+        status: { in: ['CONFIRMED', 'SUCCESS', 'PAID'] as any },
+      },
+      orderBy: [{ paymentDate: 'asc' }, { id: 'asc' }],
+    });
+    const currentAmount = roundCurrency(Number(payment.amount || 0));
+    let previouslyPaid = 0;
+    let foundSelf = false;
+    for (const cp of confirmedPayments) {
+      if (cp.id === payment.id) {
+        foundSelf = true;
+        break;
+      }
+      previouslyPaid = roundCurrency(previouslyPaid + Number(cp.amount || 0));
+    }
+    const totalPaidAtReceipt = foundSelf
+      ? roundCurrency(previouslyPaid + currentAmount)
+      : roundCurrency(Number(invoice.paidAmount || currentAmount));
+    const invoiceTotal = roundCurrency(Number(invoice.totalAmount || 0));
+    const remainingAtReceipt = Math.max(0, roundCurrency(invoiceTotal - totalPaidAtReceipt));
+    const statusAtReceipt =
+      remainingAtReceipt <= 0.01 ? 'PAID' : totalPaidAtReceipt > 0 ? 'PARTIALLY PAID' : 'PENDING';
+
+    const resolvedReceiptNo =
+      payment.receiptNo || `QUIKBOOM-RECEIPT-${new Date(payment.paymentDate || payment.createdAt).getFullYear()}-${String(payment.id).padStart(6, '0')}`;
 
     const pdfBuffer = await generateInvoicePaymentReceiptPdfBuffer({
-      receiptNo: payment.receiptNo || `QUIKBOOM-RECEIPT-${payment.id}`,
+      receiptNo: resolvedReceiptNo,
       invoiceNo: invoice.invoiceNo,
-      customerName: invoice.customer?.companyName || invoice.customer?.name || 'Customer',
+      customerName:
+        invoice.customer?.companyName ||
+        invoice.customer?.name ||
+        invoice.walkInName ||
+        'Customer',
       customerEmail: invoice.customer?.email || '',
+      customerPhone: invoice.customer?.phone || invoice.walkInPhone || '',
+      customerGstin:
+        (invoice as any).customerGstin ||
+        (invoice as any).gstNumber ||
+        invoice.customer?.gstin ||
+        null,
       planName: invoice.planName || 'CRM Subscription Plan',
       billingCycle: invoice.billingCycle || 'MONTHLY',
       items: invoice.items || [],
       paymentDate: payment.paymentDate || payment.createdAt,
-      amountPaid: Number(payment.amount || 0),
-      invoiceTotal: Number(invoice.totalAmount || 0),
-      totalPaidToDate: Number(invoice.paidAmount || payment.amount || 0),
-      remainingBalance: Number(invoice.balanceAmount || 0),
+      amountPaid: currentAmount,
+      previouslyPaid,
+      invoiceTotal,
+      totalPaidToDate: totalPaidAtReceipt,
+      remainingBalance: remainingAtReceipt,
+      paymentStatus: statusAtReceipt,
       paymentMode: payment.paymentMode,
       paymentMethod: payment.paymentMethod,
       transactionRef: payment.transactionRef,
     });
 
-    const filename = `${(payment.receiptNo || `QUIKBOOM-RECEIPT-${payment.id}`).replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
+    const filename = `${resolvedReceiptNo.replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`;
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader('Content-Length', pdfBuffer.length);
     res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);

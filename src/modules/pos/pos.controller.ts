@@ -99,6 +99,8 @@ export class PosController {
     @Query('paymentStatus') paymentStatus?: string,
     @Query('fromDate') fromDate?: string,
     @Query('toDate') toDate?: string,
+    @Query('datePreset') datePreset?: string,
+    @Query('customerId') customerId?: string,
     @Query('leadId') leadId?: string,
     @Query('assignedEmployeeId') assignedEmployeeId?: string,
     @Query('createdById') createdById?: string,
@@ -107,6 +109,7 @@ export class PosController {
     return this.posService.listProposals(
       {
         leadId: leadId ? Number(leadId) : undefined,
+        customerId: customerId ? Number(customerId) : undefined,
         page: page ? Number(page) : undefined,
         limit: limit ? Number(limit) : undefined,
         search,
@@ -114,6 +117,7 @@ export class PosController {
         paymentStatus,
         fromDate,
         toDate,
+        datePreset,
         assignedEmployeeId: assignedEmployeeId ? Number(assignedEmployeeId) : undefined,
         createdById: createdById ? Number(createdById) : undefined,
         branchName,

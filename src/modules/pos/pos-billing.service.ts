@@ -1757,7 +1757,7 @@ export class PosBillingService {
   }
 
   async generateProposalOnly(body: any, user: any) {
-    this.assertAdminOrStaff(user);
+    const posCtx = this.assertAdminOrStaff(user);
     const tenantId = this.resolveTenantId(user);
     const isSuper = isUserSuperAdmin(user);
     const rawItems = Array.isArray(body?.items) ? body.items : [];
@@ -1862,7 +1862,12 @@ export class PosBillingService {
       const propCustomerName = String(customer.companyName || customer.name || 'Customer').trim();
       const salespersonId = user?.id ? Number(user.id) : null;
       const storeName = String(body?.storeName || 'QB Suite Store').trim();
-      const branchName = String(body?.branchName || 'Main Branch').trim();
+      const enforcedBranch = this.assertBranchScope(posCtx, body?.branchName);
+      const branchName =
+        enforcedBranch ||
+        (!posCtx.canAccessAllBranches && posCtx.assignedBranch
+          ? posCtx.assignedBranch
+          : String(body?.branchName || 'Main Branch').trim());
 
       const planContent = await this.loadPlanContent(tx, taxCalc.items);
 

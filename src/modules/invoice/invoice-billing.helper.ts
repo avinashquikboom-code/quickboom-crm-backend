@@ -156,6 +156,7 @@ export async function generateInvoicePaymentReceiptPdfBuffer(params: {
   customerName: string;
   customerEmail?: string;
   customerPhone?: string;
+  customerGstin?: string | null;
   planName?: string;
   billingCycle?: string;
   items?: Array<{
@@ -173,9 +174,11 @@ export async function generateInvoicePaymentReceiptPdfBuffer(params: {
   paymentMethod: string;
   transactionRef?: string | null;
   amountPaid: number;
+  previouslyPaid?: number;
   invoiceTotal: number;
   totalPaidToDate: number;
   remainingBalance: number;
+  paymentStatus?: string;
 }): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margin: 45 });
@@ -209,8 +212,14 @@ export async function generateInvoicePaymentReceiptPdfBuffer(params: {
     );
 
     doc.font('Helvetica-Bold').fontSize(10).fillColor('#111827').text('Received From:', 340, yStart);
+    const customerLines = [
+      params.customerName,
+      params.customerEmail || '',
+      params.customerPhone || '',
+      params.customerGstin ? `GSTIN: ${params.customerGstin}` : '',
+    ].filter(Boolean);
     doc.font('Helvetica').fontSize(9.5).fillColor('#374151').text(
-      `${params.customerName}\n${params.customerEmail || ''}\n${params.customerPhone || ''}`.trim(),
+      customerLines.join('\n'),
       340,
       yStart + 16,
       { width: 205 },
@@ -218,21 +227,23 @@ export async function generateInvoicePaymentReceiptPdfBuffer(params: {
 
     // Summary Box
     const boxY = 195;
-    doc.roundedRect(45, boxY, 505, 95, 8).fillAndStroke('#F0FDF4', '#BBF7D0');
-    doc.fillColor('#166534').font('Helvetica-Bold').fontSize(10).text('AMOUNT RECEIVED', 65, boxY + 18);
-    doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(24).text(formatInrCurrency(params.amountPaid), 65, boxY + 36);
-    doc.fillColor('#15803D').font('Helvetica').fontSize(9.5).text(
-      `Payment Date: ${new Date(params.paymentDate).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })}`,
+    doc.roundedRect(45, boxY, 505, 102, 8).fillAndStroke('#F0FDF4', '#BBF7D0');
+    doc.fillColor('#166534').font('Helvetica-Bold').fontSize(10).text('AMOUNT RECEIVED', 65, boxY + 16);
+    doc.fillColor('#14532D').font('Helvetica-Bold').fontSize(24).text(formatInrCurrency(params.amountPaid), 65, boxY + 34);
+    doc.fillColor('#15803D').font('Helvetica').fontSize(9).text(
+      `Payment Date: ${new Date(params.paymentDate).toLocaleString('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' })}`,
       65,
-      boxY + 68,
+      boxY + 66,
     );
 
-    doc.fillColor('#374151').font('Helvetica-Bold').fontSize(9.5).text('Invoice Reference:', 330, boxY + 20);
-    doc.font('Helvetica').text(params.invoiceNo, 440, boxY + 20);
-    doc.font('Helvetica-Bold').text('Payment Mode:', 330, boxY + 38);
-    doc.font('Helvetica').text(`${params.paymentMode} (${params.paymentMethod})`, 440, boxY + 38);
-    doc.font('Helvetica-Bold').text('Transaction Ref:', 330, boxY + 56);
-    doc.font('Helvetica').text(params.transactionRef || '—', 440, boxY + 56);
+    doc.fillColor('#374151').font('Helvetica-Bold').fontSize(9).text('Invoice Reference:', 325, boxY + 16);
+    doc.font('Helvetica').text(params.invoiceNo, 430, boxY + 16);
+    doc.font('Helvetica-Bold').text('Payment Mode:', 325, boxY + 34);
+    doc.font('Helvetica').text(`${params.paymentMode} (${params.paymentMethod})`, 430, boxY + 34);
+    doc.font('Helvetica-Bold').text('Transaction Ref:', 325, boxY + 52);
+    doc.font('Helvetica').text(params.transactionRef || '—', 430, boxY + 52);
+    doc.font('Helvetica-Bold').text('Payment Status:', 325, boxY + 70);
+    doc.font('Helvetica-Bold').fillColor('#166534').text(params.paymentStatus || (params.remainingBalance <= 0.01 ? 'PAID' : 'PARTIALLY PAID'), 430, boxY + 70);
 
     // Breakdown Table (All purchased plans/items)
     const drawPlanHeader = (yPos: number) => {
@@ -281,8 +292,13 @@ export async function generateInvoicePaymentReceiptPdfBuffer(params: {
       curY = 45;
     }
     curY += 8;
+    const previouslyPaid =
+      params.previouslyPaid != null
+        ? params.previouslyPaid
+        : Math.max(0, Number(params.totalPaidToDate || 0) - Number(params.amountPaid || 0));
     const summaryRows: Array<[string, string]> = [
       ['Invoice Total', formatInrCurrency(params.invoiceTotal)],
+      ['Previously Paid', formatInrCurrency(previouslyPaid)],
       ['This Payment Settled', formatInrCurrency(params.amountPaid)],
       ['Total Paid to Date', formatInrCurrency(params.totalPaidToDate)],
       ['Remaining Outstanding Balance', formatInrCurrency(params.remainingBalance)],
