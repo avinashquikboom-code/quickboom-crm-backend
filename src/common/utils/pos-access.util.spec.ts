@@ -1,4 +1,6 @@
 import { ForbiddenException } from '@nestjs/common';
+import { Reflector } from '@nestjs/core';
+import { PermissionsGuard } from '../guards/permissions.guard';
 import { assertPosScopeAccess, resolvePosAccessContext } from './pos-access.util';
 
 describe('pos-access.util', () => {
@@ -113,5 +115,49 @@ describe('pos-access.util', () => {
       },
     });
     expect(denied.authorized).toBe(false);
+  });
+});
+
+describe('PermissionsGuard POS_ONLY scope', () => {
+  const makeContext = (user: any) =>
+    ({
+      getHandler: () => ({}),
+      getClass: () => ({}),
+      switchToHttp: () => ({ getRequest: () => ({ user }) }),
+    }) as any;
+
+  it('allows authorized POS_ONLY session on CUSTOMER_INVOICES:DOWNLOAD and blocks non-POS Admin modules', () => {
+    const posUser = {
+      id: 3,
+      role: 'Field Sales Executive',
+      roles: ['Field Sales Executive'],
+      posScope: 'POS_ONLY',
+      permissions: [],
+      employee: {
+        id: 2,
+        customerId: 2,
+        status: 'ACTIVE',
+        branch: 'Head Office',
+        employeeModuleOverrides: [{ moduleKey: 'POS', override: 'ALLOW' }],
+      },
+    };
+
+    const allowDownloadReflector = {
+      getAllAndOverride: jest
+        .fn()
+        .mockReturnValueOnce(false)
+        .mockReturnValueOnce([{ module: 'CUSTOMER_INVOICES', action: 'DOWNLOAD' }]),
+    } as unknown as Reflector;
+    expect(new PermissionsGuard(allowDownloadReflector).canActivate(makeContext(posUser))).toBe(true);
+
+    const adminModuleReflector = {
+      getAllAndOverride: jest
+        .fn()
+        .mockReturnValueOnce(false)
+        .mockReturnValueOnce([{ module: 'CUSTOMERS', action: 'VIEW' }]),
+    } as unknown as Reflector;
+    expect(() => new PermissionsGuard(adminModuleReflector).canActivate(makeContext(posUser))).toThrow(
+      ForbiddenException,
+    );
   });
 });
