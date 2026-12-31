@@ -757,6 +757,7 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
       permissions: Array.from(permissionsMap.values()),
       employee: user.employee || null,
       customer: user.customer || null,
+      posScope: (payload as any)?.posScope || null,
     };
   }
 }

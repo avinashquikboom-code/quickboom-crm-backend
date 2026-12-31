@@ -386,3 +386,22 @@ export class AdminForcePasswordChangeDto {
   @IsBoolean()
   forcePasswordChange: boolean;
 }
+
+export class AdminSetPosPasswordDto {
+  @ApiProperty({ example: '123456' })
+  @IsString()
+  @IsNotEmpty({ message: 'POS password is required.' })
+  @MinLength(4, { message: 'POS password must be at least 4 characters long.' })
+  @MaxLength(72, { message: 'POS password must not exceed 72 characters.' })
+  newPassword: string;
+
+  @ApiProperty({ example: '123456' })
+  @IsString()
+  @IsNotEmpty({ message: 'Confirm POS password is required.' })
+  confirmPassword: string;
+
+  @ApiPropertyOptional({ enum: ['SET', 'RESET'], example: 'SET' })
+  @IsOptional()
+  @IsEnum(['SET', 'RESET'])
+  mode?: 'SET' | 'RESET';
+}

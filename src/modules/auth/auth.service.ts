@@ -15,10 +15,12 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { PrismaService } from '../../prisma/prisma.service';
+import { resolvePosAccessContext } from '../../common/utils/pos-access.util';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
 import {
   LoginDto,
+  PosLoginDto,
   RegisterCustomerDto,
   RegisterEmployeeDto,
   RefreshTokenDto,
@@ -703,6 +705,188 @@ export class AuthService {
       });
     }
     return matches[0] ?? null;
+  }
+
+  async loginPos(dto: PosLoginDto) {
+    const rawIdentifier = String(dto.identifier || dto.email || dto.employeeId || '').trim();
+    const password = String(dto.password || '');
+
+    if (!rawIdentifier || !password) {
+      throw new BadRequestException('Employee ID or Email Address and password are required.');
+    }
+
+    this.assertLoginRateLimit(rawIdentifier.toLowerCase());
+
+    const isEmailInput = rawIdentifier.includes('@');
+    const numericEmpId = !isEmailInput && /^\d+$/.test(rawIdentifier) ? Number(rawIdentifier) : null;
+
+    const whereClause = isEmailInput
+      ? {
+          OR: [
+            { email: { equals: rawIdentifier, mode: 'insensitive' as const } },
+            { user: { email: { equals: rawIdentifier, mode: 'insensitive' as const } } },
+          ],
+        }
+      : {
+          OR: [
+            { employeeCode: { equals: rawIdentifier, mode: 'insensitive' as const } },
+            ...(numericEmpId && numericEmpId > 0 ? [{ id: numericEmpId }] : []),
+          ],
+        };
+
+    const empCandidates = await this.prisma.employee.findMany({
+      where: whereClause,
+      include: {
+        designation: { select: { id: true, name: true } },
+        department: { select: { id: true, name: true } },
+        employeeModuleOverrides: true,
+        user: {
+          include: {
+            userRoles: {
+              include: {
+                role: {
+                  include: {
+                    rolePermissions: { include: { permission: true } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+
+    if (!empCandidates || empCandidates.length === 0) {
+      throw new UnauthorizedException('Invalid Employee ID / Email Address or password.');
+    }
+
+    // Verify POS password (dedicated posPasswordHash when configured, else regular passwordHash)
+    let matchedEmployee: any = null;
+    for (const candidate of empCandidates) {
+      const usr = candidate.user;
+      const hashToCheck = candidate.posPasswordHash || usr?.passwordHash;
+      if (!usr || usr.deletedAt || !hashToCheck) continue;
+      const ok = await bcrypt.compare(password, hashToCheck);
+      if (ok) {
+        matchedEmployee = candidate;
+        break;
+      }
+    }
+
+    if (!matchedEmployee) {
+      throw new UnauthorizedException('Invalid Employee ID / Email Address or password.');
+    }
+
+    const user = matchedEmployee.user;
+
+    if (String(matchedEmployee.status || '').toUpperCase() !== 'ACTIVE' || !user.isActive) {
+      throw new ForbiddenException(
+        'Your employee account is inactive or disabled. Please contact your administrator.',
+      );
+    }
+
+    const roles: string[] = [];
+    const perms: Array<{ module: string; action: string }> = [];
+    let primaryRole = 'EMPLOYEE';
+    let primaryRoleType: any = 'CUSTOM';
+    let roleId: number | null = null;
+
+    for (const ur of user.userRoles || []) {
+      if (ur?.role?.name) {
+        roles.push(String(ur.role.name));
+        if (!roleId) {
+          roleId = ur.role.id;
+          primaryRole = ur.role.name;
+          primaryRoleType = ur.role.type;
+        }
+      }
+      if (ur?.role?.type) {
+        roles.push(String(ur.role.type));
+      }
+      for (const rp of ur?.role?.rolePermissions || []) {
+        if (rp?.permission) {
+          perms.push({
+            module: String(rp.permission.module || '').toUpperCase(),
+            action: String(rp.permission.action || '').toUpperCase(),
+          });
+        }
+      }
+    }
+
+    const posContext = resolvePosAccessContext({
+      ...user,
+      role: primaryRole,
+      roles,
+      permissions: perms,
+      employee: matchedEmployee,
+    });
+
+    if (!posContext.authorized) {
+      throw new ForbiddenException(
+        posContext.reason || 'Access restricted. Allow POS Login is not enabled for this employee.',
+      );
+    }
+
+    const tokens = await this.generateTokens(
+      user.id,
+      posContext.customerId,
+      user.email,
+      primaryRole,
+      primaryRoleType,
+      roleId,
+      { rememberMe: Boolean(dto.rememberMe) },
+    );
+
+    const posScope = posContext.isAdmin ? null : 'POS_ONLY';
+    let accessToken = tokens.accessToken;
+    if (posScope) {
+      const accessExpiresIn =
+        this.configService.get('JWT_ACCESS_EXPIRES_IN') ||
+        this.configService.get('JWT_EXPIRATION') ||
+        '15m';
+      const accessSecret = (
+        this.configService.get<string>('JWT_SECRET') ||
+        process.env.JWT_SECRET ||
+        'quikboom_super_secret_jwt_access_key_2026'
+      )
+        .replace(/^["']|["']$/g, '')
+        .trim();
+
+      accessToken = this.jwtService.sign(
+        {
+          sub: user.id,
+          userId: user.id,
+          customerId: posContext.customerId,
+          email: user.email,
+          role: primaryRole,
+          roleType: primaryRoleType,
+          roleId,
+          posScope,
+        },
+        { secret: accessSecret, expiresIn: accessExpiresIn },
+      );
+    }
+
+    return {
+      user: {
+        id: user.id,
+        email: user.email,
+        firstName: matchedEmployee.firstName || user.firstName,
+        lastName: matchedEmployee.lastName || user.lastName,
+        customerId: posContext.customerId,
+        role: primaryRole,
+        roles,
+        posScope,
+        posContext,
+      },
+      tokens: {
+        ...tokens,
+        accessToken,
+      },
+      accessToken,
+      refreshToken: tokens.refreshToken,
+      posContext,
+    };
   }
 
   async login(

@@ -14,6 +14,7 @@ import {
   SendInvoiceCommunicationDto,
 } from './dto/invoice.dto';
 import { InvoiceStatus, WorkStatus } from '@prisma/client';
+import { assertPosScopeAccess } from '../../common/utils/pos-access.util';
 import { isUserSuperAdmin, isUserAdmin, isUserAdminOrStaff } from '../../common/utils/role.util';
 import { Response } from 'express';
 import * as fs from 'fs';
@@ -1900,6 +1901,19 @@ export class InvoiceService {
 
   async recordPayment(customerId: number | string, id: number | string, dto: RecordInvoicePaymentDto, user: any) {
     const invoice = await this.findOne(customerId, id, user);
+    if (String(user?.posScope || '').toUpperCase() === 'POS_ONLY') {
+      const posCtx = assertPosScopeAccess(user, 'RECORD_PAYMENT');
+      if (
+        !posCtx.canAccessAllBranches &&
+        posCtx.assignedBranch &&
+        invoice.branchName &&
+        String(invoice.branchName).trim().toLowerCase() !== posCtx.assignedBranch.toLowerCase()
+      ) {
+        throw new ForbiddenException(
+          `Access denied for branch "${invoice.branchName}". Your assigned branch is "${posCtx.assignedBranch}".`,
+        );
+      }
+    }
     const amount = roundCurrency(Number(dto.amount));
     if (!amount || amount <= 0) {
       throw new BadRequestException('Payment amount must be greater than zero.');

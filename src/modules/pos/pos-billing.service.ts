@@ -26,6 +26,11 @@ import {
   isUserAdminOrStaff,
   isUserSuperAdmin,
 } from '../../common/utils/role.util';
+import {
+  assertPosScopeAccess,
+  PosAccessContext,
+  PosAction,
+} from '../../common/utils/pos-access.util';
 
 const round2 = (v: any) =>
   Math.round((Number(v || 0) + Number.EPSILON) * 100) / 100;
@@ -88,12 +93,26 @@ export class PosBillingService {
     @Optional() private readonly auditLogService?: AuditLogService,
   ) {}
 
-  private assertAdminOrStaff(user: any) {
-    if (!isUserSuperAdmin(user) && !isUserAdminOrStaff(user)) {
+  private assertAdminOrStaff(user: any, action: PosAction = 'VIEW'): PosAccessContext {
+    return assertPosScopeAccess(user, action);
+  }
+
+  private assertBranchScope(posCtx: PosAccessContext, requestedBranch?: string | null): string | null {
+    if (posCtx.canAccessAllBranches || !posCtx.assignedBranch) {
+      return requestedBranch ? String(requestedBranch).trim() : null;
+    }
+    const assigned = posCtx.assignedBranch;
+    if (
+      requestedBranch &&
+      String(requestedBranch).trim() &&
+      String(requestedBranch).trim().toUpperCase() !== 'ALL' &&
+      String(requestedBranch).trim().toLowerCase() !== assigned.toLowerCase()
+    ) {
       throw new ForbiddenException(
-        'Only authorized Admin or Staff users can access Point of Sale.',
+        `Access denied for branch "${requestedBranch}". Your assigned branch is "${assigned}".`,
       );
     }
+    return assigned;
   }
 
   private resolveTenantId(user: any): number {
@@ -1316,17 +1335,19 @@ export class PosBillingService {
   }
 
   async listOrders(query: any, user: any) {
-    this.assertAdminOrStaff(user);
+    const posCtx = this.assertAdminOrStaff(user, 'VIEW');
     const isSuper = isUserSuperAdmin(user);
     const tenantId = this.resolveTenantId(user);
+    const enforcedBranch = this.assertBranchScope(posCtx, query?.branchName);
 
     const where: any = {
       deletedAt: null,
       source: query?.source && query.source !== 'ALL' ? String(query.source) : 'POS',
     };
 
-    if (!isSuper && !isUserAdmin(user)) {
-      where.salespersonId = Number(user?.id) || undefined;
+    if (!isSuper && !isUserAdmin(user) && !posCtx.canAccessAllBranches) {
+      // Branch-scoped POS employees see their assigned branch orders for their tenant
+      if (tenantId > 1) where.customerId = tenantId;
     } else if (!isSuper && query?.customerId) {
       where.customerId = Number(query.customerId);
     } else if (query?.customerId && Number(query.customerId) > 0) {
@@ -1340,7 +1361,9 @@ export class PosBillingService {
     if (query?.storeName && query.storeName !== 'ALL') {
       where.storeName = String(query.storeName);
     }
-    if (query?.branchName && query.branchName !== 'ALL') {
+    if (enforcedBranch && enforcedBranch.toUpperCase() !== 'ALL') {
+      where.branchName = { equals: enforcedBranch, mode: 'insensitive' };
+    } else if (query?.branchName && query.branchName !== 'ALL') {
       where.branchName = String(query.branchName);
     }
     if (query?.assignedEmployeeId && Number(query.assignedEmployeeId) > 0) {
@@ -1516,7 +1539,7 @@ export class PosBillingService {
   }
 
   async getOrderById(id: number, user: any) {
-    this.assertAdminOrStaff(user);
+    const posCtx = this.assertAdminOrStaff(user, 'VIEW');
     const invoice = await this.prisma.invoice.findFirst({
       where: { id, deletedAt: null },
       include: {
@@ -1540,6 +1563,9 @@ export class PosBillingService {
     });
     if (!invoice) {
       throw new NotFoundException(`POS Order / Invoice #${id} not found.`);
+    }
+    if (invoice.branchName) {
+      this.assertBranchScope(posCtx, invoice.branchName);
     }
     const amounts = this.computeCanonicalOrderAmounts(invoice);
     const payDisplay = this.resolveOrderPaymentDisplay(invoice, amounts.remainingAmount);

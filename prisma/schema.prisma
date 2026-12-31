@@ -1623,6 +1623,8 @@ model Employee {
   updatedAt                   DateTime                           @updatedAt
   mobileLoginEnabled          Boolean                            @default(true)
   permissionsUpdatedAt        DateTime                           @default(now())
+  posPasswordHash             String?
+  posPasswordUpdatedAt        DateTime?
   officeId                    Int?
   shiftId                     Int?
   workMode                    String                             @default("IN_OFFICE")
