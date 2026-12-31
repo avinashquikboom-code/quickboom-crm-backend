@@ -311,9 +311,22 @@ export class PosBillingService {
           select: {
             id: true,
             name: true,
+            code: true,
             commissionEnabled: true,
             commissionType: true,
             commissionRate: true,
+          },
+        },
+        user: {
+          select: {
+            id: true,
+            isActive: true,
+            deletedAt: true,
+            userRoles: {
+              include: {
+                role: { select: { id: true, name: true, type: true } },
+              },
+            },
           },
         },
         commissionConfig: {
@@ -344,14 +357,38 @@ export class PosBillingService {
 
     const eligible = employees
       .filter((emp: any) => {
-        const dept = String(emp.department?.name || '').toLowerCase();
-        const desig = String(emp.designation?.name || '').toLowerCase();
-        const isSalesOrTele =
-          /tele|sales|bpo|crm|growth|business|marketing|account/.test(dept) ||
-          /tele|sales|bpo|crm|growth|exec|manager|lead/.test(desig) ||
-          Boolean(emp.commissionConfig) ||
-          Boolean(emp.designation?.commissionEnabled);
-        return isSalesOrTele;
+        if (emp.user && (emp.user.deletedAt || !emp.user.isActive)) {
+          return false;
+        }
+        const userRoles = Array.isArray(emp.user?.userRoles) ? emp.user.userRoles : [];
+        const isAdminRole = userRoles.some((ur: any) => {
+          const rType = String(ur?.role?.type || '').trim().toUpperCase();
+          const rName = String(ur?.role?.name || '').trim().toUpperCase().replace(/[\s-]+/g, '_');
+          return (
+            rType === 'SUPER_ADMIN' ||
+            rType === 'ADMIN' ||
+            rType === 'TENANT_ADMIN' ||
+            rType === 'CUSTOMER_ADMIN' ||
+            rName === 'SUPER_ADMIN' ||
+            rName === 'SUPER_ADMINISTRATOR' ||
+            rName === 'ADMIN'
+          );
+        });
+        if (isAdminRole) return false;
+
+        const desigCode = String(emp.designation?.code || '').trim().toUpperCase();
+        const desigName = String(emp.designation?.name || '').trim().toUpperCase();
+        const hasTelecallerDesignation =
+          desigCode === 'TELECL' ||
+          desigCode === 'TELECALLER' ||
+          desigName === 'TELECALLER';
+
+        const hasTelecallerRole = userRoles.some((ur: any) => {
+          const rName = String(ur?.role?.name || '').trim().toUpperCase();
+          return rName === 'TELECALLER';
+        });
+
+        return hasTelecallerDesignation || hasTelecallerRole;
       })
       .map((emp: any) => {
         let commissionSummary: {

@@ -1829,6 +1829,25 @@ export class InvoiceService {
     console.log(`[PDF_REQUEST]\ndocumentType: INVOICE\ndocumentId: ${id}`);
     try {
       const invoiceRecord = await this.findOne(customerId, id, user);
+      if (String(user?.posScope || '').toUpperCase() === 'POS_ONLY') {
+        const posCtx = assertPosScopeAccess(user, 'VIEW');
+        const isPosDoc =
+          String(invoiceRecord.source || '').toUpperCase() === 'POS' ||
+          Boolean(invoiceRecord.posProposalId);
+        if (!isPosDoc) {
+          throw new ForbiddenException('POS-only session can only download POS invoices.');
+        }
+        if (
+          !posCtx.canAccessAllBranches &&
+          posCtx.assignedBranch &&
+          invoiceRecord.branchName &&
+          String(invoiceRecord.branchName).trim().toLowerCase() !== posCtx.assignedBranch.toLowerCase()
+        ) {
+          throw new ForbiddenException(
+            `Access denied for branch "${invoiceRecord.branchName}". Your assigned branch is "${posCtx.assignedBranch}".`,
+          );
+        }
+      }
       const invoiceNo = invoiceRecord.invoiceNo || `INV-${invoiceRecord.id}`;
       const safeInvoiceNo = invoiceNo.replace(/[^a-zA-Z0-9_-]/g, '_');
 
@@ -2113,6 +2132,25 @@ export class InvoiceService {
 
   async getPaymentReceiptPdf(customerId: number | string, id: number | string, paymentId: number | string, user: any, res: Response) {
     const invoice = await this.findOne(customerId, id, user);
+    if (String(user?.posScope || '').toUpperCase() === 'POS_ONLY') {
+      const posCtx = assertPosScopeAccess(user, 'VIEW');
+      const isPosDoc =
+        String(invoice.source || '').toUpperCase() === 'POS' ||
+        Boolean(invoice.posProposalId);
+      if (!isPosDoc) {
+        throw new ForbiddenException('POS-only session can only download POS payment receipts.');
+      }
+      if (
+        !posCtx.canAccessAllBranches &&
+        posCtx.assignedBranch &&
+        invoice.branchName &&
+        String(invoice.branchName).trim().toLowerCase() !== posCtx.assignedBranch.toLowerCase()
+      ) {
+        throw new ForbiddenException(
+          `Access denied for branch "${invoice.branchName}". Your assigned branch is "${posCtx.assignedBranch}".`,
+        );
+      }
+    }
     const payment = await this.prisma.invoicePayment.findFirst({
       where: { id: Number(paymentId), invoiceId: invoice.id },
     });

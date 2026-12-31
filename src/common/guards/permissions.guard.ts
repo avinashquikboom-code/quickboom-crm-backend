@@ -1,6 +1,7 @@
 import { Injectable, CanActivate, ExecutionContext, ForbiddenException } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
 import { PERMISSIONS_KEY, RequiredPermission } from '../decorators/permissions.decorator';
+import { resolvePosAccessContext } from '../utils/pos-access.util';
 
 @Injectable()
 export class PermissionsGuard implements CanActivate {
@@ -34,6 +35,18 @@ export class PermissionsGuard implements CanActivate {
         const mod = String(p.module || '').toUpperCase();
         return mod === 'POS' || mod === 'POINT_OF_SALE';
       });
+      const isPosInvoiceDownload =
+        requiredPermissions.length === 1 &&
+        String(requiredPermissions[0]?.module || '').toUpperCase() === 'CUSTOMER_INVOICES' &&
+        String(requiredPermissions[0]?.action || '').toUpperCase() === 'DOWNLOAD';
+
+      if (isPosInvoiceDownload) {
+        const posCtx = resolvePosAccessContext(user);
+        if (!posCtx.authorized) {
+          throw new ForbiddenException(posCtx.reason || 'POS terminal permission required.');
+        }
+        return true;
+      }
       if (!allowsPos) {
         throw new ForbiddenException('POS-only session cannot access Admin modules.');
       }
