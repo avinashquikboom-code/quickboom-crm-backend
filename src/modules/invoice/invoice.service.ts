@@ -1851,6 +1851,28 @@ export class InvoiceService {
       const invoiceNo = invoiceRecord.invoiceNo || `INV-${invoiceRecord.id}`;
       const safeInvoiceNo = invoiceNo.replace(/[^a-zA-Z0-9_-]/g, '_');
 
+      // Enforce Final Tax Invoice lifecycle for POS orders: only allow download after full payment
+      const isPosOrder =
+        String(invoiceRecord.source || '').toUpperCase() === 'POS' ||
+        Boolean(invoiceRecord.posProposalId);
+      if (isPosOrder) {
+        const calc = this.financialMetrics
+          ? this.financialMetrics.computeAuthoritativeInvoice(invoiceRecord)
+          : {
+              paidAmount: Number(invoiceRecord.paidAmount || 0),
+              balanceAmount: Number(invoiceRecord.balanceAmount ?? invoiceRecord.totalAmount ?? 0),
+              status: invoiceRecord.status,
+            };
+        const isFullyPaid =
+          String(calc.status || invoiceRecord.status || '').toUpperCase() === 'PAID' &&
+          Number(calc.balanceAmount || 0) <= 0.01;
+        if (!isFullyPaid) {
+          throw new ForbiddenException(
+            'Final Tax Invoice is generated only after full payment is received. Please use Payment Receipts for partial payments.',
+          );
+        }
+      }
+
       const pdfBuffer = await this.generateInvoicePdfBuffer(invoiceRecord, invoiceNo);
 
       if (!pdfBuffer || pdfBuffer.length === 0 || pdfBuffer.toString('utf8', 0, 5) !== '%PDF-') {

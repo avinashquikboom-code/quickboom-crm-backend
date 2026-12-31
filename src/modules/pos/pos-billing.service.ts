@@ -1529,6 +1529,9 @@ export class PosBillingService {
         paidAmount: amounts.paidAmount,
         balanceAmount: amounts.remainingAmount,
         remainingAmount: amounts.remainingAmount,
+        finalInvoiceAvailable:
+          amounts.remainingAmount <= 0.01 &&
+          String(inv.status || '').toUpperCase() === 'PAID',
         paymentModeDisplay: payDisplay.paymentModeDisplay,
         paymentMethodBreakdown: payDisplay.paymentMethodBreakdown,
         customerDisplayName: this.resolveOrderCustomerDisplayName(inv),
@@ -1612,6 +1615,9 @@ export class PosBillingService {
       paidAmount: amounts.paidAmount,
       balanceAmount: amounts.remainingAmount,
       remainingAmount: amounts.remainingAmount,
+      finalInvoiceAvailable:
+        amounts.remainingAmount <= 0.01 &&
+        String(invoice.status || '').toUpperCase() === 'PAID',
       paymentModeDisplay: payDisplay.paymentModeDisplay,
       paymentMethodBreakdown: payDisplay.paymentMethodBreakdown,
       customerDisplayName: this.resolveOrderCustomerDisplayName(invoice),
