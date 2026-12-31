@@ -29,6 +29,16 @@ export class PermissionsGuard implements CanActivate {
       throw new ForbiddenException('Access denied');
     }
 
+    if (String(user.posScope || '').toUpperCase() === 'POS_ONLY') {
+      const allowsPos = requiredPermissions.some((p) => {
+        const mod = String(p.module || '').toUpperCase();
+        return mod === 'POS' || mod === 'POINT_OF_SALE';
+      });
+      if (!allowsPos) {
+        throw new ForbiddenException('POS-only session cannot access Admin modules.');
+      }
+    }
+
     const userRoles: string[] = Array.isArray(user.roles)
       ? user.roles.map((r: any) => String(r).toUpperCase().replace(/\s+/g, '_'))
       : (user.role ? [String(user.role).toUpperCase().replace(/\s+/g, '_')] : []);

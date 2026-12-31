@@ -3,6 +3,7 @@ import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagg
 import { AuthService } from './auth.service';
 import {
   LoginDto,
+  PosLoginDto,
   RegisterCustomerDto,
   RegisterEmployeeDto,
   RefreshTokenDto,
@@ -130,6 +131,14 @@ export class AuthController {
   @ApiOperation({ summary: 'Super Admin login for Admin Panel' })
   async adminLogin(@Body() dto: LoginDto) {
     return this.authService.login(dto, 'ADMIN');
+  }
+
+  @Public()
+  @Post('pos/login')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'POS Terminal login for authorized POS employees' })
+  async posLogin(@Body() dto: PosLoginDto) {
+    return this.authService.loginPos(dto);
   }
 
   @Public()

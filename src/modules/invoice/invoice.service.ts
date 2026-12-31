@@ -1,6 +1,6 @@
 import { ModuleRef } from '@nestjs/core';
 import { syncPosInvoicePayment } from '../subscription/pos-plan-sync.util';
-import { Injectable, NotFoundException, UnauthorizedException, ForbiddenException, BadRequestException, Optional } from '@nestjs/common';
+import { Injectable, Logger, NotFoundException, UnauthorizedException, ForbiddenException, BadRequestException, Optional } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
 import {
   CreateInvoiceDto,
@@ -14,6 +14,7 @@ import {
   SendInvoiceCommunicationDto,
 } from './dto/invoice.dto';
 import { InvoiceStatus, WorkStatus } from '@prisma/client';
+import { assertPosScopeAccess } from '../../common/utils/pos-access.util';
 import { isUserSuperAdmin, isUserAdmin, isUserAdminOrStaff } from '../../common/utils/role.util';
 import { Response } from 'express';
 import * as fs from 'fs';
@@ -58,6 +59,8 @@ export const INVOICE_ISSUER = Object.freeze({
 
 @Injectable()
 export class InvoiceService {
+  private readonly logger = new Logger(InvoiceService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     @Optional() private readonly emailService?: EmailService,
@@ -1898,6 +1901,19 @@ export class InvoiceService {
 
   async recordPayment(customerId: number | string, id: number | string, dto: RecordInvoicePaymentDto, user: any) {
     const invoice = await this.findOne(customerId, id, user);
+    if (String(user?.posScope || '').toUpperCase() === 'POS_ONLY') {
+      const posCtx = assertPosScopeAccess(user, 'RECORD_PAYMENT');
+      if (
+        !posCtx.canAccessAllBranches &&
+        posCtx.assignedBranch &&
+        invoice.branchName &&
+        String(invoice.branchName).trim().toLowerCase() !== posCtx.assignedBranch.toLowerCase()
+      ) {
+        throw new ForbiddenException(
+          `Access denied for branch "${invoice.branchName}". Your assigned branch is "${posCtx.assignedBranch}".`,
+        );
+      }
+    }
     const amount = roundCurrency(Number(dto.amount));
     if (!amount || amount <= 0) {
       throw new BadRequestException('Payment amount must be greater than zero.');
@@ -2054,17 +2070,32 @@ export class InvoiceService {
           // Resolved lazily: SubscriptionModule already imports InvoiceModule (avoids a module cycle).
           const { SubscriptionService } = require('../subscription/subscription.service');
           const subs = this.moduleRef?.get(SubscriptionService, { strict: false });
+          if (!subs?.finalizePosPlanPurchase) {
+            throw new Error('SubscriptionService.finalizePosPlanPurchase unavailable via ModuleRef');
+          }
           for (const target of targets) {
             if (target.activated || target.calendarDue) {
-              await subs?.finalizePosPlanPurchase?.(
+              await subs.finalizePosPlanPurchase(
                 target.subscriptionId,
                 Boolean(target.activated),
                 Boolean(target.calendarDue),
               );
             }
           }
-        } catch (_) {
-          // side effects must never fail a recorded payment
+        } catch (err: any) {
+          this.logger?.error?.(
+            `[POS_PAYMENT_FINALIZE_ERROR] invoiceId=${invoice.id} customerId=${invoice.customerId} targets=${JSON.stringify(targets.map((t) => t.subscriptionId))} error=${err?.message}`,
+            err?.stack,
+          );
+          const failedSubIds = targets.filter((t) => t.calendarDue).map((t) => t.subscriptionId);
+          if (failedSubIds.length > 0) {
+            await this.prisma.customerSubscription
+              .updateMany({
+                where: { id: { in: failedSubIds }, calendarGenerationStatus: { not: 'CANCELLED' } },
+                data: { calendarGenerationStatus: 'FAILED' },
+              })
+              .catch(() => null);
+          }
         }
       }
     }

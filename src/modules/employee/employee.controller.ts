@@ -20,6 +20,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import {
   AdminForcePasswordChangeDto,
   AdminSetEmployeePasswordDto,
+  AdminSetPosPasswordDto,
   CreateEmployeeDto,
   UpdateEmployeeDto,
 } from './dto/employee.dto';
@@ -522,6 +523,9 @@ export class EmployeeController {
     @Query('customerId') customerIdQuery?: string,
   ) {
     const isSuperAdmin = isUserSuperAdmin(user);
+    if (!isSuperAdmin && !isUserAdmin(user)) {
+      throw new ForbiddenException('Only administrators can modify employee permissions.');
+    }
     const targetCustomerId = isSuperAdmin ? (customerIdQuery || customerId) : user?.customerId;
 
     if (!isSuperAdmin && !targetCustomerId) {
@@ -551,6 +555,9 @@ export class EmployeeController {
     @Query('customerId') customerIdQuery?: string,
   ) {
     const isSuperAdmin = isUserSuperAdmin(user);
+    if (!isSuperAdmin && !isUserAdmin(user)) {
+      throw new ForbiddenException('Only administrators can reset employee permissions.');
+    }
     const targetCustomerId = isSuperAdmin ? (customerIdQuery || customerId) : user?.customerId;
 
     if (!isSuperAdmin && !targetCustomerId) {
@@ -662,6 +669,70 @@ export class EmployeeController {
     this.assertEmployeePermission(user, 'EDIT');
 
     return this.employeeService.setOrResetEmployeePassword({
+      id,
+      customerId: targetCustomerId,
+      isSuperAdmin,
+      adminUserId: user?.id,
+      dto,
+      actionType: 'RESET',
+    });
+  }
+
+  @Post(':id/set-pos-password')
+  @Patch(':id/set-pos-password')
+  @ApiOperation({ summary: 'Admin sets a separate POS Terminal password for an employee' })
+  @ApiQuery({ name: 'customerId', required: false, description: 'Optional customerId for SUPER_ADMIN only' })
+  async setPosPassword(
+    @Param('id') id: string,
+    @Body() dto: AdminSetPosPasswordDto,
+    @CurrentUser() user: any,
+    @CurrentCustomer() customerId: number | string | undefined,
+    @Query('customerId') customerIdQuery?: string,
+  ) {
+    const isSuperAdmin = isUserSuperAdmin(user);
+    if (!isSuperAdmin && !isUserAdmin(user)) {
+      throw new ForbiddenException('Only administrators can set POS Terminal passwords.');
+    }
+    const targetCustomerId = isSuperAdmin ? (customerIdQuery || customerId) : user?.customerId;
+
+    if (!isSuperAdmin && !targetCustomerId) {
+      throw new ForbiddenException('User does not belong to any customer');
+    }
+    this.assertEmployeePermission(user, 'EDIT');
+
+    return this.employeeService.setOrResetEmployeePosPassword({
+      id,
+      customerId: targetCustomerId,
+      isSuperAdmin,
+      adminUserId: user?.id,
+      dto,
+      actionType: 'SET',
+    });
+  }
+
+  @Post(':id/reset-pos-password')
+  @Patch(':id/reset-pos-password')
+  @ApiOperation({ summary: 'Admin resets an employee POS Terminal password' })
+  @ApiQuery({ name: 'customerId', required: false, description: 'Optional customerId for SUPER_ADMIN only' })
+  async resetPosPassword(
+    @Param('id') id: string,
+    @Body() dto: AdminSetPosPasswordDto,
+    @CurrentUser() user: any,
+    @CurrentCustomer() customerId: number | string | undefined,
+    @Query('customerId') customerIdQuery?: string,
+  ) {
+    const isSuperAdmin = isUserSuperAdmin(user);
+    if (!isSuperAdmin && !isUserAdmin(user)) {
+      throw new ForbiddenException('Only administrators can reset POS Terminal passwords.');
+    }
+    const targetCustomerId = isSuperAdmin ? (customerIdQuery || customerId) : user?.customerId;
+
+    if (!isSuperAdmin && !targetCustomerId) {
+      throw new ForbiddenException('User does not belong to any customer');
+    }
+    this.assertEmployeePermission(user, 'EDIT');
+
+    return this.employeeService.setOrResetEmployeePosPassword({
       id,
       customerId: targetCustomerId,
       isSuperAdmin,

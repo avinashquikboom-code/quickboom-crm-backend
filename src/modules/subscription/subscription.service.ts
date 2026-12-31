@@ -2664,11 +2664,36 @@ export class SubscriptionService {
     if (!sub) return;
     // Calendar generation follows the partial-payment calendar policy, independent of activation.
     if (calendarDue && sub.status === 'ACTIVE') {
-      try {
-        if (this.scheduleService) await this.scheduleService.generateSchedulesForSubscription(sub.id, { force: true });
-        if (this.workService) await this.workService.generatePlanSchedules(sub.customerId, sub.id);
-      } catch (err: any) {
-        this.logger.warn(`[POS_PLAN_SCHEDULE_WARN] ${err?.message}`);
+      if (this.scheduleService) {
+        try {
+          await this.scheduleService.generateSchedulesForSubscription(sub.id, { force: true });
+        } catch (err: any) {
+          this.logger.error(
+            `[POS_PLAN_MONTHLY_SCHEDULE_ERROR] customerId=${sub.customerId} subscriptionId=${sub.id}: ${err?.message}`,
+            err?.stack,
+          );
+        }
+      }
+      if (this.workService) {
+        try {
+          const workRes: any = await this.workService.generatePlanSchedules(sub.customerId, sub.id);
+          if (workRes && workRes.success === false) {
+            this.logger.warn(
+              `[POS_PLAN_WORK_SCHEDULE_SKIPPED] customerId=${sub.customerId} subscriptionId=${sub.id} reason=${workRes.message}`,
+            );
+          }
+        } catch (err: any) {
+          this.logger.error(
+            `[POS_PLAN_WORK_SCHEDULE_ERROR] customerId=${sub.customerId} subscriptionId=${sub.id}: ${err?.message}`,
+            err?.stack,
+          );
+          await this.prisma.customerSubscription
+            .updateMany({
+              where: { id: sub.id, calendarGenerationStatus: { notIn: ['CANCELLED', 'NO_DELIVERABLES', 'DISABLED'] } },
+              data: { calendarGenerationStatus: 'FAILED' },
+            })
+            .catch(() => null);
+        }
       }
     }
     if (!activated && calendarDue) return; // calendar start only: no misleading "pending payment" notice

@@ -10,6 +10,7 @@ export const ALL_STANDARD_MODULES = [
   "FOLLOW_UP",
   "VISITS",
   "PROPOSALS",
+  "POS",
   "PACKAGES",
   "PAYMENTS",
   "WORK_EXECUTION",
@@ -130,6 +131,12 @@ export const STANDARD_PERMISSIONS: StandardPermissionDef[] = [
   { module: "PROPOSALS", action: "DELETE", key: "employee.proposals.delete", label: "Delete Proposal", category: "CRM", description: "Delete or void proposal" },
   { module: "PROPOSALS", action: "SEND", key: "employee.proposals.send", label: "Send Proposal", category: "CRM", description: "Dispatch proposal via email / WhatsApp" },
   { module: "PROPOSALS", action: "DOWNLOAD", key: "employee.proposals.download", label: "Download Proposal PDF", category: "CRM", description: "Generate and download proposal PDF" },
+
+  // POS (POINT OF SALE)
+  { module: "POS", action: "VIEW", key: "employee.pos.view", label: "View POS Terminal", category: "CRM", description: "Access POS Terminal, catalog, orders, and receipts" },
+  { module: "POS", action: "CREATE", key: "employee.pos.create", label: "Create POS Bills & Proposals", category: "CRM", description: "Create POS proposals, hold bills, and invoices" },
+  { module: "POS", action: "RECORD_PAYMENT", key: "employee.pos.record_payment", label: "Record POS Payments", category: "CRM", description: "Record payments against POS orders" },
+  { module: "POS", action: "MANAGE", key: "employee.pos.manage", label: "Manage All POS Branches", category: "CRM", description: "Manage all POS branches, registers, returns, and reports" },
 
   // PACKAGES (CRM)
   { module: "PACKAGES", action: "VIEW", key: "employee.packages.view", label: "View Packages", category: "CRM", description: "Display Packages in CRM navigation and view plans" },

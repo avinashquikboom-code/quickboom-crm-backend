@@ -15,6 +15,7 @@ import { PrismaService } from '../../prisma/prisma.service';
 import {
   AdminForcePasswordChangeDto,
   AdminSetEmployeePasswordDto,
+  AdminSetPosPasswordDto,
   CreateEmployeeDto,
   UpdateEmployeeDto,
 } from './dto/employee.dto';
@@ -3593,6 +3594,7 @@ export class EmployeeService {
       { key: 'FOLLOW_UP', label: 'Follow Ups', category: 'CRM', description: 'Scheduled client and prospect calls' },
       { key: 'VISITS', label: 'Field Visits', category: 'CRM', description: 'Client physical visits and check-ins' },
       { key: 'PROPOSALS', label: 'Proposals', category: 'CRM', description: 'Commercial quotes and contract proposals' },
+      { key: 'POS', label: 'POS Terminal', category: 'CRM', description: 'Access POS Terminal, billing, and orders' },
       { key: 'PACKAGES', label: 'Packages', category: 'CRM', description: 'Service catalog packages and pricing' },
       { key: 'PAYMENTS', label: 'Payments', category: 'CRM', description: 'Customer transaction records and receipts' },
       { key: 'WORK_EXECUTION', label: 'Work Execution', category: 'WORKSPACE', description: 'Daily production tasks & shoot delivery' },
@@ -3785,6 +3787,18 @@ export class EmployeeService {
       data: { permissionsUpdatedAt: new Date() },
     }).catch(() => null);
 
+    // If POS access was explicitly denied, immediately revoke active refresh tokens for this employee's user
+    const posDenied = params.overrides.some(
+      (ov) =>
+        String(ov.moduleKey || '').trim().toUpperCase().startsWith('POS') &&
+        String(ov.override || '').trim().toUpperCase() === 'DENY',
+    );
+    if (posDenied && employee.userId && this.prisma.refreshToken?.deleteMany) {
+      await this.prisma.refreshToken
+        .deleteMany({ where: { userId: employee.userId } })
+        .catch(() => null);
+    }
+
     if (this.planScheduleGateway) {
       this.planScheduleGateway.notifyEmployeePermissionsUpdated(empId, employee.designationId);
     }
@@ -3954,6 +3968,12 @@ export class EmployeeService {
       where: { id: empId },
       data: { permissionsUpdatedAt: new Date() },
     }).catch(() => null);
+
+    if (employee.userId && this.prisma.refreshToken?.deleteMany) {
+      await this.prisma.refreshToken
+        .deleteMany({ where: { userId: employee.userId } })
+        .catch(() => null);
+    }
 
     if (this.planScheduleGateway) {
       this.planScheduleGateway.notifyEmployeePermissionsUpdated(empId, employee.designationId);
@@ -4242,6 +4262,95 @@ export class EmployeeService {
         details: {
           targetUserId: employee.userId ?? null,
           reason: (error as Error)?.message || 'Password update failed',
+        },
+      });
+      throw error;
+    }
+  }
+
+  async setOrResetEmployeePosPassword(params: {
+    id: number | string;
+    customerId?: number | string;
+    isSuperAdmin?: boolean;
+    adminUserId?: number;
+    dto: AdminSetPosPasswordDto | AdminSetEmployeePasswordDto;
+    actionType?: 'SET' | 'RESET';
+  }) {
+    const actionType = params.actionType || params.dto.mode || 'SET';
+    const auditAction =
+      actionType === 'RESET' ? 'EMPLOYEE_POS_PASSWORD_RESET' : 'EMPLOYEE_POS_PASSWORD_SET';
+    const employee = await this.findScopedEmployeeForPasswordAction({
+      id: params.id,
+      customerId: params.customerId,
+      isSuperAdmin: params.isSuperAdmin,
+    });
+
+    const password = String(params.dto?.newPassword || '');
+    const confirmPassword =
+      params.dto?.confirmPassword != null ? String(params.dto.confirmPassword) : null;
+    if (!password || password.length < 4) {
+      throw new BadRequestException('POS password must be at least 4 characters long.');
+    }
+    if (confirmPassword !== null && password !== confirmPassword) {
+      throw new BadRequestException('POS password and confirmation password do not match.');
+    }
+
+    const posPasswordHash = await bcrypt.hash(password, 10);
+    const updatedAt = new Date();
+
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        await tx.employee.update({
+          where: { id: employee.id },
+          data: {
+            posPasswordHash,
+            posPasswordUpdatedAt: updatedAt,
+          },
+        });
+
+        if (actionType === 'RESET' && employee.userId) {
+          await tx.refreshToken.deleteMany({
+            where: { userId: employee.userId },
+          });
+        }
+      });
+
+      await this.logEmployeePasswordAudit({
+        adminUserId: params.adminUserId,
+        customerId: employee.customerId,
+        employeeId: employee.id,
+        employeeCode: employee.employeeCode,
+        action: auditAction,
+        status: 'SUCCESS',
+        details: {
+          targetUserId: employee.userId ?? null,
+          posPasswordUpdated: true,
+          sessionsRevoked: actionType === 'RESET',
+        },
+      });
+
+      return {
+        success: true,
+        message:
+          actionType === 'RESET'
+            ? 'POS Terminal password reset successfully.'
+            : 'POS Terminal password set successfully.',
+        employeeId: employee.id,
+        posPasswordConfigured: true,
+        posPasswordUpdatedAt: updatedAt.toISOString(),
+        sessionsRevoked: actionType === 'RESET',
+      };
+    } catch (error) {
+      await this.logEmployeePasswordAudit({
+        adminUserId: params.adminUserId,
+        customerId: employee.customerId,
+        employeeId: employee.id,
+        employeeCode: employee.employeeCode,
+        action: auditAction,
+        status: 'FAILED',
+        details: {
+          targetUserId: employee.userId ?? null,
+          reason: (error as Error)?.message || 'POS password update failed',
         },
       });
       throw error;

@@ -23,6 +23,33 @@ export class LoginDto {
   rememberMe?: boolean;
 }
 
+export class PosLoginDto {
+  @ApiPropertyOptional({ example: 'QB-EMP-013', description: 'Employee ID or registered email address' })
+  @IsOptional()
+  @IsString()
+  identifier?: string;
+
+  @ApiPropertyOptional({ example: 'QB-EMP-013', description: 'Employee code or numeric ID' })
+  @IsOptional()
+  @IsString()
+  employeeId?: string;
+
+  @ApiPropertyOptional({ example: 'emp013@quickboom.com' })
+  @IsOptional()
+  @IsString()
+  email?: string;
+
+  @ApiProperty({ example: '123456' })
+  @IsString()
+  @MinLength(4, { message: 'Password must be at least 4 characters' })
+  password: string;
+
+  @ApiPropertyOptional({ example: true })
+  @IsOptional()
+  @IsBoolean()
+  rememberMe?: boolean;
+}
+
 export class RegisterCustomerDto {
   @ApiPropertyOptional({ example: 'Acme Corporation' })
   @IsString()

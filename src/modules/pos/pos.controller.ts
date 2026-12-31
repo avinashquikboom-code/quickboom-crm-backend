@@ -15,6 +15,7 @@ import type { Response } from 'express';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../../common/guards/jwt-auth.guard';
 import { CurrentUser } from '../../common/decorators/current-user.decorator';
+import { assertPosScopeAccess } from '../../common/utils/pos-access.util';
 import { PosService } from './pos.service';
 import { PosBillingService } from './pos-billing.service';
 import { GstinApiService } from '../gst-integration/gstinapi.service';
@@ -29,6 +30,16 @@ export class PosController {
     private readonly posBillingService: PosBillingService,
     private readonly gstinApiService: GstinApiService,
   ) {}
+
+  @Get('me')
+  @ApiOperation({ summary: 'Verify POS access and return authenticated POS employee & branch context' })
+  async getPosMe(@CurrentUser() user: any) {
+    const ctx = assertPosScopeAccess(user, 'VIEW');
+    return {
+      success: true,
+      data: ctx,
+    };
+  }
 
   @Get('plans')
   @ApiOperation({ summary: 'Fetch all active subscription plans for POS' })
