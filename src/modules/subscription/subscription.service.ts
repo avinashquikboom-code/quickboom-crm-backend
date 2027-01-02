@@ -210,34 +210,41 @@ export class SubscriptionService {
   }
 
   /** Admin management view; does not seed or change the shared catalog. */
-  async getPlanManagement(query: { search?: string; status?: string; visibility?: string; sort?: string; page?: string; limit?: string }) {
+  async getPlanManagement(query: { search?: string; status?: string; visibility?: string; planType?: string; sort?: string; page?: string; limit?: string }) {
     const page = Math.max(1, Math.floor(Number(query.page) || 1));
     const limit = Math.min(100, Math.max(1, Math.floor(Number(query.limit) || 12)));
     if (!Number.isSafeInteger(page)) throw new BadRequestException('Invalid page.');
     const all = await this.prisma.plan.findMany({
       include: { _count: { select: { subscriptions: { where: { deletedAt: null, status: { in: [SubscriptionStatus.ACTIVE, SubscriptionStatus.TRIAL] }, endDate: { gte: new Date() }, customer: { deletedAt: null, isDeleted: false, isActive: true } } } } } },
     });
-    const normalized = all.map((plan) => ({
-      id: plan.id, name: plan.name, code: plan.code, description: plan.description,
-      monthlyPrice: plan.monthlyPrice,
-      quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
-      halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
-      yearlyPrice: plan.yearlyPrice,
-      userLimit: plan.userLimit ?? null,
-      leadLimit: plan.leadLimit ?? null, storageLimitBytes: plan.storageLimit != null ? plan.storageLimit.toString() : null, features: plan.features,
-      isActive: plan.isActive,
-      showOnCustomerApp: plan.showOnCustomerApp,
-      showOnWebsite: plan.showOnWebsite,
-      isDefaultCustomerApp: plan.isDefaultCustomerApp,
-      isDefaultWebsite: plan.isDefaultWebsite,
-      deletedAt: plan.deletedAt, createdAt: plan.createdAt, updatedAt: plan.updatedAt,
-      subscriberCount: plan._count.subscriptions,
-    }));
+    const normalized = all.map((plan) => {
+      const isDefaultPlan = Boolean(plan.isDefaultCustomerApp || plan.isDefaultWebsite);
+      return {
+        id: plan.id, name: plan.name, code: plan.code,
+        planType: isDefaultPlan ? 'DEFAULT' : 'CUSTOMIZED',
+        description: plan.description,
+        monthlyPrice: plan.monthlyPrice,
+        quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
+        halfYearlyPrice: plan.halfYearlyPrice != null ? Number(plan.halfYearlyPrice) : null,
+        yearlyPrice: plan.yearlyPrice,
+        userLimit: plan.userLimit ?? null,
+        leadLimit: plan.leadLimit ?? null, storageLimitBytes: plan.storageLimit != null ? plan.storageLimit.toString() : null, features: plan.features,
+        isActive: plan.isActive,
+        showOnCustomerApp: plan.showOnCustomerApp,
+        showOnWebsite: plan.showOnWebsite,
+        isDefaultCustomerApp: plan.isDefaultCustomerApp,
+        isDefaultWebsite: plan.isDefaultWebsite,
+        deletedAt: plan.deletedAt, createdAt: plan.createdAt, updatedAt: plan.updatedAt,
+        subscriberCount: plan._count.subscriptions,
+      };
+    });
     const current = normalized.filter((plan) => !plan.deletedAt);
     const summary = {
       totalPlans: current.length,
       activePlans: current.filter((plan) => plan.isActive).length,
       inactivePlans: current.filter((plan) => !plan.isActive).length,
+      defaultPlans: current.filter((plan) => Boolean(plan.isDefaultCustomerApp || plan.isDefaultWebsite)).length,
+      customizedPlans: current.filter((plan) => !plan.isDefaultCustomerApp && !plan.isDefaultWebsite).length,
       subscribers: normalized.reduce((sum, plan) => sum + plan.subscriberCount, 0),
     };
     const search = String(query.search || '').trim().toLowerCase();
@@ -246,6 +253,10 @@ export class SubscriptionService {
     const sort = String(query.sort || 'name');
     if (!['name', 'subscribers', 'seats', 'created'].includes(sort)) throw new BadRequestException('Invalid sort.');
     const visibility = String(query.visibility || 'all').toLowerCase();
+    const planTypeFilter = String(query.planType || 'all').toLowerCase();
+    if (!['all', 'default', 'standard', 'customized', 'custom'].includes(planTypeFilter)) {
+      throw new BadRequestException('Invalid planType filter.');
+    }
     const rows = normalized.filter((plan) => {
       if (status === 'archived' ? !plan.deletedAt : plan.deletedAt) return false;
       if (status === 'active' && !plan.isActive) return false;
@@ -253,6 +264,9 @@ export class SubscriptionService {
       if (visibility === 'app_visible' && !plan.showOnCustomerApp) return false;
       if (visibility === 'website_visible' && !plan.showOnWebsite) return false;
       if (visibility === 'default' && !plan.isDefaultCustomerApp && !plan.isDefaultWebsite) return false;
+      const isDefaultPlan = Boolean(plan.isDefaultCustomerApp || plan.isDefaultWebsite);
+      if ((planTypeFilter === 'default' || planTypeFilter === 'standard') && !isDefaultPlan) return false;
+      if ((planTypeFilter === 'customized' || planTypeFilter === 'custom') && isDefaultPlan) return false;
       return !search || [plan.name, plan.code, plan.description || ''].some((value) => value.toLowerCase().includes(search));
     });
     rows.sort((a, b) => sort === 'name' ? a.name.localeCompare(b.name) : sort === 'subscribers' ? b.subscriberCount - a.subscriberCount : sort === 'seats' ? (a.userLimit ?? -1) - (b.userLimit ?? -1) : +b.createdAt - +a.createdAt);
@@ -288,6 +302,7 @@ export class SubscriptionService {
       id: plan.id,
       name: plan.name,
       code: plan.code,
+      planType: Boolean(plan.isDefaultCustomerApp || plan.isDefaultWebsite) ? 'DEFAULT' : 'CUSTOMIZED',
       subtitle,
       description: plan.description,
       monthlyPrice: Number(plan.monthlyPrice),
@@ -1503,14 +1518,30 @@ export class SubscriptionService {
     return num;
   }
 
+  private computeAutoDurationPrice(monthlyPrice: number, months: 3 | 6 | 12, discountPct?: number | null): number {
+    const pct = Number(discountPct || 0);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+      throw new BadRequestException('Duration discount percentage must be between 0 and 100.');
+    }
+    const base = Math.round((monthlyPrice * months + Number.EPSILON) * 100) / 100;
+    return Math.round((base * (1 - pct / 100) + Number.EPSILON) * 100) / 100;
+  }
+
   async createPlan(dto: {
     name: string;
     code?: string;
+    planType?: string;
     description?: string;
     monthlyPrice: number;
     quarterlyPrice?: number | null;
     halfYearlyPrice?: number | null;
     yearlyPrice?: number;
+    quarterlyMode?: string;
+    halfYearlyMode?: string;
+    yearlyMode?: string;
+    quarterlyDiscountPct?: number | null;
+    halfYearlyDiscountPct?: number | null;
+    yearlyDiscountPct?: number | null;
     userLimit?: number | null;
     leadLimit?: number | null;
     storageLimitBytes?: number | null;
@@ -1523,20 +1554,43 @@ export class SubscriptionService {
     }
     const hasManualCode = typeof dto.code === 'string' && dto.code.trim().length > 0;
     const baseCode = this.normalizePlanCode(hasManualCode ? dto.code! : name);
-    const monthlyPrice = Number(dto.monthlyPrice) || 0;
-    const quarterlyPrice = this.parseOptionalPrice(dto.quarterlyPrice, 'Quarterly Price');
-    const halfYearlyPrice = this.parseOptionalPrice(dto.halfYearlyPrice, 'Half-Yearly Price');
-    const yearlyPrice = dto.yearlyPrice !== undefined && dto.yearlyPrice !== null && String(dto.yearlyPrice) !== ''
-      ? Number(dto.yearlyPrice)
-      : monthlyPrice * 10;
+    const monthlyPrice = Number(dto.monthlyPrice);
+    if (!Number.isFinite(monthlyPrice) || monthlyPrice < 0) {
+      throw new BadRequestException('Monthly price must be a non-negative number.');
+    }
+    const qMode = String(dto.quarterlyMode || (dto.quarterlyPrice !== undefined ? 'MANUAL' : 'AUTO')).toUpperCase();
+    const hMode = String(dto.halfYearlyMode || (dto.halfYearlyPrice !== undefined ? 'MANUAL' : 'AUTO')).toUpperCase();
+    const yMode = String(dto.yearlyMode || (dto.yearlyPrice !== undefined ? 'MANUAL' : 'AUTO')).toUpperCase();
+
+    const quarterlyPrice =
+      qMode === 'AUTO'
+        ? this.computeAutoDurationPrice(monthlyPrice, 3, dto.quarterlyDiscountPct)
+        : this.parseOptionalPrice(dto.quarterlyPrice, 'Quarterly Price');
+    const halfYearlyPrice =
+      hMode === 'AUTO'
+        ? this.computeAutoDurationPrice(monthlyPrice, 6, dto.halfYearlyDiscountPct)
+        : this.parseOptionalPrice(dto.halfYearlyPrice, 'Half-Yearly Price');
+    const yearlyPrice =
+      yMode === 'AUTO'
+        ? this.computeAutoDurationPrice(monthlyPrice, 12, dto.yearlyDiscountPct)
+        : dto.yearlyPrice !== undefined && dto.yearlyPrice !== null && String(dto.yearlyPrice) !== ''
+          ? Math.round((Number(dto.yearlyPrice) + Number.EPSILON) * 100) / 100
+          : this.computeAutoDurationPrice(monthlyPrice, 12, 0);
+    if (!Number.isFinite(yearlyPrice) || yearlyPrice < 0) {
+      throw new BadRequestException('Yearly price must be a non-negative number.');
+    }
     const userLimit = this.parseOptionalLimit(dto.userLimit, 'Seat Capacity');
     const leadLimit = this.parseOptionalLimit(dto.leadLimit, 'Lead Limit');
     const rawStorage = dto.storageLimitBytes !== undefined ? dto.storageLimitBytes : dto.storageLimit;
     const storageLimit = this.parseOptionalStorageLimit(rawStorage);
     const features = Array.isArray(dto.features) ? dto.features : ['CRM', 'HRM', 'Payroll Automation'];
 
+    const rawPlanType = String(dto.planType || '').trim().toUpperCase();
+    const planType = rawPlanType === 'CUSTOMIZED' ? 'CUSTOMIZED' : 'STANDARD';
+
     const data = {
       name,
+      planType,
       description: dto.description || '',
       monthlyPrice,
       quarterlyPrice,
@@ -1627,6 +1681,7 @@ export class SubscriptionService {
       id: plan.id,
       name: plan.name,
       code: plan.code,
+      planType: Boolean(plan.isDefaultCustomerApp || plan.isDefaultWebsite) ? 'DEFAULT' : 'CUSTOMIZED',
       description: plan.description,
       monthlyPrice: Number(plan.monthlyPrice),
       quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
@@ -1658,6 +1713,12 @@ export class SubscriptionService {
       if (!trimmed) throw new BadRequestException('Plan name cannot be empty.');
       updateData.name = trimmed;
     }
+    if (dto.planType !== undefined) {
+      const pt = String(dto.planType || '').trim().toUpperCase();
+      if (pt === 'CUSTOMIZED' || pt === 'STANDARD') {
+        updateData.planType = pt;
+      }
+    }
     if (dto.code !== undefined) {
       const rawCode = typeof dto.code === 'string' ? dto.code.trim() : '';
       if (!rawCode) throw new BadRequestException('Plan code cannot be empty.');
@@ -1683,18 +1744,43 @@ export class SubscriptionService {
       }
       updateData.monthlyPrice = val;
     }
-    if (dto.quarterlyPrice !== undefined) {
+    const effectiveMonthly =
+      updateData.monthlyPrice !== undefined
+        ? Number(updateData.monthlyPrice)
+        : Number(existing.monthlyPrice || 0);
+
+    if (String(dto.quarterlyMode || '').toUpperCase() === 'AUTO') {
+      updateData.quarterlyPrice = this.computeAutoDurationPrice(
+        effectiveMonthly,
+        3,
+        dto.quarterlyDiscountPct,
+      );
+    } else if (dto.quarterlyPrice !== undefined) {
       updateData.quarterlyPrice = this.parseOptionalPrice(dto.quarterlyPrice, 'Quarterly Price');
     }
-    if (dto.halfYearlyPrice !== undefined) {
+
+    if (String(dto.halfYearlyMode || '').toUpperCase() === 'AUTO') {
+      updateData.halfYearlyPrice = this.computeAutoDurationPrice(
+        effectiveMonthly,
+        6,
+        dto.halfYearlyDiscountPct,
+      );
+    } else if (dto.halfYearlyPrice !== undefined) {
       updateData.halfYearlyPrice = this.parseOptionalPrice(dto.halfYearlyPrice, 'Half-Yearly Price');
     }
-    if (dto.yearlyPrice !== undefined) {
+
+    if (String(dto.yearlyMode || '').toUpperCase() === 'AUTO') {
+      updateData.yearlyPrice = this.computeAutoDurationPrice(
+        effectiveMonthly,
+        12,
+        dto.yearlyDiscountPct,
+      );
+    } else if (dto.yearlyPrice !== undefined) {
       const val = Number(dto.yearlyPrice);
       if (!Number.isFinite(val) || val < 0) {
         throw new BadRequestException('Yearly price must be a non-negative number.');
       }
-      updateData.yearlyPrice = val;
+      updateData.yearlyPrice = Math.round((val + Number.EPSILON) * 100) / 100;
     }
     if (dto.userLimit !== undefined) {
       updateData.userLimit = this.parseOptionalLimit(dto.userLimit, 'Seat Capacity');
@@ -1758,6 +1844,7 @@ export class SubscriptionService {
       id: plan.id,
       name: plan.name,
       code: plan.code,
+      planType: Boolean(plan.isDefaultCustomerApp || plan.isDefaultWebsite) ? 'DEFAULT' : 'CUSTOMIZED',
       description: plan.description,
       monthlyPrice: Number(plan.monthlyPrice),
       quarterlyPrice: plan.quarterlyPrice != null ? Number(plan.quarterlyPrice) : null,
@@ -1816,29 +1903,15 @@ export class SubscriptionService {
     if (!nextActive || !nextApp) nextDefApp = false;
     if (!nextActive || !nextWeb) nextDefWeb = false;
 
-    const updated = await this.prisma.$transaction(async (tx) => {
-      if (nextDefApp) {
-        await tx.plan.updateMany({
-          where: { id: { not: planId }, isDefaultCustomerApp: true },
-          data: { isDefaultCustomerApp: false },
-        });
-      }
-      if (nextDefWeb) {
-        await tx.plan.updateMany({
-          where: { id: { not: planId }, isDefaultWebsite: true },
-          data: { isDefaultWebsite: false },
-        });
-      }
-      return tx.plan.update({
-        where: { id: planId },
-        data: {
-          isActive: nextActive,
-          showOnCustomerApp: nextApp,
-          showOnWebsite: nextWeb,
-          isDefaultCustomerApp: nextDefApp,
-          isDefaultWebsite: nextDefWeb,
-        },
-      });
+    const updated = await this.prisma.plan.update({
+      where: { id: planId },
+      data: {
+        isActive: nextActive,
+        showOnCustomerApp: nextApp,
+        showOnWebsite: nextWeb,
+        isDefaultCustomerApp: nextDefApp,
+        isDefaultWebsite: nextDefWeb,
+      },
     });
 
     return {

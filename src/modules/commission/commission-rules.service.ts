@@ -29,13 +29,167 @@ export class CommissionRulesService {
     if (!Number.isSafeInteger(id) || id <= 0)
       throw new BadRequestException("Select a valid tenant.");
   }
-  async roles(customerId: number, db: Prisma.TransactionClient = this.prisma) {
+  async roles(
+    customerId: number,
+    db: Prisma.TransactionClient = this.prisma,
+    options?: { department?: string; departmentId?: number | string },
+  ) {
     this.tenant(customerId);
-    return db.role.findMany({
-      where: { customerId, deletedAt: null },
-      select: { id: true, name: true, designationId: true },
+
+    const whereDesignation: Prisma.DesignationWhereInput = {
+      customerId,
+      isActive: true,
+      audience: "EMPLOYEE",
+    };
+
+    const deptIdNum = options?.departmentId ? Number(options.departmentId) : NaN;
+    if (Number.isSafeInteger(deptIdNum) && deptIdNum > 0) {
+      const dept = await db.department.findFirst({
+        where: { id: deptIdNum, customerId, isActive: true },
+        select: { id: true },
+      });
+      if (!dept) return [];
+      whereDesignation.departmentId = dept.id;
+    } else if (options?.department && options.department.trim()) {
+      const deptQueries = options.department
+        .split(",")
+        .map((q) => q.trim())
+        .filter(Boolean);
+      const matchingDepartments =
+        deptQueries.length === 0
+          ? []
+          : await db.department.findMany({
+              where: {
+                customerId,
+                isActive: true,
+                OR: deptQueries.flatMap((deptQuery) => [
+                  { code: { equals: deptQuery, mode: "insensitive" } },
+                  { name: { equals: deptQuery, mode: "insensitive" } },
+                  { code: { contains: deptQuery, mode: "insensitive" } },
+                  { name: { contains: deptQuery, mode: "insensitive" } },
+                ]),
+              },
+              select: { id: true },
+            });
+      if (matchingDepartments.length === 0) {
+        return [];
+      }
+      whereDesignation.departmentId = { in: matchingDepartments.map((d) => d.id) };
+    }
+
+    const designations = await db.designation.findMany({
+      where: whereDesignation,
+      select: {
+        id: true,
+        name: true,
+        description: true,
+        departmentId: true,
+        department: {
+          select: { id: true, name: true, code: true },
+        },
+      },
       orderBy: { name: "asc" },
     });
+
+    if (designations.length === 0) {
+      return [];
+    }
+
+    const designationIds = designations.map((d) => d.id);
+    const existingRoles = await db.role.findMany({
+      where: {
+        customerId,
+        designationId: { in: designationIds },
+      },
+      select: {
+        id: true,
+        name: true,
+        designationId: true,
+        deletedAt: true,
+      },
+    });
+
+    const roleByDesignationId = new Map<number, (typeof existingRoles)[number]>();
+    for (const r of existingRoles) {
+      if (r.designationId !== null) {
+        roleByDesignationId.set(r.designationId, r);
+      }
+    }
+
+    const results: {
+      id: number;
+      name: string;
+      designationId: number;
+      departmentId: number | null;
+      department: { id: number; name: string; code: string } | null;
+    }[] = [];
+
+    for (const d of designations) {
+      let role = roleByDesignationId.get(d.id);
+
+      if (role && role.deletedAt !== null) {
+        role = await db.role.update({
+          where: { id: role.id },
+          data: { deletedAt: null, name: d.name },
+          select: { id: true, name: true, designationId: true, deletedAt: true },
+        });
+      }
+
+      if (!role) {
+        // Link an existing unlinked tenant role with the same name if present, otherwise create 1:1 Role
+        const unlinked = await db.role.findFirst({
+          where: {
+            customerId,
+            designationId: null,
+            deletedAt: null,
+            name: { equals: d.name, mode: "insensitive" },
+          },
+          select: { id: true, name: true, designationId: true, deletedAt: true },
+        });
+
+        if (unlinked) {
+          role = await db.role.update({
+            where: { id: unlinked.id },
+            data: { designationId: d.id, name: d.name },
+            select: { id: true, name: true, designationId: true, deletedAt: true },
+          });
+        } else {
+          try {
+            role = await db.role.create({
+              data: {
+                customerId,
+                designationId: d.id,
+                name: d.name,
+                description: d.description || `${d.name} role`,
+                type: "CUSTOM",
+              },
+              select: { id: true, name: true, designationId: true, deletedAt: true },
+            });
+          } catch (err: any) {
+            if (err?.code === "P2002") {
+              role = (await db.role.findUnique({
+                where: { designationId: d.id },
+                select: { id: true, name: true, designationId: true, deletedAt: true },
+              })) || undefined;
+            } else {
+              throw err;
+            }
+          }
+        }
+      }
+
+      if (role && role.deletedAt === null) {
+        results.push({
+          id: role.id,
+          name: d.name,
+          designationId: d.id,
+          departmentId: d.departmentId ?? null,
+          department: d.department ?? null,
+        });
+      }
+    }
+
+    return results.sort((a, b) => a.name.localeCompare(b.name));
   }
   async resolveRole(employee: any, db: Prisma.TransactionClient = this.prisma) {
     this.tenant(employee.customerId);
@@ -97,6 +251,36 @@ export class CommissionRulesService {
         "Multiple active commission configurations match this role and date.",
       );
     return configs[0] || null;
+  }
+  async preview(
+    customerId: number,
+    body: { roleId?: number | string; designationId?: number | string; amount?: number | string; date?: string },
+  ) {
+    this.tenant(customerId);
+    let roleId = Number(body?.roleId);
+    if ((!Number.isSafeInteger(roleId) || roleId <= 0) && body?.designationId) {
+      const designationId = Number(body.designationId);
+      if (Number.isSafeInteger(designationId) && designationId > 0) {
+        const linkedRole = await this.prisma.role.findFirst({
+          where: {
+            customerId,
+            designationId,
+            deletedAt: null,
+            designation: { isActive: true, customerId },
+          },
+          select: { id: true },
+        });
+        if (linkedRole) {
+          roleId = linkedRole.id;
+        }
+      }
+    }
+    return this.select(
+      customerId,
+      roleId,
+      Number(body?.amount),
+      new Date(body?.date as string),
+    );
   }
   async select(
     customerId: number,
