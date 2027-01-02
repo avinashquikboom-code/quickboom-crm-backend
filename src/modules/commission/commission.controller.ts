@@ -146,6 +146,19 @@ export class CommissionController {
   }
 
   /**
+   * Admin: Get full details for a single commission transaction
+   */
+  @Get('admin/:id')
+  @RequirePermissions({ module: 'COMMISSION', action: 'VIEW' })
+  @ApiOperation({ summary: 'Admin: Get full details for a commission transaction' })
+  async getAdminCommissionById(
+    @CurrentCustomer() customerId: string,
+    @Param('id', ParseIntPipe) id: number,
+  ) {
+    return this.commissionService.getAdminCommissionById(Number(customerId), id);
+  }
+
+  /**
    * Admin: Update commission status (e.g. Mark as PAID, APPROVE, CANCEL)
    */
   @Patch(':id/status')

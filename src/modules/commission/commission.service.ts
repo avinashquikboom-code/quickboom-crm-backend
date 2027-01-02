@@ -359,6 +359,214 @@ export class CommissionService {
   }
 
   /**
+   * Admin API: Get full details for a single commission transaction.
+   */
+  async getAdminCommissionById(customerId: number, commissionId: number) {
+    const c = await this.prisma.commission.findFirst({
+      where: { id: commissionId, customerId, deletedAt: null },
+      include: {
+        employee: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            employeeCode: true,
+            department: { select: { id: true, name: true } },
+            designation: { select: { id: true, name: true } },
+          },
+        },
+        lead: {
+          select: {
+            id: true,
+            firstName: true,
+            lastName: true,
+            companyName: true,
+            title: true,
+          },
+        },
+        plan: {
+          select: { id: true, name: true, code: true, monthlyPrice: true, yearlyPrice: true },
+        },
+        purchase: {
+          select: {
+            id: true,
+            customerId: true,
+            subscriptionId: true,
+            orderNumber: true,
+            invoiceUrl: true,
+            createdAt: true,
+          },
+        },
+      },
+    });
+
+    if (!c) {
+      throw new NotFoundException(`Commission transaction #${commissionId} not found.`);
+    }
+
+    const snap =
+      c.calculationSnapshot && typeof c.calculationSnapshot === 'object'
+        ? (c.calculationSnapshot as Record<string, any>)
+        : {};
+
+    const [inv, pos, withdrawals, relatedRaw] = await Promise.all([
+      c.invoiceId
+        ? this.prisma.invoice.findUnique({
+            where: { id: c.invoiceId },
+            select: {
+              id: true,
+              customerId: true,
+              invoiceNo: true,
+              taxInvoiceNo: true,
+              subscriptionId: true,
+              totalAmount: true,
+              paidAmount: true,
+              status: true,
+            },
+          })
+        : Promise.resolve(null),
+      c.posProposalId
+        ? this.prisma.posProposal.findFirst({
+            where: { id: c.posProposalId, tenantId: customerId },
+            select: {
+              id: true,
+              proposalNumber: true,
+              customerName: true,
+              leadId: true,
+              linkedCustomerId: true,
+            },
+          })
+        : Promise.resolve(null),
+      this.prisma.commissionWithdrawal.findMany({
+        where: { customerId, employeeId: c.employeeId },
+        orderBy: { requestedAt: 'desc' },
+        take: 5,
+        select: {
+          id: true,
+          amount: true,
+          method: true,
+          status: true,
+          requestedAt: true,
+        },
+      }),
+      this.prisma.commission.findMany({
+        where: {
+          customerId,
+          deletedAt: null,
+          id: { not: c.id },
+          OR: [
+            ...(c.orderId ? [{ orderId: c.orderId }] : []),
+            ...(c.invoiceId ? [{ invoiceId: c.invoiceId }] : []),
+            ...(c.leadId ? [{ leadId: c.leadId }] : []),
+            { employeeId: c.employeeId },
+          ],
+        },
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        take: 5,
+        select: {
+          id: true,
+          orderId: true,
+          commissionType: true,
+          commissionRate: true,
+          commissionAmount: true,
+          purchaseAmount: true,
+          status: true,
+          createdAt: true,
+          plan: { select: { name: true } },
+        },
+      }),
+    ]);
+
+    const buyerCustomerId =
+      (snap.buyerCustomerId ? Number(snap.buyerCustomerId) : null) ||
+      c.purchase?.customerId ||
+      inv?.customerId ||
+      pos?.linkedCustomerId ||
+      null;
+
+    const buyerCustomer =
+      buyerCustomerId && buyerCustomerId !== customerId
+        ? await this.prisma.customer.findUnique({
+            where: { id: buyerCustomerId },
+            select: { id: true, name: true, companyName: true },
+          })
+        : null;
+
+    const buyerCustomerName = buyerCustomer
+      ? String(buyerCustomer.companyName || '').trim() || String(buyerCustomer.name || '').trim()
+      : '';
+    const posCustomerName = pos ? String(pos.customerName || '').trim() : '';
+    const leadName = c.lead
+      ? String(c.lead.companyName || '').trim() ||
+        [c.lead.firstName, c.lead.lastName].filter(Boolean).join(' ').trim()
+      : '';
+    const snapshotCustomerName = String(
+      snap.customerName || snap.leadName || snap.businessName || '',
+    ).trim();
+
+    const customerName =
+      buyerCustomerName || posCustomerName || leadName || snapshotCustomerName || '—';
+
+    return {
+      id: c.id,
+      employee: {
+        id: c.employee.id,
+        name: `${c.employee.firstName || ''} ${c.employee.lastName || ''}`.trim(),
+        employeeCode: c.employee.employeeCode || `EMP-${c.employee.id}`,
+        department: c.employee.department?.name || '—',
+        designation: c.employee.designation?.name || '—',
+      },
+      customerName,
+      customerId: buyerCustomerId || c.customerId || null,
+      leadId: c.leadId || pos?.leadId || null,
+      subscriptionPackage: c.plan?.name || (snap.planName ? String(snap.planName) : '—'),
+      planId: c.planId || null,
+      subscriptionId:
+        c.purchase?.subscriptionId ||
+        inv?.subscriptionId ||
+        (snap.subscriptionId ? Number(snap.subscriptionId) : null) ||
+        null,
+      invoiceId: c.invoiceId || null,
+      invoiceNumber:
+        inv?.taxInvoiceNo ||
+        inv?.invoiceNo ||
+        (snap.invoiceNo ? String(snap.invoiceNo) : null) ||
+        c.orderId ||
+        c.purchase?.orderNumber ||
+        null,
+      orderId: c.orderId || c.purchase?.orderNumber || inv?.invoiceNo || null,
+      posProposalNumber: pos?.proposalNumber || null,
+      purchaseAmount: Number(c.purchaseAmount || 0),
+      commissionType: c.commissionType,
+      commissionRate: Number(c.commissionRate || 0),
+      commissionAmount: Number(c.commissionAmount || 0),
+      commissionRule:
+        String(snap.ruleName || snap.slabName || snap.configurationName || '').trim() ||
+        (c.commissionType === 'FIXED' ? 'Fixed Amount Rule' : 'Percentage Slab Rule'),
+      status: c.status,
+      createdAt: c.createdAt,
+      paidAt: c.paidAt,
+      calculationSnapshot: snap,
+      payout: {
+        status: c.status,
+        paidAt: c.paidAt,
+        withdrawals,
+      },
+      history: relatedRaw.map((h) => ({
+        id: h.id,
+        orderId: h.orderId,
+        planName: h.plan?.name || '—',
+        commissionType: h.commissionType,
+        commissionRate: Number(h.commissionRate || 0),
+        commissionAmount: Number(h.commissionAmount || 0),
+        purchaseAmount: Number(h.purchaseAmount || 0),
+        status: h.status,
+        createdAt: h.createdAt,
+      })),
+    };
+  }
+
+  /**
    * Admin API: List all commissions with filters, pagination, and KPI totals.
    */
   async getAdminCommissions(customerId: number, query: CommissionFilterDto) {
