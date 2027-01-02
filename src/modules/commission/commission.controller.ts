@@ -40,7 +40,13 @@ export class CommissionController {
 
   @Get('configs/roles')
   @RequirePermissions({ module: 'COMMISSION', action: 'VIEW' })
-  roles(@CurrentCustomer() tenant: string) { return this.rulesService.roles(Number(tenant)); }
+  roles(
+    @CurrentCustomer() tenant: string,
+    @Query('department') department?: string,
+    @Query('departmentId') departmentId?: string,
+  ) {
+    return this.rulesService.roles(Number(tenant), undefined, { department, departmentId });
+  }
 
   @Get('configs/rules')
   @RequirePermissions({ module: 'COMMISSION', action: 'VIEW' })
@@ -70,7 +76,9 @@ export class CommissionController {
 
   @Post('configs/preview')
   @RequirePermissions({ module: 'COMMISSION', action: 'VIEW' })
-  preview(@CurrentCustomer() tenant: string, @Body() body: any) { return this.rulesService.select(Number(tenant), Number(body.roleId), Number(body.amount), new Date(body.date)); }
+  preview(@CurrentCustomer() tenant: string, @Body() body: any) {
+    return this.rulesService.preview(Number(tenant), body);
+  }
 
   @Get('admin/wallet/dashboard')
   @RequirePermissions({ module: 'COMMISSION', action: 'VIEW' })
@@ -82,6 +90,16 @@ export class CommissionController {
   @RequirePermissions({ module: 'COMMISSION', action: 'VIEW' })
   adminWalletEmployees(@CurrentCustomer() customerId: string) {
     return this.walletService.adminEmployees(Number(customerId));
+  }
+
+  @Get('admin/wallet/employees/:employeeId/transactions')
+  @RequirePermissions({ module: 'COMMISSION', action: 'VIEW' })
+  adminEmployeeWalletTransactions(
+    @CurrentCustomer() customerId: string,
+    @Param('employeeId', ParseIntPipe) employeeId: number,
+    @Query() query: any,
+  ) {
+    return this.walletService.adminEmployeeTransactions(Number(customerId), employeeId, query);
   }
 
   @Get('admin/wallet/withdrawals')

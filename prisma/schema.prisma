@@ -203,6 +203,7 @@ model Plan {
   id                Int                    @id @default(autoincrement())
   name              String
   code              String                 @unique
+  planType          String                 @default("STANDARD")
   description       String?
   monthlyPrice      Float
   quarterlyPrice    Float?

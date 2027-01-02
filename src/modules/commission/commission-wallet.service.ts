@@ -325,6 +325,228 @@ export class CommissionWalletService {
     };
   }
 
+  async adminEmployeeTransactions(
+    customerId: number,
+    employeeId: number,
+    query: {
+      search?: string;
+      invoiceNo?: string;
+      planId?: string;
+      status?: string;
+      fromDate?: string;
+      toDate?: string;
+      page?: string;
+      limit?: string;
+    } = {},
+  ) {
+    const employee = await this.prisma.employee.findFirst({
+      where: { id: employeeId, customerId },
+      include: {
+        department: { select: { name: true } },
+        designation: { select: { name: true } },
+      },
+    });
+    if (!employee) {
+      throw new NotFoundException(`Employee #${employeeId} not found.`);
+    }
+
+    const [walletSummary, pendingAgg, allPlanLinks] = await Promise.all([
+      this.summary(customerId, employeeId),
+      this.prisma.commission.aggregate({
+        where: { customerId, employeeId, deletedAt: null, status: 'PENDING' },
+        _sum: { commissionAmount: true },
+      }),
+      this.prisma.commission.findMany({
+        where: { customerId, employeeId, deletedAt: null, planId: { not: null } },
+        select: { plan: { select: { id: true, name: true } } },
+        distinct: ['planId'],
+      }),
+    ]);
+
+    const pendingCommission = this.round(pendingAgg._sum.commissionAmount || 0);
+    const packages = allPlanLinks
+      .map((r) => r.plan)
+      .filter((p): p is { id: number; name: string } => Boolean(p?.id && p?.name));
+
+    const where: Prisma.CommissionWhereInput = {
+      customerId,
+      employeeId,
+      deletedAt: null,
+    };
+
+    const rawStatus = String(query.status || 'ALL').trim().toUpperCase();
+    if (rawStatus !== 'ALL') {
+      if (rawStatus === 'DISBURSED') where.status = 'PAID';
+      else if (rawStatus === 'REVERSED') where.status = 'CANCELLED';
+      else if (['PENDING', 'APPROVED', 'PAID', 'CANCELLED'].includes(rawStatus)) {
+        where.status = rawStatus as any;
+      }
+    }
+
+    if (query.planId && Number(query.planId) > 0) {
+      where.planId = Number(query.planId);
+    }
+
+    if (query.fromDate || query.toDate) {
+      const createdAt: Prisma.DateTimeFilter = {};
+      if (query.fromDate) {
+        const d = new Date(query.fromDate);
+        if (Number.isFinite(+d)) createdAt.gte = d;
+      }
+      if (query.toDate) {
+        const d = new Date(query.toDate);
+        if (Number.isFinite(+d)) {
+          d.setHours(23, 59, 59, 999);
+          createdAt.lte = d;
+        }
+      }
+      if (Object.keys(createdAt).length > 0) where.createdAt = createdAt;
+    }
+
+    const search = String(query.search || '').trim();
+    const invSearch = String(query.invoiceNo || '').trim();
+    if (search) {
+      const numSearch = Number(search);
+      where.OR = [
+        { customer: { name: { contains: search, mode: 'insensitive' } } },
+        { customer: { companyName: { contains: search, mode: 'insensitive' } } },
+        { plan: { name: { contains: search, mode: 'insensitive' } } },
+        { orderId: { contains: search, mode: 'insensitive' } },
+        ...(Number.isInteger(numSearch) && numSearch > 0
+          ? [{ customerId: numSearch }, { leadId: numSearch }]
+          : []),
+      ];
+    }
+
+    const page = Math.max(1, Math.floor(Number(query.page) || 1));
+    const limit = Math.min(100, Math.max(1, Math.floor(Number(query.limit) || 15)));
+    const skip = (page - 1) * limit;
+
+    const allMatched = await this.prisma.commission.findMany({
+      where,
+      include: {
+        customer: { select: { id: true, name: true, companyName: true } },
+        lead: { select: { id: true, firstName: true, lastName: true, companyName: true } },
+        plan: { select: { id: true, name: true, code: true } },
+        purchase: { select: { id: true, subscriptionId: true, invoiceUrl: true } },
+      },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+
+    const invoiceIds = Array.from(
+      new Set(allMatched.map((c) => c.invoiceId).filter((id): id is number => Boolean(id && id > 0))),
+    );
+    const invoices =
+      invoiceIds.length > 0
+        ? await this.prisma.invoice.findMany({
+            where: { id: { in: invoiceIds } },
+            select: { id: true, invoiceNo: true, taxInvoiceNo: true, subscriptionId: true },
+          })
+        : [];
+    const invMap = new Map(invoices.map((i) => [i.id, i]));
+
+    const mapped = allMatched.map((c) => {
+      const snap =
+        c.calculationSnapshot && typeof c.calculationSnapshot === 'object'
+          ? (c.calculationSnapshot as Record<string, any>)
+          : {};
+      const inv = c.invoiceId ? invMap.get(c.invoiceId) : null;
+      const leadName = c.lead
+        ? String(c.lead.companyName || '').trim() ||
+          [c.lead.firstName, c.lead.lastName].filter(Boolean).join(' ').trim()
+        : '';
+      const customerName =
+        String(c.customer?.companyName || '').trim() ||
+        String(c.customer?.name || '').trim() ||
+        String(snap.customerName || '').trim() ||
+        leadName ||
+        '—';
+      const invoiceNumber =
+        inv?.taxInvoiceNo ||
+        inv?.invoiceNo ||
+        (snap.invoiceNo ? String(snap.invoiceNo) : null) ||
+        c.orderId ||
+        null;
+      const subscriptionId =
+        c.purchase?.subscriptionId ||
+        inv?.subscriptionId ||
+        (snap.subscriptionId ? Number(snap.subscriptionId) : null) ||
+        null;
+      const subscriptionPackage =
+        c.plan?.name || (snap.planName ? String(snap.planName) : null) || '—';
+      const commissionRule =
+        String(snap.ruleName || snap.ruleLabel || snap.slabName || '').trim() ||
+        (c.commissionType === 'FIXED' ? 'Fixed Amount Rule' : 'Percentage Slab Rule');
+      const statusUpper = String(c.status || 'PENDING').toUpperCase();
+      const displayStatus =
+        statusUpper === 'PAID'
+          ? 'Disbursed'
+          : statusUpper === 'CANCELLED'
+            ? 'Reversed'
+            : statusUpper === 'APPROVED'
+              ? 'Approved'
+              : 'Pending';
+
+      return {
+        id: c.id,
+        customerName,
+        customerId: c.customerId || null,
+        leadId: c.leadId || null,
+        subscriptionPackage,
+        planId: c.planId || null,
+        subscriptionId,
+        invoiceId: c.invoiceId || null,
+        invoiceNumber,
+        posOrderRef: inv?.invoiceNo || null,
+        saleAmount: this.round(c.purchaseAmount || 0),
+        commissionRule,
+        commissionType: c.commissionType,
+        commissionRate: Number(c.commissionRate || 0),
+        commissionEarned: this.round(c.commissionAmount || 0),
+        commissionDate: c.createdAt,
+        paidAt: c.paidAt,
+        status: statusUpper,
+        displayStatus,
+        isSplit: Boolean(snap.isSplit || snap.splitSharePercent != null || snap.sharedWith),
+        splitSharePercent: snap.splitSharePercent ?? null,
+        calculationSnapshot: snap,
+      };
+    });
+
+    const filteredByInvoice = invSearch
+      ? mapped.filter((r) =>
+          String(r.invoiceNumber || r.posOrderRef || '')
+            .toLowerCase()
+            .includes(invSearch.toLowerCase()),
+        )
+      : mapped;
+
+    const total = filteredByInvoice.length;
+    const paged = filteredByInvoice.slice(skip, skip + limit);
+
+    return {
+      employee: {
+        employeeId: employee.id,
+        name: `${employee.firstName || ''} ${employee.lastName || ''}`.trim(),
+        employeeCode: employee.employeeCode || `EMP-${employee.id}`,
+        department: employee.department?.name || 'General',
+        designation: employee.designation?.name || '',
+      },
+      wallet: {
+        ...walletSummary,
+        pendingCommission,
+      },
+      packages,
+      transactions: paged,
+      pagination: {
+        page,
+        limit,
+        total,
+        totalPages: Math.max(1, Math.ceil(total / limit)),
+      },
+    };
+  }
+
   async adminWithdrawals(customerId: number) {
     return {
       data: await this.prisma.commissionWithdrawal.findMany({
