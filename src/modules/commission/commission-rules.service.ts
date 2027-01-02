@@ -40,6 +40,10 @@ export class CommissionRulesService {
       customerId,
       isActive: true,
       audience: "EMPLOYEE",
+      department: {
+        isActive: true,
+        customerId,
+      },
     };
 
     const deptIdNum = options?.departmentId ? Number(options.departmentId) : NaN;
@@ -50,8 +54,9 @@ export class CommissionRulesService {
       });
       if (!dept) return [];
       whereDesignation.departmentId = dept.id;
-    } else if (options?.department && options.department.trim()) {
-      const deptQueries = options.department
+    } else {
+      const rawDept = options?.department?.trim() || "Sales,BPO";
+      const deptQueries = rawDept
         .split(",")
         .map((q) => q.trim())
         .filter(Boolean);
@@ -266,13 +271,56 @@ export class CommissionRulesService {
             customerId,
             designationId,
             deletedAt: null,
-            designation: { isActive: true, customerId },
+            designation: {
+              isActive: true,
+              audience: "EMPLOYEE",
+              customerId,
+              department: {
+                isActive: true,
+                customerId,
+                OR: [
+                  { code: { contains: "SALES", mode: "insensitive" } },
+                  { name: { contains: "SALES", mode: "insensitive" } },
+                  { code: { contains: "BPO", mode: "insensitive" } },
+                  { name: { contains: "BPO", mode: "insensitive" } },
+                ],
+              },
+            },
           },
           select: { id: true },
         });
         if (linkedRole) {
           roleId = linkedRole.id;
         }
+      }
+    } else if (Number.isSafeInteger(roleId) && roleId > 0) {
+      const eligibleRole = await this.prisma.role.findFirst({
+        where: {
+          id: roleId,
+          customerId,
+          deletedAt: null,
+          designation: {
+            isActive: true,
+            audience: "EMPLOYEE",
+            customerId,
+            department: {
+              isActive: true,
+              customerId,
+              OR: [
+                { code: { contains: "SALES", mode: "insensitive" } },
+                { name: { contains: "SALES", mode: "insensitive" } },
+                { code: { contains: "BPO", mode: "insensitive" } },
+                { name: { contains: "BPO", mode: "insensitive" } },
+              ],
+            },
+          },
+        },
+        select: { id: true },
+      });
+      if (!eligibleRole) {
+        throw new BadRequestException(
+          "Selected role is not an active Sales or BPO department designation.",
+        );
       }
     }
     return this.select(
