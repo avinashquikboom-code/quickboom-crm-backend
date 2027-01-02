@@ -723,7 +723,11 @@ export class ReceiptService {
         doc.fillColor('#059669').font(boldFont).text('OFFICIAL RECEIPT', 430, summaryTop + 76, { width: 115, align: 'right' });
 
         // Official Verification Stamp & Signature Section
-        const signTop = summaryTop + 110;
+        let signTop = summaryTop + 110;
+        if (signTop + 115 > doc.page.height - 45) {
+          doc.addPage();
+          signTop = 45;
+        }
 
         // Paid Stamp
         doc.rect(40, signTop, 140, 48).fillAndStroke('#ECFDF5', '#10B981');

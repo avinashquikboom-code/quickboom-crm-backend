@@ -287,7 +287,7 @@ export async function generateInvoicePaymentReceiptPdfBuffer(params: {
       curY += rowH;
     }
 
-    if (curY + 115 > doc.page.height - 50) {
+    if (curY + 135 > doc.page.height - 70) {
       doc.addPage();
       curY = 45;
     }
@@ -312,10 +312,11 @@ export async function generateInvoicePaymentReceiptPdfBuffer(params: {
       curY += 24;
     });
 
+    // Render footer safely inside printable margin (bottom margin is 45) so PDFKit never triggers an automatic blank page
     doc.fillColor('#64748B').font('Helvetica').fontSize(8.5).text(
       'This is a computer-generated payment receipt. Original tax invoice remains immutable.',
       45,
-      doc.page.height - 45,
+      doc.page.height - 62,
       { align: 'center', width: 505, lineBreak: false },
     );
 

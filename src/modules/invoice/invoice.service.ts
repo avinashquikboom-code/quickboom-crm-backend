@@ -23,6 +23,10 @@ import * as crypto from 'crypto';
 import PDFDocument = require('pdfkit');
 import { drawPdfHeaderLogo } from '../../common/utils/report-branding.util';
 import { formatInrCurrency } from '../receipt/receipt.service';
+import {
+  allocateNextPaymentReceiptNumber,
+  allocateNextTaxInvoiceNumber,
+} from './invoice-numbering.util';
 import { EmailService } from '../email/email.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { FinancialMetricsService } from './financial-metrics.service';
@@ -1196,6 +1200,36 @@ export class InvoiceService {
           return candidates.find((p) => fs.existsSync(p)) || null;
         };
 
+        const snapCustomer = (invoice as any).billingSnapshot?.customer;
+        const snapSupplier =
+          (invoice as any).resolvedSupplierSnapshot ||
+          (invoice as any).billingSnapshot?.supplier ||
+          null;
+        const supplierRegStatus = String(
+          snapSupplier?.gstRegistrationStatus || 'REGISTERED',
+        ).toUpperCase();
+        const isSupplierUnregistered = supplierRegStatus === 'UNREGISTERED';
+        const supplierLegalName =
+          String(snapSupplier?.companyLegalName || '').trim() || INVOICE_ISSUER.companyName;
+        const supplierTradeName = String(snapSupplier?.companyTradeName || '').trim();
+        const supplierAddressBase =
+          String(snapSupplier?.companyAddress || '').trim() || INVOICE_ISSUER.address;
+        const supplierStatePincode = [
+          snapSupplier?.companyState,
+          snapSupplier?.companyPincode,
+        ]
+          .filter(Boolean)
+          .join(' - ');
+        const supplierAddress =
+          supplierStatePincode &&
+          !supplierAddressBase.toLowerCase().includes(String(snapSupplier?.companyPincode || '').toLowerCase())
+            ? `${supplierAddressBase}, ${supplierStatePincode}`
+            : supplierAddressBase;
+        const supplierGstin =
+          String(snapSupplier?.companyGstin || (invoice as any).companyGstin || '').trim();
+        const supplierPan = String(snapSupplier?.companyPan || '').trim();
+        const supplierRegType = String(snapSupplier?.gstRegistrationType || '').trim();
+
         const drawCompanyHeader = (topY: number): number => {
           const logoWidth = 148;
           const logoHeight = 46;
@@ -1218,43 +1252,71 @@ export class InvoiceService {
           }
 
           const companyW = 270;
+          const companyTitle =
+            supplierTradeName && supplierTradeName.toLowerCase() !== supplierLegalName.toLowerCase()
+              ? `${supplierLegalName} (${supplierTradeName})`
+              : supplierLegalName;
           const companyH = doc
             .fontSize(9.5)
             .font(boldFont)
-            .heightOfString(INVOICE_ISSUER.companyName, { width: companyW, lineGap: 1 });
+            .heightOfString(companyTitle, { width: companyW, lineGap: 1 });
           doc
             .fillColor(darkColor)
             .fontSize(9.5)
             .font(boldFont)
-            .text(INVOICE_ISSUER.companyName, leftX, curY, {
+            .text(companyTitle, leftX, curY, {
               width: companyW,
               lineGap: 1,
             });
-          curY += companyH + 4;
+          curY += companyH + 3;
 
           const addrH = doc
             .fontSize(8)
             .font(regularFont)
-            .heightOfString(INVOICE_ISSUER.address, { width: companyW, lineGap: 1.5 });
+            .heightOfString(supplierAddress, { width: companyW, lineGap: 1.5 });
           doc
             .fillColor(grayColor)
             .fontSize(8)
             .font(regularFont)
-            .text(INVOICE_ISSUER.address, leftX, curY, {
+            .text(supplierAddress, leftX, curY, {
               width: companyW,
               lineGap: 1.5,
             });
+          curY += addrH + 2;
 
-          return curY + addrH;
+          const taxMetaParts: string[] = [];
+          if (supplierGstin) taxMetaParts.push(`GSTIN: ${supplierGstin}`);
+          if (supplierPan) taxMetaParts.push(`PAN: ${supplierPan}`);
+          if (supplierRegType && !isSupplierUnregistered) {
+            taxMetaParts.push(`Reg: ${supplierRegType}`);
+          } else if (isSupplierUnregistered) {
+            taxMetaParts.push('Unregistered Supplier');
+          }
+          if (taxMetaParts.length > 0) {
+            const taxMetaText = taxMetaParts.join('  |  ');
+            const taxMetaH = doc
+              .fontSize(7.8)
+              .font(boldFont)
+              .heightOfString(taxMetaText, { width: companyW, lineGap: 1 });
+            doc
+              .fillColor(darkColor)
+              .fontSize(7.8)
+              .font(boldFont)
+              .text(taxMetaText, leftX, curY, { width: companyW, lineGap: 1 });
+            curY += taxMetaH;
+          }
+
+          return curY;
         };
 
         const leftHeaderBottom = drawCompanyHeader(40);
 
+        const invoiceHeading = isSupplierUnregistered ? 'FINAL INVOICE' : 'TAX INVOICE';
         doc
           .fillColor(darkColor)
           .fontSize(16)
           .font(boldFont)
-          .text('FINAL TAX INVOICE', rightX, 40, {
+          .text(invoiceHeading, rightX, 40, {
             width: rightWidth,
             align: 'right',
           });
@@ -1262,7 +1324,7 @@ export class InvoiceService {
           .fillColor(primaryColor)
           .fontSize(10)
           .font(boldFont)
-          .text(`Invoice Number: ${invoiceNo}`, rightX, 62, {
+          .text(`Invoice No.: ${invoiceNo}`, rightX, 62, {
             width: rightWidth,
             align: 'right',
           });
@@ -1274,18 +1336,27 @@ export class InvoiceService {
 
         const invoiceStatus = String(invoice.status || 'ISSUED').toUpperCase();
         const isPaid = invoiceStatus === 'PAID';
+        const posOrderRef =
+          invoice.invoiceNo && invoice.invoiceNo !== invoiceNo ? String(invoice.invoiceNo) : null;
         doc
           .fillColor(grayColor)
           .fontSize(8.5)
           .font(regularFont)
-          .text(`Status / Type: ${invoiceStatus} • Original`, rightX, 77, {
+          .text(`Invoice Date: ${purchaseDateLabel}`, rightX, 77, {
             width: rightWidth,
             align: 'right',
           })
-          .text(`Issue Date: ${purchaseDateLabel}`, rightX, 91, {
-            width: rightWidth,
-            align: 'right',
-          });
+          .text(
+            posOrderRef
+              ? `POS Reference: ${posOrderRef}`
+              : `Status / Type: ${invoiceStatus} • Original`,
+            rightX,
+            91,
+            {
+              width: rightWidth,
+              align: 'right',
+            },
+          );
 
         const headerBottom = Math.max(leftHeaderBottom, 108) + 12;
         doc
@@ -1308,8 +1379,6 @@ export class InvoiceService {
           .font(boldFont)
           .text('INVOICE METRICS', rightX, metaTop, { width: rightWidth });
 
-        const snapCustomer = (invoice as any).billingSnapshot?.customer;
-        const snapSupplier = (invoice as any).billingSnapshot?.supplier;
         const snapTelecaller =
           (invoice as any).telecaller ||
           (invoice as any).billingSnapshot?.telecaller ||
@@ -1371,11 +1440,6 @@ export class InvoiceService {
           cleanText((invoice as any).customer?.gstin) ||
           '—';
 
-        const supplierGstin =
-          cleanText((invoice as any).companyGstin) ||
-          cleanText(snapSupplier?.companyGstin) ||
-          null;
-
         const billingAddr =
           cleanText(snapCustomer?.billingAddress) ||
           cleanText((invoice as any).customer?.billingAddress) ||
@@ -1405,7 +1469,7 @@ export class InvoiceService {
           },
           { label: 'Payment Status:', value: invoiceStatus },
           { label: 'Place of Supply:', value: placeOfSupply },
-          ...(supplierGstin ? [{ label: 'Supplier GSTIN:', value: supplierGstin }] : []),
+          { label: 'Supplier GSTIN:', value: supplierGstin || '—' },
           { label: 'Billing Mode:', value: 'Full Plan Settlement' },
           { label: 'Purchase Date:', value: purchaseDateLabel },
           { label: 'Plan Start Date:', value: planStartLabel },
@@ -1538,7 +1602,15 @@ export class InvoiceService {
           { label: 'Original Price:', value: money(subTotal) },
           { label: discountLabel, value: discountAmount > 0.005 ? `- ${money(discountAmount)}` : money(0) },
           { label: 'Taxable Amount:', value: money(taxableAmount) },
-          ...(isTaxCharged ? [{ label: `Total GST (${gstLabel}):`, value: `+ ${money(taxAmount)}` }] : []),
+          ...(isTaxCharged
+            ? isIgst
+              ? [{ label: `IGST (${gstLabel}):`, value: `+ ${money(taxAmount)}` }]
+              : [
+                  { label: 'CGST:', value: `+ ${money(cgst)}` },
+                  { label: 'SGST:', value: `+ ${money(sgst)}` },
+                  { label: `Total GST (${gstLabel}):`, value: `+ ${money(taxAmount)}` },
+                ]
+            : []),
           ...(extraCharges > 0.005 ? [{ label: 'Extra Charges:', value: `+ ${money(extraCharges)}` }] : []),
           ...(Math.abs(roundOffAmount) > 0.005 ? [{ label: 'Round Off:', value: `${roundOffAmount > 0 ? '+' : '-'} ${money(Math.abs(roundOffAmount))}` }] : []),
         ];
@@ -1849,7 +1921,6 @@ export class InvoiceService {
         }
       }
       const invoiceNo = invoiceRecord.invoiceNo || `INV-${invoiceRecord.id}`;
-      const safeInvoiceNo = invoiceNo.replace(/[^a-zA-Z0-9_-]/g, '_');
 
       // Enforce Final Tax Invoice lifecycle for POS orders: only allow download after full payment
       const isPosOrder =
@@ -1871,9 +1942,51 @@ export class InvoiceService {
             'Final Tax Invoice is generated only after full payment is received. Please use Payment Receipts for partial payments.',
           );
         }
+        if (!(invoiceRecord as any).taxInvoiceNo) {
+          const allocatedNo = await allocateNextTaxInvoiceNumber(
+            this.prisma,
+            (invoiceRecord as any).lastPaymentDate || invoiceRecord.issueDate || new Date(),
+          );
+          const issuedAt = new Date();
+          await this.prisma.invoice.update({
+            where: { id: invoiceRecord.id },
+            data: { taxInvoiceNo: allocatedNo, taxInvoiceIssuedAt: issuedAt } as any,
+          });
+          (invoiceRecord as any).taxInvoiceNo = allocatedNo;
+          (invoiceRecord as any).taxInvoiceIssuedAt = issuedAt;
+        }
       }
 
-      const pdfBuffer = await this.generateInvoicePdfBuffer(invoiceRecord, invoiceNo);
+      const finalDisplayInvoiceNo = (invoiceRecord as any).taxInvoiceNo || invoiceNo;
+      const safeInvoiceNo = finalDisplayInvoiceNo.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+      // Resolve Company GST snapshot: preserve historical billingSnapshot.supplier if present;
+      // otherwise load GeneralSetting (never infer or fabricate GSTIN if absent).
+      const existingSupplierSnap = (invoiceRecord as any)?.billingSnapshot?.supplier;
+      if (existingSupplierSnap?.companyLegalName) {
+        (invoiceRecord as any).resolvedSupplierSnapshot = existingSupplierSnap;
+      } else {
+        const setting = await this.prisma.generalSetting.findUnique({
+          where: { singletonKey: 'DEFAULT' },
+        });
+        const regStatus = String((setting as any)?.gstRegistrationStatus || 'REGISTERED').toUpperCase();
+        if (setting) {
+          (invoiceRecord as any).resolvedSupplierSnapshot = {
+            companyLegalName: setting.companyLegalName || INVOICE_ISSUER.companyName,
+            companyTradeName: (setting as any).companyTradeName || null,
+            gstRegistrationStatus: regStatus,
+            companyGstin: regStatus === 'UNREGISTERED' ? null : (setting.companyGstin || null),
+            companyPan: (setting as any).companyPan || null,
+            companyAddress: setting.companyAddress || INVOICE_ISSUER.address,
+            companyPincode: (setting as any).companyPincode || null,
+            gstRegistrationType: (setting as any).gstRegistrationType || 'REGULAR',
+            companyState: setting.companyState || null,
+            companyStateCode: setting.companyStateCode || null,
+          };
+        }
+      }
+
+      const pdfBuffer = await this.generateInvoicePdfBuffer(invoiceRecord, finalDisplayInvoiceNo);
 
       if (!pdfBuffer || pdfBuffer.length === 0 || pdfBuffer.toString('utf8', 0, 5) !== '%PDF-') {
         throw new Error('Generated PDF document is invalid or empty');
@@ -2014,10 +2127,10 @@ export class InvoiceService {
       throw new BadRequestException(`Gateway payment "${gwPayId}" is already recorded on this invoice.`);
     }
 
+    const paymentDate = dto.paymentDate ? new Date(dto.paymentDate) : new Date();
     const receiptNo = dto.pendingVerification
       ? null
-      : `QUIKBOOM-RECEIPT-${new Date().getFullYear()}-${String(Date.now()).slice(-6)}-${Math.floor(100 + Math.random() * 900)}`;
-    const paymentDate = dto.paymentDate ? new Date(dto.paymentDate) : new Date();
+      : await allocateNextPaymentReceiptNumber(this.prisma, paymentDate);
 
     const resolvedCustomerId =
       invoice.customerId ?? (Number(user?.customerId || user?.tenantId || 1) || 1);
@@ -2073,6 +2186,15 @@ export class InvoiceService {
           isOverdue: false,
         };
 
+    let allocatedTaxInvoiceNo: string | null = (invoice as any).taxInvoiceNo || null;
+    if (
+      String(updatedCalc.status).toUpperCase() === 'PAID' &&
+      updatedCalc.balanceAmount <= 0.01 &&
+      !allocatedTaxInvoiceNo
+    ) {
+      allocatedTaxInvoiceNo = await allocateNextTaxInvoiceNumber(this.prisma, paymentDate);
+    }
+
     await this.prisma.invoice.update({
       where: { id: invoice.id },
       data: {
@@ -2081,6 +2203,9 @@ export class InvoiceService {
         status: updatedCalc.status,
         paymentMode: updatedCalc.paymentMode,
         lastPaymentDate: paymentDate,
+        ...(allocatedTaxInvoiceNo && !(invoice as any).taxInvoiceNo
+          ? { taxInvoiceNo: allocatedTaxInvoiceNo, taxInvoiceIssuedAt: paymentDate }
+          : {}),
         nextInstallmentDate: dto.nextInstallmentDate
           ? new Date(dto.nextInstallmentDate)
           : updatedCalc.balanceAmount <= 0.01
