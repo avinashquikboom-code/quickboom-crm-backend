@@ -382,6 +382,7 @@ export class CommissionService {
             lastName: true,
             companyName: true,
             title: true,
+            deletedAt: true,
           },
         },
         plan: {
@@ -427,7 +428,7 @@ export class CommissionService {
         : Promise.resolve(null),
       c.posProposalId
         ? this.prisma.posProposal.findFirst({
-            where: { id: c.posProposalId, tenantId: customerId },
+            where: { id: c.posProposalId, tenantId: customerId, deletedAt: null },
             select: {
               id: true,
               proposalNumber: true,
@@ -488,24 +489,33 @@ export class CommissionService {
       buyerCustomerId && buyerCustomerId !== customerId
         ? await this.prisma.customer.findUnique({
             where: { id: buyerCustomerId },
-            select: { id: true, name: true, companyName: true },
+            select: { id: true, name: true, companyName: true, deletedAt: true },
           })
         : null;
 
-    const buyerCustomerName = buyerCustomer
-      ? String(buyerCustomer.companyName || '').trim() || String(buyerCustomer.name || '').trim()
+    const isDeletedPlaceholder = (name?: string | null) =>
+      /^deleted\s+(customer|lead)\b/i.test(String(name || '').trim());
+
+    const activeBuyerCustomer =
+      buyerCustomer && !buyerCustomer.deletedAt ? buyerCustomer : null;
+    const activeLead = c.lead && !c.lead.deletedAt ? c.lead : null;
+
+    const buyerCustomerName = activeBuyerCustomer
+      ? String(activeBuyerCustomer.companyName || '').trim() ||
+        String(activeBuyerCustomer.name || '').trim()
       : '';
     const posCustomerName = pos ? String(pos.customerName || '').trim() : '';
-    const leadName = c.lead
-      ? String(c.lead.companyName || '').trim() ||
-        [c.lead.firstName, c.lead.lastName].filter(Boolean).join(' ').trim()
+    const leadName = activeLead
+      ? String(activeLead.companyName || '').trim() ||
+        [activeLead.firstName, activeLead.lastName].filter(Boolean).join(' ').trim()
       : '';
     const snapshotCustomerName = String(
       snap.customerName || snap.leadName || snap.businessName || '',
     ).trim();
 
-    const customerName =
+    const rawResolvedName =
       buyerCustomerName || posCustomerName || leadName || snapshotCustomerName || '—';
+    const customerName = isDeletedPlaceholder(rawResolvedName) ? '—' : rawResolvedName;
 
     return {
       id: c.id,
