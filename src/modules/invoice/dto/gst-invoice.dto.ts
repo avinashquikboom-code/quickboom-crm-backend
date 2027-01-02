@@ -240,17 +240,41 @@ export class UpdateCompanyGstSettingsDto {
   @IsString()
   companyLegalName!: string;
 
+  @IsOptional()
   @IsString()
-  companyGstin!: string;
+  companyTradeName?: string;
 
+  @IsOptional()
   @IsString()
-  companyState!: string;
+  gstRegistrationStatus?: string;
 
+  @IsOptional()
   @IsString()
-  companyStateCode!: string;
+  companyGstin?: string;
 
+  @IsOptional()
   @IsString()
-  companyAddress!: string;
+  companyPan?: string;
+
+  @IsOptional()
+  @IsString()
+  companyState?: string;
+
+  @IsOptional()
+  @IsString()
+  companyStateCode?: string;
+
+  @IsOptional()
+  @IsString()
+  companyAddress?: string;
+
+  @IsOptional()
+  @IsString()
+  companyPincode?: string;
+
+  @IsOptional()
+  @IsString()
+  gstRegistrationType?: string;
 
   @IsOptional()
   @IsString()
@@ -266,7 +290,21 @@ export class UpdateCompanyGstSettingsDto {
 
   @IsOptional()
   @IsString()
+  invoiceBrandPrefix?: string;
+
+  @IsOptional()
+  @IsString()
+  receiptPrefix?: string;
+
+  @IsOptional()
+  @IsString()
   defaultSacCode?: string;
+
+  @IsOptional()
+  @IsNumber()
+  @Min(0)
+  @Max(28)
+  defaultGstRate?: number;
 }
 
 export class CancelIssuedGstInvoiceDto {

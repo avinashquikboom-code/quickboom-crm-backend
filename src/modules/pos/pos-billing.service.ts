@@ -13,6 +13,10 @@ import type { Response } from 'express';
 import { PrismaService } from '../../prisma/prisma.service';
 import { SubscriptionService } from '../subscription/subscription.service';
 import { InvoiceService } from '../invoice/invoice.service';
+import {
+  allocateNextPaymentReceiptNumber,
+  allocateNextTaxInvoiceNumber,
+} from '../invoice/invoice-numbering.util';
 import { GstInvoiceService } from '../invoice/gst-invoice.service';
 import { WhatsappService } from '../whatsapp/whatsapp.service';
 import { AuditLogService } from '../audit-log/audit-log.service';
@@ -987,6 +991,12 @@ export class PosBillingService {
           ...(fromProposal
             ? { posProposalId: fromProposal.id, proposalRef: fromProposal.proposalNumber }
             : {}),
+          ...(status === InvoiceStatus.PAID
+            ? {
+                taxInvoiceNo: await allocateNextTaxInvoiceNumber(tx, now),
+                taxInvoiceIssuedAt: now,
+              }
+            : {}),
           isWalkIn,
           walkInName,
           walkInPhone,
@@ -1020,7 +1030,7 @@ export class PosBillingService {
       const createdPayments: any[] = [];
       for (let idx = 0; idx < paymentLegs.length; idx += 1) {
         const leg = paymentLegs[idx];
-        const receiptNo = `POS-RCPT-${now.getFullYear()}-${String(Date.now()).slice(-6)}-${idx + 1}`;
+        const receiptNo = await allocateNextPaymentReceiptNumber(tx, now);
         const payRow = await tx.invoicePayment.create({
           data: {
             invoiceId: createdInvoice.id,
@@ -1437,6 +1447,7 @@ export class PosBillingService {
       const q = String(query.search).trim();
       where.OR = [
         { invoiceNo: { contains: q, mode: 'insensitive' } },
+        { taxInvoiceNo: { contains: q, mode: 'insensitive' } },
         { walkInName: { contains: q, mode: 'insensitive' } },
         { walkInPhone: { contains: q, mode: 'insensitive' } },
         { salespersonName: { contains: q, mode: 'insensitive' } },
@@ -1529,6 +1540,8 @@ export class PosBillingService {
         paidAmount: amounts.paidAmount,
         balanceAmount: amounts.remainingAmount,
         remainingAmount: amounts.remainingAmount,
+        taxInvoiceNo: inv.taxInvoiceNo || null,
+        posOrderNo: inv.invoiceNo,
         finalInvoiceAvailable:
           amounts.remainingAmount <= 0.01 &&
           String(inv.status || '').toUpperCase() === 'PAID',
@@ -1615,6 +1628,8 @@ export class PosBillingService {
       paidAmount: amounts.paidAmount,
       balanceAmount: amounts.remainingAmount,
       remainingAmount: amounts.remainingAmount,
+      taxInvoiceNo: (invoice as any).taxInvoiceNo || null,
+      posOrderNo: invoice.invoiceNo,
       finalInvoiceAvailable:
         amounts.remainingAmount <= 0.01 &&
         String(invoice.status || '').toUpperCase() === 'PAID',
@@ -3082,18 +3097,32 @@ export class PosBillingService {
     return {
       success: true,
       data: {
-        isCompanyGstConfigured: Boolean(
-          setting?.companyLegalName?.trim() &&
-            setting?.companyGstin?.trim() &&
-            setting?.companyStateCode?.trim(),
-        ),
+        isCompanyGstConfigured:
+          String((setting as any)?.gstRegistrationStatus || 'REGISTERED').toUpperCase() ===
+          'UNREGISTERED'
+            ? Boolean(setting?.companyLegalName?.trim() && setting?.companyAddress?.trim())
+            : Boolean(
+                setting?.companyLegalName?.trim() &&
+                  setting?.companyGstin?.trim() &&
+                  setting?.companyStateCode?.trim(),
+              ),
         supplier: {
           companyLegalName: setting?.companyLegalName || 'QB Suite Store',
-          companyGstin: setting?.companyGstin || null,
+          companyTradeName: (setting as any)?.companyTradeName || null,
+          gstRegistrationStatus: String((setting as any)?.gstRegistrationStatus || 'REGISTERED').toUpperCase(),
+          companyGstin:
+            String((setting as any)?.gstRegistrationStatus || 'REGISTERED').toUpperCase() ===
+            'UNREGISTERED'
+              ? null
+              : setting?.companyGstin || null,
+          companyPan: (setting as any)?.companyPan || null,
           companyState: setting?.companyState || null,
           companyStateCode: setting?.companyStateCode || null,
           companyAddress: setting?.companyAddress || null,
+          companyPincode: (setting as any)?.companyPincode || null,
+          gstRegistrationType: (setting as any)?.gstRegistrationType || 'REGULAR',
           defaultSacCode: setting?.defaultSacCode || null,
+          defaultGstRate: (setting as any)?.defaultGstRate ?? 18,
         },
         supportedTaxTypes: [
           { value: 'CGST_SGST', label: 'CGST + SGST (Intra-State)' },
@@ -3216,6 +3245,14 @@ export class PosBillingService {
     if (rawGstin) {
       customerGstin = validateAndParseGstin(rawGstin).normalized;
     }
+
+    const isSupplierRegistered =
+      String((setting as any)?.gstRegistrationStatus || 'REGISTERED').toUpperCase() !==
+      'UNREGISTERED';
+    const supplierGstin: string | null =
+      isSupplierRegistered && setting?.companyGstin?.trim()
+        ? setting.companyGstin.trim().toUpperCase()
+        : null;
 
     const supplierStateCode = setting?.companyStateCode || null;
     const supplierState = setting?.companyState || null;
@@ -3429,7 +3466,13 @@ export class PosBillingService {
       },
       supplier: {
         companyLegalName: setting?.companyLegalName || 'QB Suite Store',
-        companyGstin: setting?.companyGstin || null,
+        companyTradeName: (setting as any)?.companyTradeName || null,
+        gstRegistrationStatus: isSupplierRegistered ? 'REGISTERED' : 'UNREGISTERED',
+        companyGstin: supplierGstin,
+        companyPan: (setting as any)?.companyPan || null,
+        companyAddress: setting?.companyAddress || null,
+        companyPincode: (setting as any)?.companyPincode || null,
+        gstRegistrationType: (setting as any)?.gstRegistrationType || 'REGULAR',
         companyState: supplierState,
         companyStateCode: supplierStateCode,
       },
@@ -3486,7 +3529,7 @@ export class PosBillingService {
       placeOfSupply,
       placeOfSupplyCode,
       customerGstin,
-      supplierGstin: setting?.companyGstin || null,
+      supplierGstin,
       gstProfileId: selectedProfile?.id ?? null,
       billingSnapshot,
       items,

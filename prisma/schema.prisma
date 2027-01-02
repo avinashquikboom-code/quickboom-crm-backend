@@ -1173,6 +1173,8 @@ model Invoice {
   isWalkIn                Boolean                   @default(false)
   walkInName              String?
   walkInPhone             String?
+  taxInvoiceNo            String?                   @unique
+  taxInvoiceIssuedAt      DateTime?
   isGstInvoice            Boolean                   @default(false)
   gstin                   String?
   companyGstin            String?
@@ -3547,15 +3549,24 @@ model GeneralSetting {
   partialPaymentCalendarPolicy   String   @default("FULL_PAYMENT")
   calendarApplyToNewCustomers   Boolean   @default(true)
   companyLegalName              String?
+  companyTradeName              String?
+  gstRegistrationStatus         String    @default("REGISTERED")
   companyGstin                  String?
+  companyPan                    String?
   companyState                  String?
   companyStateCode              String?
   companyAddress                String?
+  companyPincode                String?
+  gstRegistrationType           String    @default("REGULAR")
   companyEmail                  String?
   companyPhone                  String?
   invoicePrefix                 String    @default("INV")
   nextInvoiceSequence           Int       @default(1)
+  invoiceBrandPrefix            String    @default("QB")
+  receiptPrefix                 String    @default("REC")
+  nextReceiptSequence           Int       @default(1)
   defaultSacCode                String?
+  defaultGstRate                Float     @default(18)
   createdAt             DateTime  @default(now())
   updatedAt             DateTime  @updatedAt
 

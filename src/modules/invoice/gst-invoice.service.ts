@@ -119,79 +119,168 @@ export class GstInvoiceService {
     const setting = await this.prisma.generalSetting.findUnique({
       where: { singletonKey: 'DEFAULT' },
     });
-    const isConfigured = Boolean(
-      setting?.companyLegalName?.trim() &&
-        setting?.companyGstin?.trim() &&
-        setting?.companyState?.trim() &&
-        setting?.companyStateCode?.trim() &&
-        setting?.companyAddress?.trim(),
-    );
+    const regStatus = String((setting as any)?.gstRegistrationStatus || 'REGISTERED').toUpperCase();
+    const isRegistered = regStatus !== 'UNREGISTERED';
+    const isConfigured = isRegistered
+      ? Boolean(
+          setting?.companyLegalName?.trim() &&
+            setting?.companyGstin?.trim() &&
+            setting?.companyState?.trim() &&
+            setting?.companyStateCode?.trim() &&
+            setting?.companyAddress?.trim(),
+        )
+      : Boolean(
+          setting?.companyLegalName?.trim() &&
+            setting?.companyState?.trim() &&
+            setting?.companyAddress?.trim(),
+        );
     return {
       success: true,
       data: {
         isConfigured,
         companyLegalName: setting?.companyLegalName || '',
+        companyTradeName: (setting as any)?.companyTradeName || '',
+        gstRegistrationStatus: regStatus,
         companyGstin: setting?.companyGstin || '',
+        companyPan: (setting as any)?.companyPan || '',
         companyState: setting?.companyState || '',
         companyStateCode: setting?.companyStateCode || '',
         companyAddress: setting?.companyAddress || '',
+        companyPincode: (setting as any)?.companyPincode || '',
+        gstRegistrationType: (setting as any)?.gstRegistrationType || (isRegistered ? 'REGULAR' : 'UNREGISTERED'),
         companyEmail: setting?.companyEmail || '',
         companyPhone: setting?.companyPhone || '',
         invoicePrefix: setting?.invoicePrefix || 'INV',
+        invoiceBrandPrefix: (setting as any)?.invoiceBrandPrefix || 'QB',
+        receiptPrefix: (setting as any)?.receiptPrefix || 'REC',
         nextInvoiceSequence: setting?.nextInvoiceSequence || 1,
+        nextReceiptSequence: (setting as any)?.nextReceiptSequence || 1,
         defaultSacCode: setting?.defaultSacCode || '',
+        defaultGstRate: (setting as any)?.defaultGstRate ?? 18,
       },
     };
   }
 
   async updateCompanyGstSettings(dto: UpdateCompanyGstSettingsDto, user: any) {
     this.assertAdmin(user);
-    const gstin = this.normalizeGstin(dto.companyGstin);
-    if (!gstin) {
-      throw new BadRequestException('Company GSTIN is required.');
+    const existing = await this.prisma.generalSetting.findUnique({
+      where: { singletonKey: 'DEFAULT' },
+    });
+    const regStatus = String(dto.gstRegistrationStatus || 'REGISTERED').trim().toUpperCase();
+    if (!['REGISTERED', 'UNREGISTERED'].includes(regStatus)) {
+      throw new BadRequestException('GST Registration Status must be REGISTERED or UNREGISTERED.');
     }
-    const stateCode = this.normalizeStateCode(dto.companyStateCode, gstin);
-    if (!stateCode) {
-      throw new BadRequestException('Company 2-digit State Code is required.');
+    const isRegistered = regStatus === 'REGISTERED';
+
+    const legalName = String(dto.companyLegalName || '').trim();
+    if (!legalName) {
+      throw new BadRequestException('Company Legal Name is required.');
     }
-    if (gstin.slice(0, 2) !== stateCode) {
+    const address = String(dto.companyAddress || '').trim();
+    if (!address) {
+      throw new BadRequestException('Registered Business Address is required.');
+    }
+    const stateName = String(dto.companyState || '').trim();
+    if (!stateName) {
+      throw new BadRequestException('Company State is required.');
+    }
+
+    let gstin: string | null = null;
+    let stateCode = String(dto.companyStateCode || '').trim();
+    if (isRegistered) {
+      if (!String(dto.companyGstin || '').trim()) {
+        throw new BadRequestException('Company GSTIN is required for a GST Registered company.');
+      }
+      gstin = this.normalizeGstin(dto.companyGstin);
+      if (!gstin) {
+        throw new BadRequestException('Invalid Company GSTIN format.');
+      }
+      stateCode = this.normalizeStateCode(dto.companyStateCode, gstin);
+      if (!stateCode) {
+        throw new BadRequestException('Company 2-digit State Code is required.');
+      }
+      if (gstin.slice(0, 2) !== stateCode) {
+        throw new BadRequestException(
+          `Company GSTIN prefix (${gstin.slice(0, 2)}) does not match State Code (${stateCode}).`,
+        );
+      }
+      const mappedState = INDIAN_STATE_CODES[stateCode];
+      if (mappedState && stateName.toLowerCase() !== mappedState.toLowerCase() && !stateName.toLowerCase().includes(mappedState.toLowerCase().split(' ')[0])) {
+        throw new BadRequestException(
+          `Company GSTIN state code (${stateCode} - ${mappedState}) does not match configured state (${stateName}).`,
+        );
+      }
+    } else if (String(dto.companyGstin || '').trim()) {
+      gstin = this.normalizeGstin(dto.companyGstin);
+    }
+
+    let pan = String(dto.companyPan || '').trim().toUpperCase() || null;
+    if (pan && !/^[A-Z]{5}[0-9]{4}[A-Z]{1}$/.test(pan)) {
+      throw new BadRequestException('Invalid PAN format. Expected 10-character PAN (e.g. AABCU9603R).');
+    }
+    if (gstin && pan && gstin.slice(2, 12) !== pan) {
       throw new BadRequestException(
-        `Company GSTIN prefix (${gstin.slice(0, 2)}) does not match State Code (${stateCode}).`,
+        `PAN (${pan}) does not match the PAN embedded in GSTIN (${gstin.slice(2, 12)}).`,
       );
     }
+    if (!pan && gstin) {
+      pan = gstin.slice(2, 12);
+    }
+
+    const pincode = String(dto.companyPincode || '').trim() || null;
+    if (pincode && !/^[1-9][0-9]{5}$/.test(pincode)) {
+      throw new BadRequestException('Invalid Pincode. Expected 6-digit Indian pincode.');
+    }
+
+    const regType = isRegistered
+      ? String(dto.gstRegistrationType || 'REGULAR').trim().toUpperCase()
+      : 'UNREGISTERED';
+    const defaultGstRate =
+      dto.defaultGstRate != null && Number.isFinite(Number(dto.defaultGstRate))
+        ? Math.min(28, Math.max(0, Number(dto.defaultGstRate)))
+        : (existing as any)?.defaultGstRate ?? 18;
 
     const prefix = String(dto.invoicePrefix || 'INV')
       .trim()
       .toUpperCase()
       .replace(/[^A-Z0-9-]/g, '');
+    const brandPrefix = String(dto.invoiceBrandPrefix || (existing as any)?.invoiceBrandPrefix || 'QB')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9-]/g, '');
+    const receiptPrefix = String(dto.receiptPrefix || (existing as any)?.receiptPrefix || 'REC')
+      .trim()
+      .toUpperCase()
+      .replace(/[^A-Z0-9-]/g, '');
+
+    const payloadData: any = {
+      companyLegalName: legalName,
+      companyTradeName: String(dto.companyTradeName || '').trim() || null,
+      gstRegistrationStatus: regStatus,
+      companyGstin: gstin,
+      companyPan: pan,
+      companyState: stateName,
+      companyStateCode: stateCode || null,
+      companyAddress: address,
+      companyPincode: pincode,
+      gstRegistrationType: regType,
+      companyEmail: dto.companyEmail?.trim() || null,
+      companyPhone: dto.companyPhone?.trim() || null,
+      invoicePrefix: prefix || 'INV',
+      invoiceBrandPrefix: brandPrefix || 'QB',
+      receiptPrefix: receiptPrefix || 'REC',
+      defaultSacCode: dto.defaultSacCode?.trim() || null,
+      defaultGstRate,
+      updatedByUserId: user?.id || user?.userId || null,
+    };
 
     const updated = await this.prisma.generalSetting.upsert({
       where: { singletonKey: 'DEFAULT' },
       create: {
         singletonKey: 'DEFAULT',
-        companyLegalName: dto.companyLegalName.trim(),
-        companyGstin: gstin,
-        companyState: dto.companyState.trim(),
-        companyStateCode: stateCode,
-        companyAddress: dto.companyAddress.trim(),
-        companyEmail: dto.companyEmail?.trim() || null,
-        companyPhone: dto.companyPhone?.trim() || null,
-        invoicePrefix: prefix || 'INV',
-        defaultSacCode: dto.defaultSacCode?.trim() || null,
-        updatedByUserId: user?.id || user?.userId || null,
+        ...payloadData,
       },
-      update: {
-        companyLegalName: dto.companyLegalName.trim(),
-        companyGstin: gstin,
-        companyState: dto.companyState.trim(),
-        companyStateCode: stateCode,
-        companyAddress: dto.companyAddress.trim(),
-        companyEmail: dto.companyEmail?.trim() || null,
-        companyPhone: dto.companyPhone?.trim() || null,
-        invoicePrefix: prefix || 'INV',
-        defaultSacCode: dto.defaultSacCode?.trim() || null,
-        updatedByUserId: user?.id || user?.userId || null,
-      },
+      update: payloadData,
     });
 
     await this.logAudit({
@@ -200,7 +289,28 @@ export class GstInvoiceService {
       description: 'Updated company GST invoice configuration',
       entityType: 'GeneralSetting',
       entityId: String(updated.id),
-      details: { companyGstin: gstin, companyStateCode: stateCode, invoicePrefix: prefix },
+      details: {
+        previous: existing
+          ? {
+              companyLegalName: existing.companyLegalName,
+              gstRegistrationStatus: (existing as any).gstRegistrationStatus,
+              companyGstin: existing.companyGstin,
+              companyPan: (existing as any).companyPan,
+              companyState: existing.companyState,
+              companyStateCode: existing.companyStateCode,
+            }
+          : null,
+        updated: {
+          companyLegalName: legalName,
+          gstRegistrationStatus: regStatus,
+          companyGstin: gstin,
+          companyPan: pan,
+          companyState: stateName,
+          companyStateCode: stateCode,
+          gstRegistrationType: regType,
+          defaultGstRate,
+        },
+      },
     });
 
     return this.getCompanyGstSettings();
