@@ -5,6 +5,8 @@ import { PrismaService } from '../../prisma/prisma.service';
 import { LeadLimitService } from '../lead-limit/lead-limit.service';
 
 const EARNED = ['APPROVED', 'PAID'] as const;
+const isDeletedPlaceholderName = (name?: string | null) =>
+  /^deleted\s+(customer|lead)\b/i.test(String(name || '').trim());
 
 @Injectable()
 export class CommissionWalletService {
@@ -193,9 +195,28 @@ export class CommissionWalletService {
       SELECT 'earn-' || c.id::text AS id, 'COMMISSION_EARNED' AS type, c."leadId", c."commissionAmount" AS amount, c.status::text AS status,
         CASE WHEN c.status = 'CANCELLED' THEN 'REVERSAL' ELSE 'CREDIT' END AS direction, c."createdAt",
         c."purchaseAmount" AS "saleAmount", c."commissionRate" AS "appliedRate", c.purchase_id AS "paymentId",
-        COALESCE(l."companyName", l.title) AS "businessName"
-      FROM commissions c LEFT JOIN "Lead" l ON l.id = c."leadId"
-      WHERE c."customerId" = ${customerId} AND c."employeeId" = ${employee.id} AND c."deletedAt" IS NULL AND c.status IN ('APPROVED', 'PAID', 'CANCELLED')
+        COALESCE(
+          NULLIF(TRIM(COALESCE(NULLIF(bc."companyName", ''), bc.name)), ''),
+          NULLIF(TRIM(pp."customerName"), ''),
+          NULLIF(TRIM(COALESCE(NULLIF(l."companyName", ''), l.title)), ''),
+          NULLIF(TRIM(c."calculationSnapshot"->>'customerName'), '')
+        ) AS "businessName"
+      FROM commissions c
+      LEFT JOIN "Lead" l ON l.id = c."leadId"
+      LEFT JOIN "PaymentHistory" ph ON ph.id = c.purchase_id
+      LEFT JOIN "Customer" bc ON bc.id = COALESCE(
+        CASE WHEN (c."calculationSnapshot"->>'buyerCustomerId') ~ '^[0-9]+$' THEN (c."calculationSnapshot"->>'buyerCustomerId')::integer ELSE NULL END,
+        ph."customerId"
+      )
+      LEFT JOIN pos_proposals pp ON pp.id = c.pos_proposal_id
+      WHERE c."customerId" = ${customerId}
+        AND c."employeeId" = ${employee.id}
+        AND c."deletedAt" IS NULL
+        AND c.status IN ('APPROVED', 'PAID', 'CANCELLED')
+        AND (l.id IS NULL OR (l."deletedAt" IS NULL AND COALESCE(l."companyName", l."firstName", l.title, '') !~* '^deleted\\s+(customer|lead)\\b'))
+        AND (bc.id IS NULL OR bc.id = ${customerId} OR (bc."deletedAt" IS NULL AND COALESCE(bc."companyName", bc.name, '') !~* '^deleted\\s+(customer|lead)\\b'))
+        AND (pp.id IS NULL OR (pp."deletedAt" IS NULL AND COALESCE(pp."customerName", '') !~* '^deleted\\s+(customer|lead)\\b'))
+        AND COALESCE(c."calculationSnapshot"->>'customerName', '') !~* '^deleted\\s+(customer|lead)\\b'
       UNION ALL
       SELECT 'wd-' || id::text, 'WITHDRAWAL', NULL::integer, amount, status::text, 'DEBIT', "requestedAt", NULL::double precision, NULL::double precision, NULL::integer, NULL::text
       FROM commission_withdrawals WHERE "customerId" = ${customerId} AND "employeeId" = ${employee.id}
@@ -413,7 +434,7 @@ export class CommissionWalletService {
     const allMatched = await this.prisma.commission.findMany({
       where,
       include: {
-        lead: { select: { id: true, firstName: true, lastName: true, companyName: true } },
+        lead: { select: { id: true, firstName: true, lastName: true, companyName: true, deletedAt: true } },
         plan: { select: { id: true, name: true, code: true } },
         purchase: { select: { id: true, customerId: true, subscriptionId: true, invoiceUrl: true } },
       },
@@ -437,7 +458,7 @@ export class CommissionWalletService {
       posProposalIds.length > 0
         ? this.prisma.posProposal.findMany({
             where: { id: { in: posProposalIds }, tenantId: customerId },
-            select: { id: true, proposalNumber: true, customerName: true, leadId: true, linkedCustomerId: true },
+            select: { id: true, proposalNumber: true, customerName: true, leadId: true, linkedCustomerId: true, deletedAt: true },
           })
         : Promise.resolve([]),
     ]);
@@ -469,48 +490,73 @@ export class CommissionWalletService {
       buyerCustomerIds.length > 0
         ? await this.prisma.customer.findMany({
             where: { id: { in: buyerCustomerIds } },
-            select: { id: true, name: true, companyName: true },
+            select: { id: true, name: true, companyName: true, deletedAt: true },
           })
         : [];
     const buyerCustomerMap = new Map(buyerCustomers.map((cust) => [cust.id, cust]));
 
-    const mapped = allMatched.map((c) => {
-      const snap =
-        c.calculationSnapshot && typeof c.calculationSnapshot === 'object'
-          ? (c.calculationSnapshot as Record<string, any>)
-          : {};
-      const inv = c.invoiceId ? invMap.get(c.invoiceId) : null;
-      const pos = c.posProposalId ? posMap.get(c.posProposalId) : null;
+    const mapped = allMatched
+      .map((c) => {
+        const snap =
+          c.calculationSnapshot && typeof c.calculationSnapshot === 'object'
+            ? (c.calculationSnapshot as Record<string, any>)
+            : {};
+        const inv = c.invoiceId ? invMap.get(c.invoiceId) : null;
+        const pos = c.posProposalId ? posMap.get(c.posProposalId) : null;
 
-      const buyerCustomerId =
-        (snap.buyerCustomerId ? Number(snap.buyerCustomerId) : null) ||
-        c.purchase?.customerId ||
-        inv?.customerId ||
-        pos?.linkedCustomerId ||
-        null;
-      const buyerCustomer =
-        buyerCustomerId && buyerCustomerId !== customerId
-          ? buyerCustomerMap.get(buyerCustomerId)
-          : null;
+        const buyerCustomerId =
+          (snap.buyerCustomerId ? Number(snap.buyerCustomerId) : null) ||
+          c.purchase?.customerId ||
+          inv?.customerId ||
+          pos?.linkedCustomerId ||
+          null;
+        const buyerCustomer =
+          buyerCustomerId && buyerCustomerId !== customerId
+            ? buyerCustomerMap.get(buyerCustomerId)
+            : null;
 
-      const leadName = c.lead
-        ? String(c.lead.companyName || '').trim() ||
-          [c.lead.firstName, c.lead.lastName].filter(Boolean).join(' ').trim()
-        : '';
-      const buyerCustomerName = buyerCustomer
-        ? String(buyerCustomer.companyName || '').trim() ||
-          String(buyerCustomer.name || '').trim()
-        : '';
-      const posCustomerName = pos ? String(pos.customerName || '').trim() : '';
-      const snapshotCustomerName =
-        String(snap.customerName || snap.leadName || snap.businessName || '').trim();
+        const leadDeleted = Boolean(
+          c.lead &&
+            (c.lead.deletedAt !== null ||
+              isDeletedPlaceholderName(c.lead.companyName) ||
+              isDeletedPlaceholderName(c.lead.firstName)),
+        );
+        const buyerCustomerDeleted = Boolean(
+          buyerCustomer &&
+            (buyerCustomer.deletedAt !== null ||
+              isDeletedPlaceholderName(buyerCustomer.companyName) ||
+              isDeletedPlaceholderName(buyerCustomer.name)),
+        );
+        const posDeleted = Boolean(
+          pos && (pos.deletedAt !== null || isDeletedPlaceholderName(pos.customerName)),
+        );
+        if (leadDeleted || buyerCustomerDeleted || posDeleted) {
+          return null;
+        }
 
-      const customerName =
-        buyerCustomerName ||
-        posCustomerName ||
-        leadName ||
-        snapshotCustomerName ||
-        '—';
+        const leadName = c.lead
+          ? String(c.lead.companyName || '').trim() ||
+            [c.lead.firstName, c.lead.lastName].filter(Boolean).join(' ').trim()
+          : '';
+        const buyerCustomerName = buyerCustomer
+          ? String(buyerCustomer.companyName || '').trim() ||
+            String(buyerCustomer.name || '').trim()
+          : '';
+        const posCustomerName = pos ? String(pos.customerName || '').trim() : '';
+        const snapshotCustomerName = String(
+          snap.customerName || snap.leadName || snap.businessName || '',
+        ).trim();
+
+        const customerName =
+          buyerCustomerName ||
+          posCustomerName ||
+          leadName ||
+          snapshotCustomerName ||
+          '—';
+
+        if (isDeletedPlaceholderName(customerName)) {
+          return null;
+        }
       const invoiceNumber =
         inv?.taxInvoiceNo ||
         inv?.invoiceNo ||
@@ -561,7 +607,8 @@ export class CommissionWalletService {
         splitSharePercent: snap.splitSharePercent ?? null,
         calculationSnapshot: snap,
       };
-    });
+    })
+    .filter((row): row is NonNullable<typeof row> => row !== null);
 
     const searchLower = search.toLowerCase();
     const filtered = mapped.filter((r) => {
@@ -630,7 +677,7 @@ export class CommissionWalletService {
       },
       include: {
         items: true,
-        linkedCustomer: { select: { id: true, name: true, companyName: true } },
+        linkedCustomer: { select: { id: true, name: true, companyName: true, deletedAt: true } },
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       take: 100,
@@ -656,8 +703,14 @@ export class CommissionWalletService {
       byPropId.set(c.posProposalId, list);
     }
 
+    const visibleProposals = proposals.filter((p: any) => {
+      if (p.linkedCustomer?.deletedAt) return false;
+      const name = p.linkedCustomer?.companyName || p.linkedCustomer?.name || p.customerName;
+      return !isDeletedPlaceholderName(name);
+    });
+
     return {
-      data: proposals.map((p: any) => {
+      data: visibleProposals.map((p: any) => {
         const ledger = byPropId.get(p.id) || [];
         const earned = this.round(
           ledger
