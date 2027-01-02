@@ -405,18 +405,6 @@ export class CommissionWalletService {
 
     const search = String(query.search || '').trim();
     const invSearch = String(query.invoiceNo || '').trim();
-    if (search) {
-      const numSearch = Number(search);
-      where.OR = [
-        { customer: { name: { contains: search, mode: 'insensitive' } } },
-        { customer: { companyName: { contains: search, mode: 'insensitive' } } },
-        { plan: { name: { contains: search, mode: 'insensitive' } } },
-        { orderId: { contains: search, mode: 'insensitive' } },
-        ...(Number.isInteger(numSearch) && numSearch > 0
-          ? [{ customerId: numSearch }, { leadId: numSearch }]
-          : []),
-      ];
-    }
 
     const page = Math.max(1, Math.floor(Number(query.page) || 1));
     const limit = Math.min(100, Math.max(1, Math.floor(Number(query.limit) || 15)));
@@ -425,10 +413,9 @@ export class CommissionWalletService {
     const allMatched = await this.prisma.commission.findMany({
       where,
       include: {
-        customer: { select: { id: true, name: true, companyName: true } },
         lead: { select: { id: true, firstName: true, lastName: true, companyName: true } },
         plan: { select: { id: true, name: true, code: true } },
-        purchase: { select: { id: true, subscriptionId: true, invoiceUrl: true } },
+        purchase: { select: { id: true, customerId: true, subscriptionId: true, invoiceUrl: true } },
       },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
@@ -436,14 +423,56 @@ export class CommissionWalletService {
     const invoiceIds = Array.from(
       new Set(allMatched.map((c) => c.invoiceId).filter((id): id is number => Boolean(id && id > 0))),
     );
-    const invoices =
+    const posProposalIds = Array.from(
+      new Set(allMatched.map((c) => c.posProposalId).filter((id): id is number => Boolean(id && id > 0))),
+    );
+
+    const [invoices, posProposals] = await Promise.all([
       invoiceIds.length > 0
-        ? await this.prisma.invoice.findMany({
+        ? this.prisma.invoice.findMany({
             where: { id: { in: invoiceIds } },
-            select: { id: true, invoiceNo: true, taxInvoiceNo: true, subscriptionId: true },
+            select: { id: true, customerId: true, invoiceNo: true, taxInvoiceNo: true, subscriptionId: true },
+          })
+        : Promise.resolve([]),
+      posProposalIds.length > 0
+        ? this.prisma.posProposal.findMany({
+            where: { id: { in: posProposalIds }, tenantId: customerId },
+            select: { id: true, proposalNumber: true, customerName: true, leadId: true, linkedCustomerId: true },
+          })
+        : Promise.resolve([]),
+    ]);
+    const invMap = new Map(invoices.map((i) => [i.id, i]));
+    const posMap = new Map(posProposals.map((p) => [p.id, p]));
+
+    const buyerCustomerIds = Array.from(
+      new Set(
+        allMatched
+          .flatMap((c) => {
+            const snap =
+              c.calculationSnapshot && typeof c.calculationSnapshot === 'object'
+                ? (c.calculationSnapshot as Record<string, any>)
+                : {};
+            const inv = c.invoiceId ? invMap.get(c.invoiceId) : null;
+            const pos = c.posProposalId ? posMap.get(c.posProposalId) : null;
+            return [
+              snap.buyerCustomerId ? Number(snap.buyerCustomerId) : null,
+              c.purchase?.customerId ?? null,
+              inv?.customerId ?? null,
+              pos?.linkedCustomerId ?? null,
+            ];
+          })
+          .filter((id): id is number => Boolean(id && id > 0 && id !== customerId)),
+      ),
+    );
+
+    const buyerCustomers =
+      buyerCustomerIds.length > 0
+        ? await this.prisma.customer.findMany({
+            where: { id: { in: buyerCustomerIds } },
+            select: { id: true, name: true, companyName: true },
           })
         : [];
-    const invMap = new Map(invoices.map((i) => [i.id, i]));
+    const buyerCustomerMap = new Map(buyerCustomers.map((cust) => [cust.id, cust]));
 
     const mapped = allMatched.map((c) => {
       const snap =
@@ -451,15 +480,36 @@ export class CommissionWalletService {
           ? (c.calculationSnapshot as Record<string, any>)
           : {};
       const inv = c.invoiceId ? invMap.get(c.invoiceId) : null;
+      const pos = c.posProposalId ? posMap.get(c.posProposalId) : null;
+
+      const buyerCustomerId =
+        (snap.buyerCustomerId ? Number(snap.buyerCustomerId) : null) ||
+        c.purchase?.customerId ||
+        inv?.customerId ||
+        pos?.linkedCustomerId ||
+        null;
+      const buyerCustomer =
+        buyerCustomerId && buyerCustomerId !== customerId
+          ? buyerCustomerMap.get(buyerCustomerId)
+          : null;
+
       const leadName = c.lead
         ? String(c.lead.companyName || '').trim() ||
           [c.lead.firstName, c.lead.lastName].filter(Boolean).join(' ').trim()
         : '';
+      const buyerCustomerName = buyerCustomer
+        ? String(buyerCustomer.companyName || '').trim() ||
+          String(buyerCustomer.name || '').trim()
+        : '';
+      const posCustomerName = pos ? String(pos.customerName || '').trim() : '';
+      const snapshotCustomerName =
+        String(snap.customerName || snap.leadName || snap.businessName || '').trim();
+
       const customerName =
-        String(c.customer?.companyName || '').trim() ||
-        String(c.customer?.name || '').trim() ||
-        String(snap.customerName || '').trim() ||
+        buyerCustomerName ||
+        posCustomerName ||
         leadName ||
+        snapshotCustomerName ||
         '—';
       const invoiceNumber =
         inv?.taxInvoiceNo ||
@@ -490,7 +540,7 @@ export class CommissionWalletService {
       return {
         id: c.id,
         customerName,
-        customerId: c.customerId || null,
+        customerId: buyerCustomerId || c.customerId || null,
         leadId: c.leadId || null,
         subscriptionPackage,
         planId: c.planId || null,
@@ -513,16 +563,29 @@ export class CommissionWalletService {
       };
     });
 
-    const filteredByInvoice = invSearch
-      ? mapped.filter((r) =>
-          String(r.invoiceNumber || r.posOrderRef || '')
-            .toLowerCase()
-            .includes(invSearch.toLowerCase()),
-        )
-      : mapped;
+    const searchLower = search.toLowerCase();
+    const filtered = mapped.filter((r) => {
+      if (invSearch) {
+        const invMatch = String(r.invoiceNumber || r.posOrderRef || '')
+          .toLowerCase()
+          .includes(invSearch.toLowerCase());
+        if (!invMatch) return false;
+      }
+      if (searchLower) {
+        const matches =
+          String(r.customerName || '').toLowerCase().includes(searchLower) ||
+          String(r.subscriptionPackage || '').toLowerCase().includes(searchLower) ||
+          String(r.invoiceNumber || '').toLowerCase().includes(searchLower) ||
+          String(r.posOrderRef || '').toLowerCase().includes(searchLower) ||
+          String(r.customerId || '').includes(searchLower) ||
+          String(r.leadId || '').includes(searchLower);
+        if (!matches) return false;
+      }
+      return true;
+    });
 
-    const total = filteredByInvoice.length;
-    const paged = filteredByInvoice.slice(skip, skip + limit);
+    const total = filtered.length;
+    const paged = filtered.slice(skip, skip + limit);
 
     return {
       employee: {
